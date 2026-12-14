@@ -51,7 +51,9 @@ actor CommandExecutionService {
     private var activeLogFileURL: URL?
 
     func cancelActiveProcess() {
-        activeProcess?.terminate()
+        if let proc = activeProcess, proc.isRunning {
+            proc.terminate()
+        }
         activeProcess = nil
     }
 
@@ -69,7 +71,12 @@ actor CommandExecutionService {
         if requiresAdmin {
             return await runPrivileged(scriptPath: scriptURL.path, arguments: arguments, onEvent: onEvent)
         } else {
-            return await runUnprivileged(executable: "/bin/zsh", arguments: [scriptURL.path] + arguments, onEvent: onEvent)
+            // Pass `-f` (--no-rcs) so user shell dotfiles (~/.zshenv) cannot interfere with or stall execution
+            return await runUnprivileged(
+                executable: "/bin/zsh",
+                arguments: ["-f", scriptURL.path] + arguments,
+                onEvent: onEvent
+            )
         }
     }
 
@@ -81,6 +88,11 @@ actor CommandExecutionService {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
+
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+        process.environment = env
 
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -90,14 +102,23 @@ actor CommandExecutionService {
 
         return await withCheckedContinuation { continuation in
             let readHandle = pipe.fileHandleForReading
+            let writeHandle = pipe.fileHandleForWriting
             let buffer = OSAllocatedUnfairLock(initialState: Data())
+            let resumed = OSAllocatedUnfairLock(initialState: false)
 
-            readHandle.readabilityHandler = { handle in
-                let chunk = handle.availableData
-                if chunk.isEmpty {
-                    readHandle.readabilityHandler = nil
-                    return
+            let resumeOnce: @Sendable (Int32) -> Void = { code in
+                let shouldResume = resumed.withLock { already -> Bool in
+                    if already { return false }
+                    already = true
+                    return true
                 }
+                if shouldResume {
+                    continuation.resume(returning: code)
+                }
+            }
+
+            let consumeChunk: @Sendable (Data) -> Void = { chunk in
+                guard !chunk.isEmpty else { return }
                 let lines: [String] = buffer.withLock { data in
                     data.append(chunk)
                     var extracted: [String] = []
@@ -115,8 +136,24 @@ actor CommandExecutionService {
                 }
             }
 
+            readHandle.readabilityHandler = { handle in
+                let chunk = handle.availableData
+                if chunk.isEmpty {
+                    handle.readabilityHandler = nil
+                    return
+                }
+                consumeChunk(chunk)
+            }
+
             process.terminationHandler = { [weak self] proc in
+                // Stop async handler first, then drain any remaining unread bytes from the pipe
+                // so fast commands never lose output due to a termination/readability race.
                 readHandle.readabilityHandler = nil
+                if let remaining = try? readHandle.readToEnd(), !remaining.isEmpty {
+                    consumeChunk(remaining)
+                }
+                try? readHandle.close()
+
                 let trailing: String? = buffer.withLock { data in
                     guard !data.isEmpty else { return nil }
                     let text = String(data: data, encoding: .utf8)
@@ -126,18 +163,24 @@ actor CommandExecutionService {
                 if let trailing, !trailing.isEmpty {
                     onEvent(EngineStreamEvent.parse(line: trailing))
                 }
+
                 Task {
                     await self?.clearActiveProcess()
                 }
-                continuation.resume(returning: proc.terminationStatus)
+                resumeOnce(proc.terminationStatus)
             }
 
             do {
                 try process.run()
+                // Close write end in parent so EOF is delivered cleanly the instant child exits
+                try? writeHandle.close()
             } catch {
+                readHandle.readabilityHandler = nil
+                try? writeHandle.close()
+                try? readHandle.close()
                 onEvent(.error("Failed to launch process: \(error.localizedDescription)"))
                 activeProcess = nil
-                continuation.resume(returning: 1)
+                resumeOnce(1)
             }
         }
     }
@@ -161,9 +204,10 @@ actor CommandExecutionService {
 
             let quotedArgs = ([scriptPath] + arguments).map { Self.shellQuote($0) }.joined(separator: " ")
             let runnerBody = """
-            #!/bin/zsh
+            #!/bin/zsh -f
+            export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
             exec > >(tee -a \(Self.shellQuote(logURL.path))) 2>&1
-            /bin/zsh \(quotedArgs)
+            /bin/zsh -f \(quotedArgs)
             """
             try runnerBody.write(to: runnerURL, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: runnerURL.path)
@@ -201,14 +245,16 @@ actor CommandExecutionService {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-e", appleScript]
+        process.standardInput = FileHandle.nullDevice
         let errPipe = Pipe()
-        process.standardOutput = Pipe()
+        process.standardOutput = FileHandle.nullDevice
         process.standardError = errPipe
         activeProcess = process
 
         let exitCode: Int32 = await withCheckedContinuation { continuation in
             process.terminationHandler = { [weak self] proc in
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let errData = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+                try? errPipe.fileHandleForReading.close()
                 if proc.terminationStatus != 0,
                    let errStr = String(data: errData, encoding: .utf8),
                    !errStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -221,7 +267,10 @@ actor CommandExecutionService {
             }
             do {
                 try process.run()
+                try? errPipe.fileHandleForWriting.close()
             } catch {
+                try? errPipe.fileHandleForWriting.close()
+                try? errPipe.fileHandleForReading.close()
                 onEvent(.error("Failed to launch administrator prompt: \(error.localizedDescription)"))
                 continuation.resume(returning: 1)
             }

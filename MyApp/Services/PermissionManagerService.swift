@@ -155,32 +155,39 @@ struct PermissionManagerService: Sendable {
     /// Runs a harmless `id -u` check through macOS admin authentication so technicians can verify
     /// elevation works cleanly without modifying any disks.
     nonisolated func testAdministratorElevation() async -> (success: Bool, message: String) {
-        await Task.detached(priority: .userInitiated) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            process.arguments = ["-e", "do shell script \"/usr/bin/id -u\" with administrator privileges"]
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            process.standardOutput = outPipe
-            process.standardError = errPipe
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                process.arguments = ["-e", "do shell script \"/usr/bin/id -u\" with administrator privileges"]
+                process.standardInput = FileHandle.nullDevice
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                process.standardOutput = outPipe
+                process.standardError = errPipe
 
-            do {
-                try process.run()
-                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
+                do {
+                    try process.run()
+                    try? outPipe.fileHandleForWriting.close()
+                    try? errPipe.fileHandleForWriting.close()
+                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    try? outPipe.fileHandleForReading.close()
+                    try? errPipe.fileHandleForReading.close()
+                    process.waitUntilExit()
 
-                if process.terminationStatus == 0 {
-                    let uid = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    return (uid == "0", uid == "0" ? "Administrator elevation verified (effective UID 0)." : "Unexpected UID: \(uid)")
-                } else {
-                    let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Cancelled or denied."
-                    return (false, errMsg)
+                    if process.terminationStatus == 0 {
+                        let uid = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        continuation.resume(returning: (uid == "0", uid == "0" ? "Administrator elevation verified (effective UID 0)." : "Unexpected UID: \(uid)"))
+                    } else {
+                        let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Cancelled or denied."
+                        continuation.resume(returning: (false, errMsg))
+                    }
+                } catch {
+                    continuation.resume(returning: (false, error.localizedDescription))
                 }
-            } catch {
-                return (false, error.localizedDescription)
             }
-        }.value
+        }
     }
 
     /// Sets `0o755` executable permissions on bundled `macdeploy.sh`, `sysprep.sh`, and any deployed root launcher.

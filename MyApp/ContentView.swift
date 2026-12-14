@@ -32,13 +32,25 @@ struct ContentView: View {
             }
             .navigationSplitViewColumnWidth(min: 205, ideal: 230, max: 265)
             .safeAreaInset(edge: .bottom) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 6) {
                     Divider()
-                    Text("\(AppMetadata.appName) v\(AppUpdateService.currentAppVersion)")
-                        .font(.caption.bold())
-                    Text(AppMetadata.author)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Image("AppLogo")
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFit()
+                            .frame(width: 28, height: 28)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("\(AppMetadata.appName) v\(AppUpdateService.currentAppVersion)")
+                                .font(.caption.bold())
+                                .lineLimit(1)
+                            Text(AppMetadata.author)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
                 }
                 .padding(10)
             }

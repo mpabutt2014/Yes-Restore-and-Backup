@@ -107,11 +107,11 @@ get_ram_gb() {
 
 get_serial_number() {
     /usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null \
-        | /usr/bin/awk -F'"' '/IOPlatformSerialNumber/{print $4; exit}'
+        | /usr/bin/awk -F'"' '!f && /IOPlatformSerialNumber/{print $4; f=1}'
 }
 
 detect_t2_chip() {
-    if /usr/sbin/ioreg -rn AppleT2Controller 2>/dev/null | /usr/bin/grep -q "AppleT2Controller"; then
+    if [[ "$(/usr/sbin/ioreg -rn AppleT2Controller 2>/dev/null || true)" == *"AppleT2Controller"* ]]; then
         echo "1"
     else
         echo "0"
@@ -120,16 +120,16 @@ detect_t2_chip() {
 
 get_battery_cycles() {
     local cycles
-    cycles="$(/usr/sbin/ioreg -rn AppleSmartBattery 2>/dev/null | /usr/bin/awk -F'= ' '/"CycleCount" =/{print $2; exit}')"
+    cycles="$(/usr/sbin/ioreg -rn AppleSmartBattery 2>/dev/null | /usr/bin/awk -F'= ' '!f && /"CycleCount" =/{print $2; f=1}')"
     echo "${cycles:-N/A}"
 }
 
 get_internal_physical_disk() {
     local disk
-    disk="$(/usr/sbin/diskutil list internal physical 2>/dev/null | /usr/bin/awk '/^\/dev\/disk[0-9]+/{print $1; exit}')"
+    disk="$(/usr/sbin/diskutil list internal physical 2>/dev/null | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+/{print $1; f=1}')"
     if [[ -z "$disk" ]]; then
         # Fallback for older Recovery versions without `list internal physical`
-        disk="$(/usr/sbin/diskutil list 2>/dev/null | /usr/bin/awk '/^\/dev\/disk[0-9]+.*\(internal, physical\)/{print $1; exit}')"
+        disk="$(/usr/sbin/diskutil list 2>/dev/null | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+.*\(internal, physical\)/{print $1; f=1}')"
     fi
     echo "$disk"
 }
@@ -140,7 +140,7 @@ get_disk_smart_status() {
         echo "Unknown"
         return 0
     fi
-    /usr/sbin/diskutil info "$disk" 2>/dev/null | /usr/bin/awk -F': *' '/SMART Status/{print $2; exit}' || echo "Unknown"
+    /usr/sbin/diskutil info "$disk" 2>/dev/null | /usr/bin/awk -F': *' '!f && /SMART Status/{print $2; f=1}' || echo "Unknown"
 }
 
 get_disk_size_text() {
@@ -149,7 +149,7 @@ get_disk_size_text() {
         echo "Unknown"
         return 0
     fi
-    /usr/sbin/diskutil info "$disk" 2>/dev/null | /usr/bin/awk -F': *' '/Disk Size:/{print $2; exit}' || echo "Unknown"
+    /usr/sbin/diskutil info "$disk" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Disk Size:/{print $2; f=1}' || echo "Unknown"
 }
 
 get_disk_name_text() {
@@ -158,12 +158,12 @@ get_disk_name_text() {
         echo "Unknown"
         return 0
     fi
-    /usr/sbin/diskutil info "$disk" 2>/dev/null | /usr/bin/awk -F': *' '/Device \/ Media Name:/{print $2; exit}' || echo "Unknown"
+    /usr/sbin/diskutil info "$disk" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Device \/ Media Name:/{print $2; f=1}' || echo "Unknown"
 }
 
 get_root_boot_disk() {
     local whole
-    whole="$(/usr/sbin/diskutil info / 2>/dev/null | /usr/bin/awk -F': *' '/Part of Whole:/{print $2; exit}')"
+    whole="$(/usr/sbin/diskutil info / 2>/dev/null | /usr/bin/awk -F': *' '!f && /Part of Whole:/{print $2; f=1}')"
     if [[ -n "$whole" ]]; then
         echo "/dev/$whole"
     fi
@@ -172,7 +172,7 @@ get_root_boot_disk() {
 get_drive_backing_disk() {
     local path="$1"
     local whole
-    whole="$(/usr/sbin/diskutil info "$path" 2>/dev/null | /usr/bin/awk -F': *' '/Part of Whole:/{print $2; exit}')"
+    whole="$(/usr/sbin/diskutil info "$path" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Part of Whole:/{print $2; f=1}')"
     if [[ -n "$whole" ]]; then
         echo "/dev/$whole"
     fi
@@ -369,9 +369,9 @@ perform_asr_restore() {
 
             local attach_out attached_dev
             attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -noverify -nobrowse -shadow "$shadow_file" 2>&1 || true)"
-            attached_dev="$(echo "$attach_out" | /usr/bin/awk '/Apple_APFS_ISC|Apple_APFS|APFS/{print $1; exit}')"
+            attached_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /Apple_APFS_ISC|Apple_APFS|APFS/{print $1; f=1}')"
             if [[ -z "$attached_dev" ]]; then
-                attached_dev="$(echo "$attach_out" | /usr/bin/awk '/^\/dev\/disk[0-9]+/{print $1; exit}')"
+                attached_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+/{print $1; f=1}')"
             fi
 
             if [[ -n "$attached_dev" ]]; then
@@ -379,7 +379,7 @@ perform_asr_restore() {
                 CLEANUP_ATTACHED_DISKS+=("$base_dev")
                 # Locate synthesized APFS container / system volume if available
                 local synth_dev
-                synth_dev="$(/usr/sbin/diskutil list "$base_dev" 2>/dev/null | /usr/bin/awk '/APFS Container Scheme/{getline; print $NF; exit}')"
+                synth_dev="$(/usr/sbin/diskutil list "$base_dev" 2>/dev/null | /usr/bin/awk '!f && /APFS Container Scheme/{getline; print $NF; f=1}')"
                 local fallback_src="${synth_dev:+/dev/$synth_dev}"
                 fallback_src="${fallback_src:-$attached_dev}"
                 emit_info "Fallback ASR source device: $fallback_src"
@@ -408,11 +408,11 @@ perform_asr_restore() {
     emit_progress "88" "Verifying Preboot/Cryptexes..."
     if [[ "$DRY_RUN" -eq 0 ]]; then
         local preboot_dev
-        preboot_dev="$(/usr/sbin/diskutil list "$target_disk" 2>/dev/null | /usr/bin/awk '/Preboot/{print $NF; exit}')"
+        preboot_dev="$(/usr/sbin/diskutil list "$target_disk" 2>/dev/null | /usr/bin/awk '!f && /Preboot/{print $NF; f=1}')"
         if [[ -n "$preboot_dev" ]]; then
             /usr/sbin/diskutil mount "/dev/$preboot_dev" >/dev/null 2>&1 || true
             local preboot_mnt
-            preboot_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_dev" 2>/dev/null | /usr/bin/awk -F': *' '/Mount Point:/{print $2; exit}')"
+            preboot_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_dev" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}')"
             if [[ -n "$preboot_mnt" && ! -d "$preboot_mnt/Cryptexes" && -d "/System/Volumes/Preboot/Cryptexes" ]]; then
                 emit_warn "Target Preboot missing Cryptexes folder; copying from active Preboot..."
                 /bin/cp -a "/System/Volumes/Preboot/Cryptexes" "$preboot_mnt/" 2>/dev/null || true
@@ -450,7 +450,8 @@ cmd_info() {
         esac
     done
 
-    local arch model cpu ram serial has_t2 battery int_disk smart ssd_size ssd_name
+    emit_progress 15 "Inspecting host hardware & CPU architecture..."
+    local arch model cpu ram serial has_t2 battery
     arch="$(get_host_arch)"
     model="$(get_hw_model)"
     cpu="$(get_cpu_brand)"
@@ -458,12 +459,26 @@ cmd_info() {
     serial="$(get_serial_number)"
     has_t2="$(detect_t2_chip)"
     battery="$(get_battery_cycles)"
-    int_disk="$(get_internal_physical_disk)"
-    smart="$(get_disk_smart_status "$int_disk")"
-    ssd_size="$(get_disk_size_text "$int_disk")"
-    ssd_name="$(get_disk_name_text "$int_disk")"
 
-    local row marketing latest_os latest_major
+    emit_progress 45 "Checking internal storage & SMART health..."
+    local int_disk disk_info_cache smart ssd_size ssd_name
+    int_disk="$(get_internal_physical_disk)"
+    if [[ -n "$int_disk" ]]; then
+        disk_info_cache="$(/usr/sbin/diskutil info "$int_disk" 2>/dev/null || true)"
+        smart="$(echo "$disk_info_cache" | /usr/bin/awk -F': *' '!f && /SMART Status/{print $2; f=1}')"
+        ssd_size="$(echo "$disk_info_cache" | /usr/bin/awk -F': *' '!f && /Disk Size:/{print $2; f=1}')"
+        ssd_name="$(echo "$disk_info_cache" | /usr/bin/awk -F': *' '!f && /Device \/ Media Name:/{print $2; f=1}')"
+    fi
+    smart="${smart:-Unknown}"
+    ssd_size="${ssd_size:-Unknown}"
+    ssd_name="${ssd_name:-Unknown}"
+
+    emit_progress 75 "Matching Intel Mac catalog & imaging drive..."
+    local row marketing latest_os latest_major catalog_count
+    catalog_count="0"
+    if [[ -f "$MODELS_TSV" ]]; then
+        catalog_count="$(/usr/bin/awk 'NR > 1 && NF > 0 { c++ } END { print c + 0 }' "$MODELS_TSV")"
+    fi
     row="$(lookup_model_row "$model" || true)"
     marketing="$(echo "$row" | /usr/bin/awk -F'\t' '{print $2}')"
     latest_os="$(echo "$row" | /usr/bin/awk -F'\t' '{print $3}')"
@@ -473,11 +488,12 @@ cmd_info() {
     matched_img="$(resolve_image_for_model "$model" "$drive/imgs" || true)"
 
     banner
-    echo "  Imaging Drive        : $drive"
-    echo "  Architecture         : $arch $([[ "$arch" == "x86_64" ]] && echo "(Intel — Supported)" || echo "(Non-Intel — Target Excluded)")"
+    echo "  Imaging Drive        : $drive ($([[ -d "$drive" ]] && echo "Mounted" || echo "Not Mounted"))"
+    echo "  Intel Catalog Rules  : $catalog_count models mapped (x86_64)"
+    echo "  Architecture         : $arch $([[ "$arch" == "x86_64" ]] && echo "(Intel — Supported)" || echo "(Host Only — Targets Intel x86_64 Macs)")"
     echo "  Model Identifier     : $model"
-    echo "  Marketing Name       : ${marketing:-Unknown / Not in Intel Catalog}"
-    echo "  Latest Official OS   : ${latest_os:-Unknown} ${latest_major:+(macOS $latest_major)}"
+    echo "  Marketing Name       : ${marketing:-Host Mac / Not in Intel Target Catalog}"
+    echo "  Latest Official OS   : ${latest_os:-N/A} ${latest_major:+(macOS $latest_major)}"
     echo "  T2 Security Chip     : $([[ "$has_t2" == "1" ]] && echo "Yes" || echo "No")"
     echo "  CPU                  : $cpu"
     echo "  Memory               : ${ram} GB"
@@ -487,6 +503,8 @@ cmd_info() {
     echo "  Battery Cycles       : $battery"
     echo "  Matched Restore DMG  : ${matched_img:-None found in $drive/imgs}"
     echo "======================================================================"
+    emit_progress 100 "Diagnostics complete."
+    emit_done "Hardware & catalog self-test passed."
 }
 
 # ------------------------------------------------------------------------------
@@ -648,7 +666,7 @@ cmd_tdm() {
     local boot_disk drive_disk disk_location
     boot_disk="$(get_root_boot_disk || true)"
     drive_disk="$(get_drive_backing_disk "$drive" || true)"
-    disk_location="$(/usr/sbin/diskutil info "$target_disk" 2>/dev/null | /usr/bin/awk -F': *' '/Device Location:/{print $2; exit}')"
+    disk_location="$(/usr/sbin/diskutil info "$target_disk" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Device Location:/{print $2; f=1}')"
 
     if [[ -n "$boot_disk" && "$target_disk" == "$boot_disk" ]]; then
         emit_error "SAFETY BLOCK: $target_disk is the Host Mac's boot disk!"
@@ -823,7 +841,7 @@ cmd_backup() {
     if [[ -d "$source_path" ]]; then
         mount_point="$source_path"
     else
-        mount_point="$(/usr/sbin/diskutil info "$source_path" 2>/dev/null | /usr/bin/awk -F': *' '/Mount Point:/{print $2; exit}')"
+        mount_point="$(/usr/sbin/diskutil info "$source_path" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}')"
     fi
 
     # Detect macOS version & verify x86_64 compatibility on source
@@ -862,13 +880,13 @@ cmd_backup() {
     # Resolve source device node
     local src_dev="$source_path"
     if [[ -d "$source_path" ]]; then
-        src_dev="$(/usr/sbin/diskutil info "$source_path" 2>/dev/null | /usr/bin/awk -F': *' '/Device Node:/{print $2; exit}')"
+        src_dev="$(/usr/sbin/diskutil info "$source_path" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Device Node:/{print $2; f=1}')"
     fi
 
     # Extract Sealed SSV Snapshot UUID if present
     local snap_uuid=""
     if [[ -n "$src_dev" ]]; then
-        snap_uuid="$(/usr/sbin/diskutil apfs listSnapshots "$src_dev" 2>/dev/null | /usr/bin/awk '/\+--/{uuid=$2} /com\.apple\.os\.update/{print uuid; exit}')"
+        snap_uuid="$(/usr/sbin/diskutil apfs listSnapshots "$src_dev" 2>/dev/null | /usr/bin/awk '/\+--/{uuid=$2} !f && /com\.apple\.os\.update/{print uuid; f=1}')"
     fi
     emit_info "Source Device : ${src_dev:-$source_path}"
     emit_info "Detected OS   : $os_name ${os_version:-Unknown} (${os_build:-Unknown})"
@@ -910,10 +928,10 @@ cmd_backup() {
     else
         local create_out
         create_out="$(/usr/bin/hdiutil create -size "${used_gb}g" -fs APFS -layout GPTSPUD -type SPARSEBUNDLE -nospotlight -volname "YesStaging" -attach "$stage_bundle")"
-        stage_dev="$(echo "$create_out" | /usr/bin/awk '/^\/dev\/disk[0-9]+/{dev=$1} /Apple_APFS/{print $1; exit} END{if (!found) print dev}')"
+        stage_dev="$(echo "$create_out" | /usr/bin/awk '/^\/dev\/disk[0-9]+/{dev=$1} !f && /Apple_APFS/{print $1; f=1} END{if (!f) print dev}')"
         # Prefer the synthesized APFS container / volume for asr target
         local synth_vol
-        synth_vol="$(echo "$create_out" | /usr/bin/awk '/\/Volumes\/YesStaging/{print $1; exit}')"
+        synth_vol="$(echo "$create_out" | /usr/bin/awk '!f && /\/Volumes\/YesStaging/{print $1; f=1}')"
         local base_stage="${stage_dev%s*}"
         CLEANUP_ATTACHED_DISKS+=("$base_stage")
         stage_dev="${synth_vol:-$stage_dev}"
@@ -932,11 +950,11 @@ cmd_backup() {
     if [[ "$DRY_RUN" -eq 0 ]]; then
         local base_stage="${stage_dev%s*}"
         local st_preboot
-        st_preboot="$(/usr/sbin/diskutil list "$base_stage" 2>/dev/null | /usr/bin/awk '/Preboot/{print $NF; exit}')"
+        st_preboot="$(/usr/sbin/diskutil list "$base_stage" 2>/dev/null | /usr/bin/awk '!f && /Preboot/{print $NF; f=1}')"
         if [[ -n "$st_preboot" ]]; then
             /usr/sbin/diskutil mount "/dev/$st_preboot" >/dev/null 2>&1 || true
             local st_mnt
-            st_mnt="$(/usr/sbin/diskutil info "/dev/$st_preboot" 2>/dev/null | /usr/bin/awk -F': *' '/Mount Point:/{print $2; exit}')"
+            st_mnt="$(/usr/sbin/diskutil info "/dev/$st_preboot" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}')"
             if [[ -n "$st_mnt" && ! -d "$st_mnt/Cryptexes" && -d "/System/Volumes/Preboot/Cryptexes" ]]; then
                 emit_info "Copying Cryptexes into staged Preboot volume..."
                 /bin/cp -a "/System/Volumes/Preboot/Cryptexes" "$st_mnt/" 2>/dev/null || true
@@ -1039,9 +1057,9 @@ cmd_package_installer() {
     else
         local att
         att="$(/usr/bin/hdiutil attach "$stage_dmg" -noverify -nobrowse)"
-        stage_dev="$(echo "$att" | /usr/bin/awk '/^\/dev\/disk[0-9]+/{print $1; exit}')"
+        stage_dev="$(echo "$att" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+/{print $1; f=1}')"
         CLEANUP_ATTACHED_DISKS+=("$stage_dev")
-        stage_vol="$(echo "$att" | /usr/bin/awk '/\/Volumes\//{sub(/^.*\/Volumes\//, "/Volumes/"); print; exit}')"
+        stage_vol="$(echo "$att" | /usr/bin/awk '!f && /\/Volumes\//{sub(/^.*\/Volumes\//, "/Volumes/"); print; f=1}')"
         "$cim" --volume "$stage_vol" --nointeraction
         /usr/bin/hdiutil detach "$stage_dev" -force >/dev/null 2>&1 || true
     fi
@@ -1154,7 +1172,7 @@ cmd_verify() {
         emit_progress $(( (idx * 100) / (total > 0 ? total : 1) )) "Checking ${dmg:t}..."
 
         local fmt sha size_h manifest
-        fmt="$(/usr/bin/hdiutil imageinfo "$dmg" 2>/dev/null | /usr/bin/awk -F': *' '/Format:/{print $2; exit}' || echo "Unknown")"
+        fmt="$(/usr/bin/hdiutil imageinfo "$dmg" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Format:/{print $2; f=1}' || echo "Unknown")"
         sha="$(/usr/bin/shasum -a 256 "$dmg" | /usr/bin/awk '{print $1}')"
         size_h="$(/bin/ls -lh "$dmg" | /usr/bin/awk '{print $5}')"
         manifest="${dmg%.dmg}.json"

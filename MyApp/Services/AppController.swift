@@ -62,6 +62,10 @@ final class AppController {
     var consoleLines: [String] = []
     var statusBanner: String?
 
+    // Coalescing state (non-UI)
+    @ObservationIgnored private var pendingDiskRefresh = false
+    @ObservationIgnored private var hotPlugTask: Task<Void, Never>?
+
     // Services
     private let catalogService = ModelCatalogService()
     private let diskService = DiskDiscoveryService()
@@ -138,11 +142,15 @@ final class AppController {
     // MARK: - Refresh All
 
     func refreshAll() async {
-        await refreshDisks()
-        await refreshImages()
-        await refreshAuditLogs()
-        await refreshPreflight()
-        await refreshPermissions()
+        // Run independent dashboard sections concurrently so fast local checks
+        // (preflight, images, audit logs, permissions) populate immediately and
+        // are never blocked behind external disk discovery.
+        async let preflightTask: Void = refreshPreflight()
+        async let imagesTask: Void = refreshImages()
+        async let auditTask: Void = refreshAuditLogs()
+        async let permissionsTask: Void = refreshPermissions()
+        async let disksTask: Void = refreshDisks()
+        _ = await (preflightTask, imagesTask, auditTask, permissionsTask, disksTask)
         await checkForUpdatesIfScheduled()
     }
 
@@ -291,9 +299,18 @@ final class AppController {
     }
 
     func refreshDisks() async {
+        // Coalesce concurrent disk discovery requests so only one scan executes at a time
+        if isRefreshingDisks {
+            pendingDiskRefresh = true
+            return
+        }
         isRefreshingDisks = true
-        connectedDisks = await diskService.discoverDisks(activeImagingDrivePath: activeDrivePath)
-        isRefreshingDisks = false
+        defer { isRefreshingDisks = false }
+
+        repeat {
+            pendingDiskRefresh = false
+            connectedDisks = await diskService.discoverDisks(activeImagingDrivePath: activeDrivePath)
+        } while pendingDiskRefresh
     }
 
     func refreshImages() async {
@@ -607,9 +624,14 @@ final class AppController {
 
     private func startHotPlugMonitoring() {
         hotPlugWatcher.start { [weak self] in
+            guard let self else { return }
             Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(700))
-                await self?.refreshDisks()
+                self.hotPlugTask?.cancel()
+                self.hotPlugTask = Task { @MainActor in
+                    await self.refreshDisks()
+                    await self.refreshImages()
+                    await self.refreshPreflight()
+                }
             }
         }
     }

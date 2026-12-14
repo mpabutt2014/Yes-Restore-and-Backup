@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import os
 import Testing
 @testable import YesRestoreBackup
 
@@ -195,6 +196,42 @@ struct YesRestoreBackupTests {
         #expect(appBundle.url(forResource: "sysprep", withExtension: "sh") != nil)
         #expect(appBundle.url(forResource: "intel_models", withExtension: "json") != nil)
         #expect(appBundle.url(forResource: "intel_models", withExtension: "tsv") != nil)
+    }
+
+    @Test func cliSelfTestCompletesWithProgressAndDoneMarkers() async throws {
+        let appBundle = Bundle(for: AppController.self)
+        let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
+
+        let executor = CommandExecutionService()
+        let collected = OSAllocatedUnfairLock(initialState: (sawProgress100: false, sawDone: false, lines: [String]()))
+
+        let exitCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "info", "--drive", "/Volumes/os"]
+        ) { event in
+            collected.withLock { state in
+                switch event {
+                case .progress(let pct, let msg):
+                    state.lines.append("PROGRESS:\(pct):\(msg)")
+                    if pct >= 1.0 { state.sawProgress100 = true }
+                case .done(let msg):
+                    state.lines.append("DONE:\(msg)")
+                    state.sawDone = true
+                case .error(let msg):
+                    state.lines.append("ERROR:\(msg)")
+                case .rawLine(let line):
+                    state.lines.append(line)
+                default:
+                    state.lines.append("\(event)")
+                }
+            }
+        }
+
+        let summary = collected.withLock { $0 }
+        #expect(exitCode == 0, "exitCode=\(exitCode), lines=\(summary.lines)")
+        #expect(summary.lines.count >= 10, "lines=\(summary.lines)")
+        #expect(summary.sawProgress100 == true, "lines=\(summary.lines)")
+        #expect(summary.sawDone == true, "lines=\(summary.lines)")
     }
 
     @Test func autoUpdaterSemanticVersionComparisonWorks() {

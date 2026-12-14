@@ -136,47 +136,54 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
     // MARK: - Native Official Apple macOS Full Installer Discovery (Zero External Tools)
 
     nonisolated func fetchOfficialAppleInstallers() async -> [OfficialInstallerItem] {
-        await Task.detached(priority: .userInitiated) {
-            let localApps = Self.findLocalInstallerApps()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let localApps = Self.findLocalInstallerApps()
 
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/sbin/softwareupdate")
-            process.arguments = ["--list-full-installers"]
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/sbin/softwareupdate")
+                process.arguments = ["--list-full-installers"]
+                process.standardInput = FileHandle.nullDevice
+                let pipe = Pipe()
+                process.standardOutput = pipe
+                process.standardError = pipe
 
-            var outputText = ""
-            do {
-                try process.run()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-                outputText = String(data: data, encoding: .utf8) ?? ""
-            } catch {
-                outputText = ""
+                var outputText = ""
+                do {
+                    try process.run()
+                    try? pipe.fileHandleForWriting.close()
+                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                    try? pipe.fileHandleForReading.close()
+                    process.waitUntilExit()
+                    outputText = String(data: data, encoding: .utf8) ?? ""
+                } catch {
+                    outputText = ""
+                }
+
+                let parsed = Self.parseSoftwareUpdateFullInstallers(output: outputText, localApps: localApps)
+                if !parsed.isEmpty {
+                    continuation.resume(returning: parsed)
+                    return
+                }
+
+                // Fallback: list any locally downloaded Install macOS*.app bundles in /Applications
+                let fallback = localApps.map { (name, path) in
+                    let inferred = ModelCatalogService.inferOS(fromFileName: name)
+                    return OfficialInstallerItem(
+                        id: "local-\(name)",
+                        title: name,
+                        version: "\(inferred.major).0",
+                        build: "Local",
+                        sizeBytes: 0,
+                        osName: inferred.name,
+                        osMajor: inferred.major,
+                        isInstalledLocally: true,
+                        localAppPath: path
+                    )
+                }
+                continuation.resume(returning: fallback)
             }
-
-            let parsed = Self.parseSoftwareUpdateFullInstallers(output: outputText, localApps: localApps)
-            if !parsed.isEmpty {
-                return parsed
-            }
-
-            // Fallback: list any locally downloaded Install macOS*.app bundles in /Applications
-            return localApps.map { (name, path) in
-                let inferred = ModelCatalogService.inferOS(fromFileName: name)
-                return OfficialInstallerItem(
-                    id: "local-\(name)",
-                    title: name,
-                    version: "\(inferred.major).0",
-                    build: "Local",
-                    sizeBytes: 0,
-                    osName: inferred.name,
-                    osMajor: inferred.major,
-                    isInstalledLocally: true,
-                    localAppPath: path
-                )
-            }
-        }.value
+        }
     }
 
     /// Parses output from `softwareupdate --list-full-installers` (exposed for unit tests).

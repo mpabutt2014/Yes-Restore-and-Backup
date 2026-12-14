@@ -24,10 +24,15 @@ struct DashboardView: View {
         .navigationTitle("Dashboard")
         .toolbar {
             ToolbarItemGroup {
-                Toggle(isOn: $controller.dryRunMode) {
-                    Label("Dry-Run Safe Mode", systemImage: "shield.lefthalf.filled")
+                Button {
+                    controller.dryRunMode.toggle()
+                } label: {
+                    Label(
+                        controller.dryRunMode ? "Dry-Run: ON" : "Dry-Run: OFF",
+                        systemImage: controller.dryRunMode ? "shield.checkered" : "shield.lefthalf.filled"
+                    )
                 }
-                .toggleStyle(.switch)
+                .tint(controller.dryRunMode ? .orange : .secondary)
                 .help("Simulates restore, backup, and download commands without modifying disks.")
 
                 Button {
@@ -40,7 +45,15 @@ struct DashboardView: View {
     }
 
     private var headerSection: some View {
-        HStack(alignment: .center) {
+        HStack(alignment: .center, spacing: 14) {
+            Image("AppLogo")
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 54, height: 54)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+
             VStack(alignment: .leading, spacing: 4) {
                 Text(AppMetadata.appName)
                     .font(.largeTitle.bold())
@@ -63,7 +76,9 @@ struct DashboardView: View {
             statCard(
                 title: "TDM Target Disks",
                 value: "\(controller.tdmCandidateDisks.count)",
-                subtitle: "\(controller.thunderboltTDMDisks.count) Thunderbolt detected",
+                subtitle: controller.isRefreshingDisks
+                    ? "Scanning connected disks…"
+                    : "\(controller.thunderboltTDMDisks.count) Thunderbolt detected",
                 icon: "bolt.horizontal.circle.fill",
                 tint: controller.tdmCandidateDisks.isEmpty ? .secondary : .blue
             )
@@ -141,28 +156,40 @@ struct DashboardView: View {
     private var preflightSection: some View {
         GroupBox("Environment & Self-Diagnostics (Zero External Dependencies)") {
             VStack(alignment: .leading, spacing: 8) {
-                ForEach(controller.preflightChecks) { check in
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: iconForSeverity(check.severity))
-                            .foregroundStyle(colorForSeverity(check.severity))
-                            .frame(width: 18)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(check.title)
-                                .font(.subheadline.weight(.semibold))
-                            Text(check.detail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if check.title.contains("Full Disk Access") && check.severity != .ok {
-                            Button("Open Settings") {
-                                controller.openFullDiskAccessSettings()
-                            }
+                if controller.preflightChecks.isEmpty {
+                    HStack(spacing: 10) {
+                        ProgressView()
                             .controlSize(.small)
-                        }
+                        Text("Running environment diagnostics…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     }
-                    if check.id != controller.preflightChecks.last?.id {
-                        Divider()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 6)
+                } else {
+                    ForEach(controller.preflightChecks) { check in
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: iconForSeverity(check.severity))
+                                .foregroundStyle(colorForSeverity(check.severity))
+                                .frame(width: 18)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(check.title)
+                                    .font(.subheadline.weight(.semibold))
+                                Text(check.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if check.title.contains("Full Disk Access") && check.severity != .ok {
+                                Button("Open Settings") {
+                                    controller.openFullDiskAccessSettings()
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                        if check.id != controller.preflightChecks.last?.id {
+                            Divider()
+                        }
                     }
                 }
             }

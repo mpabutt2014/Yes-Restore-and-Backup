@@ -106,16 +106,28 @@ echo "  -> Creating Universal binary with lipo..."
 /bin/chmod 755 "$MACOS_DIR/${APP_NAME}"
 /usr/bin/lipo -info "$MACOS_DIR/${APP_NAME}"
 
-# 3. Compile Assets.xcassets
-echo "[3/7] Compiling Asset Catalog..."
+# 3. Compile Assets.xcassets & Generate AppIcon.icns
+echo "[3/7] Compiling Asset Catalog & AppIcon.icns..."
 if [[ -d "$ROOT_DIR/MyApp/Assets.xcassets" ]]; then
     /usr/bin/xcrun actool \
         "$ROOT_DIR/MyApp/Assets.xcassets" \
         --compile "$RESOURCES_DIR" \
         --platform macosx \
         --minimum-deployment-target "$MIN_MACOS" \
+        --app-icon AppIcon \
         --accent-color AccentColor \
         --output-partial-info-plist "$WORK_DIR/assetcatalog_info.plist" >/dev/null
+
+    # Also build AppIcon.icns via iconutil for rock-solid Finder/Dock/DMG icon rendering
+    APPICONSET_DIR="$ROOT_DIR/MyApp/Assets.xcassets/AppIcon.appiconset"
+    if [[ -d "$APPICONSET_DIR" && ! -f "$RESOURCES_DIR/AppIcon.icns" ]]; then
+        ICONSET_STAGE="$WORK_DIR/AppIcon.iconset"
+        /bin/mkdir -p "$ICONSET_STAGE"
+        for png in "$APPICONSET_DIR"/icon_*.png; do
+            [[ -f "$png" ]] && /bin/cp "$png" "$ICONSET_STAGE/"
+        done
+        /usr/bin/iconutil -c icns "$ICONSET_STAGE" -o "$RESOURCES_DIR/AppIcon.icns"
+    fi
 fi
 
 # 4. Copy bundled standalone CLI & Intel catalog resources
@@ -139,6 +151,10 @@ cat << PLIST > "$CONTENTS_DIR/Info.plist"
     <string>${APP_NAME_XML}</string>
     <key>CFBundleExecutable</key>
     <string>${APP_NAME_XML}</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
