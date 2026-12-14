@@ -7,7 +7,7 @@
 
 import Foundation
 
-struct ModelCatalogService: Sendable {
+nonisolated struct ModelCatalogService: Sendable {
     private static let overridesKey = "YesRestoreBackup.ModelOverrides"
 
     nonisolated func loadCatalog(from bundle: Bundle = .main) -> [IntelMacModel] {

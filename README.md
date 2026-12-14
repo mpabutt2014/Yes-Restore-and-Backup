@@ -5,7 +5,16 @@
 > **Version:** `2.0.0`  
 > **Author:** Muhammad Muzammal Ashraf  
 > **Target Hardware:** Intel Mac Series (`x86_64`) exclusively (Apple Silicon models excluded by design)  
-> **Host Requirements:** macOS 14.0+ (SwiftUI App) & macOS Recovery (`zsh` CLI) — **zero external dependencies**
+> **Host Requirements:** macOS 14.0+ (SwiftUI App) & macOS Recovery (`zsh` CLI) — **zero external dependencies**  
+> **User & Recovery Guide (PDF):** [docs/Yes_Restore_and_Backup_User_Guide.pdf](docs/Yes_Restore_and_Backup_User_Guide.pdf)
+
+---
+
+## Documentation
+
+- **[How-To Use Guide (PDF — macOS App & Recovery Environment)](docs/Yes_Restore_and_Backup_User_Guide.pdf)** — Complete 8-page operational manual covering:
+  - **Part 1:** macOS Desktop App setup, 6-point Permission Manager, SSD deployment, Image Library, Official macOS Downloader, APFS SSV Backup Capture, Target Disk Mode (TDM) restore, Intel Model Rules, Audit History, and Auto App Updater.
+  - **Part 2:** macOS Recovery Environment (`⌘R` / `⌥⌘R`) Terminal launch, Interactive Recovery Menu walkthrough, complete non-interactive CLI reference, safe OOBE `sysprep`, troubleshooting, and a bench technician quick cheat sheet.
 
 ---
 
@@ -62,6 +71,8 @@
 
 ```text
 Untitled Project.xcodeproj     # Xcode project (macOS App + Unit Test target)
+docs/
+└── Yes_Restore_and_Backup_User_Guide.pdf  # 8-page User & Recovery Environment PDF Guide
 MyApp/
 ├── MyApp.swift                # App entry point & MenuBarExtra
 ├── ContentView.swift          # Main NavigationSplitView shell

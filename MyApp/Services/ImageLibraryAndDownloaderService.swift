@@ -8,7 +8,7 @@
 import CryptoKit
 import Foundation
 
-struct ImageLibraryAndDownloaderService: Sendable {
+nonisolated struct ImageLibraryAndDownloaderService: Sendable {
 
     /// Scans `<drive>/imgs` for `.dmg` files and their `.json` sidecar manifests,
     /// marking images that are not referenced by any Intel model rule.

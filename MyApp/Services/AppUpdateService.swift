@@ -13,7 +13,7 @@ import Foundation
 /// 1. Custom `update.json` HTTPS feeds
 /// 2. Standard GitHub Releases API feeds (`https://api.github.com/repos/<owner>/<repo>/releases/latest`)
 /// 3. Offline local `.app` / `.zip` / `.dmg` updates from the imaging drive or Finder
-struct AppUpdateService: Sendable {
+nonisolated struct AppUpdateService: Sendable {
 
     private static let feedURLKey = "YesRestoreBackup.UpdateFeedURL"
     private static let frequencyKey = "YesRestoreBackup.UpdateCheckFrequency"

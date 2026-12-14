@@ -6,8 +6,9 @@
 //
 
 import Foundation
+import os
 
-enum EngineStreamEvent: Sendable {
+nonisolated enum EngineStreamEvent: Sendable {
     case step(phase: String, message: String)
     case progress(percent: Double, message: String)
     case info(String)
@@ -89,7 +90,7 @@ actor CommandExecutionService {
 
         return await withCheckedContinuation { continuation in
             let readHandle = pipe.fileHandleForReading
-            var buffer = Data()
+            let buffer = OSAllocatedUnfairLock(initialState: Data())
 
             readHandle.readabilityHandler = { handle in
                 let chunk = handle.availableData
@@ -97,19 +98,32 @@ actor CommandExecutionService {
                     readHandle.readabilityHandler = nil
                     return
                 }
-                buffer.append(chunk)
-                while let newlineRange = buffer.firstRange(of: Data([0x0A])) {
-                    let lineData = buffer.subdata(in: 0..<newlineRange.lowerBound)
-                    buffer.removeSubrange(0..<newlineRange.upperBound)
-                    if let text = String(data: lineData, encoding: .utf8), !text.isEmpty {
-                        onEvent(EngineStreamEvent.parse(line: text))
+                let lines: [String] = buffer.withLock { data in
+                    data.append(chunk)
+                    var extracted: [String] = []
+                    while let newlineRange = data.firstRange(of: Data([0x0A])) {
+                        let lineData = data.subdata(in: 0..<newlineRange.lowerBound)
+                        data.removeSubrange(0..<newlineRange.upperBound)
+                        if let text = String(data: lineData, encoding: .utf8), !text.isEmpty {
+                            extracted.append(text)
+                        }
                     }
+                    return extracted
+                }
+                for text in lines {
+                    onEvent(EngineStreamEvent.parse(line: text))
                 }
             }
 
             process.terminationHandler = { [weak self] proc in
                 readHandle.readabilityHandler = nil
-                if !buffer.isEmpty, let trailing = String(data: buffer, encoding: .utf8), !trailing.isEmpty {
+                let trailing: String? = buffer.withLock { data in
+                    guard !data.isEmpty else { return nil }
+                    let text = String(data: data, encoding: .utf8)
+                    data.removeAll()
+                    return text
+                }
+                if let trailing, !trailing.isEmpty {
                     onEvent(EngineStreamEvent.parse(line: trailing))
                 }
                 Task {

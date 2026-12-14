@@ -7,14 +7,14 @@
 
 import Foundation
 
-enum AppMetadata {
+nonisolated enum AppMetadata {
     static let appName = "Yes Restore & Backup"
     static let author = "Muhammad Muzammal Ashraf"
     static let version = "2.0.0"
     static let targetArchitecture = "Intel (x86_64) Only"
 }
 
-enum AppSection: String, CaseIterable, Identifiable, Sendable {
+nonisolated enum AppSection: String, CaseIterable, Identifiable, Sendable {
     case dashboard = "Dashboard"
     case tdmRestore = "Target Disk Restore"
     case backupAndImages = "Backup & Images"
@@ -40,7 +40,7 @@ enum AppSection: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-enum BackupImagesTab: String, CaseIterable, Identifiable, Sendable {
+nonisolated enum BackupImagesTab: String, CaseIterable, Identifiable, Sendable {
     case library = "Image Library"
     case capture = "Backup & Capture"
     case downloader = "macOS Downloader"
@@ -48,7 +48,7 @@ enum BackupImagesTab: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
-enum DMGCompressionFormat: String, CaseIterable, Identifiable, Sendable {
+nonisolated enum DMGCompressionFormat: String, CaseIterable, Identifiable, Sendable {
     case ulfo = "ULFO"
     case udzo = "UDZO"
     case udro = "UDRO"
@@ -66,7 +66,7 @@ enum DMGCompressionFormat: String, CaseIterable, Identifiable, Sendable {
 
 // MARK: - Intel Mac Catalog
 
-struct IntelModelCatalogFile: Codable, Sendable {
+nonisolated struct IntelModelCatalogFile: Codable, Sendable {
     let app: String
     let author: String
     let schemaVersion: Int
@@ -74,7 +74,7 @@ struct IntelModelCatalogFile: Codable, Sendable {
     let models: [IntelMacModel]
 }
 
-struct IntelMacModel: Codable, Identifiable, Hashable, Sendable {
+nonisolated struct IntelMacModel: Codable, Identifiable, Hashable, Sendable {
     let modelIdentifier: String
     let marketingName: String
     let family: String
@@ -93,7 +93,7 @@ struct IntelMacModel: Codable, Identifiable, Hashable, Sendable {
 
 // MARK: - OS Disk Image & Manifest
 
-struct OSImageManifest: Codable, Hashable, Sendable {
+nonisolated struct OSImageManifest: Codable, Hashable, Sendable {
     let app: String?
     let author: String?
     let imageName: String
@@ -111,7 +111,7 @@ struct OSImageManifest: Codable, Hashable, Sendable {
     let createdAt: String
 }
 
-struct OSImageItem: Identifiable, Hashable, Sendable {
+nonisolated struct OSImageItem: Identifiable, Hashable, Sendable {
     let id: String
     let fileURL: URL
     let fileName: String
@@ -145,7 +145,7 @@ struct OSImageItem: Identifiable, Hashable, Sendable {
 
 // MARK: - Disk & Volume Models
 
-struct MountedVolumeInfo: Identifiable, Hashable, Sendable {
+nonisolated struct MountedVolumeInfo: Identifiable, Hashable, Sendable {
     let id: String
     let deviceIdentifier: String
     let deviceNode: String
@@ -167,7 +167,7 @@ struct MountedVolumeInfo: Identifiable, Hashable, Sendable {
     }
 }
 
-struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
+nonisolated struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
     let id: String
     let deviceIdentifier: String
     let deviceNode: String
@@ -213,7 +213,7 @@ struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
 
 // MARK: - Official Apple Installer Downloader
 
-struct OfficialInstallerItem: Identifiable, Hashable, Sendable {
+nonisolated struct OfficialInstallerItem: Identifiable, Hashable, Sendable {
     let id: String
     let title: String
     let version: String
@@ -231,7 +231,7 @@ struct OfficialInstallerItem: Identifiable, Hashable, Sendable {
 
 // MARK: - Audit History
 
-struct AuditLogEntry: Identifiable, Hashable, Sendable {
+nonisolated struct AuditLogEntry: Identifiable, Hashable, Sendable {
     let id: UUID
     let timestamp: String
     let mode: String
@@ -262,20 +262,20 @@ struct AuditLogEntry: Identifiable, Hashable, Sendable {
 
 // MARK: - Preflight & Task Progress
 
-enum CheckSeverity: Sendable {
+nonisolated enum CheckSeverity: Sendable {
     case ok
     case warning
     case error
 }
 
-struct PreflightCheckItem: Identifiable, Sendable {
+nonisolated struct PreflightCheckItem: Identifiable, Sendable {
     let id = UUID()
     let title: String
     let detail: String
     let severity: CheckSeverity
 }
 
-struct ActiveJobState: Sendable {
+nonisolated struct ActiveJobState: Sendable {
     var title: String = ""
     var currentStep: String = ""
     var progress: Double = 0
@@ -287,7 +287,7 @@ struct ActiveJobState: Sendable {
 
 // MARK: - Permission Manager Models
 
-enum PermissionKind: String, CaseIterable, Identifiable, Sendable {
+nonisolated enum PermissionKind: String, CaseIterable, Identifiable, Sendable {
     case fullDiskAccess
     case removableVolumes
     case notifications
@@ -298,14 +298,14 @@ enum PermissionKind: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
-enum PermissionGrantState: String, Sendable {
+nonisolated enum PermissionGrantState: String, Sendable {
     case granted = "Granted"
     case notDetermined = "Not Requested"
     case actionRequired = "Action Required"
     case unavailable = "Unavailable"
 }
 
-struct ManagedPermissionItem: Identifiable, Sendable {
+nonisolated struct ManagedPermissionItem: Identifiable, Sendable {
     let id: PermissionKind
     let title: String
     let subtitle: String
@@ -318,7 +318,7 @@ struct ManagedPermissionItem: Identifiable, Sendable {
 
 // MARK: - Auto App Updater Models
 
-enum UpdateCheckFrequency: String, CaseIterable, Identifiable, Sendable {
+nonisolated enum UpdateCheckFrequency: String, CaseIterable, Identifiable, Sendable {
     case onLaunch = "Every Launch"
     case daily = "Daily"
     case weekly = "Weekly"
@@ -336,7 +336,7 @@ enum UpdateCheckFrequency: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-struct AppUpdateManifest: Codable, Hashable, Sendable {
+nonisolated struct AppUpdateManifest: Codable, Hashable, Sendable {
     let version: String
     let build: String?
     let releaseNotes: String?
@@ -346,7 +346,7 @@ struct AppUpdateManifest: Codable, Hashable, Sendable {
     let minimumMacOS: String?
 }
 
-struct AppUpdateRelease: Identifiable, Hashable, Sendable {
+nonisolated struct AppUpdateRelease: Identifiable, Hashable, Sendable {
     var id: String { "\(version)-\(sourceLabel)" }
     let version: String
     let build: String
@@ -358,7 +358,7 @@ struct AppUpdateRelease: Identifiable, Hashable, Sendable {
     let isLocalBundle: Bool
 }
 
-enum UpdateStatus: Equatable, Sendable {
+nonisolated enum UpdateStatus: Equatable, Sendable {
     case idle
     case checking
     case upToDate(checkedAt: Date)

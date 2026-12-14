@@ -232,13 +232,15 @@ final class AppController {
             try await updateService.downloadAndInstall(
                 release: release,
                 onProgress: { [weak self] pct in
+                    guard let self else { return }
                     Task { @MainActor in
-                        self?.updateStatus = .downloading(progress: pct, version: release.version)
+                        self.updateStatus = .downloading(progress: pct, version: release.version)
                     }
                 },
                 onStageChange: { [weak self] stage in
+                    guard let self else { return }
                     Task { @MainActor in
-                        self?.updateStatus = stage
+                        self.updateStatus = stage
                     }
                 }
             )
@@ -432,8 +434,9 @@ final class AppController {
 
         do {
             let hash = try await libraryService.computeSHA256(for: image.fileURL) { [weak self] pct in
+                guard let self else { return }
                 Task { @MainActor in
-                    self?.verificationProgress = pct
+                    self.verificationProgress = pct
                 }
             }
             if let expected = image.manifest?.sha256, !expected.isEmpty {
@@ -550,8 +553,9 @@ final class AppController {
             arguments: arguments,
             requiresAdmin: requiresAdmin
         ) { [weak self] event in
+            guard let self else { return }
             Task { @MainActor in
-                self?.handleEngineEvent(event)
+                self.handleEngineEvent(event)
             }
         }
 
