@@ -15,6 +15,8 @@ import Foundation
 /// 3. Offline local `.app` / `.zip` / `.dmg` updates from the imaging drive or Finder
 nonisolated struct AppUpdateService: Sendable {
 
+    static let defaultFeedURL = "https://api.github.com/repos/mpabutt2014/Yes-Restore-and-Backup/releases/latest"
+
     private static let feedURLKey = "YesRestoreBackup.UpdateFeedURL"
     private static let frequencyKey = "YesRestoreBackup.UpdateCheckFrequency"
     private static let lastCheckedKey = "YesRestoreBackup.UpdateLastChecked"
@@ -22,7 +24,7 @@ nonisolated struct AppUpdateService: Sendable {
 
     nonisolated static var currentAppVersion: String {
         let bundleVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
-        if let bundleVer, !bundleVer.isEmpty, compareVersions(bundleVer, AppMetadata.version) != .orderedAscending {
+        if let bundleVer, !bundleVer.isEmpty, compareVersions(bundleVer, AppMetadata.baseVersion) != .orderedAscending {
             return bundleVer
         }
         return AppMetadata.version
@@ -35,7 +37,10 @@ nonisolated struct AppUpdateService: Sendable {
     // MARK: - Persisted Preferences
 
     nonisolated func loadFeedURL() -> String {
-        UserDefaults.standard.string(forKey: Self.feedURLKey) ?? ""
+        if let saved = UserDefaults.standard.string(forKey: Self.feedURLKey) {
+            return saved
+        }
+        return Self.defaultFeedURL
     }
 
     nonisolated func saveFeedURL(_ url: String) {

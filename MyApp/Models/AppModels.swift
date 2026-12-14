@@ -10,7 +10,15 @@ import Foundation
 nonisolated enum AppMetadata {
     static let appName = "Yes Restore & Backup"
     static let author = "Muhammad Muzammal Ashraf"
-    static let version = "2.0.0"
+    static let baseVersion = "2.0.0"
+    static var version: String {
+        if let bundleVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+           !bundleVer.isEmpty,
+           bundleVer.contains(".") {
+            return bundleVer
+        }
+        return baseVersion
+    }
     static let targetArchitecture = "Intel (x86_64) Only"
 }
 

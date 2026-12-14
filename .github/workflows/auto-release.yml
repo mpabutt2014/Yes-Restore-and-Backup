@@ -1,0 +1,168 @@
+name: Auto Build & Replace GitHub Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version_override:
+        description: "Optional explicit version (e.g. 2.1.0). Leave empty to auto-increment patch."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    name: Build Universal macOS App & Publish Latest Release
+    runs-on: macos-26
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next semantic version
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_OVERRIDE: ${{ github.event.inputs.version_override }}
+        run: |
+          set -euo pipefail
+
+          # Read base major.minor from AppModels.swift (e.g., baseVersion = "2.0.0" -> 2.0)
+          BASE_FULL=$(grep -E 'static let baseVersion\s*=' MyApp/Models/AppModels.swift | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/' | head -n 1)
+          BASE_FULL="${BASE_FULL:-2.0.0}"
+          BASE_MAJOR=$(echo "$BASE_FULL" | cut -d. -f1)
+          BASE_MINOR=$(echo "$BASE_FULL" | cut -d. -f2)
+          BASE_PATCH=$(echo "$BASE_FULL" | cut -d. -f3)
+
+          if [[ -n "$VERSION_OVERRIDE" ]]; then
+            NEW_VERSION="${VERSION_OVERRIDE#v}"
+          else
+            # Inspect existing GitHub Releases BEFORE deleting them to find the highest patch for BASE_MAJOR.BASE_MINOR
+            EXISTING_TAGS=$(gh release list --limit 100 --json tagName --jq '.[].tagName' || true)
+            HIGHEST_PATCH=-1
+            while IFS= read -r tag; do
+              [[ -z "$tag" ]] && continue
+              clean="${tag#v}"
+              if [[ "$clean" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+                maj="${BASH_REMATCH[1]}"
+                min="${BASH_REMATCH[2]}"
+                pat="${BASH_REMATCH[3]}"
+                if [[ "$maj" == "$BASE_MAJOR" && "$min" == "$BASE_MINOR" && "$pat" -gt "$HIGHEST_PATCH" ]]; then
+                  HIGHEST_PATCH="$pat"
+                fi
+              fi
+            done <<< "$EXISTING_TAGS"
+
+            if [[ "$HIGHEST_PATCH" -ge 0 ]]; then
+              NEXT_PATCH=$((HIGHEST_PATCH + 1))
+            else
+              NEXT_PATCH=$((BASE_PATCH + 1))
+            fi
+            NEW_VERSION="${BASE_MAJOR}.${BASE_MINOR}.${NEXT_PATCH}"
+          fi
+
+          BUILD_NUM="${GITHUB_RUN_NUMBER}"
+          echo "version=${NEW_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${NEW_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
+          echo "Computed next release version: v${NEW_VERSION} (build ${BUILD_NUM})"
+
+      - name: Generate release notes from recent commits
+        id: notes
+        run: |
+          set -euo pipefail
+          COMMIT_MSG=$(git log -1 --pretty=format:"%s")
+          COMMIT_SHA=$(git rev-parse --short HEAD)
+          RECENT_COMMITS=$(git log -n 8 --pretty=format:"- %s (\`%h\`)" )
+
+          cat << EOF > release_notes.md
+          ## Yes Restore & Backup v${{ steps.version.outputs.version }}
+
+          **Developed by Muhammad Muzammal Ashraf**
+          Standalone Universal macOS App (\`arm64\` + \`x86_64\`) + Bundled Intel Recovery CLI Engine.
+
+          ### Latest Change
+          - ${COMMIT_MSG} (\`${COMMIT_SHA}\`)
+
+          ### Recent Commits
+          ${RECENT_COMMITS}
+
+          ### Included Artifacts
+          - **\`Yes-Restore-and-Backup-v${{ steps.version.outputs.version }}-macOS-Universal.zip\`** — Standalone app archive (used automatically by the built-in **Auto App Updater**)
+          - **\`Yes-Restore-and-Backup-v${{ steps.version.outputs.version }}-macOS-Universal.dmg\`** — Drag-to-Applications installer + User Guide PDF
+          - **\`Yes_Restore_and_Backup_User_Guide.pdf\`** — Complete macOS App & Recovery Environment User Guide
+          - **\`update.json\`** & **\`SHA256SUMS.txt\`** — Verified SHA-256 checksums & custom updater manifest
+          EOF
+
+      - name: Build Universal macOS App, ZIP & DMG
+        run: |
+          chmod +x scripts/build_release.sh
+          COMMIT_SUMMARY=$(git log -1 --pretty=format:"%s")
+          ./scripts/build_release.sh \
+            --version "${{ steps.version.outputs.version }}" \
+            --build "${{ steps.version.outputs.build }}" \
+            --repo "${{ github.repository }}" \
+            --notes "v${{ steps.version.outputs.version }}: ${COMMIT_SUMMARY}"
+
+      - name: Smoke-test bundled CLI inside built .app
+        run: |
+          set -euo pipefail
+          APP_CLI="dist/Yes Restore & Backup.app/Contents/Resources/macdeploy.sh"
+          [[ -x "$APP_CLI" ]]
+          "$APP_CLI" info --drive "$PWD"
+          "$APP_CLI" --help >/dev/null
+          echo "Bundled CLI smoke test passed."
+
+      - name: Delete all old GitHub releases & tags (only after new build succeeds)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          OLD_TAGS=$(gh release list --limit 100 --json tagName --jq '.[].tagName' || true)
+          if [[ -n "$OLD_TAGS" ]]; then
+            while IFS= read -r old_tag; do
+              [[ -z "$old_tag" ]] && continue
+              echo "Deleting previous release and tag: ${old_tag}"
+              gh release delete "$old_tag" --yes --cleanup-tag || true
+            done <<< "$OLD_TAGS"
+          else
+            echo "No previous GitHub releases found."
+          fi
+
+          # Also ensure the target tag doesn't linger from a previous manual tag
+          NEW_TAG="${{ steps.version.outputs.tag }}"
+          git push origin ":refs/tags/${NEW_TAG}" 2>/dev/null || true
+
+      - name: Publish new GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          TAG="${{ steps.version.outputs.tag }}"
+
+          ASSETS=(
+            "dist/Yes-Restore-and-Backup-v${VERSION}-macOS-Universal.zip"
+            "dist/Yes-Restore-and-Backup-v${VERSION}-macOS-Universal.dmg"
+            "dist/update.json"
+            "dist/SHA256SUMS.txt"
+          )
+          if [[ -f "dist/Yes_Restore_and_Backup_User_Guide.pdf" ]]; then
+            ASSETS+=("dist/Yes_Restore_and_Backup_User_Guide.pdf")
+          fi
+
+          gh release create "$TAG" \
+            "${ASSETS[@]}" \
+            --title "Yes Restore & Backup v${VERSION}" \
+            --notes-file release_notes.md \
+            --latest
