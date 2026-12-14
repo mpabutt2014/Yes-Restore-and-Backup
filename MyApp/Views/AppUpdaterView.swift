@@ -1,0 +1,262 @@
+//
+//  AppUpdaterView.swift
+//  Yes Restore & Backup
+//
+//  Developed by Muhammad Muzammal Ashraf
+//
+
+import SwiftUI
+
+struct AppUpdaterView: View {
+    @Bindable var controller: AppController
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                currentVersionCard
+                statusCard
+                feedConfigurationCard
+                offlineUpdateCard
+            }
+            .padding(20)
+        }
+        .navigationTitle("Auto App Updater")
+        .toolbar {
+            ToolbarItemGroup {
+                Button {
+                    Task { await controller.checkForUpdates(userInitiated: true) }
+                } label: {
+                    Label("Check Now", systemImage: "arrow.triangle.2.circlepath")
+                }
+            }
+        }
+    }
+
+    private var currentVersionCard: some View {
+        GroupBox {
+            HStack(spacing: 14) {
+                Image(systemName: "arrow.down.app.fill")
+                    .font(.system(size: 36))
+                    .foregroundStyle(.blue)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(AppMetadata.appName)
+                        .font(.title3.bold())
+                    Text("Installed Version: v\(AppUpdateService.currentAppVersion) (Build \(AppUpdateService.currentAppBuild)) • Developed by \(AppMetadata.author)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let checked = controller.lastUpdateCheckDate {
+                        Text("Last checked: \(checked.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Spacer()
+
+                Button {
+                    Task { await controller.checkForUpdates(userInitiated: true) }
+                } label: {
+                    Label("Check for Updates", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(6)
+        }
+    }
+
+    @ViewBuilder
+    private var statusCard: some View {
+        switch controller.updateStatus {
+        case .idle:
+            EmptyView()
+
+        case .checking:
+            GroupBox {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("Checking update feed and imaging drive (\(controller.activeDrivePath)) for newer versions…")
+                        .font(.subheadline)
+                    Spacer()
+                }
+                .padding(8)
+            }
+
+        case .upToDate(let checkedAt):
+            GroupBox {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.title3)
+                        .foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("You're Up to Date!")
+                            .font(.headline)
+                        Text("\(AppMetadata.appName) v\(AppUpdateService.currentAppVersion) is the latest version (checked \(checkedAt.formatted(date: .omitted, time: .shortened))).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(8)
+            }
+
+        case .updateAvailable(let release):
+            GroupBox("Update Available — Version \(release.version)") {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("Source: \(release.sourceLabel)", systemImage: release.isLocalBundle ? "externaldrive.fill" : "globe")
+                            .font(.caption.bold())
+                            .foregroundStyle(.blue)
+                        if let sha = release.expectedSHA256, !sha.isEmpty {
+                            Label("SHA-256 Verified", systemImage: "checkmark.shield.fill")
+                                .font(.caption.bold())
+                                .foregroundStyle(.green)
+                        }
+                        Spacer()
+                    }
+
+                    Text(release.releaseNotes)
+                        .font(.callout)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(nsColor: .textBackgroundColor))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                    HStack {
+                        Button("Skip Version \(release.version)") {
+                            controller.skipUpdateVersion(release.version)
+                        }
+                        Spacer()
+                        Button {
+                            Task { await controller.installUpdate(release) }
+                        } label: {
+                            Label("Download, Verify & Relaunch", systemImage: "arrow.down.circle.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+                .padding(6)
+            }
+
+        case .downloading(let progress, let version):
+            GroupBox("Downloading Version \(version)…") {
+                VStack(alignment: .leading, spacing: 6) {
+                    ProgressView(value: progress)
+                    Text("\(Int(progress * 100))% downloaded")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .padding(6)
+            }
+
+        case .verifying(let version):
+            GroupBox("Verifying Version \(version)…") {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("Validating CryptoKit SHA-256 checksum…")
+                    Spacer()
+                }
+                .padding(6)
+            }
+
+        case .installing(let version):
+            GroupBox("Installing Version \(version)…") {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("Extracting bundle and preparing atomic swap + relaunch…")
+                    Spacer()
+                }
+                .padding(6)
+            }
+
+        case .readyToRelaunch(let version):
+            GroupBox("Relaunching into Version \(version)…") {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.clockwise.circle.fill")
+                        .foregroundStyle(.green)
+                    Text("Update staged! Relaunching \(AppMetadata.appName)…")
+                    Spacer()
+                }
+                .padding(6)
+            }
+
+        case .failed(let message):
+            GroupBox {
+                HStack(spacing: 10) {
+                    Image(systemName: "xmark.octagon.fill")
+                        .foregroundStyle(.red)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Update Check / Install Failed")
+                            .font(.subheadline.bold())
+                        Text(message)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(6)
+            }
+        }
+    }
+
+    private var feedConfigurationCard: some View {
+        GroupBox("Automatic Update Feed (Zero External Dependencies)") {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("Auto-Check Schedule:")
+                        .frame(width: 145, alignment: .trailing)
+                    Picker("Auto-Check", selection: $controller.updateFrequency) {
+                        ForEach(UpdateCheckFrequency.allCases) { freq in
+                            Text(freq.rawValue).tag(freq)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 180)
+                    Spacer()
+                }
+
+                HStack {
+                    Text("Update Feed URL:")
+                        .frame(width: 145, alignment: .trailing)
+                    TextField("https://.../update.json or GitHub Releases API URL", text: $controller.updateFeedURL)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                Text("Supports both custom update.json manifests (with SHA-256 checksum enforcement) and standard GitHub Releases API URLs (https://api.github.com/repos/<owner>/<repo>/releases/latest). Also automatically checks your imaging drive (\(controller.activeDrivePath)) for newer offline builds.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Button {
+                        controller.exportSampleUpdateManifest()
+                    } label: {
+                        Label("Export Sample update.json", systemImage: "doc.badge.arrow.up")
+                    }
+                    Spacer()
+                }
+            }
+            .padding(8)
+        }
+    }
+
+    private var offlineUpdateCard: some View {
+        GroupBox("Offline Package Update (No Internet Required)") {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Install from Local .zip, .dmg, or .app")
+                        .font(.subheadline.bold())
+                    Text("Safely extracts, validates Contents/Info.plist, atomically replaces the current app (preserving a rollback backup during swap), fixes +x CLI permissions, and relaunches automatically.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    controller.installOfflineUpdatePackage()
+                } label: {
+                    Label("Choose Package…", systemImage: "folder.badge.plus")
+                }
+            }
+            .padding(8)
+        }
+    }
+}

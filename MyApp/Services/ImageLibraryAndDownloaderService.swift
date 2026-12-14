@@ -1,0 +1,255 @@
+//
+//  ImageLibraryAndDownloaderService.swift
+//  Yes Restore & Backup
+//
+//  Developed by Muhammad Muzammal Ashraf
+//
+
+import CryptoKit
+import Foundation
+
+struct ImageLibraryAndDownloaderService: Sendable {
+
+    /// Scans `<drive>/imgs` for `.dmg` files and their `.json` sidecar manifests,
+    /// marking images that are not referenced by any Intel model rule.
+    nonisolated func scanImages(
+        inDrive drivePath: String,
+        catalog: [IntelMacModel],
+        overrides: [String: String]
+    ) async -> [OSImageItem] {
+        await Task.detached(priority: .userInitiated) {
+            let imgsURL = URL(fileURLWithPath: drivePath).appendingPathComponent("imgs", isDirectory: true)
+            guard let contents = try? FileManager.default.contentsOfDirectory(
+                at: imgsURL,
+                includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                return []
+            }
+
+            let dmgURLs = contents.filter { $0.pathExtension.lowercased() == "dmg" }
+            let decoder = JSONDecoder()
+
+            var preliminary: [OSImageItem] = []
+            for url in dmgURLs {
+                let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let sizeBytes = Int64(values?.fileSize ?? 0)
+                let modified = values?.contentModificationDate
+                let manifestURL = url.deletingPathExtension().appendingPathExtension("json")
+                var manifest: OSImageManifest?
+                if let data = try? Data(contentsOf: manifestURL) {
+                    manifest = try? decoder.decode(OSImageManifest.self, from: data)
+                }
+
+                let inferred = ModelCatalogService.inferOS(fromFileName: url.lastPathComponent)
+                preliminary.append(
+                    OSImageItem(
+                        id: url.path,
+                        fileURL: url,
+                        fileName: url.lastPathComponent,
+                        sizeBytes: sizeBytes,
+                        modifiedDate: modified,
+                        manifest: manifest,
+                        inferredOSName: inferred.name,
+                        inferredOSMajor: inferred.major,
+                        isUnusedByCatalog: false
+                    )
+                )
+            }
+
+            // Determine which images are actually matched by at least one Intel Mac model
+            let modelService = ModelCatalogService()
+            var usedFileNames = Set<String>()
+            for model in catalog {
+                if let matched = modelService.resolveBestImage(for: model, in: preliminary, overrides: overrides) {
+                    usedFileNames.insert(matched.fileName)
+                }
+            }
+
+            return preliminary.map { item in
+                OSImageItem(
+                    id: item.id,
+                    fileURL: item.fileURL,
+                    fileName: item.fileName,
+                    sizeBytes: item.sizeBytes,
+                    modifiedDate: item.modifiedDate,
+                    manifest: item.manifest,
+                    inferredOSName: item.inferredOSName,
+                    inferredOSMajor: item.inferredOSMajor,
+                    isUnusedByCatalog: !usedFileNames.contains(item.fileName)
+                )
+            }
+            .sorted { $0.fileName.localizedCaseInsensitiveCompare($1.fileName) == .orderedAscending }
+        }.value
+    }
+
+    /// Streams SHA-256 verification using Apple's native CryptoKit (4 MB buffer, zero memory spikes).
+    nonisolated func computeSHA256(
+        for fileURL: URL,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> String {
+        try await Task.detached(priority: .utility) {
+            let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+            let totalBytes = (attributes[.size] as? NSNumber)?.int64Value ?? 1
+            let handle = try FileHandle(forReadingFrom: fileURL)
+            defer { try? handle.close() }
+
+            var hasher = SHA256()
+            var processed: Int64 = 0
+            let chunkSize = 4 * 1024 * 1024
+
+            while true {
+                try Task.checkCancellation()
+                let data = try handle.read(upToCount: chunkSize) ?? Data()
+                if data.isEmpty { break }
+                hasher.update(data: data)
+                processed += Int64(data.count)
+                onProgress(min(Double(processed) / Double(max(totalBytes, 1)), 1.0))
+            }
+
+            let digest = hasher.finalize()
+            return digest.map { String(format: "%02x", $0) }.joined()
+        }.value
+    }
+
+    /// Copies a dropped/selected `.dmg` (and optional `.json` manifest) into `<drive>/imgs/`.
+    nonisolated func importDMG(from sourceURL: URL, intoDrive drivePath: String) async throws -> URL {
+        try await Task.detached(priority: .userInitiated) {
+            let imgsURL = URL(fileURLWithPath: drivePath).appendingPathComponent("imgs", isDirectory: true)
+            try FileManager.default.createDirectory(at: imgsURL, withIntermediateDirectories: true)
+            let destURL = imgsURL.appendingPathComponent(sourceURL.lastPathComponent)
+            if FileManager.default.fileExists(atPath: destURL.path) {
+                try FileManager.default.removeItem(at: destURL)
+            }
+            try FileManager.default.copyItem(at: sourceURL, to: destURL)
+
+            let srcManifest = sourceURL.deletingPathExtension().appendingPathExtension("json")
+            if FileManager.default.fileExists(atPath: srcManifest.path) {
+                let dstManifest = destURL.deletingPathExtension().appendingPathExtension("json")
+                try? FileManager.default.removeItem(at: dstManifest)
+                try? FileManager.default.copyItem(at: srcManifest, to: dstManifest)
+            }
+            return destURL
+        }.value
+    }
+
+    // MARK: - Native Official Apple macOS Full Installer Discovery (Zero External Tools)
+
+    nonisolated func fetchOfficialAppleInstallers() async -> [OfficialInstallerItem] {
+        await Task.detached(priority: .userInitiated) {
+            let localApps = Self.findLocalInstallerApps()
+
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/sbin/softwareupdate")
+            process.arguments = ["--list-full-installers"]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+
+            var outputText = ""
+            do {
+                try process.run()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                outputText = String(data: data, encoding: .utf8) ?? ""
+            } catch {
+                outputText = ""
+            }
+
+            let parsed = Self.parseSoftwareUpdateFullInstallers(output: outputText, localApps: localApps)
+            if !parsed.isEmpty {
+                return parsed
+            }
+
+            // Fallback: list any locally downloaded Install macOS*.app bundles in /Applications
+            return localApps.map { (name, path) in
+                let inferred = ModelCatalogService.inferOS(fromFileName: name)
+                return OfficialInstallerItem(
+                    id: "local-\(name)",
+                    title: name,
+                    version: "\(inferred.major).0",
+                    build: "Local",
+                    sizeBytes: 0,
+                    osName: inferred.name,
+                    osMajor: inferred.major,
+                    isInstalledLocally: true,
+                    localAppPath: path
+                )
+            }
+        }.value
+    }
+
+    /// Parses output from `softwareupdate --list-full-installers` (exposed for unit tests).
+    nonisolated static func parseSoftwareUpdateFullInstallers(
+        output: String,
+        localApps: [(name: String, path: String)] = []
+    ) -> [OfficialInstallerItem] {
+        var items: [OfficialInstallerItem] = []
+
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.contains("Title:") && line.contains("Version:") else { continue }
+
+            let title = extractField("Title:", from: line) ?? "macOS"
+            let version = extractField("Version:", from: line) ?? "0.0"
+            let build = extractField("Build:", from: line) ?? "Unknown"
+            let sizeStr = extractField("Size:", from: line) ?? "0"
+            let sizeDigits = sizeStr.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
+            let sizeKB = Int64(sizeDigits) ?? 0
+            let sizeBytes = sizeKB * 1024
+
+            let inferred = ModelCatalogService.inferOS(fromFileName: "\(title) \(version)")
+            let majorFromVer = Int(version.split(separator: ".").first ?? "") ?? inferred.major
+
+            let matchedLocal = localApps.first { app in
+                app.name.localizedCaseInsensitiveContains(inferred.name)
+            }
+
+            items.append(
+                OfficialInstallerItem(
+                    id: "\(version)-\(build)",
+                    title: title,
+                    version: version,
+                    build: build,
+                    sizeBytes: sizeBytes,
+                    osName: inferred.name,
+                    osMajor: majorFromVer,
+                    isInstalledLocally: matchedLocal != nil,
+                    localAppPath: matchedLocal?.path
+                )
+            )
+        }
+
+        // Deduplicate by version+build and sort newest first
+        var seen = Set<String>()
+        return items
+            .filter { seen.insert($0.id).inserted }
+            .sorted { lhs, rhs in
+                if lhs.osMajor != rhs.osMajor { return lhs.osMajor > rhs.osMajor }
+                return lhs.version.compare(rhs.version, options: .numeric) == .orderedDescending
+            }
+    }
+
+    private nonisolated static func extractField(_ key: String, from line: String) -> String? {
+        guard let keyRange = line.range(of: key) else { return nil }
+        let remainder = line[keyRange.upperBound...]
+        let value = remainder.split(separator: ",", maxSplits: 1).first ?? remainder
+        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    nonisolated static func findLocalInstallerApps() -> [(name: String, path: String)] {
+        let appsURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: appsURL,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        return entries
+            .filter { $0.lastPathComponent.hasPrefix("Install macOS") && $0.pathExtension == "app" }
+            .map { (name: $0.deletingPathExtension().lastPathComponent, path: $0.path) }
+            .sorted { $0.name < $1.name }
+    }
+}

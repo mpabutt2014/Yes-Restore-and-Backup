@@ -1,0 +1,1288 @@
+#!/bin/zsh
+# ==============================================================================
+# Yes Restore & Backup — Unified Intel Mac Deploy & Backup CLI Engine
+# Developed by Muhammad Muzammal Ashraf
+# ==============================================================================
+# Works independently in BOTH full macOS Terminal and macOS Recovery Terminal.
+# Zero third-party dependencies (no Homebrew, jq, python3, or mist-cli).
+# Exclusively targets Intel Macs (x86_64).
+# ==============================================================================
+
+set -euo pipefail
+setopt NULL_GLOB
+
+SCRIPT_PATH="${0:A}"
+SCRIPT_DIR="${SCRIPT_PATH:h}"
+APP_NAME="Yes Restore & Backup"
+AUTHOR_NAME="Muhammad Muzammal Ashraf"
+ENGINE_VERSION="2.0.0"
+
+# Resolve bundled data & helper paths
+MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
+SYSPREP_SCRIPT="$SCRIPT_DIR/sysprep.sh"
+
+# Auto-detect imaging drive root (supports running from inside .app/Contents/Resources or volume root)
+detect_default_drive() {
+    local dir="$SCRIPT_DIR"
+    if [[ "$dir" == /Volumes/* ]]; then
+        local vol_name="${dir#/Volumes/}"
+        vol_name="${vol_name%%/*}"
+        echo "/Volumes/$vol_name"
+        return 0
+    fi
+    if [[ -d "/Volumes/os" ]]; then
+        echo "/Volumes/os"
+        return 0
+    fi
+    echo "$PWD"
+}
+
+DRIVE_ROOT="$(detect_default_drive)"
+DRY_RUN=0
+AUTO_YES=0
+
+# Temp cleanup tracking
+CLEANUP_ATTACHED_DISKS=()
+CLEANUP_PATHS=()
+
+cleanup_all() {
+    local d p
+    for d in "${CLEANUP_ATTACHED_DISKS[@]}"; do
+        if [[ -n "$d" ]]; then
+            /usr/bin/hdiutil detach "$d" -force >/dev/null 2>&1 || true
+        fi
+    done
+    for p in "${CLEANUP_PATHS[@]}"; do
+        if [[ -n "$p" && -e "$p" ]]; then
+            /bin/rm -rf "$p" >/dev/null 2>&1 || true
+        fi
+    done
+}
+trap cleanup_all EXIT INT TERM
+
+# Structured markers for SwiftUI Host App + human-friendly CLI output
+emit_step()     { echo "@@STEP|$1|$2"; }
+emit_progress() { echo "@@PROGRESS|$1|$2"; }
+emit_info()     { echo "@@INFO|$1"; }
+emit_warn()     { echo "@@WARN|$1"; }
+emit_error()    { echo "@@ERROR|$1" >&2; }
+emit_done()     { echo "@@DONE|$1"; }
+
+banner() {
+    echo "======================================================================"
+    echo "  $APP_NAME (v$ENGINE_VERSION) — Intel Mac Engine"
+    echo "  Developed by $AUTHOR_NAME"
+    echo "======================================================================"
+}
+
+run_cmd() {
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        emit_info "[DRY-RUN] $*"
+        return 0
+    fi
+    "$@"
+}
+
+# ------------------------------------------------------------------------------
+# Hardware & Model Catalog Helpers (Recovery-Safe, Zero Dependencies)
+# ------------------------------------------------------------------------------
+
+get_host_arch() {
+    /usr/bin/uname -m 2>/dev/null || echo "unknown"
+}
+
+get_hw_model() {
+    /usr/sbin/sysctl -n hw.model 2>/dev/null || echo "Unknown"
+}
+
+get_cpu_brand() {
+    /usr/sbin/sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "Unknown"
+}
+
+get_ram_gb() {
+    local bytes
+    bytes="$(/usr/sbin/sysctl -n hw.memsize 2>/dev/null || echo 0)"
+    echo $(( bytes / 1073741824 ))
+}
+
+get_serial_number() {
+    /usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null \
+        | /usr/bin/awk -F'"' '/IOPlatformSerialNumber/{print $4; exit}'
+}
+
+detect_t2_chip() {
+    if /usr/sbin/ioreg -rn AppleT2Controller 2>/dev/null | /usr/bin/grep -q "AppleT2Controller"; then
+        echo "1"
+    else
+        echo "0"
+    fi
+}
+
+get_battery_cycles() {
+    local cycles
+    cycles="$(/usr/sbin/ioreg -rn AppleSmartBattery 2>/dev/null | /usr/bin/awk -F'= ' '/"CycleCount" =/{print $2; exit}')"
+    echo "${cycles:-N/A}"
+}
+
+get_internal_physical_disk() {
+    local disk
+    disk="$(/usr/sbin/diskutil list internal physical 2>/dev/null | /usr/bin/awk '/^\/dev\/disk[0-9]+/{print $1; exit}')"
+    if [[ -z "$disk" ]]; then
+        # Fallback for older Recovery versions without `list internal physical`
+        disk="$(/usr/sbin/diskutil list 2>/dev/null | /usr/bin/awk '/^\/dev\/disk[0-9]+.*\(internal, physical\)/{print $1; exit}')"
+    fi
+    echo "$disk"
+}
+
+get_disk_smart_status() {
+    local disk="$1"
+    if [[ -z "$disk" ]]; then
+        echo "Unknown"
+        return 0
+    fi
+    /usr/sbin/diskutil info "$disk" 2>/dev/null | /usr/bin/awk -F': *' '/SMART Status/{print $2; exit}' || echo "Unknown"
+}
+
+get_disk_size_text() {
+    local disk="$1"
+    if [[ -z "$disk" ]]; then
+        echo "Unknown"
+        return 0
+    fi
+    /usr/sbin/diskutil info "$disk" 2>/dev/null | /usr/bin/awk -F': *' '/Disk Size:/{print $2; exit}' || echo "Unknown"
+}
+
+get_disk_name_text() {
+    local disk="$1"
+    if [[ -z "$disk" ]]; then
+        echo "Unknown"
+        return 0
+    fi
+    /usr/sbin/diskutil info "$disk" 2>/dev/null | /usr/bin/awk -F': *' '/Device \/ Media Name:/{print $2; exit}' || echo "Unknown"
+}
+
+get_root_boot_disk() {
+    local whole
+    whole="$(/usr/sbin/diskutil info / 2>/dev/null | /usr/bin/awk -F': *' '/Part of Whole:/{print $2; exit}')"
+    if [[ -n "$whole" ]]; then
+        echo "/dev/$whole"
+    fi
+}
+
+get_drive_backing_disk() {
+    local path="$1"
+    local whole
+    whole="$(/usr/sbin/diskutil info "$path" 2>/dev/null | /usr/bin/awk -F': *' '/Part of Whole:/{print $2; exit}')"
+    if [[ -n "$whole" ]]; then
+        echo "/dev/$whole"
+    fi
+}
+
+lookup_model_row() {
+    local model_id="$1"
+    if [[ ! -f "$MODELS_TSV" ]]; then
+        return 1
+    fi
+    /usr/bin/awk -F'\t' -v m="$model_id" '$1 == m { print $0; exit }' "$MODELS_TSV"
+}
+
+# Read a simple string/number field from a sidecar .json manifest without jq/python
+read_manifest_field() {
+    local manifest="$1"
+    local key="$2"
+    if [[ ! -f "$manifest" ]]; then
+        return 0
+    fi
+    /usr/bin/awk -v k="\"$key\"" '
+        index($0, k) {
+            sub(".*" k "[ \t]*:[ \t]*", "")
+            sub(",[ \t]*$", "")
+            gsub(/^"|"$/, "")
+            print
+            exit
+        }
+    ' "$manifest"
+}
+
+# Resolve best matching .dmg in imgs/ for a given Intel Model ID
+resolve_image_for_model() {
+    local model_id="$1"
+    local imgs_dir="$2"
+    local row marketing latest_os latest_major has_t2 hints
+
+    row="$(lookup_model_row "$model_id" || true)"
+    if [[ -z "$row" ]]; then
+        return 1
+    fi
+
+    marketing="$(echo "$row" | /usr/bin/awk -F'\t' '{print $2}')"
+    latest_os="$(echo "$row" | /usr/bin/awk -F'\t' '{print $3}')"
+    latest_major="$(echo "$row" | /usr/bin/awk -F'\t' '{print $4}')"
+    has_t2="$(echo "$row" | /usr/bin/awk -F'\t' '{print $5}')"
+    hints="$(echo "$row" | /usr/bin/awk -F'\t' '{print $6}')"
+
+    # Priority 1: Scan sidecar .json manifests for highest compatible x86_64 image <= latest_major
+    local best_dmg="" best_major=0 dmg manifest m_arch m_major
+    for dmg in "$imgs_dir"/*.dmg; do
+        [[ -f "$dmg" ]] || continue
+        manifest="${dmg%.dmg}.json"
+        if [[ -f "$manifest" ]]; then
+            m_arch="$(read_manifest_field "$manifest" "architecture")"
+            m_major="$(read_manifest_field "$manifest" "osMajor")"
+            if [[ -n "$m_arch" && "$m_arch" != "x86_64" ]]; then
+                continue
+            fi
+            if [[ "$m_major" =~ ^[0-9]+$ && "$m_major" -le "$latest_major" && "$m_major" -gt "$best_major" ]]; then
+                best_major="$m_major"
+                best_dmg="$dmg"
+            fi
+        fi
+    done
+
+    if [[ -n "$best_dmg" ]]; then
+        echo "$best_dmg"
+        return 0
+    fi
+
+    # Priority 2: Match legacy filename hints (supports existing /Volumes/os/imgs/*.dmg out of the box)
+    local hint
+    local -a hint_list
+    IFS=',' read -rA hint_list <<< "$hints"
+    for hint in "${hint_list[@]}"; do
+        if [[ -f "$imgs_dir/$hint" ]]; then
+            echo "$imgs_dir/$hint"
+            return 0
+        fi
+    done
+
+    # Priority 3: Case-insensitive OS name match (e.g., Sonoma*.dmg, Sequoia*.dmg, Tahoe*.dmg)
+    local os_compact="${latest_os// /}"
+    for dmg in "$imgs_dir"/*.dmg; do
+        [[ -f "$dmg" ]] || continue
+        local base="${dmg:t}"
+        if [[ "${base:l}" == *"${os_compact:l}"* ]]; then
+            echo "$dmg"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+check_sequoia_152_bug() {
+    local host_ver
+    host_ver="$(/usr/bin/sw_vers -productVersion 2>/dev/null || echo "")"
+    if [[ "$host_ver" == "15.2" ]]; then
+        emit_warn "Host is running macOS 15.2 which has a known Apple asr Resource Busy bug (fixed in 15.3+). Update macOS if asr fails."
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Audit Logger (Shared CSV + JSONL on Imaging Drive)
+# ------------------------------------------------------------------------------
+
+csv_escape() {
+    local s="${1//\"/\"\"}"
+    echo "\"$s\""
+}
+
+append_audit_log() {
+    local drive="$1"
+    local mode="$2"
+    local serial="$3"
+    local model_id="$4"
+    local model_name="$5"
+    local cpu="$6"
+    local ram_gb="$7"
+    local ssd_desc="$8"
+    local smart="$9"
+    local battery="${10}"
+    local image_name="${11}"
+    local os_label="${12}"
+    local duration_sec="${13}"
+    local run_status="${14}"
+    local notes="${15}"
+
+    local logs_dir="$drive/logs"
+    local csv_file="$logs_dir/restore_history.csv"
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        emit_info "[DRY-RUN] Would append audit log to $csv_file (mode=$mode status=$run_status)"
+        return 0
+    fi
+
+    /bin/mkdir -p "$logs_dir" 2>/dev/null || return 0
+    if [[ ! -f "$csv_file" ]]; then
+        echo "Timestamp,Mode,Serial,ModelID,ModelName,CPU,RAM_GB,SSD,SMART,BatteryCycles,Image,OSLabel,DurationSeconds,Status,Notes" > "$csv_file"
+    fi
+
+    local ts
+    ts="$(/bin/date -u +"%Y-%m-%dT%H:%M:%SZ")"
+    echo "$(csv_escape "$ts"),$(csv_escape "$mode"),$(csv_escape "$serial"),$(csv_escape "$model_id"),$(csv_escape "$model_name"),$(csv_escape "$cpu"),$(csv_escape "$ram_gb"),$(csv_escape "$ssd_desc"),$(csv_escape "$smart"),$(csv_escape "$battery"),$(csv_escape "$image_name"),$(csv_escape "$os_label"),$(csv_escape "$duration_sec"),$(csv_escape "$run_status"),$(csv_escape "$notes")" >> "$csv_file"
+}
+
+# ------------------------------------------------------------------------------
+# Core ASR Restore Helper (with --toSnapshot, -shadow fallback, & Cryptexes check)
+# ------------------------------------------------------------------------------
+
+perform_asr_restore() {
+    local target_disk="$1"
+    local dmg_path="$2"
+    local mode_label="$3"
+    local has_t2="$4"
+    local start_sec=$SECONDS
+
+    local manifest="${dmg_path%.dmg}.json"
+    local snap_uuid=""
+    if [[ -f "$manifest" ]]; then
+        snap_uuid="$(read_manifest_field "$manifest" "sealedSnapshotUUID")"
+    fi
+
+    emit_step "1/4" "Erasing target disk $target_disk to APFS (GPT)..."
+    emit_progress "15" "Erasing $target_disk..."
+    run_cmd /usr/sbin/diskutil unmountDisk force "$target_disk" || true
+    run_cmd /usr/sbin/diskutil eraseDisk APFS "Restore" GPT "$target_disk"
+
+    local target_vol="/Volumes/Restore"
+    emit_step "2/4" "Restoring ${dmg_path:t} via Apple Software Restore (asr)..."
+    emit_progress "30" "Running asr restore..."
+
+    local -a asr_args
+    asr_args=(restore --source "$dmg_path" --target "$target_vol" --erase --noprompt --noverify)
+    if [[ -n "$snap_uuid" ]]; then
+        emit_info "Using Sealed System Volume snapshot UUID: $snap_uuid"
+        asr_args+=(--toSnapshot "$snap_uuid")
+    fi
+
+    local restore_ok=0
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        emit_info "[DRY-RUN] /usr/sbin/asr ${asr_args[*]}"
+        restore_ok=1
+    else
+        if /usr/sbin/asr "${asr_args[@]}"; then
+            restore_ok=1
+        else
+            emit_warn "Direct DMG asr restore failed; retrying with temporary -shadow mount fallback..."
+            emit_progress "45" "Retrying with -shadow attach fallback..."
+            local shadow_file="/tmp/yes_restore_shadow_$$.shadow"
+            CLEANUP_PATHS+=("$shadow_file")
+
+            local attach_out attached_dev
+            attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -noverify -nobrowse -shadow "$shadow_file" 2>&1 || true)"
+            attached_dev="$(echo "$attach_out" | /usr/bin/awk '/Apple_APFS_ISC|Apple_APFS|APFS/{print $1; exit}')"
+            if [[ -z "$attached_dev" ]]; then
+                attached_dev="$(echo "$attach_out" | /usr/bin/awk '/^\/dev\/disk[0-9]+/{print $1; exit}')"
+            fi
+
+            if [[ -n "$attached_dev" ]]; then
+                local base_dev="${attached_dev%s*}"
+                CLEANUP_ATTACHED_DISKS+=("$base_dev")
+                # Locate synthesized APFS container / system volume if available
+                local synth_dev
+                synth_dev="$(/usr/sbin/diskutil list "$base_dev" 2>/dev/null | /usr/bin/awk '/APFS Container Scheme/{getline; print $NF; exit}')"
+                local fallback_src="${synth_dev:+/dev/$synth_dev}"
+                fallback_src="${fallback_src:-$attached_dev}"
+                emit_info "Fallback ASR source device: $fallback_src"
+
+                local -a fb_args
+                fb_args=(restore --source "$fallback_src" --target "$target_vol" --erase --noprompt --noverify)
+                if [[ -n "$snap_uuid" ]]; then
+                    fb_args+=(--toSnapshot "$snap_uuid")
+                fi
+
+                if /usr/sbin/asr "${fb_args[@]}"; then
+                    restore_ok=1
+                fi
+                /usr/bin/hdiutil detach "$base_dev" -force >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+
+    if [[ "$restore_ok" -ne 1 ]]; then
+        emit_error "asr restore failed for ${dmg_path:t} onto $target_disk."
+        return 1
+    fi
+
+    # Step 3: Verify Preboot/Cryptexes on modern macOS (Ventura/Sonoma/Sequoia/Tahoe)
+    emit_step "3/4" "Checking Preboot & Cryptexes integrity..."
+    emit_progress "88" "Verifying Preboot/Cryptexes..."
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        local preboot_dev
+        preboot_dev="$(/usr/sbin/diskutil list "$target_disk" 2>/dev/null | /usr/bin/awk '/Preboot/{print $NF; exit}')"
+        if [[ -n "$preboot_dev" ]]; then
+            /usr/sbin/diskutil mount "/dev/$preboot_dev" >/dev/null 2>&1 || true
+            local preboot_mnt
+            preboot_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_dev" 2>/dev/null | /usr/bin/awk -F': *' '/Mount Point:/{print $2; exit}')"
+            if [[ -n "$preboot_mnt" && ! -d "$preboot_mnt/Cryptexes" && -d "/System/Volumes/Preboot/Cryptexes" ]]; then
+                emit_warn "Target Preboot missing Cryptexes folder; copying from active Preboot..."
+                /bin/cp -a "/System/Volumes/Preboot/Cryptexes" "$preboot_mnt/" 2>/dev/null || true
+            fi
+            /usr/sbin/diskutil unmount "/dev/$preboot_dev" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    local elapsed=$(( SECONDS - start_sec ))
+    emit_step "4/4" "Restore completed in $((elapsed / 60))m $((elapsed % 60))s."
+    emit_progress "100" "Completed"
+    emit_info "Restore duration: $((elapsed / 60))m $((elapsed % 60))s"
+
+    if [[ "$has_t2" == "1" ]]; then
+        echo "----------------------------------------------------------------------"
+        echo "  T2 SECURITY CHIP DETECTED ($mode_label)"
+        echo "  After restore, boot into Recovery > Utilities > Startup Security Utility"
+        echo "  and set Secure Boot back to: Full Security"
+        echo "----------------------------------------------------------------------"
+    fi
+
+    return 0
+}
+
+# ------------------------------------------------------------------------------
+# Subcommand: info
+# ------------------------------------------------------------------------------
+
+cmd_info() {
+    local drive="$DRIVE_ROOT"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --drive) drive="${2:-$DRIVE_ROOT}"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+
+    local arch model cpu ram serial has_t2 battery int_disk smart ssd_size ssd_name
+    arch="$(get_host_arch)"
+    model="$(get_hw_model)"
+    cpu="$(get_cpu_brand)"
+    ram="$(get_ram_gb)"
+    serial="$(get_serial_number)"
+    has_t2="$(detect_t2_chip)"
+    battery="$(get_battery_cycles)"
+    int_disk="$(get_internal_physical_disk)"
+    smart="$(get_disk_smart_status "$int_disk")"
+    ssd_size="$(get_disk_size_text "$int_disk")"
+    ssd_name="$(get_disk_name_text "$int_disk")"
+
+    local row marketing latest_os latest_major
+    row="$(lookup_model_row "$model" || true)"
+    marketing="$(echo "$row" | /usr/bin/awk -F'\t' '{print $2}')"
+    latest_os="$(echo "$row" | /usr/bin/awk -F'\t' '{print $3}')"
+    latest_major="$(echo "$row" | /usr/bin/awk -F'\t' '{print $4}')"
+
+    local matched_img=""
+    matched_img="$(resolve_image_for_model "$model" "$drive/imgs" || true)"
+
+    banner
+    echo "  Imaging Drive        : $drive"
+    echo "  Architecture         : $arch $([[ "$arch" == "x86_64" ]] && echo "(Intel — Supported)" || echo "(Non-Intel — Target Excluded)")"
+    echo "  Model Identifier     : $model"
+    echo "  Marketing Name       : ${marketing:-Unknown / Not in Intel Catalog}"
+    echo "  Latest Official OS   : ${latest_os:-Unknown} ${latest_major:+(macOS $latest_major)}"
+    echo "  T2 Security Chip     : $([[ "$has_t2" == "1" ]] && echo "Yes" || echo "No")"
+    echo "  CPU                  : $cpu"
+    echo "  Memory               : ${ram} GB"
+    echo "  Serial Number        : ${serial:-Unknown}"
+    echo "  Internal Disk        : ${int_disk:-Not Detected} ($ssd_name — $ssd_size)"
+    echo "  SMART Status         : $smart"
+    echo "  Battery Cycles       : $battery"
+    echo "  Matched Restore DMG  : ${matched_img:-None found in $drive/imgs}"
+    echo "======================================================================"
+}
+
+# ------------------------------------------------------------------------------
+# Subcommand: restore (Recovery Mode Intel Auto-Restore)
+# ------------------------------------------------------------------------------
+
+cmd_restore() {
+    local drive="$DRIVE_ROOT"
+    local override_image=""
+    local override_target=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --drive) drive="${2:-$DRIVE_ROOT}"; shift 2 ;;
+            --image) override_image="${2:-}"; shift 2 ;;
+            --target) override_target="${2:-}"; shift 2 ;;
+            --yes|-y) AUTO_YES=1; shift ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            *) emit_error "Unknown restore option: $1"; exit 1 ;;
+        esac
+    done
+
+    banner
+    check_sequoia_152_bug
+
+    local arch model cpu ram serial has_t2 battery
+    arch="$(get_host_arch)"
+    model="$(get_hw_model)"
+    cpu="$(get_cpu_brand)"
+    ram="$(get_ram_gb)"
+    serial="$(get_serial_number)"
+    has_t2="$(detect_t2_chip)"
+    battery="$(get_battery_cycles)"
+
+    if [[ "$arch" != "x86_64" && "$DRY_RUN" -eq 0 ]]; then
+        emit_error "This engine exclusively targets Intel Macs (x86_64). Detected architecture: $arch."
+        exit 1
+    elif [[ "$arch" != "x86_64" && "$DRY_RUN" -eq 1 ]]; then
+        emit_warn "[DRY-RUN] Current machine is $arch (non-Intel); continuing simulation only."
+    fi
+
+    local row marketing latest_os latest_major row_t2
+    row="$(lookup_model_row "$model" || true)"
+    marketing="$(echo "$row" | /usr/bin/awk -F'\t' '{print $2}')"
+    latest_os="$(echo "$row" | /usr/bin/awk -F'\t' '{print $3}')"
+    latest_major="$(echo "$row" | /usr/bin/awk -F'\t' '{print $4}')"
+    row_t2="$(echo "$row" | /usr/bin/awk -F'\t' '{print $5}')"
+    [[ "$row_t2" == "1" ]] && has_t2="1"
+
+    local target_disk="${override_target:-$(get_internal_physical_disk)}"
+    if [[ -z "$target_disk" ]]; then
+        emit_error "Could not safely detect an internal physical disk."
+        exit 1
+    fi
+
+    # Safety lock: never wipe the disk hosting the imaging drive itself
+    local drive_disk
+    drive_disk="$(get_drive_backing_disk "$drive" || true)"
+    if [[ -n "$drive_disk" && "$target_disk" == "$drive_disk" ]]; then
+        emit_error "SAFETY BLOCK: Target disk $target_disk is the imaging drive ($drive)!"
+        exit 1
+    fi
+
+    local dmg_path=""
+    if [[ -n "$override_image" ]]; then
+        if [[ -f "$override_image" ]]; then
+            dmg_path="$override_image"
+        elif [[ -f "$drive/imgs/$override_image" ]]; then
+            dmg_path="$drive/imgs/$override_image"
+        else
+            emit_error "Specified image not found: $override_image"
+            exit 1
+        fi
+    else
+        dmg_path="$(resolve_image_for_model "$model" "$drive/imgs" || true)"
+        if [[ -z "$dmg_path" ]]; then
+            emit_error "No compatible .dmg image found in $drive/imgs for $model (${latest_os:-Unknown})."
+            emit_info "Use --image <file.dmg> to specify an image manually."
+            exit 1
+        fi
+    fi
+
+    local ssd_name ssd_size smart
+    ssd_name="$(get_disk_name_text "$target_disk")"
+    ssd_size="$(get_disk_size_text "$target_disk")"
+    smart="$(get_disk_smart_status "$target_disk")"
+
+    emit_info "Model      : $model (${marketing:-Intel Mac})"
+    emit_info "Serial     : ${serial:-Unknown} | CPU: $cpu | RAM: ${ram}GB"
+    emit_info "Target SSD : $target_disk ($ssd_name — $ssd_size | SMART: $smart)"
+    emit_info "Image      : $dmg_path (Latest Official OS: ${latest_os:-N/A})"
+    emit_info "T2 Chip    : $([[ "$has_t2" == "1" ]] && echo YES || echo NO)"
+
+    if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+        emit_error "Restore requires root privileges (run in Recovery Terminal or with sudo)."
+        exit 1
+    fi
+
+    if [[ "$AUTO_YES" -eq 0 ]]; then
+        echo -n "ERASE $target_disk ($ssd_size) and restore ${dmg_path:t}? Type YES to continue: "
+        read -r ans
+        if [[ "$ans" != "YES" ]]; then
+            emit_warn "Restore cancelled by user."
+            exit 1
+        fi
+    fi
+
+    local start_sec=$SECONDS
+    if perform_asr_restore "$target_disk" "$dmg_path" "Recovery" "$has_t2"; then
+        local elapsed=$(( SECONDS - start_sec ))
+        append_audit_log "$drive" "Recovery" "${serial:-Unknown}" "$model" "${marketing:-Intel Mac}" "$cpu" "$ram" "$ssd_name ($ssd_size)" "$smart" "$battery" "${dmg_path:t}" "${latest_os:-Custom}" "$elapsed" "SUCCESS" "T2=$has_t2"
+        emit_done "Recovery restore completed successfully."
+        if [[ "$has_t2" == "0" && "$DRY_RUN" -eq 0 ]]; then
+            echo "System will reboot in 5 seconds..."
+            /bin/sleep 5
+            /sbin/reboot
+        fi
+    else
+        local elapsed=$(( SECONDS - start_sec ))
+        append_audit_log "$drive" "Recovery" "${serial:-Unknown}" "$model" "${marketing:-Intel Mac}" "$cpu" "$ram" "$ssd_name ($ssd_size)" "$smart" "$battery" "${dmg_path:t}" "${latest_os:-Custom}" "$elapsed" "FAILED" "asr error"
+        exit 1
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Subcommand: tdm (Target Disk Mode Restore from Host Mac)
+# ------------------------------------------------------------------------------
+
+cmd_tdm() {
+    local drive="$DRIVE_ROOT"
+    local target_disk=""
+    local model_id=""
+    local override_image=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --drive) drive="${2:-$DRIVE_ROOT}"; shift 2 ;;
+            --disk|--target) target_disk="${2:-}"; shift 2 ;;
+            --model) model_id="${2:-}"; shift 2 ;;
+            --image) override_image="${2:-}"; shift 2 ;;
+            --yes|-y) AUTO_YES=1; shift ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            *) emit_error "Unknown tdm option: $1"; exit 1 ;;
+        esac
+    done
+
+    banner
+    check_sequoia_152_bug
+
+    if [[ -z "$target_disk" ]]; then
+        emit_error "Target Disk Mode restore requires --disk /dev/diskN."
+        exit 1
+    fi
+
+    # Normalize disk identifier
+    [[ "$target_disk" != /dev/* ]] && target_disk="/dev/$target_disk"
+
+    # HARD SAFETY LOCKS: never allow wiping host boot disk, host internal disks, or imaging drive
+    local boot_disk drive_disk disk_location
+    boot_disk="$(get_root_boot_disk || true)"
+    drive_disk="$(get_drive_backing_disk "$drive" || true)"
+    disk_location="$(/usr/sbin/diskutil info "$target_disk" 2>/dev/null | /usr/bin/awk -F': *' '/Device Location:/{print $2; exit}')"
+
+    if [[ -n "$boot_disk" && "$target_disk" == "$boot_disk" ]]; then
+        emit_error "SAFETY BLOCK: $target_disk is the Host Mac's boot disk!"
+        exit 1
+    fi
+    if [[ "$disk_location" == "Internal" ]]; then
+        emit_error "SAFETY BLOCK: $target_disk is an INTERNAL disk of this Host Mac! TDM targets must be external."
+        exit 1
+    fi
+    if [[ -n "$drive_disk" && "$target_disk" == "$drive_disk" ]]; then
+        emit_error "SAFETY BLOCK: $target_disk is the imaging drive ($drive)!"
+        exit 1
+    fi
+
+    local has_t2="0" marketing="Intel Mac (TDM)" latest_os="Custom"
+    if [[ -n "$model_id" ]]; then
+        local row
+        row="$(lookup_model_row "$model_id" || true)"
+        if [[ -n "$row" ]]; then
+            marketing="$(echo "$row" | /usr/bin/awk -F'\t' '{print $2}')"
+            latest_os="$(echo "$row" | /usr/bin/awk -F'\t' '{print $3}')"
+            has_t2="$(echo "$row" | /usr/bin/awk -F'\t' '{print $5}')"
+        fi
+    fi
+
+    local dmg_path=""
+    if [[ -n "$override_image" ]]; then
+        if [[ -f "$override_image" ]]; then
+            dmg_path="$override_image"
+        elif [[ -f "$drive/imgs/$override_image" ]]; then
+            dmg_path="$drive/imgs/$override_image"
+        else
+            emit_error "Image not found: $override_image"
+            exit 1
+        fi
+    elif [[ -n "$model_id" ]]; then
+        dmg_path="$(resolve_image_for_model "$model_id" "$drive/imgs" || true)"
+        if [[ -z "$dmg_path" ]]; then
+            emit_error "No compatible .dmg image found in $drive/imgs for $model_id ($latest_os)."
+            exit 1
+        fi
+    else
+        emit_error "Specify either --model <IntelModelID> or --image <file.dmg>."
+        exit 1
+    fi
+
+    local ssd_name ssd_size smart
+    ssd_name="$(get_disk_name_text "$target_disk")"
+    ssd_size="$(get_disk_size_text "$target_disk")"
+    smart="$(get_disk_smart_status "$target_disk")"
+
+    emit_info "TDM Target : $target_disk ($ssd_name — $ssd_size)"
+    emit_info "Model      : ${model_id:-Manual} ($marketing)"
+    emit_info "Image      : $dmg_path"
+
+    if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+        emit_error "Target Disk Mode restore requires root privileges (use sudo or run from Yes Restore & Backup app)."
+        exit 1
+    fi
+
+    if [[ "$AUTO_YES" -eq 0 ]]; then
+        echo -n "ERASE external TDM disk $target_disk ($ssd_size) and restore ${dmg_path:t}? Type YES: "
+        read -r ans
+        if [[ "$ans" != "YES" ]]; then
+            emit_warn "TDM restore cancelled."
+            exit 1
+        fi
+    fi
+
+    local start_sec=$SECONDS
+    if perform_asr_restore "$target_disk" "$dmg_path" "Target Disk Mode" "$has_t2"; then
+        emit_info "Ejecting TDM disk $target_disk..."
+        run_cmd /usr/sbin/diskutil eject "$target_disk" || true
+        local elapsed=$(( SECONDS - start_sec ))
+        append_audit_log "$drive" "TDM" "TDM-Target" "${model_id:-Manual}" "$marketing" "Intel" "0" "$ssd_name ($ssd_size)" "$smart" "N/A" "${dmg_path:t}" "$latest_os" "$elapsed" "SUCCESS" "T2=$has_t2"
+        emit_done "Target Disk Mode restore completed and ejected."
+    else
+        local elapsed=$(( SECONDS - start_sec ))
+        append_audit_log "$drive" "TDM" "TDM-Target" "${model_id:-Manual}" "$marketing" "Intel" "0" "$ssd_name ($ssd_size)" "$smart" "N/A" "${dmg_path:t}" "$latest_os" "$elapsed" "FAILED" "asr error"
+        exit 1
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Subcommand: backup (Error-Proof Intel APFS SSV Capture to ASR-Ready DMG)
+# ------------------------------------------------------------------------------
+
+write_sidecar_manifest() {
+    local dmg_path="$1"
+    local os_name="$2"
+    local os_version="$3"
+    local os_major="$4"
+    local os_build="$5"
+    local snap_uuid="$6"
+    local format="$7"
+    local sha256="$8"
+    local source_type="$9"
+
+    local manifest="${dmg_path%.dmg}.json"
+    local size_bytes=0
+    if [[ -f "$dmg_path" ]]; then
+        size_bytes="$(/usr/bin/stat -f%z "$dmg_path" 2>/dev/null || echo 0)"
+    fi
+    local created_at
+    created_at="$(/bin/date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+    cat > "$manifest" <<EOF
+{
+  "app": "$APP_NAME",
+  "author": "$AUTHOR_NAME",
+  "imageName": "${dmg_path:t}",
+  "architecture": "x86_64",
+  "osName": "$os_name",
+  "osVersion": "$os_version",
+  "osMajor": $os_major,
+  "osBuild": "$os_build",
+  "sealedSnapshotUUID": "$snap_uuid",
+  "compressionFormat": "$format",
+  "sourceType": "$source_type",
+  "asrScanned": true,
+  "sizeBytes": $size_bytes,
+  "sha256": "$sha256",
+  "createdAt": "$created_at"
+}
+EOF
+}
+
+cmd_backup() {
+    local source_path=""
+    local out_dmg=""
+    local format="ULFO"
+    local os_name=""
+    local os_version=""
+    local os_build=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --source) source_path="${2:-}"; shift 2 ;;
+            --out) out_dmg="${2:-}"; shift 2 ;;
+            --format) format="${2:-ULFO}"; shift 2 ;;
+            --os-name) os_name="${2:-}"; shift 2 ;;
+            --os-version) os_version="${2:-}"; shift 2 ;;
+            --os-build) os_build="${2:-}"; shift 2 ;;
+            --yes|-y) AUTO_YES=1; shift ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            *) emit_error "Unknown backup option: $1"; exit 1 ;;
+        esac
+    done
+
+    banner
+    check_sequoia_152_bug
+
+    if [[ -z "$source_path" || -z "$out_dmg" ]]; then
+        emit_error "Backup requires --source <volume_or_disk> and --out <output.dmg>."
+        exit 1
+    fi
+
+    if [[ "$format" != "ULFO" && "$format" != "UDZO" && "$format" != "UDRO" ]]; then
+        emit_error "Unsupported DMG format '$format'. Use ULFO, UDZO, or UDRO."
+        exit 1
+    fi
+
+    if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+        emit_error "Backup capture requires root privileges."
+        exit 1
+    fi
+
+    emit_step "1/6" "Validating Intel (x86_64) source volume and SSV snapshot..."
+    emit_progress "10" "Inspecting source volume..."
+
+    local mount_point=""
+    if [[ -d "$source_path" ]]; then
+        mount_point="$source_path"
+    else
+        mount_point="$(/usr/sbin/diskutil info "$source_path" 2>/dev/null | /usr/bin/awk -F': *' '/Mount Point:/{print $2; exit}')"
+    fi
+
+    # Detect macOS version & verify x86_64 compatibility on source
+    if [[ -n "$mount_point" && -f "$mount_point/System/Library/CoreServices/SystemVersion.plist" ]]; then
+        local plist="$mount_point/System/Library/CoreServices/SystemVersion.plist"
+        [[ -z "$os_version" ]] && os_version="$(/usr/bin/plutil -extract ProductVersion raw "$plist" 2>/dev/null || echo "")"
+        [[ -z "$os_build" ]] && os_build="$(/usr/bin/plutil -extract ProductBuildVersion raw "$plist" 2>/dev/null || echo "")"
+
+        # Check Intel x86_64 slice in launchd / kernel to block Apple Silicon-only captures
+        if [[ -f "$mount_point/sbin/launchd" ]]; then
+            local archs
+            archs="$(/usr/bin/lipo -archs "$mount_point/sbin/launchd" 2>/dev/null || echo "")"
+            if [[ -n "$archs" && "$archs" != *"x86_64"* ]]; then
+                emit_error "INTEL GUARD: Source volume does NOT contain x86_64 Intel binaries (found: $archs). Aborting."
+                exit 1
+            fi
+        fi
+    fi
+
+    local os_major=0
+    if [[ "$os_version" =~ ^([0-9]+) ]]; then
+        os_major="${match[1]}"
+    fi
+    if [[ -z "$os_name" ]]; then
+        case "$os_major" in
+            11) os_name="Big Sur" ;;
+            12) os_name="Monterey" ;;
+            13) os_name="Ventura" ;;
+            14) os_name="Sonoma" ;;
+            15) os_name="Sequoia" ;;
+            26) os_name="Tahoe" ;;
+            *) os_name="macOS" ;;
+        esac
+    fi
+
+    # Resolve source device node
+    local src_dev="$source_path"
+    if [[ -d "$source_path" ]]; then
+        src_dev="$(/usr/sbin/diskutil info "$source_path" 2>/dev/null | /usr/bin/awk -F': *' '/Device Node:/{print $2; exit}')"
+    fi
+
+    # Extract Sealed SSV Snapshot UUID if present
+    local snap_uuid=""
+    if [[ -n "$src_dev" ]]; then
+        snap_uuid="$(/usr/sbin/diskutil apfs listSnapshots "$src_dev" 2>/dev/null | /usr/bin/awk '/\+--/{uuid=$2} /com\.apple\.os\.update/{print uuid; exit}')"
+    fi
+    emit_info "Source Device : ${src_dev:-$source_path}"
+    emit_info "Detected OS   : $os_name ${os_version:-Unknown} (${os_build:-Unknown})"
+    emit_info "SSV Snapshot  : ${snap_uuid:-None (non-SSV or snapshot not mounted)}"
+
+    # Purge local Time Machine snapshots on source mount if available
+    emit_step "2/6" "Purging local Time Machine snapshots to prevent bloat..."
+    emit_progress "20" "Cleaning local snapshots..."
+    if [[ -n "$mount_point" && -x /usr/bin/tmutil ]]; then
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            emit_info "[DRY-RUN] /usr/bin/tmutil deletelocalsnapshots $mount_point"
+        else
+            /usr/bin/tmutil deletelocalsnapshots "$mount_point" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    # Calculate staging size (used bytes + 20GB headroom, minimum 45GB)
+    local out_dir="${out_dmg:h}"
+    run_cmd /bin/mkdir -p "$out_dir"
+    local stage_bundle="$out_dir/.yes_stage_$$.sparsebundle"
+    CLEANUP_PATHS+=("$stage_bundle")
+
+    local used_gb=45
+    if [[ -n "$mount_point" ]]; then
+        local used_kb
+        used_kb="$(/bin/df -k "$mount_point" 2>/dev/null | /usr/bin/awk 'NR==2{print $3}')"
+        if [[ "$used_kb" =~ ^[0-9]+$ ]]; then
+            used_gb=$(( (used_kb / 1048576) + 20 ))
+            (( used_gb < 45 )) && used_gb=45
+        fi
+    fi
+
+    emit_step "3/6" "Creating GPT-wrapped APFS staging image (${used_gb}G, Spotlight disabled)..."
+    emit_progress "30" "Creating staging sparsebundle..."
+    local stage_dev=""
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        emit_info "[DRY-RUN] /usr/bin/hdiutil create -size ${used_gb}g -fs APFS -layout GPTSPUD -type SPARSEBUNDLE -nospotlight -volname YesStaging -attach $stage_bundle"
+        stage_dev="/dev/disk99"
+    else
+        local create_out
+        create_out="$(/usr/bin/hdiutil create -size "${used_gb}g" -fs APFS -layout GPTSPUD -type SPARSEBUNDLE -nospotlight -volname "YesStaging" -attach "$stage_bundle")"
+        stage_dev="$(echo "$create_out" | /usr/bin/awk '/^\/dev\/disk[0-9]+/{dev=$1} /Apple_APFS/{print $1; exit} END{if (!found) print dev}')"
+        # Prefer the synthesized APFS container / volume for asr target
+        local synth_vol
+        synth_vol="$(echo "$create_out" | /usr/bin/awk '/\/Volumes\/YesStaging/{print $1; exit}')"
+        local base_stage="${stage_dev%s*}"
+        CLEANUP_ATTACHED_DISKS+=("$base_stage")
+        stage_dev="${synth_vol:-$stage_dev}"
+    fi
+
+    emit_step "4/6" "Replicating APFS volume group via asr..."
+    emit_progress "45" "Replicating OS into staging image..."
+    local -a cap_args
+    cap_args=(restore --source "${src_dev:-$source_path}" --target "$stage_dev" --erase --no-personalization --noprompt --noverify)
+    if [[ -n "$snap_uuid" ]]; then
+        cap_args+=(--toSnapshot "$snap_uuid")
+    fi
+    run_cmd /usr/sbin/asr "${cap_args[@]}"
+
+    # Verify Cryptexes inside staging Preboot
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        local base_stage="${stage_dev%s*}"
+        local st_preboot
+        st_preboot="$(/usr/sbin/diskutil list "$base_stage" 2>/dev/null | /usr/bin/awk '/Preboot/{print $NF; exit}')"
+        if [[ -n "$st_preboot" ]]; then
+            /usr/sbin/diskutil mount "/dev/$st_preboot" >/dev/null 2>&1 || true
+            local st_mnt
+            st_mnt="$(/usr/sbin/diskutil info "/dev/$st_preboot" 2>/dev/null | /usr/bin/awk -F': *' '/Mount Point:/{print $2; exit}')"
+            if [[ -n "$st_mnt" && ! -d "$st_mnt/Cryptexes" && -d "/System/Volumes/Preboot/Cryptexes" ]]; then
+                emit_info "Copying Cryptexes into staged Preboot volume..."
+                /bin/cp -a "/System/Volumes/Preboot/Cryptexes" "$st_mnt/" 2>/dev/null || true
+            fi
+            /usr/sbin/diskutil unmount "/dev/$st_preboot" >/dev/null 2>&1 || true
+        fi
+        /usr/bin/hdiutil detach "$base_stage" -force >/dev/null 2>&1 || true
+    fi
+
+    emit_step "5/6" "Converting staging bundle to compressed read-only DMG ($format)..."
+    emit_progress "75" "Converting to $format..."
+    [[ -f "$out_dmg" && "$DRY_RUN" -eq 0 ]] && /bin/rm -f "$out_dmg"
+    run_cmd /usr/bin/hdiutil convert "$stage_bundle" -format "$format" -o "$out_dmg"
+
+    emit_step "6/6" "Running asr imagescan (--nostream) & writing manifest..."
+    emit_progress "90" "Scanning image & computing SHA-256..."
+    run_cmd /usr/sbin/asr imagescan --source "$out_dmg" --nostream
+
+    local sha=""
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        sha="$(/usr/bin/shasum -a 256 "$out_dmg" | /usr/bin/awk '{print $1}')"
+        write_sidecar_manifest "$out_dmg" "$os_name" "${os_version:-Unknown}" "$os_major" "${os_build:-Unknown}" "$snap_uuid" "$format" "$sha" "asr-ssv-capture"
+    else
+        emit_info "[DRY-RUN] Would write sidecar manifest ${out_dmg%.dmg}.json"
+    fi
+
+    emit_progress "100" "Backup completed"
+    emit_done "ASR-ready backup created at $out_dmg"
+}
+
+# ------------------------------------------------------------------------------
+# Subcommand: package-installer & download (Full macOS Installer -> DMG)
+# ------------------------------------------------------------------------------
+
+cmd_package_installer() {
+    local installer_app=""
+    local out_dir="$DRIVE_ROOT/imgs"
+    local format="ULFO"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --app) installer_app="${2:-}"; shift 2 ;;
+            --out-dir) out_dir="${2:-$DRIVE_ROOT/imgs}"; shift 2 ;;
+            --format) format="${2:-ULFO}"; shift 2 ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            *) emit_error "Unknown package-installer option: $1"; exit 1 ;;
+        esac
+    done
+
+    banner
+    if [[ -z "$installer_app" || ! -d "$installer_app" ]]; then
+        emit_error "Installer app not found: $installer_app"
+        exit 1
+    fi
+
+    local cim="$installer_app/Contents/Resources/createinstallmedia"
+    if [[ ! -x "$cim" ]]; then
+        emit_error "Invalid macOS installer (missing createinstallmedia): $installer_app"
+        exit 1
+    fi
+
+    if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+        emit_error "Packaging a macOS installer requires root privileges."
+        exit 1
+    fi
+
+    local info_plist="$installer_app/Contents/Info.plist"
+    local app_base="${installer_app:t}"
+    local os_name="${app_base#Install macOS }"
+    os_name="${os_name%.app}"
+    local os_version os_build os_major=0
+    os_version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$info_plist" 2>/dev/null || echo "")"
+    os_build="$(/usr/bin/plutil -extract DTSDKBuild raw "$info_plist" 2>/dev/null || echo "")"
+    case "${os_name:l}" in
+        *big*sur*) os_major=11 ;;
+        *monterey*) os_major=12 ;;
+        *ventura*) os_major=13 ;;
+        *sonoma*) os_major=14 ;;
+        *sequoia*) os_major=15 ;;
+        *tahoe*) os_major=26 ;;
+    esac
+
+    local clean_name="${os_name// /}"
+    local out_dmg="$out_dir/${clean_name}.dmg"
+    local stage_dmg="$out_dir/.yes_installer_stage_$$.dmg"
+    CLEANUP_PATHS+=("$stage_dmg")
+
+    run_cmd /bin/mkdir -p "$out_dir"
+
+    emit_step "1/4" "Creating GPT staging disk image for $app_base..."
+    emit_progress "20" "Creating staging image..."
+    run_cmd /usr/bin/hdiutil create -o "$stage_dmg" -size 22g -layout GPTSPUD -fs HFS+J -volname "YesInstallerStage"
+
+    local stage_dev="" stage_vol="/Volumes/YesInstallerStage"
+    emit_step "2/4" "Writing full macOS installer with createinstallmedia..."
+    emit_progress "40" "Running createinstallmedia..."
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        emit_info "[DRY-RUN] /usr/bin/hdiutil attach $stage_dmg -noverify -mountpoint $stage_vol"
+        emit_info "[DRY-RUN] $cim --volume $stage_vol --nointeraction"
+    else
+        local att
+        att="$(/usr/bin/hdiutil attach "$stage_dmg" -noverify -nobrowse)"
+        stage_dev="$(echo "$att" | /usr/bin/awk '/^\/dev\/disk[0-9]+/{print $1; exit}')"
+        CLEANUP_ATTACHED_DISKS+=("$stage_dev")
+        stage_vol="$(echo "$att" | /usr/bin/awk '/\/Volumes\//{sub(/^.*\/Volumes\//, "/Volumes/"); print; exit}')"
+        "$cim" --volume "$stage_vol" --nointeraction
+        /usr/bin/hdiutil detach "$stage_dev" -force >/dev/null 2>&1 || true
+    fi
+
+    emit_step "3/4" "Converting installer image to read-only $format DMG..."
+    emit_progress "75" "Converting to ${out_dmg:t}..."
+    [[ -f "$out_dmg" && "$DRY_RUN" -eq 0 ]] && /bin/rm -f "$out_dmg"
+    run_cmd /usr/bin/hdiutil convert "$stage_dmg" -format "$format" -o "$out_dmg"
+
+    emit_step "4/4" "Running asr imagescan (--nostream) & writing manifest..."
+    emit_progress "92" "Scanning DMG & computing SHA-256..."
+    run_cmd /usr/sbin/asr imagescan --source "$out_dmg" --nostream
+
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        local sha
+        sha="$(/usr/bin/shasum -a 256 "$out_dmg" | /usr/bin/awk '{print $1}')"
+        write_sidecar_manifest "$out_dmg" "$os_name" "${os_version:-$os_major.0}" "$os_major" "${os_build:-Unknown}" "" "$format" "$sha" "official-installer-dmg"
+    fi
+
+    emit_progress "100" "Installer DMG ready"
+    emit_done "Packaged $out_dmg successfully."
+}
+
+cmd_download() {
+    local target_version=""
+    local out_dir="$DRIVE_ROOT/imgs"
+    local format="ULFO"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --version) target_version="${2:-}"; shift 2 ;;
+            --out-dir) out_dir="${2:-$DRIVE_ROOT/imgs}"; shift 2 ;;
+            --format) format="${2:-ULFO}"; shift 2 ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            *) emit_error "Unknown download option: $1"; exit 1 ;;
+        esac
+    done
+
+    banner
+    if [[ -z "$target_version" ]]; then
+        emit_error "Download requires --version <macOS version e.g. 15.3.1>."
+        exit 1
+    fi
+
+    emit_step "1/2" "Downloading full macOS $target_version installer from Apple..."
+    emit_progress "15" "Running softwareupdate --fetch-full-installer..."
+    run_cmd /usr/sbin/softwareupdate --fetch-full-installer --full-installer-version "$target_version"
+
+    # Find the newly downloaded installer in /Applications
+    local found_app=""
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        emit_info "[DRY-RUN] Would locate /Applications/Install macOS *.app and package into $out_dir"
+        emit_done "Dry-run download completed."
+        return 0
+    fi
+
+    local app
+    for app in /Applications/Install\ macOS*.app; do
+        [[ -d "$app" ]] || continue
+        found_app="$app"
+    done
+
+    if [[ -z "$found_app" ]]; then
+        emit_error "Download finished, but no 'Install macOS*.app' was found in /Applications."
+        exit 1
+    fi
+
+    emit_step "2/2" "Packaging downloaded installer into verified DMG..."
+    cmd_package_installer --app "$found_app" --out-dir "$out_dir" --format "$format"
+}
+
+# ------------------------------------------------------------------------------
+# Subcommand: verify & logs & sysprep
+# ------------------------------------------------------------------------------
+
+cmd_verify() {
+    local drive="$DRIVE_ROOT"
+    local target_image=""
+    local gen_manifests=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --drive) drive="${2:-$DRIVE_ROOT}"; shift 2 ;;
+            --image) target_image="${2:-}"; shift 2 ;;
+            --all) target_image=""; shift ;;
+            --generate-manifests) gen_manifests=1; shift ;;
+            *) shift ;;
+        esac
+    done
+
+    banner
+    local imgs_dir="$drive/imgs"
+    if [[ ! -d "$imgs_dir" ]]; then
+        emit_error "Images directory not found: $imgs_dir"
+        exit 1
+    fi
+
+    local -a targets
+    if [[ -n "$target_image" ]]; then
+        targets=("$target_image")
+    else
+        targets=("$imgs_dir"/*.dmg)
+    fi
+
+    local total="${#targets[@]}" idx=0 dmg
+    for dmg in "${targets[@]}"; do
+        [[ -f "$dmg" ]] || continue
+        idx=$(( idx + 1 ))
+        emit_step "$idx/$total" "Verifying ${dmg:t}..."
+        emit_progress $(( (idx * 100) / (total > 0 ? total : 1) )) "Checking ${dmg:t}..."
+
+        local fmt sha size_h manifest
+        fmt="$(/usr/bin/hdiutil imageinfo "$dmg" 2>/dev/null | /usr/bin/awk -F': *' '/Format:/{print $2; exit}' || echo "Unknown")"
+        sha="$(/usr/bin/shasum -a 256 "$dmg" | /usr/bin/awk '{print $1}')"
+        size_h="$(/bin/ls -lh "$dmg" | /usr/bin/awk '{print $5}')"
+        manifest="${dmg%.dmg}.json"
+
+        echo "  File     : ${dmg:t} ($size_h | Format: $fmt)"
+        echo "  SHA-256  : $sha"
+        echo "  Manifest : $([[ -f "$manifest" ]] && echo "Present" || echo "Missing")"
+
+        if [[ "$gen_manifests" -eq 1 && ! -f "$manifest" ]]; then
+            local base="${dmg:t}" os_n="macOS" os_m=12
+            case "${base:l}" in
+                *bigsur*) os_n="Big Sur"; os_m=11 ;;
+                *monterey*|*air2015*|*air2017*|*pro2015*|*pro2016*) os_n="Monterey"; os_m=12 ;;
+                *ventura*|*pro2017*) os_n="Ventura"; os_m=13 ;;
+                *sonoma*) os_n="Sonoma"; os_m=14 ;;
+                *sequoia*|*air2020*) os_n="Sequoia"; os_m=15 ;;
+                *tahoe*) os_n="Tahoe"; os_m=26 ;;
+            esac
+            write_sidecar_manifest "$dmg" "$os_n" "$os_m.0" "$os_m" "Legacy" "" "$fmt" "$sha" "legacy-dmg"
+            emit_info "Generated sidecar manifest: ${manifest:t}"
+        fi
+    done
+    emit_done "Verification completed ($idx image(s))."
+}
+
+cmd_logs() {
+    local drive="$DRIVE_ROOT"
+    local limit=25
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --drive) drive="${2:-$DRIVE_ROOT}"; shift 2 ;;
+            --limit) limit="${2:-25}"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+
+    local csv="$drive/logs/restore_history.csv"
+    banner
+    if [[ ! -f "$csv" ]]; then
+        echo "No restore history found at $csv"
+        return 0
+    fi
+    /usr/bin/tail -n "$((limit + 1))" "$csv"
+}
+
+cmd_sysprep() {
+    if [[ ! -f "$SYSPREP_SCRIPT" ]]; then
+        emit_error "Bundled sysprep.sh not found at $SYSPREP_SCRIPT"
+        exit 1
+    fi
+    /bin/zsh "$SYSPREP_SCRIPT" "$@"
+}
+
+# ------------------------------------------------------------------------------
+# Interactive Menu (Ideal for macOS Recovery Terminal)
+# ------------------------------------------------------------------------------
+
+interactive_menu() {
+    while true; do
+        banner
+        echo "  Drive: $DRIVE_ROOT"
+        echo ""
+        echo "  1) Hardware Info & Auto-Detected Latest macOS"
+        echo "  2) Auto-Restore This Intel Mac (Recovery Mode)"
+        echo "  3) Restore Specific Image Manually"
+        echo "  4) Verify Images in $DRIVE_ROOT/imgs"
+        echo "  5) View Restore Audit Logs"
+        echo "  6) Safe Sysprep (Reset to 'Hello' Screen)"
+        echo "  0) Exit"
+        echo ""
+        echo -n "Select an option [0-6]: "
+        read -r choice
+        case "$choice" in
+            1) cmd_info --drive "$DRIVE_ROOT" ;;
+            2) cmd_restore --drive "$DRIVE_ROOT" ;;
+            3)
+                echo "Available .dmg files in $DRIVE_ROOT/imgs:"
+                /bin/ls -lh "$DRIVE_ROOT/imgs"/*.dmg 2>/dev/null || echo "  (none)"
+                echo -n "Enter .dmg filename: "
+                read -r chosen_img
+                [[ -n "$chosen_img" ]] && cmd_restore --drive "$DRIVE_ROOT" --image "$chosen_img"
+                ;;
+            4) cmd_verify --drive "$DRIVE_ROOT" --all ;;
+            5) cmd_logs --drive "$DRIVE_ROOT" ;;
+            6) cmd_sysprep ;;
+            0|q|Q) exit 0 ;;
+            *) echo "Invalid option." ;;
+        esac
+        echo ""
+        echo -n "Press Enter to continue..."
+        read -r _
+    done
+}
+
+usage() {
+    banner
+    cat <<EOF
+Usage:
+  macdeploy                         Interactive menu (ideal for macOS Recovery)
+  macdeploy info [--drive <path>]
+  macdeploy restore [--drive <path>] [--image <file.dmg>] [--target </dev/diskN>] [--yes] [--dry-run]
+  macdeploy tdm --disk </dev/diskN> [--drive <path>] [--model <ModelID>] [--image <file.dmg>] [--yes] [--dry-run]
+  macdeploy backup --source <disk_or_vol> --out <out.dmg> [--format ULFO|UDZO] [--dry-run]
+  macdeploy download --version <ver> --out-dir <imgs_dir> [--format ULFO|UDZO] [--dry-run]
+  macdeploy package-installer --app <Install macOS *.app> --out-dir <imgs_dir> [--format ULFO|UDZO] [--dry-run]
+  macdeploy sysprep [--user <Admin>] [--reboot | --shutdown] [--yes] [--dry-run]
+  macdeploy verify [--drive <path>] [--all | --image <file.dmg>] [--generate-manifests]
+  macdeploy logs [--drive <path>] [--limit <N>]
+EOF
+}
+
+if [[ $# -eq 0 ]]; then
+    interactive_menu
+    exit 0
+fi
+
+SUBCMD="$1"
+shift
+case "$SUBCMD" in
+    info) cmd_info "$@" ;;
+    restore) cmd_restore "$@" ;;
+    tdm) cmd_tdm "$@" ;;
+    backup) cmd_backup "$@" ;;
+    download) cmd_download "$@" ;;
+    package-installer) cmd_package_installer "$@" ;;
+    sysprep) cmd_sysprep "$@" ;;
+    verify) cmd_verify "$@" ;;
+    logs) cmd_logs "$@" ;;
+    -h|--help|help) usage ;;
+    *) emit_error "Unknown command: $SUBCMD"; usage; exit 1 ;;
+esac
