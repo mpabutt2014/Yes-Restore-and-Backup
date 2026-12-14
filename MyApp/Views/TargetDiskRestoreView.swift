@@ -10,15 +10,21 @@ import SwiftUI
 struct TargetDiskRestoreView: View {
     @Bindable var controller: AppController
 
-    @State private var selectedDiskID: String?
+    @State private var selectedDiskIDs: Set<String> = []
     @State private var selectedModelID: String = "MacBookPro16,1"
     @State private var useManualImageOverride: Bool = false
     @State private var manualImageID: String?
     @State private var modelSearchText: String = ""
+    @State private var serialInput: String = ""
+    @State private var notesInput: String = ""
     @State private var showingEraseConfirmation: Bool = false
 
-    private var selectedDisk: ConnectedDiskInfo? {
-        controller.connectedDisks.first { $0.id == selectedDiskID }
+    private var selectedDisks: [ConnectedDiskInfo] {
+        controller.connectedDisks.filter { selectedDiskIDs.contains($0.id) && $0.isTDMTargetAllowed }
+    }
+
+    private var eligibleIdleDisks: [ConnectedDiskInfo] {
+        controller.tdmCandidateDisks.filter { !controller.runningTargetDiskIDs.contains($0.id) }
     }
 
     private var selectedModel: IntelMacModel? {
@@ -42,13 +48,21 @@ struct TargetDiskRestoreView: View {
         return controller.bestImage(for: selectedModel)
     }
 
+    private var activeOrRecentTDMJobs: [ParallelJobState] {
+        controller.jobs.filter { $0.targetDiskID != nil }.reversed()
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 instructionsBanner
                 diskSelectionSection
                 modelAndImageSection
+                qcMetadataSection
                 actionRow
+                if !activeOrRecentTDMJobs.isEmpty {
+                    parallelQueueSection
+                }
                 LiveConsoleView(controller: controller)
             }
             .padding(20)
@@ -56,8 +70,17 @@ struct TargetDiskRestoreView: View {
         .navigationTitle("Target Disk Mode Restore (Intel)")
         .toolbar {
             ToolbarItemGroup {
-                Toggle("Dry-Run", isOn: $controller.dryRunMode)
-                    .toggleStyle(.switch)
+                Button {
+                    controller.dryRunMode.toggle()
+                } label: {
+                    Label(
+                        controller.dryRunMode ? "Dry-Run: ON" : "Dry-Run: OFF",
+                        systemImage: controller.dryRunMode ? "shield.checkered" : "shield.lefthalf.filled"
+                    )
+                }
+                .tint(controller.dryRunMode ? .orange : .secondary)
+                .help("Simulates restore commands without erasing target disks.")
+
                 Button {
                     Task { await controller.refreshDisks() }
                 } label: {
@@ -67,22 +90,46 @@ struct TargetDiskRestoreView: View {
         }
         .alert("Confirm Destructive Erase & Restore", isPresented: $showingEraseConfirmation) {
             Button("Cancel", role: .cancel) {}
-            Button(controller.dryRunMode ? "Run Dry-Run Simulation" : "Erase & Restore Now", role: .destructive) {
-                guard let disk = selectedDisk else { return }
+            Button(
+                controller.dryRunMode
+                    ? "Run Dry-Run Simulation (\(selectedDisks.count))"
+                    : "Erase & Restore \(selectedDisks.count == 1 ? "Now" : "\(selectedDisks.count) Macs")",
+                role: .destructive
+            ) {
+                let targets = selectedDisks
                 let overrideImg = useManualImageOverride ? resolvedImage : nil
+                let model = selectedModel
+                let serial = serialInput
+                let notes = notesInput
+                selectedDiskIDs.removeAll()
                 Task {
-                    await controller.runTDMRestore(
-                        targetDisk: disk,
-                        model: selectedModel,
-                        overrideImage: overrideImg
+                    await controller.runParallelTDMRestores(
+                        targets: targets,
+                        model: model,
+                        overrideImage: overrideImg,
+                        serialOverride: serial,
+                        notes: notes
                     )
                 }
             }
         } message: {
-            if let disk = selectedDisk, let img = resolvedImage {
-                Text("\(controller.dryRunMode ? "[DRY-RUN SIMULATION] " : "")This will ERASE \(disk.deviceNode) (\(disk.mediaName) — \(disk.formattedSize)) and restore \(img.fileName) for \(selectedModel?.marketingName ?? "Intel Mac").")
-            }
+            Text(confirmationAlertMessage)
         }
+    }
+
+    private var confirmationAlertMessage: String {
+        guard let img = resolvedImage else { return "" }
+        let prefix = controller.dryRunMode ? "[DRY-RUN SIMULATION] " : ""
+        let diskSummary = selectedDisks.map { "\($0.deviceNode) (\($0.mediaName) — \($0.formattedSize))" }.joined(separator: ", ")
+        var warnings: [String] = []
+        if selectedDisks.contains(where: \.hasSMARTWarning) {
+            warnings.append("WARNING: At least one selected SSD reports a SMART failure.")
+        }
+        if selectedDisks.contains(where: \.hasMDMProfile) {
+            warnings.append("NOTICE: MDM/DEP enrollment markers were detected on a selected disk.")
+        }
+        let warnSuffix = warnings.isEmpty ? "" : "\n\n" + warnings.joined(separator: "\n")
+        return "\(prefix)This will ERASE \(diskSummary) and restore \(img.fileName) for \(selectedModel?.marketingName ?? "Intel Mac").\(warnSuffix)"
     }
 
     private var instructionsBanner: some View {
@@ -91,9 +138,9 @@ struct TargetDiskRestoreView: View {
                 .font(.title2)
                 .foregroundStyle(.blue)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Intel Mac Target Disk Mode")
+                Text("Intel Mac Target Disk Mode — Single & Multi-Mac Parallel Queue")
                     .font(.headline)
-                Text("Power on the target Intel Mac while holding T until the Thunderbolt icon appears, then connect it via Thunderbolt cable. Host internal disks and your imaging drive are permanently locked against accidental erasure.")
+                Text("Power on 1–4 target Intel Macs while holding T until the Thunderbolt icon appears, then connect via Thunderbolt cables. Select multiple targets to restore them in parallel. Host internal disks and your imaging drive are permanently locked.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -105,64 +152,123 @@ struct TargetDiskRestoreView: View {
     }
 
     private var diskSelectionSection: some View {
-        GroupBox("1. Select Target Disk (Live DiskArbitration Hot-Plug)") {
+        GroupBox {
             VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("1. Select Target Disk(s) — Live DiskArbitration Hot-Plug")
+                        .font(.headline)
+                    Spacer()
+                    if eligibleIdleDisks.count > 1 {
+                        Button("Select All (\(eligibleIdleDisks.count))") {
+                            selectedDiskIDs = Set(eligibleIdleDisks.map(\.id))
+                        }
+                        .controlSize(.small)
+                    }
+                    if !selectedDiskIDs.isEmpty {
+                        Button("Clear") {
+                            selectedDiskIDs.removeAll()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                .padding(.bottom, 2)
+
                 if controller.connectedDisks.isEmpty {
                     Text("No disks detected. Click Rescan Disks.")
                         .foregroundStyle(.secondary)
                         .padding(8)
                 } else {
                     ForEach(controller.connectedDisks) { disk in
+                        let isBusy = controller.runningTargetDiskIDs.contains(disk.id)
+                        let isSelected = selectedDiskIDs.contains(disk.id)
+                        let canSelect = disk.isTDMTargetAllowed && !isBusy
+
                         Button {
-                            if disk.isTDMTargetAllowed {
-                                selectedDiskID = disk.id
-                            }
+                            guard canSelect else { return }
+                            toggleDiskSelection(disk)
                         } label: {
                             HStack(spacing: 12) {
-                                Image(systemName: disk.isTDMTargetAllowed
-                                      ? (selectedDiskID == disk.id ? "checkmark.circle.fill" : "circle")
-                                      : "lock.fill")
-                                    .foregroundStyle(disk.isTDMTargetAllowed ? .blue : .secondary)
+                                Image(systemName: isBusy
+                                      ? "arrow.triangle.2.circlepath.circle.fill"
+                                      : (disk.isTDMTargetAllowed
+                                         ? (isSelected ? "checkmark.square.fill" : "square")
+                                         : "lock.fill"))
+                                    .foregroundStyle(isBusy ? .orange : (disk.isTDMTargetAllowed ? .blue : .secondary))
 
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
                                         Text("\(disk.deviceNode) — \(disk.mediaName)")
                                             .font(.subheadline.weight(.semibold))
                                         if disk.isThunderbolt {
-                                            Text("THUNDERBOLT")
-                                                .font(.caption2.bold())
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 1)
-                                                .background(Color.blue.opacity(0.18))
-                                                .foregroundStyle(.blue)
-                                                .clipShape(Capsule())
+                                            badge("THUNDERBOLT", color: .blue)
+                                        }
+                                        if isBusy {
+                                            badge("RESTORING", color: .orange)
+                                        }
+                                        if disk.hasSMARTWarning {
+                                            badge("SMART FAILING", color: .red)
+                                        }
+                                        if disk.hasMDMProfile {
+                                            badge("MDM / DEP", color: .orange)
+                                        }
+                                        if let hint = disk.detectedModelHint {
+                                            badge(hint, color: .purple)
+                                        }
+                                        if let sn = disk.detectedSerialHint {
+                                            badge("SN: \(sn)", color: .teal)
                                         }
                                     }
-                                    Text("\(disk.formattedSize) • Bus: \(disk.busProtocol) • SMART: \(disk.smartStatus)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                    HStack(spacing: 8) {
+                                        Text("\(disk.formattedSize) • Bus: \(disk.busProtocol) • SMART: \(disk.smartStatus)")
+                                        if let osDesc = disk.detectedOSDescription {
+                                            Text("• Installed: \(osDesc)")
+                                        }
+                                    }
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                if let block = disk.safetyBlockReason {
+                                if isBusy {
+                                    Text("Active Job")
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(.orange)
+                                } else if let block = disk.safetyBlockReason {
                                     Text(block)
                                         .font(.caption2)
                                         .foregroundStyle(.orange)
                                 } else {
-                                    Text("Eligible Target")
+                                    Text(isSelected ? "Queued" : "Eligible Target")
                                         .font(.caption2.bold())
-                                        .foregroundStyle(.green)
+                                        .foregroundStyle(isSelected ? .blue : .green)
                                 }
                             }
                             .padding(8)
-                            .background(selectedDiskID == disk.id ? Color.accentColor.opacity(0.12) : Color.clear)
+                            .background(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                         }
                         .buttonStyle(.plain)
-                        .disabled(!disk.isTDMTargetAllowed)
+                        .disabled(!canSelect)
                     }
                 }
             }
             .padding(4)
+        }
+    }
+
+    private func toggleDiskSelection(_ disk: ConnectedDiskInfo) {
+        if selectedDiskIDs.contains(disk.id) {
+            selectedDiskIDs.remove(disk.id)
+        } else {
+            selectedDiskIDs.insert(disk.id)
+            // Auto-select Intel model if detected from the mounted disk
+            if let hint = disk.detectedModelHint,
+               controller.intelModels.contains(where: { $0.modelIdentifier == hint }) {
+                selectedModelID = hint
+            }
+            // Auto-fill serial hint when selecting a single disk
+            if selectedDiskIDs.count == 1, let sn = disk.detectedSerialHint, !sn.isEmpty {
+                serialInput = sn
+            }
         }
     }
 
@@ -243,6 +349,29 @@ struct TargetDiskRestoreView: View {
         }
     }
 
+    private var qcMetadataSection: some View {
+        GroupBox("3. Optional QC Audit Metadata (Logged to CSV & PDF Certificate)") {
+            HStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(selectedDisks.count > 1 ? "Serial Number (Auto per disk in batch mode)" : "Scanned Serial Number")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                    TextField("e.g. C02ZK1ABCD12", text: $serialInput)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(selectedDisks.count > 1)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Technician QC Notes")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                    TextField("e.g. Battery replaced, screen clean, Grade A", text: $notesInput)
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
+            .padding(6)
+        }
+    }
+
     private var actionRow: some View {
         HStack {
             if let model = selectedModel, model.hasT2 {
@@ -254,14 +383,90 @@ struct TargetDiskRestoreView: View {
             Button {
                 showingEraseConfirmation = true
             } label: {
-                Label(
-                    controller.dryRunMode ? "Simulate TDM Restore (Dry-Run)" : "Erase & Restore Target Mac",
-                    systemImage: "bolt.fill"
-                )
+                let count = selectedDisks.count
+                let labelText: String = {
+                    if controller.dryRunMode {
+                        return count > 1 ? "Simulate Parallel TDM Restore (\(count))" : "Simulate TDM Restore (Dry-Run)"
+                    }
+                    return count > 1 ? "Erase & Restore Selected (\(count) Parallel)" : "Erase & Restore Target Mac"
+                }()
+                Label(labelText, systemImage: "bolt.fill")
             }
             .buttonStyle(.borderedProminent)
             .tint(controller.dryRunMode ? .orange : .red)
-            .disabled(selectedDisk == nil || resolvedImage == nil || controller.activeJob.isRunning)
+            .disabled(selectedDisks.isEmpty || resolvedImage == nil)
         }
+    }
+
+    private var parallelQueueSection: some View {
+        GroupBox("Active & Recent TDM Restore Queue (\(activeOrRecentTDMJobs.count))") {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                VStack(spacing: 8) {
+                    ForEach(activeOrRecentTDMJobs) { job in
+                        let jobState = job.asActiveJobState()
+                        let isSelected = controller.selectedJobID == job.id
+                        HStack(spacing: 10) {
+                            Image(systemName: job.isRunning
+                                  ? "gearshape.2.fill"
+                                  : (job.didFail ? "xmark.circle.fill" : "checkmark.circle.fill"))
+                                .foregroundStyle(job.isRunning ? .blue : (job.didFail ? .red : .green))
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(job.title)
+                                        .font(.subheadline.bold())
+                                    if job.isDryRun {
+                                        badge("DRY-RUN", color: .orange)
+                                    }
+                                    Spacer()
+                                    Text(jobState.formattedElapsed(now: context.date))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    if let eta = jobState.formattedETA(now: context.date) {
+                                        Text("• \(eta)")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.blue)
+                                    }
+                                    Text("\(Int(job.progress * 100))%")
+                                        .font(.caption.bold().monospacedDigit())
+                                }
+                                ProgressView(value: job.progress)
+                                    .progressViewStyle(.linear)
+                                    .tint(job.didFail ? .red : .accentColor)
+                                Text(job.isRunning ? job.currentStep : (job.lastResultMessage ?? "Finished"))
+                                    .font(.caption)
+                                    .foregroundStyle(job.didFail ? .red : .secondary)
+                                    .lineLimit(1)
+                            }
+
+                            if job.isRunning {
+                                Button("Cancel", role: .destructive) {
+                                    Task { await controller.cancelJob(id: job.id) }
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(8)
+                        .background(isSelected ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.06))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            controller.selectJob(job.id)
+                        }
+                    }
+                }
+                .padding(4)
+            }
+        }
+    }
+
+    private func badge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.bold())
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(color.opacity(0.16))
+            .foregroundStyle(color)
+            .clipShape(Capsule())
     }
 }

@@ -40,12 +40,26 @@ struct SettingsAndCLIView: View {
                             .labelsHidden()
                         }
 
+                        HStack {
+                            Text("Saved Job Logs:")
+                                .frame(width: 150, alignment: .trailing)
+                            Text("\(controller.savedJobLogs.count) archived run(s)")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                controller.openSavedJobLogsFolder()
+                            } label: {
+                                Label("Open Logs Folder", systemImage: "folder")
+                            }
+                        }
+
                         Toggle("Dry-Run Safe Simulation Mode (simulates destructive commands without altering disks)", isOn: $controller.dryRunMode)
                     }
                     .padding(8)
                 }
 
-                GroupBox("macOS Recovery Terminal Quick Reference (Intel Macs)") {
+                GroupBox("macOS Recovery & Host Terminal Quick Reference (Intel Macs)") {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("After clicking 'Deploy App & Recovery CLI to Drive' on the Dashboard, boot any Intel Mac (2013–2020) into macOS Recovery (Command + R), open Terminal, and run:")
                             .font(.caption)
@@ -54,21 +68,34 @@ struct SettingsAndCLIView: View {
                         commandRow(label: "Interactive Recovery Menu", command: "\(controller.activeDrivePath)/macdeploy")
                         commandRow(label: "Auto-Restore Latest OS", command: "\(controller.activeDrivePath)/macdeploy restore --yes")
                         commandRow(label: "Hardware & OS Diagnostics", command: "\(controller.activeDrivePath)/macdeploy info")
-                        commandRow(label: "Safe 'Hello' Screen Sysprep", command: "sudo \(controller.activeDrivePath)/macdeploy sysprep --shutdown")
+                        commandRow(label: "Safe 'Hello' Screen Sysprep (On Target Mac)", command: "sudo \(controller.activeDrivePath)/macdeploy sysprep --shutdown")
+                        commandRow(label: "Remote OOBE Reset (Mounted Volume)", command: "sudo \(controller.activeDrivePath)/macdeploy reset-oobe --volume /Volumes/Macintosh\\ HD --yes")
+                        commandRow(label: "Re-compress DMG (ULFO / UDZO + ASR Scan)", command: "\(controller.activeDrivePath)/macdeploy recompress --image \(controller.activeDrivePath)/imgs/Sequoia.dmg --format ULFO")
+                        commandRow(label: "Create Bootable USB Installer", command: "sudo \(controller.activeDrivePath)/macdeploy create-usb --app \"/Applications/Install macOS Sequoia.app\" --disk /dev/diskN --yes")
                         commandRow(label: "Bundled CLI Inside .app", command: bundledCLIPath)
                     }
                     .padding(8)
                 }
 
                 GroupBox("About \(AppMetadata.appName)") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("\(AppMetadata.appName) — Version \(AppMetadata.version)")
-                            .font(.headline)
-                        Text("Developed by \(AppMetadata.author)")
-                            .font(.subheadline.weight(.semibold))
-                        Text("Standalone Intel Mac (x86_64) Restore, Target Disk Mode, ASR SSV Backup & Official macOS Downloader Engine. Works independently in macOS and macOS Recovery with zero third-party dependencies.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    HStack(alignment: .center, spacing: 14) {
+                        Image("AppLogo")
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFit()
+                            .frame(width: 56, height: 56)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .shadow(color: .black.opacity(0.15), radius: 3, y: 1)
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("\(AppMetadata.appName) — Version \(AppMetadata.version)")
+                                .font(.headline)
+                            Text("Developed by \(AppMetadata.author)")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Standalone Intel Mac (x86_64) Restore, Multi-Mac Parallel Target Disk Mode, ASR SSV Backup, Official macOS Downloader, Bootable USB Creator & QC PDF Reporting Engine. Zero third-party dependencies.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)

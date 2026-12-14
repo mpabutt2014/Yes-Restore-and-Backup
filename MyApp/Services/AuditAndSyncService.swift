@@ -8,9 +8,9 @@
 import Foundation
 import UserNotifications
 
-struct AuditAndSyncService: Sendable {
+nonisolated struct AuditAndSyncService: Sendable {
 
-    // MARK: - Audit CSV Loading & Parsing
+    // MARK: - Audit CSV Loading, Filtering & Summary Stats
 
     nonisolated func loadAuditHistory(fromDrive drivePath: String) async -> [AuditLogEntry] {
         await Task.detached(priority: .userInitiated) {
@@ -21,6 +21,79 @@ struct AuditAndSyncService: Sendable {
             }
             return Self.parseAuditCSV(text)
         }.value
+    }
+
+    nonisolated static func computeSummaryStats(entries: [AuditLogEntry], now: Date = Date()) -> AuditSummaryStats {
+        let total = entries.count
+        guard total > 0 else {
+            return AuditSummaryStats(
+                totalCount: 0,
+                todayCount: 0,
+                successCount: 0,
+                passRatePercent: 0,
+                averageDurationSeconds: 0
+            )
+        }
+        let calendar = Calendar.current
+        let todayCount = entries.filter { entry in
+            guard let date = entry.parsedDate else { return false }
+            return calendar.isDate(date, inSameDayAs: now)
+        }.count
+        let successCount = entries.filter(\.isSuccess).count
+        let passRate = (Double(successCount) / Double(total)) * 100.0
+        let totalDuration = entries.reduce(0) { $0 + max(0, $1.durationSeconds) }
+        return AuditSummaryStats(
+            totalCount: total,
+            todayCount: todayCount,
+            successCount: successCount,
+            passRatePercent: passRate,
+            averageDurationSeconds: totalDuration / total
+        )
+    }
+
+    nonisolated static func filterEntries(
+        _ entries: [AuditLogEntry],
+        searchText: String,
+        statusFilter: AuditStatusFilter,
+        dateFilter: AuditDateFilter,
+        now: Date = Date()
+    ) -> [AuditLogEntry] {
+        let calendar = Calendar.current
+        return entries.filter { entry in
+            switch statusFilter {
+            case .all: break
+            case .passed: if !entry.isSuccess { return false }
+            case .failed: if entry.isSuccess { return false }
+            }
+
+            if dateFilter != .allTime {
+                guard let date = entry.parsedDate else { return false }
+                switch dateFilter {
+                case .allTime: break
+                case .today:
+                    if !calendar.isDate(date, inSameDayAs: now) { return false }
+                case .last7Days:
+                    let cutoff = calendar.date(byAdding: .day, value: -7, to: now) ?? now
+                    if date < cutoff { return false }
+                case .last30Days:
+                    let cutoff = calendar.date(byAdding: .day, value: -30, to: now) ?? now
+                    if date < cutoff { return false }
+                }
+            }
+
+            if !searchText.isEmpty {
+                let q = searchText
+                let matched = entry.serial.localizedCaseInsensitiveContains(q)
+                    || entry.modelID.localizedCaseInsensitiveContains(q)
+                    || entry.modelName.localizedCaseInsensitiveContains(q)
+                    || entry.image.localizedCaseInsensitiveContains(q)
+                    || entry.mode.localizedCaseInsensitiveContains(q)
+                    || entry.notes.localizedCaseInsensitiveContains(q)
+                if !matched { return false }
+            }
+
+            return true
+        }
     }
 
     nonisolated static func parseAuditCSV(_ text: String) -> [AuditLogEntry] {
@@ -83,13 +156,92 @@ struct AuditAndSyncService: Sendable {
         return result
     }
 
+    // MARK: - Persistent Per-Job Log Archiving
+
+    nonisolated func saveJobLog(
+        title: String,
+        lines: [String],
+        toDrive drivePath: String
+    ) async -> URL? {
+        await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            let logsBase: URL
+            if fm.isWritableFile(atPath: drivePath) {
+                logsBase = URL(fileURLWithPath: drivePath).appendingPathComponent("logs/jobs", isDirectory: true)
+            } else {
+                logsBase = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+                    .appendingPathComponent("YesRestoreBackup/logs/jobs", isDirectory: true)
+                    ?? fm.temporaryDirectory.appendingPathComponent("YesRestoreBackup-Logs", isDirectory: true)
+            }
+
+            do {
+                try fm.createDirectory(at: logsBase, withIntermediateDirectories: true)
+                let df = DateFormatter()
+                df.locale = Locale(identifier: "en_US_POSIX")
+                df.dateFormat = "yyyyMMdd_HHmmss"
+                let stamp = df.string(from: Date())
+                let slug = title
+                    .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "_")
+                    .prefix(40)
+                let fileURL = logsBase.appendingPathComponent("\(stamp)_\(slug.isEmpty ? "job" : String(slug)).log")
+                let body = lines.joined(separator: "\n") + "\n"
+                try body.write(to: fileURL, atomically: true, encoding: .utf8)
+                return fileURL
+            } catch {
+                return nil
+            }
+        }.value
+    }
+
+    nonisolated func listSavedJobLogs(inDrive drivePath: String) async -> [SavedJobLogFile] {
+        await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            var searchDirs: [URL] = [
+                URL(fileURLWithPath: drivePath).appendingPathComponent("logs/jobs", isDirectory: true)
+            ]
+            if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+                searchDirs.append(appSupport.appendingPathComponent("YesRestoreBackup/logs/jobs", isDirectory: true))
+            }
+
+            var items: [SavedJobLogFile] = []
+            for dir in searchDirs where fm.fileExists(atPath: dir.path) {
+                if let urls = try? fm.contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    for url in urls where url.pathExtension.lowercased() == "log" {
+                        let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                        items.append(
+                            SavedJobLogFile(
+                                id: url.path,
+                                fileURL: url,
+                                fileName: url.lastPathComponent,
+                                modifiedDate: vals?.contentModificationDate ?? Date.distantPast,
+                                sizeBytes: Int64(vals?.fileSize ?? 0)
+                            )
+                        )
+                    }
+                }
+            }
+            return items.sorted { $0.modifiedDate > $1.modifiedDate }
+        }.value
+    }
+
+    nonisolated func readJobLog(at url: URL) async -> String {
+        await Task.detached(priority: .utility) {
+            (try? String(contentsOf: url, encoding: .utf8)) ?? "Unable to read log file at \(url.path)."
+        }.value
+    }
+
     // MARK: - Self-Diagnostics & Preflight Checks
 
     nonisolated func runPreflightChecks(activeDrivePath: String) async -> [PreflightCheckItem] {
         await Task.detached(priority: .utility) {
             var checks: [PreflightCheckItem] = []
 
-            // 1. Required built-in macOS tools
             let requiredTools = [
                 "/usr/sbin/asr",
                 "/usr/sbin/diskutil",
@@ -113,7 +265,6 @@ struct AuditAndSyncService: Sendable {
                 ))
             }
 
-            // 2. Bundled CLI Engine & Catalog Resources
             let bundledNames = [
                 ("macdeploy", "sh"),
                 ("sysprep", "sh"),
@@ -137,7 +288,6 @@ struct AuditAndSyncService: Sendable {
                 ))
             }
 
-            // 3. Sequoia 15.2 ASR regression guard
             let osVer = ProcessInfo.processInfo.operatingSystemVersion
             if osVer.majorVersion == 15 && osVer.minorVersion == 2 {
                 checks.append(PreflightCheckItem(
@@ -153,7 +303,6 @@ struct AuditAndSyncService: Sendable {
                 ))
             }
 
-            // 4. Full Disk Access probe (reading /Library/Application Support/com.apple.TCC/TCC.db)
             let tccReadable = FileManager.default.isReadableFile(
                 atPath: "/Library/Application Support/com.apple.TCC/TCC.db"
             )
@@ -165,7 +314,6 @@ struct AuditAndSyncService: Sendable {
                 severity: tccReadable ? .ok : .warning
             ))
 
-            // 5. Imaging drive status & free space
             let driveURL = URL(fileURLWithPath: activeDrivePath)
             let driveExists = FileManager.default.fileExists(atPath: driveURL.path)
             if driveExists {
@@ -204,14 +352,12 @@ struct AuditAndSyncService: Sendable {
                 ])
             }
 
-            // Ensure imgs/ and logs/ directories exist without touching existing files
             try fm.createDirectory(at: driveURL.appendingPathComponent("imgs"), withIntermediateDirectories: true)
-            try fm.createDirectory(at: driveURL.appendingPathComponent("logs"), withIntermediateDirectories: true)
+            try fm.createDirectory(at: driveURL.appendingPathComponent("logs/jobs"), withIntermediateDirectories: true)
 
             let sourceBundle = Bundle.main.bundleURL
             let destAppURL = driveURL.appendingPathComponent("Yes Restore & Backup.app", isDirectory: true)
 
-            // Copy standalone .app bundle unless we are already running from that exact destination
             if sourceBundle.standardizedFileURL != destAppURL.standardizedFileURL {
                 if fm.fileExists(atPath: destAppURL.path) {
                     try fm.removeItem(at: destAppURL)
@@ -219,7 +365,6 @@ struct AuditAndSyncService: Sendable {
                 try fm.copyItem(at: sourceBundle, to: destAppURL)
             }
 
-            // Guarantee executable bits on bundled CLI scripts
             let resourcesURL = destAppURL.appendingPathComponent("Contents/Resources", isDirectory: true)
             for scriptName in ["macdeploy.sh", "sysprep.sh"] {
                 let scriptURL = resourcesURL.appendingPathComponent(scriptName)
@@ -228,14 +373,13 @@ struct AuditAndSyncService: Sendable {
                 }
             }
 
-            // Write short root launcher `/Volumes/<drive>/macdeploy` for fast Recovery Terminal invocation
             let launcherURL = driveURL.appendingPathComponent("macdeploy")
             let launcherContent = """
             #!/bin/zsh
             # Yes Restore & Backup — Recovery & macOS CLI Launcher
             # Developed by Muhammad Muzammal Ashraf
             SCRIPT_DIR="${0:A:h}"
-            exec /bin/zsh "$SCRIPT_DIR/Yes Restore & Backup.app/Contents/Resources/macdeploy.sh" "$@"
+            exec /bin/zsh -f "$SCRIPT_DIR/Yes Restore & Backup.app/Contents/Resources/macdeploy.sh" "$@"
             """
             try launcherContent.write(to: launcherURL, atomically: true, encoding: .utf8)
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcherURL.path)

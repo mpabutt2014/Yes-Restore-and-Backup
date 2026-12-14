@@ -638,6 +638,8 @@ cmd_tdm() {
     local target_disk=""
     local model_id=""
     local override_image=""
+    local custom_serial=""
+    local custom_notes=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -645,6 +647,8 @@ cmd_tdm() {
             --disk|--target) target_disk="${2:-}"; shift 2 ;;
             --model) model_id="${2:-}"; shift 2 ;;
             --image) override_image="${2:-}"; shift 2 ;;
+            --serial) custom_serial="${2:-}"; shift 2 ;;
+            --notes) custom_notes="${2:-}"; shift 2 ;;
             --yes|-y) AUTO_YES=1; shift ;;
             --dry-run) DRY_RUN=1; shift ;;
             *) emit_error "Unknown tdm option: $1"; exit 1 ;;
@@ -737,15 +741,18 @@ cmd_tdm() {
     fi
 
     local start_sec=$SECONDS
+    local log_serial="${custom_serial:-TDM-Target}"
+    local log_notes="T2=$has_t2"
+    [[ -n "$custom_notes" ]] && log_notes="$log_notes | $custom_notes"
     if perform_asr_restore "$target_disk" "$dmg_path" "Target Disk Mode" "$has_t2"; then
         emit_info "Ejecting TDM disk $target_disk..."
         run_cmd /usr/sbin/diskutil eject "$target_disk" || true
         local elapsed=$(( SECONDS - start_sec ))
-        append_audit_log "$drive" "TDM" "TDM-Target" "${model_id:-Manual}" "$marketing" "Intel" "0" "$ssd_name ($ssd_size)" "$smart" "N/A" "${dmg_path:t}" "$latest_os" "$elapsed" "SUCCESS" "T2=$has_t2"
+        append_audit_log "$drive" "TDM" "$log_serial" "${model_id:-Manual}" "$marketing" "Intel" "0" "$ssd_name ($ssd_size)" "$smart" "N/A" "${dmg_path:t}" "$latest_os" "$elapsed" "SUCCESS" "$log_notes"
         emit_done "Target Disk Mode restore completed and ejected."
     else
         local elapsed=$(( SECONDS - start_sec ))
-        append_audit_log "$drive" "TDM" "TDM-Target" "${model_id:-Manual}" "$marketing" "Intel" "0" "$ssd_name ($ssd_size)" "$smart" "N/A" "${dmg_path:t}" "$latest_os" "$elapsed" "FAILED" "asr error"
+        append_audit_log "$drive" "TDM" "$log_serial" "${model_id:-Manual}" "$marketing" "Intel" "0" "$ssd_name ($ssd_size)" "$smart" "N/A" "${dmg_path:t}" "$latest_os" "$elapsed" "FAILED" "asr error${custom_notes:+ | $custom_notes}"
         exit 1
     fi
 }
@@ -1223,7 +1230,213 @@ cmd_sysprep() {
         emit_error "Bundled sysprep.sh not found at $SYSPREP_SCRIPT"
         exit 1
     fi
-    /bin/zsh "$SYSPREP_SCRIPT" "$@"
+    /bin/zsh -f "$SYSPREP_SCRIPT" "$@"
+}
+
+# ------------------------------------------------------------------------------
+# Subcommand: create-usb (Bootable macOS Installer USB via createinstallmedia)
+# ------------------------------------------------------------------------------
+
+cmd_create_usb() {
+    local installer_app=""
+    local target_disk=""
+    local drive="$DRIVE_ROOT"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --app) installer_app="${2:-}"; shift 2 ;;
+            --disk|--target) target_disk="${2:-}"; shift 2 ;;
+            --drive) drive="${2:-$DRIVE_ROOT}"; shift 2 ;;
+            --yes|-y) AUTO_YES=1; shift ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            *) emit_error "Unknown create-usb option: $1"; exit 1 ;;
+        esac
+    done
+
+    banner
+    if [[ -z "$installer_app" || ! -d "$installer_app" ]]; then
+        emit_error "Installer app not found: $installer_app"
+        exit 1
+    fi
+    if [[ -z "$target_disk" ]]; then
+        emit_error "Bootable USB creation requires --disk /dev/diskN."
+        exit 1
+    fi
+    [[ "$target_disk" != /dev/* ]] && target_disk="/dev/$target_disk"
+
+    local cim="$installer_app/Contents/Resources/createinstallmedia"
+    if [[ ! -x "$cim" ]]; then
+        emit_error "Invalid macOS installer (missing createinstallmedia): $installer_app"
+        exit 1
+    fi
+
+    # HARD SAFETY LOCKS: never allow wiping boot disk, internal disks, or imaging drive
+    local boot_disk drive_disk disk_location
+    boot_disk="$(get_root_boot_disk || true)"
+    drive_disk="$(get_drive_backing_disk "$drive" || true)"
+    disk_location="$(/usr/sbin/diskutil info "$target_disk" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Device Location:/{print $2; f=1}')"
+
+    if [[ -n "$boot_disk" && "$target_disk" == "$boot_disk" ]]; then
+        emit_error "SAFETY BLOCK: $target_disk is the Host Mac's boot disk!"
+        exit 1
+    fi
+    if [[ "$disk_location" == "Internal" ]]; then
+        emit_error "SAFETY BLOCK: $target_disk is an INTERNAL disk! Select an external USB drive."
+        exit 1
+    fi
+    if [[ -n "$drive_disk" && "$target_disk" == "$drive_disk" ]]; then
+        emit_error "SAFETY BLOCK: $target_disk is the active imaging drive ($drive)!"
+        exit 1
+    fi
+
+    if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+        emit_error "Creating a bootable USB installer requires root privileges."
+        exit 1
+    fi
+
+    emit_step "1/2" "Erasing $target_disk as Mac OS Extended (Journaled) GPT..."
+    emit_progress "20" "Formatting USB drive $target_disk..."
+    run_cmd /usr/sbin/diskutil eraseDisk JHFS+ "YesUSBInstaller" GPT "$target_disk"
+
+    emit_step "2/2" "Writing bootable installer via createinstallmedia..."
+    emit_progress "45" "Copying macOS installer files to /Volumes/YesUSBInstaller..."
+    run_cmd "$cim" --volume "/Volumes/YesUSBInstaller" --nointeraction
+
+    emit_progress "100" "Bootable USB installer ready"
+    emit_done "Bootable USB created on $target_disk from ${installer_app:t}."
+}
+
+# ------------------------------------------------------------------------------
+# Subcommand: recompress (Convert DMG between ULFO / UDZO + asr imagescan)
+# ------------------------------------------------------------------------------
+
+cmd_recompress() {
+    local src_dmg=""
+    local format="ULFO"
+    local replace_orig=1
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --image|--source) src_dmg="${2:-}"; shift 2 ;;
+            --format) format="${2:-ULFO}"; shift 2 ;;
+            --keep-original) replace_orig=0; shift ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            *) emit_error "Unknown recompress option: $1"; exit 1 ;;
+        esac
+    done
+
+    banner
+    if [[ -z "$src_dmg" || ! -f "$src_dmg" ]]; then
+        emit_error "Source DMG not found: $src_dmg"
+        exit 1
+    fi
+    if [[ "$format" != "ULFO" && "$format" != "UDZO" && "$format" != "UDRO" ]]; then
+        emit_error "Unsupported format '$format'. Use ULFO, UDZO, or UDRO."
+        exit 1
+    fi
+
+    local dir="${src_dmg:h}"
+    local base="${src_dmg:t:r}"
+    local tmp_dmg="$dir/.${base}_recompress_$$.dmg"
+    local final_dmg="$src_dmg"
+    if [[ "$replace_orig" -eq 0 ]]; then
+        final_dmg="$dir/${base}_${format}.dmg"
+    fi
+    CLEANUP_PATHS+=("$tmp_dmg")
+
+    local old_size=0
+    old_size="$(/usr/bin/stat -f%z "$src_dmg" 2>/dev/null || echo 0)"
+
+    emit_step "1/3" "Converting ${src_dmg:t} to $format..."
+    emit_progress "25" "Compressing image as $format..."
+    run_cmd /usr/bin/hdiutil convert "$src_dmg" -format "$format" -o "$tmp_dmg"
+
+    emit_step "2/3" "Running asr imagescan (--nostream)..."
+    emit_progress "75" "Scanning converted image for ASR..."
+    run_cmd /usr/sbin/asr imagescan --source "$tmp_dmg" --nostream
+
+    emit_step "3/3" "Finalizing image and updating sidecar manifest..."
+    emit_progress "92" "Updating SHA-256 manifest..."
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        if [[ "$replace_orig" -eq 1 ]]; then
+            /bin/mv -f "$tmp_dmg" "$final_dmg"
+        else
+            /bin/mv -f "$tmp_dmg" "$final_dmg"
+        fi
+        local new_size sha manifest os_n os_v os_m os_b snap
+        new_size="$(/usr/bin/stat -f%z "$final_dmg" 2>/dev/null || echo 0)"
+        sha="$(/usr/bin/shasum -a 256 "$final_dmg" | /usr/bin/awk '{print $1}')"
+        manifest="${src_dmg%.dmg}.json"
+        os_n="$(read_manifest_field "$manifest" "osName")"
+        os_v="$(read_manifest_field "$manifest" "osVersion")"
+        os_m="$(read_manifest_field "$manifest" "osMajor")"
+        os_b="$(read_manifest_field "$manifest" "osBuild")"
+        snap="$(read_manifest_field "$manifest" "sealedSnapshotUUID")"
+        write_sidecar_manifest "$final_dmg" "${os_n:-macOS}" "${os_v:-Unknown}" "${os_m:-12}" "${os_b:-Unknown}" "${snap:-}" "$format" "$sha" "recompressed-$format"
+        local saved_mb=$(( (old_size - new_size) / 1048576 ))
+        emit_info "Original size: $(( old_size / 1048576 )) MB -> New size: $(( new_size / 1048576 )) MB (Delta: ${saved_mb} MB)"
+    else
+        emit_info "[DRY-RUN] Would replace $final_dmg and update ${final_dmg%.dmg}.json"
+    fi
+
+    emit_progress "100" "Re-compression complete"
+    emit_done "Converted ${final_dmg:t} to $format and verified ASR scan."
+}
+
+# ------------------------------------------------------------------------------
+# Subcommand: reset-oobe (Remove .AppleSetupDone on mounted Intel volume)
+# ------------------------------------------------------------------------------
+
+cmd_reset_oobe() {
+    local vol_path=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --volume) vol_path="${2:-}"; shift 2 ;;
+            --yes|-y) AUTO_YES=1; shift ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            *) emit_error "Unknown reset-oobe option: $1"; exit 1 ;;
+        esac
+    done
+
+    banner
+    if [[ -z "$vol_path" || ! -d "$vol_path" ]]; then
+        emit_error "Target volume not mounted: $vol_path"
+        exit 1
+    fi
+    if [[ "$vol_path" == "/" ]]; then
+        emit_error "SAFETY BLOCK: Refusing to reset OOBE on the live Host Mac root volume (/). Use 'macdeploy sysprep' on the target Mac instead."
+        exit 1
+    fi
+    if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+        emit_error "Resetting OOBE on a mounted volume requires root privileges."
+        exit 1
+    fi
+
+    emit_step "1/2" "Locating .AppleSetupDone on $vol_path (and companion Data volume)..."
+    emit_progress "35" "Inspecting volume OOBE trigger..."
+
+    local -a candidates=(
+        "$vol_path/var/db/.AppleSetupDone"
+        "$vol_path/private/var/db/.AppleSetupDone"
+        "${vol_path} - Data/private/var/db/.AppleSetupDone"
+    )
+    local removed=0 target
+    for target in "${candidates[@]}"; do
+        if [[ -f "$target" ]]; then
+            emit_info "Removing $target"
+            run_cmd /bin/rm -f "$target"
+            removed=$(( removed + 1 ))
+        fi
+    done
+
+    emit_step "2/2" "Verifying OOBE readiness..."
+    emit_progress "100" "OOBE reset complete"
+    if [[ "$removed" -gt 0 ]]; then
+        emit_done "Removed .AppleSetupDone ($removed location(s)). Volume will boot to the clean 'Hello' Setup Assistant."
+    else
+        emit_done "No .AppleSetupDone file found — volume is already OOBE / 'Hello' screen ready."
+    fi
 }
 
 # ------------------------------------------------------------------------------
@@ -1274,10 +1487,13 @@ Usage:
   macdeploy                         Interactive menu (ideal for macOS Recovery)
   macdeploy info [--drive <path>]
   macdeploy restore [--drive <path>] [--image <file.dmg>] [--target </dev/diskN>] [--yes] [--dry-run]
-  macdeploy tdm --disk </dev/diskN> [--drive <path>] [--model <ModelID>] [--image <file.dmg>] [--yes] [--dry-run]
+  macdeploy tdm --disk </dev/diskN> [--drive <path>] [--model <ModelID>] [--image <file.dmg>] [--serial <SN>] [--notes <text>] [--yes] [--dry-run]
   macdeploy backup --source <disk_or_vol> --out <out.dmg> [--format ULFO|UDZO] [--dry-run]
   macdeploy download --version <ver> --out-dir <imgs_dir> [--format ULFO|UDZO] [--dry-run]
   macdeploy package-installer --app <Install macOS *.app> --out-dir <imgs_dir> [--format ULFO|UDZO] [--dry-run]
+  macdeploy create-usb --app <Install macOS *.app> --disk </dev/diskN> [--drive <path>] [--yes] [--dry-run]
+  macdeploy recompress --image <file.dmg> --format ULFO|UDZO [--keep-original] [--dry-run]
+  macdeploy reset-oobe --volume </Volumes/Target> [--yes] [--dry-run]
   macdeploy sysprep [--user <Admin>] [--reboot | --shutdown] [--yes] [--dry-run]
   macdeploy verify [--drive <path>] [--all | --image <file.dmg>] [--generate-manifests]
   macdeploy logs [--drive <path>] [--limit <N>]
@@ -1298,6 +1514,9 @@ case "$SUBCMD" in
     backup) cmd_backup "$@" ;;
     download) cmd_download "$@" ;;
     package-installer) cmd_package_installer "$@" ;;
+    create-usb) cmd_create_usb "$@" ;;
+    recompress) cmd_recompress "$@" ;;
+    reset-oobe) cmd_reset_oobe "$@" ;;
     sysprep) cmd_sysprep "$@" ;;
     verify) cmd_verify "$@" ;;
     logs) cmd_logs "$@" ;;

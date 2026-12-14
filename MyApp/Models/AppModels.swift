@@ -165,6 +165,48 @@ nonisolated struct MountedVolumeInfo: Identifiable, Hashable, Sendable {
     let detectedOSVersion: String?
     let detectedOSBuild: String?
     let isIntelSystemVolume: Bool
+    let isOOBEReady: Bool
+    let hasMDMProfile: Bool
+    let detectedModelHint: String?
+    let detectedSerialHint: String?
+
+    init(
+        id: String,
+        deviceIdentifier: String,
+        deviceNode: String,
+        volumeName: String,
+        mountPoint: String,
+        fileSystem: String,
+        sizeBytes: Int64,
+        freeBytes: Int64,
+        detectedOSVersion: String?,
+        detectedOSBuild: String?,
+        isIntelSystemVolume: Bool,
+        isOOBEReady: Bool = true,
+        hasMDMProfile: Bool = false,
+        detectedModelHint: String? = nil,
+        detectedSerialHint: String? = nil
+    ) {
+        self.id = id
+        self.deviceIdentifier = deviceIdentifier
+        self.deviceNode = deviceNode
+        self.volumeName = volumeName
+        self.mountPoint = mountPoint
+        self.fileSystem = fileSystem
+        self.sizeBytes = sizeBytes
+        self.freeBytes = freeBytes
+        self.detectedOSVersion = detectedOSVersion
+        self.detectedOSBuild = detectedOSBuild
+        self.isIntelSystemVolume = isIntelSystemVolume
+        self.isOOBEReady = isOOBEReady
+        self.hasMDMProfile = hasMDMProfile
+        self.detectedModelHint = detectedModelHint
+        self.detectedSerialHint = detectedSerialHint
+    }
+
+    var usedBytes: Int64 {
+        max(0, sizeBytes - freeBytes)
+    }
 
     var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
@@ -198,6 +240,28 @@ nonisolated struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
         busProtocol.localizedCaseInsensitiveContains("thunderbolt")
     }
 
+    var hasSMARTWarning: Bool {
+        smartStatus.localizedCaseInsensitiveContains("fail")
+    }
+
+    var hasMDMProfile: Bool {
+        volumes.contains(where: { $0.hasMDMProfile })
+    }
+
+    var detectedModelHint: String? {
+        volumes.compactMap(\.detectedModelHint).first
+    }
+
+    var detectedSerialHint: String? {
+        volumes.compactMap(\.detectedSerialHint).first
+    }
+
+    var detectedOSDescription: String? {
+        guard let vol = volumes.first(where: { $0.detectedOSVersion != nil }),
+              let ver = vol.detectedOSVersion else { return nil }
+        return "macOS \(ver)\(vol.detectedOSBuild.map { " (\($0))" } ?? "")"
+    }
+
     var safetyBlockReason: String? {
         if isBootDisk {
             return "Protected: Host Mac Boot Disk"
@@ -219,6 +283,52 @@ nonisolated struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
     }
 }
 
+// MARK: - Free-Space Guard & Saved Job Logs
+
+nonisolated struct DriveSpaceReport: Sendable {
+    let drivePath: String
+    let isMounted: Bool
+    let availableBytes: Int64
+    let totalBytes: Int64
+    let requiredBytes: Int64
+
+    var hasEnoughSpace: Bool {
+        isMounted && availableBytes >= requiredBytes
+    }
+
+    var deficitBytes: Int64 {
+        max(0, requiredBytes - availableBytes)
+    }
+
+    var formattedAvailable: String {
+        ByteCountFormatter.string(fromByteCount: availableBytes, countStyle: .file)
+    }
+
+    var formattedRequired: String {
+        ByteCountFormatter.string(fromByteCount: requiredBytes, countStyle: .file)
+    }
+
+    var formattedTotal: String {
+        ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+    }
+
+    var formattedDeficit: String {
+        ByteCountFormatter.string(fromByteCount: deficitBytes, countStyle: .file)
+    }
+}
+
+nonisolated struct SavedJobLogFile: Identifiable, Hashable, Sendable {
+    let id: String
+    let fileURL: URL
+    let fileName: String
+    let modifiedDate: Date
+    let sizeBytes: Int64
+
+    var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
+    }
+}
+
 // MARK: - Official Apple Installer Downloader
 
 nonisolated struct OfficialInstallerItem: Identifiable, Hashable, Sendable {
@@ -237,7 +347,38 @@ nonisolated struct OfficialInstallerItem: Identifiable, Hashable, Sendable {
     }
 }
 
-// MARK: - Audit History
+// MARK: - Audit History & Filters
+
+nonisolated enum AuditStatusFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "All"
+    case passed = "Passed"
+    case failed = "Failed"
+
+    var id: String { rawValue }
+}
+
+nonisolated enum AuditDateFilter: String, CaseIterable, Identifiable, Sendable {
+    case allTime = "All Time"
+    case today = "Today"
+    case last7Days = "Last 7 Days"
+    case last30Days = "Last 30 Days"
+
+    var id: String { rawValue }
+}
+
+nonisolated struct AuditSummaryStats: Sendable {
+    let totalCount: Int
+    let todayCount: Int
+    let successCount: Int
+    let passRatePercent: Double
+    let averageDurationSeconds: Int
+
+    var formattedAverageDuration: String {
+        let mins = averageDurationSeconds / 60
+        let secs = averageDurationSeconds % 60
+        return "\(mins)m \(secs)s"
+    }
+}
 
 nonisolated struct AuditLogEntry: Identifiable, Hashable, Sendable {
     let id: UUID
@@ -266,9 +407,18 @@ nonisolated struct AuditLogEntry: Identifiable, Hashable, Sendable {
     var isSuccess: Bool {
         status.uppercased() == "SUCCESS"
     }
+
+    var parsedDate: Date? {
+        let iso = ISO8601DateFormatter()
+        if let d = iso.date(from: timestamp) { return d }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return df.date(from: timestamp)
+    }
 }
 
-// MARK: - Preflight & Task Progress
+// MARK: - Preflight & Task Progress (Single + Parallel Multi-Mac Queue)
 
 nonisolated enum CheckSeverity: Sendable {
     case ok
@@ -284,6 +434,7 @@ nonisolated struct PreflightCheckItem: Identifiable, Sendable {
 }
 
 nonisolated struct ActiveJobState: Sendable {
+    var id: UUID = UUID()
     var title: String = ""
     var currentStep: String = ""
     var progress: Double = 0
@@ -291,6 +442,70 @@ nonisolated struct ActiveJobState: Sendable {
     var isDryRun: Bool = false
     var lastResultMessage: String?
     var didFail: Bool = false
+    var startedAt: Date?
+    var completedAt: Date?
+    var savedLogURL: URL?
+
+    nonisolated func formattedElapsed(now: Date = Date()) -> String {
+        guard let startedAt else { return "0s" }
+        let end = isRunning ? now : (completedAt ?? now)
+        let seconds = max(0, Int(end.timeIntervalSince(startedAt)))
+        return Self.formatSeconds(seconds)
+    }
+
+    nonisolated func formattedETA(now: Date = Date()) -> String? {
+        guard isRunning, let startedAt, progress >= 0.08, progress < 0.99 else { return nil }
+        let elapsed = now.timeIntervalSince(startedAt)
+        guard elapsed >= 2 else { return nil }
+        let totalEstimated = elapsed / progress
+        let remaining = max(1, Int(totalEstimated - elapsed))
+        return "~\(Self.formatSeconds(remaining)) left"
+    }
+
+    nonisolated static func formatSeconds(_ totalSeconds: Int) -> String {
+        let hrs = totalSeconds / 3600
+        let mins = (totalSeconds % 3600) / 60
+        let secs = totalSeconds % 60
+        if hrs > 0 {
+            return String(format: "%dh %02dm %02ds", hrs, mins, secs)
+        }
+        if mins > 0 {
+            return "\(mins)m \(secs)s"
+        }
+        return "\(secs)s"
+    }
+}
+
+nonisolated struct ParallelJobState: Identifiable, Sendable {
+    let id: UUID
+    let targetDiskID: String?
+    var title: String
+    var currentStep: String
+    var progress: Double
+    var isRunning: Bool
+    var isDryRun: Bool
+    var didFail: Bool
+    var lastResultMessage: String?
+    var startedAt: Date
+    var completedAt: Date?
+    var consoleLines: [String]
+    var savedLogURL: URL?
+
+    nonisolated func asActiveJobState() -> ActiveJobState {
+        ActiveJobState(
+            id: id,
+            title: title,
+            currentStep: currentStep,
+            progress: progress,
+            isRunning: isRunning,
+            isDryRun: isDryRun,
+            lastResultMessage: lastResultMessage,
+            didFail: didFail,
+            startedAt: startedAt,
+            completedAt: completedAt,
+            savedLogURL: savedLogURL
+        )
+    }
 }
 
 // MARK: - Permission Manager Models

@@ -5,6 +5,7 @@
 //  Developed by Muhammad Muzammal Ashraf
 //
 
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -14,8 +15,19 @@ struct BackupAndImagesView: View {
     // Backup capture state
     @State private var selectedSourceVolumeID: String?
     @State private var backupFileName: String = "Intel_macOS_Backup.dmg"
-    @State private var selectedFormat: DMGCompressionFormat = .ulfo
     @State private var isDropTargeted: Bool = false
+
+    // Image management state
+    @State private var inspectingImage: OSImageItem?
+    @State private var renamingImage: OSImageItem?
+    @State private var renameDraft: String = ""
+    @State private var deletingImage: OSImageItem?
+
+    // OOBE reset confirmation state
+    @State private var oobeResetVolume: MountedVolumeInfo?
+
+    // Bootable USB creator sheet state
+    @State private var usbFlashInstaller: OfficialInstallerItem?
 
     private var selectedSourceVolume: MountedVolumeInfo? {
         controller.mountedIntelSourceVolumes.first { $0.id == selectedSourceVolumeID }
@@ -51,8 +63,17 @@ struct BackupAndImagesView: View {
         .navigationTitle("Backup & Images")
         .toolbar {
             ToolbarItemGroup {
-                Toggle("Dry-Run", isOn: $controller.dryRunMode)
-                    .toggleStyle(.switch)
+                Button {
+                    controller.dryRunMode.toggle()
+                } label: {
+                    Label(
+                        controller.dryRunMode ? "Dry-Run: ON" : "Dry-Run: OFF",
+                        systemImage: controller.dryRunMode ? "shield.checkered" : "shield.lefthalf.filled"
+                    )
+                }
+                .tint(controller.dryRunMode ? .orange : .secondary)
+                .help("Simulates backup, download, re-compress, USB flash, and OOBE reset commands without modifying disks.")
+
                 Button {
                     Task {
                         await controller.refreshImages()
@@ -71,6 +92,55 @@ struct BackupAndImagesView: View {
                 await controller.refreshOfficialInstallers()
             }
         }
+        .sheet(item: $inspectingImage) { img in
+            ImageManifestSheet(image: img)
+        }
+        .sheet(item: $renamingImage) { img in
+            RenameImageSheet(image: img, initialName: renameDraft) { newName in
+                Task { await controller.renameImage(img, to: newName) }
+            }
+        }
+        .sheet(item: $usbFlashInstaller) { installer in
+            BootableUSBSheet(controller: controller, installer: installer)
+        }
+        .alert(
+            "Delete Disk Image Permanently?",
+            isPresented: Binding(
+                get: { deletingImage != nil },
+                set: { if !$0 { deletingImage = nil } }
+            )
+        ) {
+            Button("Cancel", role: .cancel) { deletingImage = nil }
+            Button("Delete Image", role: .destructive) {
+                if let img = deletingImage {
+                    deletingImage = nil
+                    Task { await controller.deleteImage(img) }
+                }
+            }
+        } message: {
+            if let img = deletingImage {
+                Text("This will permanently remove '\(img.fileName)' (and its .json manifest) from \(controller.activeDrivePath)/imgs, reclaiming \(img.formattedSize).")
+            }
+        }
+        .alert(
+            "Reset Volume to Clean 'Hello' Screen (OOBE)?",
+            isPresented: Binding(
+                get: { oobeResetVolume != nil },
+                set: { if !$0 { oobeResetVolume = nil } }
+            )
+        ) {
+            Button("Cancel", role: .cancel) { oobeResetVolume = nil }
+            Button(controller.dryRunMode ? "Simulate OOBE Reset" : "Reset OOBE Now", role: .destructive) {
+                if let vol = oobeResetVolume {
+                    oobeResetVolume = nil
+                    Task { await controller.resetVolumeOOBE(volume: vol) }
+                }
+            }
+        } message: {
+            if let vol = oobeResetVolume {
+                Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")Removes .AppleSetupDone from '\(vol.volumeName)' (\(vol.mountPoint)) so restored Intel Macs boot straight to the clean macOS 'Hello' Setup Assistant.")
+            }
+        }
     }
 
     // MARK: - Tab 1: Image Library & Verification
@@ -81,7 +151,7 @@ struct BackupAndImagesView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Images in \(controller.activeDrivePath)/imgs")
                         .font(.headline)
-                    Text("Drag & drop any .dmg here to import. Legacy images work automatically or can be indexed with sidecar .json manifests.")
+                    Text("Drag & drop any .dmg here to import. Inspect manifests, verify SHA-256, rename, delete, or re-compress between ULFO and UDZO.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -91,7 +161,7 @@ struct BackupAndImagesView: View {
                 } label: {
                     Label("Generate Missing Manifests", systemImage: "doc.badge.plus")
                 }
-                .disabled(controller.activeJob.isRunning || controller.images.isEmpty)
+                .disabled(controller.hasRunningJob || controller.images.isEmpty)
             }
 
             if let verifyMsg = controller.verificationResultText {
@@ -130,22 +200,10 @@ struct BackupAndImagesView: View {
                                     Text(img.fileName)
                                         .font(.subheadline.bold())
                                     if img.manifest != nil {
-                                        Text("MANIFEST")
-                                            .font(.caption2.bold())
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1)
-                                            .background(Color.green.opacity(0.15))
-                                            .foregroundStyle(.green)
-                                            .clipShape(Capsule())
+                                        badge("MANIFEST", color: .green)
                                     }
                                     if img.isUnusedByCatalog {
-                                        Text("UNUSED")
-                                            .font(.caption2.bold())
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1)
-                                            .background(Color.orange.opacity(0.15))
-                                            .foregroundStyle(.orange)
-                                            .clipShape(Capsule())
+                                        badge("UNUSED", color: .orange)
                                     }
                                 }
                                 Text("\(img.displayOS) • \(img.formattedSize) • Format: \(img.manifest?.compressionFormat ?? "Legacy DMG")")
@@ -159,12 +217,66 @@ struct BackupAndImagesView: View {
                                 ProgressView(value: controller.verificationProgress)
                                     .frame(width: 90)
                             } else {
-                                Button("Verify SHA-256") {
+                                Button("Verify") {
                                     Task { await controller.verifyImageSHA256(img) }
                                 }
                                 .controlSize(.small)
                                 .disabled(controller.verifyingImageID != nil)
                             }
+
+                            Button("Inspect") {
+                                inspectingImage = img
+                            }
+                            .controlSize(.small)
+
+                            Menu {
+                                Button {
+                                    controller.revealImageInFinder(img)
+                                } label: {
+                                    Label("Reveal in Finder", systemImage: "folder")
+                                }
+
+                                Button {
+                                    inspectingImage = img
+                                } label: {
+                                    Label("Inspect Manifest & SHA-256", systemImage: "doc.text.magnifyingglass")
+                                }
+
+                                Divider()
+
+                                Button {
+                                    Task { await controller.recompressImage(img, to: .ulfo) }
+                                } label: {
+                                    Label("Re-compress to ULFO (Fast LZFSE)", systemImage: "arrow.triangle.2.circlepath")
+                                }
+                                .disabled(controller.hasRunningJob)
+
+                                Button {
+                                    Task { await controller.recompressImage(img, to: .udzo) }
+                                } label: {
+                                    Label("Re-compress to UDZO (Legacy zlib)", systemImage: "archivebox")
+                                }
+                                .disabled(controller.hasRunningJob)
+
+                                Divider()
+
+                                Button {
+                                    renameDraft = img.fileName
+                                    renamingImage = img
+                                } label: {
+                                    Label("Rename Image…", systemImage: "pencil")
+                                }
+
+                                Button(role: .destructive) {
+                                    deletingImage = img
+                                } label: {
+                                    Label("Delete Image…", systemImage: "trash")
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                            }
+                            .menuStyle(.borderlessButton)
+                            .frame(width: 24)
                         }
                         .padding(10)
                         .background(.quaternary.opacity(0.35))
@@ -198,7 +310,9 @@ struct BackupAndImagesView: View {
     // MARK: - Tab 2: Error-Proof Intel Backup & Capture
 
     private var backupCaptureSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let spaceReport = controller.backupSpaceReport(for: selectedSourceVolume)
+
+        return VStack(alignment: .leading, spacing: 14) {
             GroupBox("Error-Proof Intel macOS ASR Backup Pipeline") {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Automatically executes the 6-stage APFS Signed System Volume (SSV) capture pipeline:")
@@ -210,7 +324,9 @@ struct BackupAndImagesView: View {
                 .padding(6)
             }
 
-            GroupBox("1. Select Source Intel macOS Volume") {
+            spaceGuardBanner(report: spaceReport, label: "Pre-Flight Capture Space Guard")
+
+            GroupBox("1. Select Source Intel macOS Volume & OOBE Check") {
                 VStack(alignment: .leading, spacing: 8) {
                     if controller.mountedIntelSourceVolumes.isEmpty {
                         Text("No mounted macOS system volumes detected. Connect an Intel Mac in Target Disk Mode or external bootable Intel SSD and click Refresh.")
@@ -219,38 +335,61 @@ struct BackupAndImagesView: View {
                             .padding(6)
                     } else {
                         ForEach(controller.mountedIntelSourceVolumes) { vol in
-                            Button {
-                                if vol.isIntelSystemVolume {
-                                    selectedSourceVolumeID = vol.id
-                                    if let ver = vol.detectedOSVersion {
-                                        let major = ver.split(separator: ".").first.map(String.init) ?? "macOS"
-                                        backupFileName = "Intel_macOS_\(major)_\(ver).dmg"
+                            HStack(spacing: 10) {
+                                Button {
+                                    if vol.isIntelSystemVolume {
+                                        selectedSourceVolumeID = vol.id
+                                        if let ver = vol.detectedOSVersion {
+                                            let major = ver.split(separator: ".").first.map(String.init) ?? "macOS"
+                                            backupFileName = "Intel_macOS_\(major)_\(ver).dmg"
+                                        }
                                     }
-                                }
-                            } label: {
-                                HStack {
-                                    Image(systemName: vol.isIntelSystemVolume
-                                          ? (selectedSourceVolumeID == vol.id ? "checkmark.circle.fill" : "circle")
-                                          : "xmark.octagon.fill")
-                                        .foregroundStyle(vol.isIntelSystemVolume ? .blue : .red)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("\(vol.volumeName) (\(vol.mountPoint))")
-                                            .font(.subheadline.bold())
-                                        Text("macOS \(vol.detectedOSVersion ?? "Unknown") (\(vol.detectedOSBuild ?? "")) • \(vol.fileSystem) • \(vol.formattedSize)")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: vol.isIntelSystemVolume
+                                              ? (selectedSourceVolumeID == vol.id ? "checkmark.circle.fill" : "circle")
+                                              : "xmark.octagon.fill")
+                                            .foregroundStyle(vol.isIntelSystemVolume ? .blue : .red)
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack(spacing: 6) {
+                                                Text("\(vol.volumeName) (\(vol.mountPoint))")
+                                                    .font(.subheadline.bold())
+                                                if vol.isIntelSystemVolume {
+                                                    badge(
+                                                        vol.isOOBEReady ? "OOBE Ready ('Hello')" : "Needs Sysprep / OOBE",
+                                                        color: vol.isOOBEReady ? .green : .orange
+                                                    )
+                                                }
+                                                if vol.hasMDMProfile {
+                                                    badge("MDM / DEP", color: .red)
+                                                }
+                                            }
+                                            Text("macOS \(vol.detectedOSVersion ?? "Unknown") (\(vol.detectedOSBuild ?? "")) • \(vol.fileSystem) • \(vol.formattedSize)")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Text(vol.isIntelSystemVolume ? "Intel x86_64 OK" : "Blocked: Non-Intel")
+                                            .font(.caption2.bold())
+                                            .foregroundStyle(vol.isIntelSystemVolume ? .green : .red)
                                     }
-                                    Spacer()
-                                    Text(vol.isIntelSystemVolume ? "Intel x86_64 OK" : "Blocked: Non-Intel")
-                                        .font(.caption2.bold())
-                                        .foregroundStyle(vol.isIntelSystemVolume ? .green : .red)
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(8)
-                                .background(selectedSourceVolumeID == vol.id ? Color.accentColor.opacity(0.12) : Color.clear)
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                .buttonStyle(.plain)
+                                .disabled(!vol.isIntelSystemVolume)
+
+                                if vol.isIntelSystemVolume && !vol.isOOBEReady && vol.mountPoint != "/" {
+                                    Button("Reset OOBE") {
+                                        oobeResetVolume = vol
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(controller.hasRunningJob)
+                                    .help("Removes .AppleSetupDone so this volume boots directly to the macOS 'Hello' screen.")
+                                }
                             }
-                            .buttonStyle(.plain)
-                            .disabled(!vol.isIntelSystemVolume)
+                            .padding(8)
+                            .background(selectedSourceVolumeID == vol.id ? Color.accentColor.opacity(0.12) : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
                         }
                     }
                 }
@@ -268,7 +407,7 @@ struct BackupAndImagesView: View {
                     HStack {
                         Text("Compression:")
                             .frame(width: 90, alignment: .trailing)
-                        Picker("Compression", selection: $selectedFormat) {
+                        Picker("Compression", selection: $controller.defaultFormat) {
                             ForEach(DMGCompressionFormat.allCases) { fmt in
                                 Text(fmt.displayLabel).tag(fmt)
                             }
@@ -288,7 +427,7 @@ struct BackupAndImagesView: View {
             }
 
             HStack {
-                Text("Tip: Run 'macdeploy sysprep --shutdown' on the source Intel Mac before capturing for a clean 'Hello' screen image.")
+                Text("Tip: For a spotless master image, reset OOBE above or run 'macdeploy sysprep --shutdown' on the source Intel Mac before capturing.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -298,7 +437,7 @@ struct BackupAndImagesView: View {
                         await controller.runBackupCapture(
                             sourceVolume: src,
                             outputFileName: backupFileName,
-                            format: selectedFormat
+                            format: controller.defaultFormat
                         )
                     }
                 } label: {
@@ -308,25 +447,32 @@ struct BackupAndImagesView: View {
                     )
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(selectedSourceVolume == nil || backupFileName.trimmingCharacters(in: .whitespaces).isEmpty || controller.activeJob.isRunning)
+                .disabled(
+                    selectedSourceVolume == nil
+                    || backupFileName.trimmingCharacters(in: .whitespaces).isEmpty
+                    || controller.hasRunningJob
+                    || (!controller.dryRunMode && !spaceReport.hasEnoughSpace)
+                )
             }
         }
     }
 
-    // MARK: - Tab 3: Native Official Apple macOS Full Downloader -> DMG
+    // MARK: - Tab 3: Native Official Apple macOS Full Downloader -> DMG & Bootable USB
 
     private var downloaderSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let spaceReport = controller.downloadSpaceReport()
+
+        return VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Official Apple macOS Full Installer Downloader → DMG")
+                    Text("Official Apple macOS Full Installer Downloader → DMG / Bootable USB")
                         .font(.headline)
-                    Text("100% native via Apple's built-in softwareupdate catalog (zero external tools). Downloads full macOS versions and packages them into ASR-scanned .dmg images in \(controller.activeDrivePath)/imgs.")
+                    Text("100% native via Apple's built-in softwareupdate catalog (zero external tools). Downloads full macOS versions, packages ASR-scanned .dmg images, or creates bootable USB installers.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Picker("Format", selection: $selectedFormat) {
+                Picker("Format", selection: $controller.defaultFormat) {
                     Text("ULFO").tag(DMGCompressionFormat.ulfo)
                     Text("UDZO").tag(DMGCompressionFormat.udzo)
                 }
@@ -339,6 +485,8 @@ struct BackupAndImagesView: View {
                 }
                 .disabled(controller.isRefreshingInstallers)
             }
+
+            spaceGuardBanner(report: spaceReport, label: "Pre-Flight Download & Packaging Space Guard")
 
             if !controller.missingRequiredOSVersions.isEmpty {
                 HStack(spacing: 8) {
@@ -389,13 +537,7 @@ struct BackupAndImagesView: View {
                                         .background(Color.secondary.opacity(0.15))
                                         .clipShape(Capsule())
                                     if item.isInstalledLocally {
-                                        Text("IN /APPLICATIONS")
-                                            .font(.caption2.bold())
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1)
-                                            .background(Color.green.opacity(0.15))
-                                            .foregroundStyle(.green)
-                                            .clipShape(Capsule())
+                                        badge("IN /APPLICATIONS", color: .green)
                                     }
                                 }
                                 let modelCount = controller.intelModels.filter { $0.latestOSMajor == item.osMajor }.count
@@ -406,8 +548,19 @@ struct BackupAndImagesView: View {
 
                             Spacer()
 
+                            if item.isInstalledLocally {
+                                Button {
+                                    usbFlashInstaller = item
+                                } label: {
+                                    Label("Flash → USB", systemImage: "externaldrive.badge.bolt")
+                                }
+                                .controlSize(.small)
+                                .disabled(controller.hasRunningJob)
+                                .help("Create a bootable macOS USB installer via Apple's createinstallmedia.")
+                            }
+
                             Button {
-                                Task { await controller.downloadAndBuildOfficialDMG(installer: item, format: selectedFormat) }
+                                Task { await controller.downloadAndBuildOfficialDMG(installer: item, format: controller.defaultFormat) }
                             } label: {
                                 Label(
                                     item.isInstalledLocally ? "Package → DMG" : "Download → DMG",
@@ -416,13 +569,271 @@ struct BackupAndImagesView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
-                            .disabled(controller.activeJob.isRunning)
+                            .disabled(controller.hasRunningJob || (!controller.dryRunMode && !spaceReport.hasEnoughSpace))
                         }
                         .padding(10)
                         .background(.quaternary.opacity(0.35))
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                 }
+            }
+        }
+    }
+
+    private func spaceGuardBanner(report: DriveSpaceReport, label: String) -> some View {
+        let icon: String
+        let color: Color
+        let detail: String
+
+        if !report.isMounted {
+            icon = "exclamationmark.triangle.fill"
+            color = .red
+            detail = "Imaging drive '\(report.drivePath)' is not mounted."
+        } else if report.hasEnoughSpace {
+            icon = "checkmark.shield.fill"
+            color = .green
+            detail = "\(report.formattedAvailable) free of \(report.formattedTotal) (estimated need: \(report.formattedRequired)) — Ready."
+        } else {
+            icon = "xmark.octagon.fill"
+            color = .red
+            detail = "Low free space: \(report.formattedAvailable) free, need ~\(report.formattedRequired) (short by \(report.formattedDeficit)). Free space or delete unused .dmg images first."
+        }
+
+        return HStack(spacing: 10) {
+            Image(systemName: icon)
+                .foregroundStyle(color)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(.caption.bold())
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(10)
+        .background(color.opacity(0.09))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func badge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.bold())
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(color.opacity(0.16))
+            .foregroundStyle(color)
+            .clipShape(Capsule())
+    }
+}
+
+// MARK: - Supporting Sheets (Manifest Inspector, Rename, Bootable USB Creator)
+
+private struct ImageManifestSheet: View {
+    let image: OSImageItem
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(image.fileName)
+                        .font(.title3.bold())
+                    Text(image.fileURL.path)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+
+            Divider()
+
+            if let m = image.manifest {
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
+                    row("OS Version", "macOS \(m.osMajor) \(m.osName) (\(m.osVersion) • Build \(m.osBuild))")
+                    row("Architecture", m.architecture)
+                    row("Compression", m.compressionFormat)
+                    row("Source Type", m.sourceType ?? "N/A")
+                    row("ASR Scanned", m.asrScanned ? "Yes (--nostream verified)" : "No")
+                    row("Sealed Snapshot", m.sealedSnapshotUUID.isEmpty ? "N/A" : m.sealedSnapshotUUID)
+                    row("Size on Disk", image.formattedSize)
+                    row("Created At", m.createdAt)
+                    row("Author", m.author ?? AppMetadata.author)
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("SHA-256 Checksum")
+                            .font(.caption.bold())
+                        Spacer()
+                        Button("Copy SHA-256") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(m.sha256, forType: .string)
+                        }
+                        .controlSize(.small)
+                    }
+                    Text(m.sha256)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(nsColor: .textBackgroundColor))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+            } else {
+                ContentUnavailableView(
+                    "Legacy Image (No .json Manifest)",
+                    systemImage: "doc.questionmark",
+                    description: Text("Inferred OS: \(image.displayOS) • Size: \(image.formattedSize).\nClick 'Generate Missing Manifests' in the Image Library to index this image with SHA-256 metadata.")
+                )
+            }
+
+            Spacer()
+        }
+        .padding(18)
+        .frame(minWidth: 540, minHeight: 360)
+    }
+
+    private func row(_ key: String, _ value: String) -> some View {
+        GridRow {
+            Text(key + ":")
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.caption)
+                .textSelection(.enabled)
+        }
+    }
+}
+
+private struct RenameImageSheet: View {
+    let image: OSImageItem
+    let onConfirm: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var newName: String
+
+    init(image: OSImageItem, initialName: String, onConfirm: @escaping (String) -> Void) {
+        self.image = image
+        self.onConfirm = onConfirm
+        self._newName = State(initialValue: initialName)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Rename Disk Image")
+                .font(.headline)
+            Text("Both '\(image.fileName)' and its matching .json sidecar manifest (if present) will be renamed together.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField("New filename (.dmg)", text: $newName)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Rename") {
+                    onConfirm(newName)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newName == image.fileName)
+            }
+        }
+        .padding(18)
+        .frame(width: 420)
+    }
+}
+
+private struct BootableUSBSheet: View {
+    @Bindable var controller: AppController
+    let installer: OfficialInstallerItem
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedDiskID: String?
+    @State private var showingConfirm = false
+
+    private var selectedDisk: ConnectedDiskInfo? {
+        controller.tdmCandidateDisks.first { $0.id == selectedDiskID }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Create Bootable macOS USB Installer")
+                        .font(.title3.bold())
+                    Text("Installer: \(installer.title) \(installer.version) (via Apple's createinstallmedia)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Close") { dismiss() }
+            }
+
+            Divider()
+
+            if controller.tdmCandidateDisks.isEmpty {
+                ContentUnavailableView(
+                    "No Eligible External USB Drives Found",
+                    systemImage: "externaldrive.badge.xmark",
+                    description: Text("Insert an external USB flash drive (16 GB+ recommended). Host internal disks and your active imaging drive are automatically excluded.")
+                )
+                .frame(minHeight: 160)
+            } else {
+                Text("Select External USB Target Disk (will be ERASED):")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                List(controller.tdmCandidateDisks, selection: $selectedDiskID) { disk in
+                    HStack {
+                        Image(systemName: "externaldrive.fill")
+                            .foregroundStyle(.blue)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(disk.deviceNode) — \(disk.mediaName)")
+                                .font(.subheadline.bold())
+                            Text("\(disk.formattedSize) • Bus: \(disk.busProtocol)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .tag(disk.id)
+                }
+                .frame(minHeight: 150)
+            }
+
+            HStack {
+                Button {
+                    Task { await controller.refreshDisks() }
+                } label: {
+                    Label("Rescan USBs", systemImage: "arrow.clockwise")
+                }
+                Spacer()
+                Button(controller.dryRunMode ? "Simulate USB Flash (Dry-Run)" : "Erase & Create Bootable USB") {
+                    showingConfirm = true
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(controller.dryRunMode ? .orange : .red)
+                .disabled(selectedDisk == nil || controller.hasRunningJob)
+            }
+        }
+        .padding(18)
+        .frame(minWidth: 500, minHeight: 340)
+        .alert("Confirm USB Erase & Flash", isPresented: $showingConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button(controller.dryRunMode ? "Simulate Flash" : "Erase & Flash USB", role: .destructive) {
+                guard let disk = selectedDisk else { return }
+                dismiss()
+                Task {
+                    await controller.flashInstallerToUSB(installer: installer, targetDisk: disk)
+                }
+            }
+        } message: {
+            if let disk = selectedDisk {
+                Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")This will ERASE \(disk.deviceNode) (\(disk.mediaName) — \(disk.formattedSize)) and write a bootable \(installer.title) USB installer.")
             }
         }
     }

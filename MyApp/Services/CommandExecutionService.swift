@@ -45,20 +45,31 @@ nonisolated enum EngineStreamEvent: Sendable {
 }
 
 /// Executes the bundled `macdeploy.sh` engine with live streaming output, supporting both
-/// unprivileged commands and portable macOS administrator elevation via `osascript`.
+/// single and concurrent multi-Mac parallel TDM jobs with portable macOS admin elevation.
 actor CommandExecutionService {
-    private var activeProcess: Process?
-    private var activeLogFileURL: URL?
+    private var activeProcesses: [UUID: Process] = [:]
 
-    func cancelActiveProcess() {
-        if let proc = activeProcess, proc.isRunning {
+    func cancelJob(id: UUID) {
+        if let proc = activeProcesses[id], proc.isRunning {
             proc.terminate()
         }
-        activeProcess = nil
+        activeProcesses.removeValue(forKey: id)
+    }
+
+    func cancelAllProcesses() {
+        for (_, proc) in activeProcesses where proc.isRunning {
+            proc.terminate()
+        }
+        activeProcesses.removeAll()
+    }
+
+    func cancelActiveProcess() {
+        cancelAllProcesses()
     }
 
     /// Runs the bundled `macdeploy.sh` script with optional administrator elevation.
     func runBundledEngine(
+        jobID: UUID = UUID(),
         arguments: [String],
         requiresAdmin: Bool,
         onEvent: @escaping @Sendable (EngineStreamEvent) -> Void
@@ -69,10 +80,11 @@ actor CommandExecutionService {
         }
 
         if requiresAdmin {
-            return await runPrivileged(scriptPath: scriptURL.path, arguments: arguments, onEvent: onEvent)
+            return await runPrivileged(jobID: jobID, scriptPath: scriptURL.path, arguments: arguments, onEvent: onEvent)
         } else {
             // Pass `-f` (--no-rcs) so user shell dotfiles (~/.zshenv) cannot interfere with or stall execution
             return await runUnprivileged(
+                jobID: jobID,
                 executable: "/bin/zsh",
                 arguments: ["-f", scriptURL.path] + arguments,
                 onEvent: onEvent
@@ -81,6 +93,7 @@ actor CommandExecutionService {
     }
 
     func runUnprivileged(
+        jobID: UUID = UUID(),
         executable: String,
         arguments: [String],
         onEvent: @escaping @Sendable (EngineStreamEvent) -> Void
@@ -98,7 +111,7 @@ actor CommandExecutionService {
         process.standardOutput = pipe
         process.standardError = pipe
 
-        activeProcess = process
+        activeProcesses[jobID] = process
 
         return await withCheckedContinuation { continuation in
             let readHandle = pipe.fileHandleForReading
@@ -146,8 +159,6 @@ actor CommandExecutionService {
             }
 
             process.terminationHandler = { [weak self] proc in
-                // Stop async handler first, then drain any remaining unread bytes from the pipe
-                // so fast commands never lose output due to a termination/readability race.
                 readHandle.readabilityHandler = nil
                 if let remaining = try? readHandle.readToEnd(), !remaining.isEmpty {
                     consumeChunk(remaining)
@@ -165,21 +176,20 @@ actor CommandExecutionService {
                 }
 
                 Task {
-                    await self?.clearActiveProcess()
+                    await self?.clearProcess(id: jobID)
                 }
                 resumeOnce(proc.terminationStatus)
             }
 
             do {
                 try process.run()
-                // Close write end in parent so EOF is delivered cleanly the instant child exits
                 try? writeHandle.close()
             } catch {
                 readHandle.readabilityHandler = nil
                 try? writeHandle.close()
                 try? readHandle.close()
                 onEvent(.error("Failed to launch process: \(error.localizedDescription)"))
-                activeProcess = nil
+                self.clearProcess(id: jobID)
                 resumeOnce(1)
             }
         }
@@ -188,12 +198,13 @@ actor CommandExecutionService {
     /// Runs a command with native macOS admin authentication (`osascript`), streaming live
     /// output from a private temporary log file (`0700`) without requiring permanent helper daemons.
     private func runPrivileged(
+        jobID: UUID,
         scriptPath: String,
         arguments: [String],
         onEvent: @escaping @Sendable (EngineStreamEvent) -> Void
     ) async -> Int32 {
         let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("YesRestoreBackup-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("YesRestoreBackup-\(jobID.uuidString)", isDirectory: true)
         let runnerURL = tempDir.appendingPathComponent("runner.sh")
         let logURL = tempDir.appendingPathComponent("stream.log")
 
@@ -216,13 +227,10 @@ actor CommandExecutionService {
             return 1
         }
 
-        activeLogFileURL = logURL
         defer {
             try? FileManager.default.removeItem(at: tempDir)
-            activeLogFileURL = nil
         }
 
-        // Background log tailer streaming live lines into SwiftUI while osascript runs
         let tailTask = Task.detached {
             var offset: UInt64 = 0
             while !Task.isCancelled {
@@ -249,9 +257,21 @@ actor CommandExecutionService {
         let errPipe = Pipe()
         process.standardOutput = FileHandle.nullDevice
         process.standardError = errPipe
-        activeProcess = process
+        activeProcesses[jobID] = process
 
         let exitCode: Int32 = await withCheckedContinuation { continuation in
+            let resumed = OSAllocatedUnfairLock(initialState: false)
+            let resumeOnce: @Sendable (Int32) -> Void = { code in
+                let shouldResume = resumed.withLock { already -> Bool in
+                    if already { return false }
+                    already = true
+                    return true
+                }
+                if shouldResume {
+                    continuation.resume(returning: code)
+                }
+            }
+
             process.terminationHandler = { [weak self] proc in
                 let errData = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
                 try? errPipe.fileHandleForReading.close()
@@ -261,9 +281,9 @@ actor CommandExecutionService {
                     onEvent(.error(errStr.trimmingCharacters(in: .whitespacesAndNewlines)))
                 }
                 Task {
-                    await self?.clearActiveProcess()
+                    await self?.clearProcess(id: jobID)
                 }
-                continuation.resume(returning: proc.terminationStatus)
+                resumeOnce(proc.terminationStatus)
             }
             do {
                 try process.run()
@@ -272,18 +292,18 @@ actor CommandExecutionService {
                 try? errPipe.fileHandleForWriting.close()
                 try? errPipe.fileHandleForReading.close()
                 onEvent(.error("Failed to launch administrator prompt: \(error.localizedDescription)"))
-                continuation.resume(returning: 1)
+                self.clearProcess(id: jobID)
+                resumeOnce(1)
             }
         }
 
-        // Give the tailer one final sweep before cancelling
         try? await Task.sleep(for: .milliseconds(350))
         tailTask.cancel()
         return exitCode
     }
 
-    private func clearActiveProcess() {
-        activeProcess = nil
+    private func clearProcess(id: UUID) {
+        activeProcesses.removeValue(forKey: id)
     }
 
     nonisolated static func shellQuote(_ value: String) -> String {

@@ -140,6 +140,7 @@ struct YesRestoreBackupTests {
         )
         #expect(tdmIntelMac.isTDMTargetAllowed == true)
         #expect(tdmIntelMac.isThunderbolt == true)
+        #expect(tdmIntelMac.hasSMARTWarning == false)
     }
 
     @Test func softwareUpdateFullInstallerParserWorks() {
@@ -284,5 +285,205 @@ struct YesRestoreBackupTests {
         let summary = PermissionManagerService.computeReadinessSummary(items: sample)
         #expect(summary.granted == 2)
         #expect(summary.total == 3)
+    }
+
+    // MARK: - New Feature Tests (PDF QC, Space Guard, Audit Filters, Model Hints, ETA, Job Logs, Image Ops, New CLI Subcommands)
+
+    @Test func qcPDFGeneratorProducesValidPDFDocument() throws {
+        let entry = AuditLogEntry(
+            id: UUID(),
+            timestamp: "2026-12-14T14:30:00Z",
+            mode: "TDM",
+            serial: "C02ZK1ABCD12",
+            modelID: "MacBookPro16,1",
+            modelName: "MacBook Pro (16-inch, 2019)",
+            cpu: "Intel Core i9",
+            ramGB: "16",
+            ssd: "APPLE SSD AP1024N (1 TB)",
+            smart: "Verified",
+            batteryCycles: "118",
+            image: "Tahoe_26.1.dmg",
+            osLabel: "Tahoe",
+            durationSeconds: 312,
+            status: "SUCCESS",
+            notes: "T2=1 | Grade A"
+        )
+        let data = try #require(QCPDFReportGenerator.generatePDFData(for: entry))
+        #expect(data.count > 1024)
+        let header = String(data: data.prefix(5), encoding: .ascii)
+        #expect(header == "%PDF-")
+    }
+
+    @Test func driveSpaceGuardEvaluatesMountAndBackupRequirements() {
+        let missing = DriveSpaceGuard.evaluate(drivePath: "/Volumes/DefinitelyNotMounted_XYZ", requiredBytes: 1_000_000)
+        #expect(missing.isMounted == false)
+        #expect(missing.hasEnoughSpace == false)
+
+        let rootCheck = DriveSpaceGuard.evaluate(drivePath: "/", requiredBytes: 1_024)
+        #expect(rootCheck.isMounted == true)
+        #expect(rootCheck.hasEnoughSpace == true)
+        #expect(rootCheck.deficitBytes == 0)
+
+        let backupReq = DriveSpaceGuard.requiredBytesForBackup(sourceUsedBytes: 40 * 1_073_741_824)
+        #expect(backupReq >= DriveSpaceGuard.minimumBackupBytes)
+    }
+
+    @Test func auditSummaryStatsAndFilteringWorkAccurately() {
+        let now = Date()
+        let iso = ISO8601DateFormatter()
+        let todayStamp = iso.string(from: now)
+        let oldDate = Calendar.current.date(byAdding: .day, value: -15, to: now) ?? now
+        let oldStamp = iso.string(from: oldDate)
+
+        let entries: [AuditLogEntry] = [
+            AuditLogEntry(id: UUID(), timestamp: todayStamp, mode: "TDM", serial: "C02AAA111111", modelID: "MacBookPro16,1", modelName: "MacBook Pro 16", cpu: "i9", ramGB: "16", ssd: "1TB", smart: "Verified", batteryCycles: "90", image: "Tahoe.dmg", osLabel: "Tahoe", durationSeconds: 200, status: "SUCCESS", notes: "Clean"),
+            AuditLogEntry(id: UUID(), timestamp: todayStamp, mode: "Recovery", serial: "C02BBB222222", modelID: "MacBookAir9,1", modelName: "MacBook Air 2020", cpu: "i5", ramGB: "8", ssd: "256GB", smart: "Failing", batteryCycles: "410", image: "Sequoia.dmg", osLabel: "Sequoia", durationSeconds: 100, status: "FAILED", notes: "Bad SSD"),
+            AuditLogEntry(id: UUID(), timestamp: oldStamp, mode: "TDM", serial: "C02CCC333333", modelID: "iMac20,1", modelName: "iMac 27 2020", cpu: "i7", ramGB: "32", ssd: "512GB", smart: "Verified", batteryCycles: "N/A", image: "Tahoe.dmg", osLabel: "Tahoe", durationSeconds: 300, status: "SUCCESS", notes: "")
+        ]
+
+        let stats = AuditAndSyncService.computeSummaryStats(entries: entries, now: now)
+        #expect(stats.totalCount == 3)
+        #expect(stats.todayCount == 2)
+        #expect(stats.successCount == 2)
+        #expect(stats.averageDurationSeconds == 200)
+        #expect(stats.passRatePercent > 66.0 && stats.passRatePercent < 67.0)
+
+        let failedToday = AuditAndSyncService.filterEntries(entries, searchText: "", statusFilter: .failed, dateFilter: .today, now: now)
+        #expect(failedToday.count == 1)
+        #expect(failedToday[0].serial == "C02BBB222222")
+
+        let searchNotes = AuditAndSyncService.filterEntries(entries, searchText: "Bad SSD", statusFilter: .all, dateFilter: .allTime, now: now)
+        #expect(searchNotes.count == 1)
+
+        let last7 = AuditAndSyncService.filterEntries(entries, searchText: "", statusFilter: .all, dateFilter: .last7Days, now: now)
+        #expect(last7.count == 2)
+    }
+
+    @Test func intelModelHintExtractorIdentifiesIntelMacs() {
+        #expect(DiskDiscoveryService.extractIntelModelIdentifier(from: "Hardware Model: MacBookPro16,1 (2019)") == "MacBookPro16,1")
+        #expect(DiskDiscoveryService.extractIntelModelIdentifier(from: "iMac20,2 running macOS Sequoia") == "iMac20,2")
+        #expect(DiskDiscoveryService.extractIntelModelIdentifier(from: "MacBookAir9,1") == "MacBookAir9,1")
+        #expect(DiskDiscoveryService.extractIntelModelIdentifier(from: "Mac14,2 Apple Silicon") == nil)
+    }
+
+    @Test func activeJobElapsedAndETACalculationWorks() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        let now = Date(timeIntervalSince1970: 1_050)
+        let runningJob = ActiveJobState(
+            title: "Test TDM",
+            currentStep: "Restoring",
+            progress: 0.5,
+            isRunning: true,
+            startedAt: start
+        )
+        #expect(runningJob.formattedElapsed(now: now) == "50s")
+        #expect(runningJob.formattedETA(now: now) == "~50s left")
+        #expect(ActiveJobState.formatSeconds(3665) == "1h 01m 05s")
+    }
+
+    @Test func savedJobLogsRoundTripInTempDirectory() async throws {
+        let fm = FileManager.default
+        let tempDrive = fm.temporaryDirectory.appendingPathComponent("YesRestoreTestDrive-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDrive, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDrive) }
+
+        let service = AuditAndSyncService()
+        let savedURL = try #require(
+            await service.saveJobLog(
+                title: "TDM Restore -> disk5",
+                lines: ["=== Test ===", "[DONE] OK"],
+                toDrive: tempDrive.path
+            )
+        )
+        #expect(fm.fileExists(atPath: savedURL.path))
+
+        let logs = await service.listSavedJobLogs(inDrive: tempDrive.path)
+        #expect(logs.contains(where: { $0.fileURL.standardizedFileURL == savedURL.standardizedFileURL }))
+
+        let content = await service.readJobLog(at: savedURL)
+        #expect(content.contains("[DONE] OK"))
+    }
+
+    @Test func imageLibraryRenameAndDeleteWorkInTempDirectory() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("YesRestoreImgTest-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let dmgURL = tempDir.appendingPathComponent("Original.dmg")
+        let jsonURL = tempDir.appendingPathComponent("Original.json")
+        try Data("fake-dmg".utf8).write(to: dmgURL)
+        try Data("{}".utf8).write(to: jsonURL)
+
+        let item = OSImageItem(
+            id: dmgURL.path,
+            fileURL: dmgURL,
+            fileName: "Original.dmg",
+            sizeBytes: 8,
+            modifiedDate: nil,
+            manifest: nil,
+            inferredOSName: "macOS",
+            inferredOSMajor: 0,
+            isUnusedByCatalog: true
+        )
+
+        let service = ImageLibraryAndDownloaderService()
+        let renamedURL = try await service.renameImage(item, to: "Renamed_Sequoia")
+        #expect(renamedURL.lastPathComponent == "Renamed_Sequoia.dmg")
+        #expect(fm.fileExists(atPath: renamedURL.path))
+        #expect(fm.fileExists(atPath: tempDir.appendingPathComponent("Renamed_Sequoia.json").path))
+
+        let renamedItem = OSImageItem(
+            id: renamedURL.path,
+            fileURL: renamedURL,
+            fileName: renamedURL.lastPathComponent,
+            sizeBytes: 8,
+            modifiedDate: nil,
+            manifest: nil,
+            inferredOSName: "Sequoia",
+            inferredOSMajor: 15,
+            isUnusedByCatalog: false
+        )
+        try await service.deleteImage(renamedItem)
+        #expect(!fm.fileExists(atPath: renamedURL.path))
+        #expect(!fm.fileExists(atPath: tempDir.appendingPathComponent("Renamed_Sequoia.json").path))
+    }
+
+    @Test func cliNewSubcommandsDryRunAndSafetyChecksPass() async throws {
+        let appBundle = Bundle(for: AppController.self)
+        let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
+        let executor = CommandExecutionService()
+
+        // 1. reset-oobe MUST refuse Host root volume (/)
+        let rootBlockCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "reset-oobe", "--volume", "/", "--dry-run"]
+        ) { _ in }
+        #expect(rootBlockCode != 0)
+
+        // 2. reset-oobe --dry-run succeeds on a temp volume folder
+        let fm = FileManager.default
+        let tempVol = fm.temporaryDirectory.appendingPathComponent("YesRestoreOOBETest-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempVol.appendingPathComponent("private/var/db"), withIntermediateDirectories: true)
+        let marker = tempVol.appendingPathComponent("private/var/db/.AppleSetupDone")
+        try Data().write(to: marker)
+        defer { try? fm.removeItem(at: tempVol) }
+
+        let oobeCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "reset-oobe", "--volume", tempVol.path, "--dry-run"]
+        ) { _ in }
+        #expect(oobeCode == 0)
+        // Dry-run must NOT delete the actual file
+        #expect(fm.fileExists(atPath: marker.path))
+
+        // 3. recompress --dry-run succeeds on a temp DMG
+        let fakeDMG = tempVol.appendingPathComponent("Sample.dmg")
+        try Data("dmg".utf8).write(to: fakeDMG)
+        let recompressCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "recompress", "--image", fakeDMG.path, "--format", "ULFO", "--dry-run"]
+        ) { _ in }
+        #expect(recompressCode == 0)
     }
 }

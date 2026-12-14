@@ -67,7 +67,7 @@ struct DashboardView: View {
             } label: {
                 Label("Run CLI Self-Test", systemImage: "terminal")
             }
-            .disabled(controller.activeJob.isRunning)
+            .disabled(controller.hasRunningJob)
         }
     }
 
@@ -129,7 +129,7 @@ struct DashboardView: View {
                         Label("Deploy App & Recovery CLI to Drive", systemImage: "square.and.arrow.down.on.square")
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(controller.activeJob.isRunning)
+                    .disabled(controller.hasRunningJob)
                 }
 
                 if let banner = controller.statusBanner {

@@ -14,9 +14,13 @@ struct MenuBarMonitorView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Image(systemName: "externaldrive.connected.to.line.below.fill")
-                    .foregroundStyle(.blue)
+            HStack(spacing: 10) {
+                Image("AppLogo")
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: 30, height: 30)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(AppMetadata.appName)
                         .font(.headline)
@@ -58,6 +62,21 @@ struct MenuBarMonitorView: View {
                     .foregroundStyle(controller.permissionsActionRequiredCount == 0 ? .green : .orange)
             }
 
+            if controller.isPreventingSleep {
+                HStack(spacing: 6) {
+                    Image(systemName: "bolt.shield.fill")
+                        .foregroundStyle(.green)
+                    Text("Awake (Sleep Prevented)")
+                        .font(.caption.bold())
+                        .foregroundStyle(.green)
+                    Spacer()
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.green.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+
             if let release = controller.availableUpdateRelease {
                 Button("Update Available: v\(release.version)") {
                     controller.selectedSection = .updates
@@ -68,19 +87,38 @@ struct MenuBarMonitorView: View {
                 .controlSize(.small)
             }
 
-            if controller.activeJob.isRunning {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(controller.activeJob.title)
-                        .font(.caption.bold())
-                    ProgressView(value: controller.activeJob.progress)
-                    Text(controller.activeJob.currentStep)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+            if !controller.runningJobs.isEmpty {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(controller.runningJobs) { job in
+                            let state = job.asActiveJobState()
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text(job.title)
+                                        .font(.caption.bold())
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("\(Int(job.progress * 100))%")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                ProgressView(value: job.progress)
+                                HStack {
+                                    Text(job.currentStep)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(state.formattedElapsed(now: context.date))
+                                        .monospacedDigit()
+                                }
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            }
+                            .padding(6)
+                            .background(Color.accentColor.opacity(0.08))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
                 }
-                .padding(6)
-                .background(Color.accentColor.opacity(0.08))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
             }
 
             Divider()
@@ -114,6 +152,6 @@ struct MenuBarMonitorView: View {
             }
         }
         .padding(12)
-        .frame(width: 265)
+        .frame(width: 275)
     }
 }

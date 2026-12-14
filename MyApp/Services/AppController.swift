@@ -23,7 +23,11 @@ final class AppController {
             UserDefaults.standard.set(activeDrivePath, forKey: "YesRestoreBackup.ActiveDrivePath")
         }
     }
-    var defaultFormat: DMGCompressionFormat = .ulfo
+    var defaultFormat: DMGCompressionFormat {
+        didSet {
+            UserDefaults.standard.set(defaultFormat.rawValue, forKey: "YesRestoreBackup.DefaultDMGFormat")
+        }
+    }
     var dryRunMode: Bool = false
 
     // Data state
@@ -34,6 +38,7 @@ final class AppController {
     var officialInstallers: [OfficialInstallerItem] = []
     var auditEntries: [AuditLogEntry] = []
     var preflightChecks: [PreflightCheckItem] = []
+    var savedJobLogs: [SavedJobLogFile] = []
 
     // Permission Manager state
     var managedPermissions: [ManagedPermissionItem] = []
@@ -51,15 +56,18 @@ final class AppController {
     var lastUpdateCheckDate: Date?
     var skippedUpdateVersion: String?
 
-    // Loading & Active Job State
+    // Loading & Active Job State (Single + Multi-Mac Parallel Queue)
     var isRefreshingDisks = false
     var isRefreshingInstallers = false
     var verifyingImageID: String?
     var verificationProgress: Double = 0
     var verificationResultText: String?
 
+    var jobs: [ParallelJobState] = []
+    var selectedJobID: UUID?
     var activeJob = ActiveJobState()
     var consoleLines: [String] = []
+    var isPreventingSleep: Bool = false
     var statusBanner: String?
 
     // Coalescing state (non-UI)
@@ -75,6 +83,7 @@ final class AppController {
     private let updateService = AppUpdateService()
     private let executor = CommandExecutionService()
     private let hotPlugWatcher = DiskHotPlugWatcher()
+    private let sleepManager = SleepPreventionManager()
 
     init() {
         let savedPath = UserDefaults.standard.string(forKey: "YesRestoreBackup.ActiveDrivePath")
@@ -89,6 +98,13 @@ final class AppController {
             }
         } else {
             self.activeDrivePath = "/Volumes/os"
+        }
+
+        if let savedFmt = UserDefaults.standard.string(forKey: "YesRestoreBackup.DefaultDMGFormat"),
+           let parsedFmt = DMGCompressionFormat(rawValue: savedFmt) {
+            self.defaultFormat = parsedFmt
+        } else {
+            self.defaultFormat = .ulfo
         }
 
         self.intelModels = catalogService.loadCatalog()
@@ -128,6 +144,22 @@ final class AppController {
         connectedDisks.flatMap { $0.volumes }.filter { $0.detectedOSVersion != nil }
     }
 
+    var runningJobs: [ParallelJobState] {
+        jobs.filter(\.isRunning)
+    }
+
+    var runningJobsCount: Int {
+        runningJobs.count
+    }
+
+    var hasRunningJob: Bool {
+        !runningJobs.isEmpty
+    }
+
+    var runningTargetDiskIDs: Set<String> {
+        Set(runningJobs.compactMap(\.targetDiskID))
+    }
+
     var missingRequiredOSVersions: [(osName: String, osMajor: Int, modelsCount: Int)] {
         let grouped = Dictionary(grouping: intelModels, by: { $0.latestOSMajor })
         let presentMajors = Set(images.map { $0.effectiveOSMajor })
@@ -139,18 +171,37 @@ final class AppController {
             .sorted { $0.osMajor > $1.osMajor }
     }
 
+    // MARK: - Free-Space Guard Helpers
+
+    func driveSpaceReport(requiredBytes: Int64) -> DriveSpaceReport {
+        DriveSpaceGuard.evaluate(drivePath: activeDrivePath, requiredBytes: requiredBytes)
+    }
+
+    func backupSpaceReport(for volume: MountedVolumeInfo?) -> DriveSpaceReport {
+        let required = DriveSpaceGuard.requiredBytesForBackup(sourceUsedBytes: volume?.usedBytes ?? 0)
+        return DriveSpaceGuard.evaluate(drivePath: activeDrivePath, requiredBytes: required)
+    }
+
+    func downloadSpaceReport() -> DriveSpaceReport {
+        DriveSpaceGuard.evaluate(
+            drivePath: activeDrivePath,
+            requiredBytes: DriveSpaceGuard.minimumDownloadAndPackageBytes
+        )
+    }
+
     // MARK: - Refresh All
 
     func refreshAll() async {
         // Run independent dashboard sections concurrently so fast local checks
-        // (preflight, images, audit logs, permissions) populate immediately and
+        // (preflight, images, audit logs, permissions, saved logs) populate immediately and
         // are never blocked behind external disk discovery.
         async let preflightTask: Void = refreshPreflight()
         async let imagesTask: Void = refreshImages()
         async let auditTask: Void = refreshAuditLogs()
+        async let savedLogsTask: Void = refreshSavedJobLogs()
         async let permissionsTask: Void = refreshPermissions()
         async let disksTask: Void = refreshDisks()
-        _ = await (preflightTask, imagesTask, auditTask, permissionsTask, disksTask)
+        _ = await (preflightTask, imagesTask, auditTask, savedLogsTask, permissionsTask, disksTask)
         await checkForUpdatesIfScheduled()
     }
 
@@ -325,6 +376,28 @@ final class AppController {
         auditEntries = await auditSyncService.loadAuditHistory(fromDrive: activeDrivePath)
     }
 
+    func refreshSavedJobLogs() async {
+        savedJobLogs = await auditSyncService.listSavedJobLogs(inDrive: activeDrivePath)
+    }
+
+    func readSavedJobLog(_ log: SavedJobLogFile) async -> String {
+        await auditSyncService.readJobLog(at: log.fileURL)
+    }
+
+    func openSavedJobLogsFolder() {
+        let fm = FileManager.default
+        let driveLogs = URL(fileURLWithPath: activeDrivePath).appendingPathComponent("logs/jobs", isDirectory: true)
+        if fm.fileExists(atPath: driveLogs.path) {
+            NSWorkspace.shared.open(driveLogs)
+            return
+        }
+        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            let fallback = appSupport.appendingPathComponent("YesRestoreBackup/logs/jobs", isDirectory: true)
+            try? fm.createDirectory(at: fallback, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(fallback)
+        }
+    }
+
     func refreshPreflight() async {
         preflightChecks = await auditSyncService.runPreflightChecks(activeDrivePath: activeDrivePath)
     }
@@ -351,12 +424,65 @@ final class AppController {
         await refreshImages()
     }
 
-    // MARK: - Actions via Unified Bundled CLI Engine
+    // MARK: - Image Library Management
 
-    func runTDMRestore(targetDisk: ConnectedDiskInfo, model: IntelMacModel?, overrideImage: OSImageItem?) async {
-        guard !activeJob.isRunning else { return }
+    func revealImageInFinder(_ image: OSImageItem) {
+        NSWorkspace.shared.activateFileViewerSelecting([image.fileURL])
+    }
+
+    func deleteImage(_ image: OSImageItem) async {
+        do {
+            try await libraryService.deleteImage(image)
+            statusBanner = "Deleted \(image.fileName) (\(image.formattedSize) reclaimed)."
+            await refreshImages()
+            await refreshPreflight()
+        } catch {
+            statusBanner = "Delete failed: \(error.localizedDescription)"
+        }
+    }
+
+    func renameImage(_ image: OSImageItem, to newName: String) async {
+        do {
+            let dest = try await libraryService.renameImage(image, to: newName)
+            statusBanner = "Renamed \(image.fileName) -> \(dest.lastPathComponent)."
+            await refreshImages()
+        } catch {
+            statusBanner = "Rename failed: \(error.localizedDescription)"
+        }
+    }
+
+    func recompressImage(_ image: OSImageItem, to format: DMGCompressionFormat) async {
+        guard !hasRunningJob else { return }
+        var args = ["recompress", "--image", image.fileURL.path, "--format", format.rawValue]
+        if dryRunMode {
+            args.append("--dry-run")
+        }
+        await executeEngineJob(
+            title: "Re-compress \(image.fileName) -> \(format.rawValue)",
+            arguments: args,
+            requiresAdmin: false,
+            targetDiskID: nil,
+            allowConcurrent: false
+        )
+        await refreshImages()
+        await refreshPreflight()
+    }
+
+    // MARK: - Actions via Unified Bundled CLI Engine (Single & Multi-Mac Parallel)
+
+    func runTDMRestore(
+        targetDisk: ConnectedDiskInfo,
+        model: IntelMacModel?,
+        overrideImage: OSImageItem?,
+        serialOverride: String? = nil,
+        notes: String? = nil
+    ) async {
         guard targetDisk.isTDMTargetAllowed else {
             statusBanner = targetDisk.safetyBlockReason ?? "Disk is protected."
+            return
+        }
+        guard !runningTargetDiskIDs.contains(targetDisk.id) else {
+            statusBanner = "A restore is already in progress on \(targetDisk.deviceIdentifier)."
             return
         }
 
@@ -367,6 +493,15 @@ final class AppController {
         if let overrideImage {
             args += ["--image", overrideImage.fileURL.path]
         }
+        let cleanedSerial = (serialOverride ?? targetDisk.detectedSerialHint ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanedSerial.isEmpty {
+            args += ["--serial", cleanedSerial]
+        }
+        let cleanedNotes = (notes ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanedNotes.isEmpty {
+            args += ["--notes", cleanedNotes]
+        }
         if dryRunMode {
             args.append("--dry-run")
         }
@@ -374,10 +509,39 @@ final class AppController {
         await executeEngineJob(
             title: "TDM Restore -> \(targetDisk.deviceIdentifier)",
             arguments: args,
-            requiresAdmin: !dryRunMode
+            requiresAdmin: !dryRunMode,
+            targetDiskID: targetDisk.id,
+            allowConcurrent: true
         )
         await refreshDisks()
         await refreshAuditLogs()
+    }
+
+    func runParallelTDMRestores(
+        targets: [ConnectedDiskInfo],
+        model: IntelMacModel?,
+        overrideImage: OSImageItem?,
+        serialOverride: String? = nil,
+        notes: String? = nil
+    ) async {
+        let eligible = targets.filter { $0.isTDMTargetAllowed && !runningTargetDiskIDs.contains($0.id) }
+        guard !eligible.isEmpty else { return }
+
+        let singleSerial = eligible.count == 1 ? serialOverride : nil
+        await withTaskGroup(of: Void.self) { group in
+            for disk in eligible {
+                group.addTask { @MainActor in
+                    let effectiveSerial = singleSerial ?? disk.detectedSerialHint
+                    await self.runTDMRestore(
+                        targetDisk: disk,
+                        model: model,
+                        overrideImage: overrideImage,
+                        serialOverride: effectiveSerial,
+                        notes: notes
+                    )
+                }
+            }
+        }
     }
 
     func runBackupCapture(
@@ -385,7 +549,7 @@ final class AppController {
         outputFileName: String,
         format: DMGCompressionFormat
     ) async {
-        guard !activeJob.isRunning else { return }
+        guard !hasRunningJob else { return }
         let sanitized = outputFileName.hasSuffix(".dmg") ? outputFileName : "\(outputFileName).dmg"
         let outPath = URL(fileURLWithPath: activeDrivePath)
             .appendingPathComponent("imgs/\(sanitized)").path
@@ -404,14 +568,36 @@ final class AppController {
         await executeEngineJob(
             title: "ASR Backup -> \(sanitized)",
             arguments: args,
-            requiresAdmin: !dryRunMode
+            requiresAdmin: !dryRunMode,
+            targetDiskID: nil,
+            allowConcurrent: false
         )
         await refreshImages()
         await refreshPreflight()
     }
 
+    func resetVolumeOOBE(volume: MountedVolumeInfo) async {
+        guard !hasRunningJob else { return }
+        guard volume.mountPoint != "/" else {
+            statusBanner = "Refusing to reset OOBE on Host Mac root volume (/)."
+            return
+        }
+        var args = ["reset-oobe", "--volume", volume.mountPoint, "--yes"]
+        if dryRunMode {
+            args.append("--dry-run")
+        }
+        await executeEngineJob(
+            title: "OOBE Reset -> \(volume.volumeName)",
+            arguments: args,
+            requiresAdmin: !dryRunMode,
+            targetDiskID: nil,
+            allowConcurrent: false
+        )
+        await refreshDisks()
+    }
+
     func downloadAndBuildOfficialDMG(installer: OfficialInstallerItem, format: DMGCompressionFormat) async {
-        guard !activeJob.isRunning else { return }
+        guard !hasRunningJob else { return }
         let outDir = URL(fileURLWithPath: activeDrivePath).appendingPathComponent("imgs").path
 
         var args: [String]
@@ -427,18 +613,55 @@ final class AppController {
         await executeEngineJob(
             title: "macOS \(installer.version) -> DMG",
             arguments: args,
-            requiresAdmin: !dryRunMode
+            requiresAdmin: !dryRunMode,
+            targetDiskID: nil,
+            allowConcurrent: false
         )
         await refreshImages()
         await refreshOfficialInstallers()
+        await refreshPreflight()
+    }
+
+    func flashInstallerToUSB(installer: OfficialInstallerItem, targetDisk: ConnectedDiskInfo) async {
+        guard !hasRunningJob else { return }
+        guard targetDisk.isTDMTargetAllowed else {
+            statusBanner = targetDisk.safetyBlockReason ?? "Selected disk is protected."
+            return
+        }
+        guard let localAppPath = installer.localAppPath, installer.isInstalledLocally else {
+            statusBanner = "Download '\(installer.title)' to /Applications first before flashing to USB."
+            return
+        }
+
+        var args = [
+            "create-usb",
+            "--app", localAppPath,
+            "--disk", targetDisk.deviceNode,
+            "--drive", activeDrivePath,
+            "--yes"
+        ]
+        if dryRunMode {
+            args.append("--dry-run")
+        }
+
+        await executeEngineJob(
+            title: "Bootable USB -> \(targetDisk.deviceIdentifier)",
+            arguments: args,
+            requiresAdmin: !dryRunMode,
+            targetDiskID: targetDisk.id,
+            allowConcurrent: false
+        )
+        await refreshDisks()
     }
 
     func generateMissingManifests() async {
-        guard !activeJob.isRunning else { return }
+        guard !hasRunningJob else { return }
         await executeEngineJob(
             title: "Generate Legacy Image Manifests",
             arguments: ["verify", "--drive", activeDrivePath, "--all", "--generate-manifests"],
-            requiresAdmin: false
+            requiresAdmin: false,
+            targetDiskID: nil,
+            allowConcurrent: false
         )
         await refreshImages()
     }
@@ -483,13 +706,14 @@ final class AppController {
             }
         }
         await refreshImages()
+        await refreshPreflight()
     }
 
     func deployEngineToDrive() async {
         do {
             let message = try await auditSyncService.deployToDrive(targetDrivePath: activeDrivePath)
             statusBanner = message
-            appendConsole("[DEPLOY] \(message)")
+            appendConsoleLine("[DEPLOY] \(message)", toJobID: selectedJobID)
             auditSyncService.postNotification(title: AppMetadata.appName, body: "Deployed standalone App & Recovery CLI to \(activeDrivePath).")
             await refreshPreflight()
         } catch {
@@ -498,19 +722,65 @@ final class AppController {
     }
 
     func runQuickHardwareInfoCLI() async {
-        guard !activeJob.isRunning else { return }
+        guard !hasRunningJob else { return }
         await executeEngineJob(
             title: "Hardware & Catalog Diagnostics",
             arguments: ["info", "--drive", activeDrivePath],
-            requiresAdmin: false
+            requiresAdmin: false,
+            targetDiskID: nil,
+            allowConcurrent: false
         )
     }
 
+    // MARK: - Job Selection & Cancellation
+
+    func selectJob(_ id: UUID) {
+        selectedJobID = id
+        syncSelectedJobMirror()
+    }
+
+    func clearSelectedConsole() {
+        consoleLines.removeAll()
+        if let id = selectedJobID, let idx = jobs.firstIndex(where: { $0.id == id }), !jobs[idx].isRunning {
+            jobs[idx].consoleLines.removeAll()
+        }
+    }
+
+    func cancelJob(id: UUID) async {
+        await executor.cancelJob(id: id)
+        if let idx = jobs.firstIndex(where: { $0.id == id }) {
+            jobs[idx].isRunning = false
+            jobs[idx].completedAt = Date()
+            jobs[idx].currentStep = "Cancelled"
+            jobs[idx].lastResultMessage = "\(jobs[idx].title) cancelled by user."
+            jobs[idx].didFail = true
+            jobs[idx].consoleLines.append("[CANCELLED] Job terminated by user.")
+        }
+        syncSelectedJobMirror()
+    }
+
     func cancelActiveJob() async {
-        await executor.cancelActiveProcess()
-        activeJob.isRunning = false
-        activeJob.currentStep = "Cancelled"
-        appendConsole("[CANCELLED] Job terminated by user.")
+        if let id = selectedJobID {
+            await cancelJob(id: id)
+        } else {
+            await cancelAllJobs()
+        }
+    }
+
+    func cancelAllJobs() async {
+        await executor.cancelAllProcesses()
+        let now = Date()
+        for idx in jobs.indices where jobs[idx].isRunning {
+            jobs[idx].isRunning = false
+            jobs[idx].completedAt = now
+            jobs[idx].currentStep = "Cancelled"
+            jobs[idx].lastResultMessage = "\(jobs[idx].title) cancelled by user."
+            jobs[idx].didFail = true
+            jobs[idx].consoleLines.append("[CANCELLED] Job terminated by user.")
+        }
+        sleepManager.releaseAll()
+        isPreventingSleep = false
+        syncSelectedJobMirror()
     }
 
     func pickDriveFolder() {
@@ -551,74 +821,180 @@ final class AppController {
         statusBanner = "Exported \(auditEntries.count) audit record(s) to \(dest.lastPathComponent)."
     }
 
+    func exportQCPDF(for entry: AuditLogEntry) {
+        guard let pdfData = QCPDFReportGenerator.generatePDFData(for: entry) else {
+            statusBanner = "Unable to generate PDF QC Certificate."
+            return
+        }
+        let safeSerial = entry.serial.replacingOccurrences(of: "/", with: "-")
+        let safeModel = entry.modelID.replacingOccurrences(of: ",", with: "_")
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "QC_\(safeSerial)_\(safeModel).pdf"
+        panel.allowedContentTypes = [.pdf]
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+
+        do {
+            try pdfData.write(to: dest, options: .atomic)
+            statusBanner = "Saved PDF QC Certificate to \(dest.lastPathComponent)."
+            NSWorkspace.shared.activateFileViewerSelecting([dest])
+        } catch {
+            statusBanner = "Failed to save PDF QC Certificate: \(error.localizedDescription)"
+        }
+    }
+
     // MARK: - Internal Engine Execution
 
-    private func executeEngineJob(title: String, arguments: [String], requiresAdmin: Bool) async {
-        activeJob = ActiveJobState(
+    private func executeEngineJob(
+        title: String,
+        arguments: [String],
+        requiresAdmin: Bool,
+        targetDiskID: String?,
+        allowConcurrent: Bool
+    ) async {
+        if !allowConcurrent && hasRunningJob { return }
+
+        let jobID = UUID()
+        let startHeader = "=== \(title)\(dryRunMode ? " [DRY-RUN]" : "") ==="
+        let job = ParallelJobState(
+            id: jobID,
+            targetDiskID: targetDiskID,
             title: title,
             currentStep: "Starting...",
             progress: 0.05,
             isRunning: true,
             isDryRun: dryRunMode,
+            didFail: false,
             lastResultMessage: nil,
-            didFail: false
+            startedAt: Date(),
+            completedAt: nil,
+            consoleLines: [startHeader],
+            savedLogURL: nil
         )
-        consoleLines.removeAll()
-        appendConsole("=== \(title) \(dryRunMode ? "[DRY-RUN]" : "") ===")
+        jobs.append(job)
+        trimOldCompletedJobs()
+        selectedJobID = jobID
+        syncSelectedJobMirror()
+
+        sleepManager.beginActivity(reason: "\(AppMetadata.appName): \(title)")
+        isPreventingSleep = sleepManager.isPreventingSleep
+        defer {
+            sleepManager.endActivity()
+            isPreventingSleep = sleepManager.isPreventingSleep
+        }
 
         let exitCode = await executor.runBundledEngine(
+            jobID: jobID,
             arguments: arguments,
             requiresAdmin: requiresAdmin
         ) { [weak self] event in
             guard let self else { return }
             Task { @MainActor in
-                self.handleEngineEvent(event)
+                self.handleEngineEvent(event, forJobID: jobID)
             }
         }
 
-        activeJob.isRunning = false
-        if exitCode == 0 {
-            activeJob.progress = 1.0
-            activeJob.didFail = false
-            if activeJob.lastResultMessage == nil {
-                activeJob.lastResultMessage = "\(title) completed successfully."
+        var finalLines: [String] = []
+        if let idx = jobs.firstIndex(where: { $0.id == jobID }) {
+            let wasAlreadyCancelled = jobs[idx].currentStep == "Cancelled"
+            jobs[idx].isRunning = false
+            jobs[idx].completedAt = Date()
+            if !wasAlreadyCancelled {
+                if exitCode == 0 {
+                    jobs[idx].progress = 1.0
+                    jobs[idx].didFail = false
+                    if jobs[idx].lastResultMessage == nil {
+                        jobs[idx].lastResultMessage = "\(title) completed successfully."
+                    }
+                    auditSyncService.postNotification(title: AppMetadata.appName, body: "\(title) completed successfully.")
+                } else {
+                    jobs[idx].didFail = true
+                    jobs[idx].lastResultMessage = "\(title) failed (exit code \(exitCode))."
+                    auditSyncService.postNotification(title: AppMetadata.appName, body: "\(title) failed (exit code \(exitCode)).")
+                }
             }
-            auditSyncService.postNotification(title: AppMetadata.appName, body: "\(title) completed successfully.")
-        } else {
-            activeJob.didFail = true
-            activeJob.lastResultMessage = "\(title) failed (exit code \(exitCode))."
-            auditSyncService.postNotification(title: AppMetadata.appName, body: "\(title) failed (exit code \(exitCode)).")
+            finalLines = jobs[idx].consoleLines
+        }
+        syncSelectedJobMirror()
+
+        if !finalLines.isEmpty {
+            let savedURL = await auditSyncService.saveJobLog(
+                title: title,
+                lines: finalLines,
+                toDrive: activeDrivePath
+            )
+            if let savedURL, let idx = jobs.firstIndex(where: { $0.id == jobID }) {
+                jobs[idx].savedLogURL = savedURL
+                syncSelectedJobMirror()
+            }
+            await refreshSavedJobLogs()
         }
     }
 
-    private func handleEngineEvent(_ event: EngineStreamEvent) {
+    private func handleEngineEvent(_ event: EngineStreamEvent, forJobID jobID: UUID) {
+        guard let idx = jobs.firstIndex(where: { $0.id == jobID }) else { return }
         switch event {
         case .step(let phase, let msg):
-            activeJob.currentStep = "\(phase) \(msg)"
-            appendConsole("[\(phase)] \(msg)")
+            jobs[idx].currentStep = "\(phase) \(msg)"
+            appendConsoleLine("[\(phase)] \(msg)", toJobIndex: idx)
         case .progress(let pct, let msg):
-            activeJob.progress = pct
-            if !msg.isEmpty { activeJob.currentStep = msg }
+            jobs[idx].progress = pct
+            if !msg.isEmpty { jobs[idx].currentStep = msg }
         case .info(let msg):
-            appendConsole("[INFO] \(msg)")
+            appendConsoleLine("[INFO] \(msg)", toJobIndex: idx)
         case .warning(let msg):
-            appendConsole("[WARN] \(msg)")
+            appendConsoleLine("[WARN] \(msg)", toJobIndex: idx)
         case .error(let msg):
-            appendConsole("[ERROR] \(msg)")
-            activeJob.lastResultMessage = msg
+            appendConsoleLine("[ERROR] \(msg)", toJobIndex: idx)
+            jobs[idx].lastResultMessage = msg
         case .done(let msg):
-            activeJob.lastResultMessage = msg
-            activeJob.progress = 1.0
-            appendConsole("[DONE] \(msg)")
+            jobs[idx].lastResultMessage = msg
+            jobs[idx].progress = 1.0
+            appendConsoleLine("[DONE] \(msg)", toJobIndex: idx)
         case .rawLine(let line):
-            appendConsole(line)
+            appendConsoleLine(line, toJobIndex: idx)
+        }
+        if selectedJobID == jobID {
+            syncSelectedJobMirror()
         }
     }
 
-    private func appendConsole(_ line: String) {
-        consoleLines.append(line)
-        if consoleLines.count > 1000 {
-            consoleLines.removeFirst(consoleLines.count - 1000)
+    private func appendConsoleLine(_ line: String, toJobIndex idx: Int) {
+        jobs[idx].consoleLines.append(line)
+        if jobs[idx].consoleLines.count > 1000 {
+            jobs[idx].consoleLines.removeFirst(jobs[idx].consoleLines.count - 1000)
+        }
+    }
+
+    private func appendConsoleLine(_ line: String, toJobID jobID: UUID?) {
+        if let jobID, let idx = jobs.firstIndex(where: { $0.id == jobID }) {
+            appendConsoleLine(line, toJobIndex: idx)
+            syncSelectedJobMirror()
+        } else {
+            consoleLines.append(line)
+            if consoleLines.count > 1000 {
+                consoleLines.removeFirst(consoleLines.count - 1000)
+            }
+        }
+    }
+
+    private func syncSelectedJobMirror() {
+        if let id = selectedJobID, let job = jobs.first(where: { $0.id == id }) {
+            activeJob = job.asActiveJobState()
+            consoleLines = job.consoleLines
+        } else if let latest = jobs.last {
+            selectedJobID = latest.id
+            activeJob = latest.asActiveJobState()
+            consoleLines = latest.consoleLines
+        }
+    }
+
+    private func trimOldCompletedJobs() {
+        while jobs.count > 12 {
+            if let removableIdx = jobs.firstIndex(where: { !$0.isRunning && $0.id != selectedJobID }) {
+                jobs.remove(at: removableIdx)
+            } else {
+                break
+            }
         }
     }
 

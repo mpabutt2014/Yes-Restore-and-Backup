@@ -57,7 +57,6 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
                 )
             }
 
-            // Determine which images are actually matched by at least one Intel Mac model
             let modelService = ModelCatalogService()
             var usedFileNames = Set<String>()
             for model in catalog {
@@ -80,6 +79,48 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
                 )
             }
             .sorted { $0.fileName.localizedCaseInsensitiveCompare($1.fileName) == .orderedAscending }
+        }.value
+    }
+
+    /// Permanently deletes a `.dmg` image and its optional sidecar `.json` manifest.
+    nonisolated func deleteImage(_ image: OSImageItem) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: image.fileURL.path) {
+                try fm.removeItem(at: image.fileURL)
+            }
+            let manifestURL = image.fileURL.deletingPathExtension().appendingPathExtension("json")
+            if fm.fileExists(atPath: manifestURL.path) {
+                try? fm.removeItem(at: manifestURL)
+            }
+        }.value
+    }
+
+    /// Renames a `.dmg` image (and matching `.json` sidecar manifest if present).
+    nonisolated func renameImage(_ image: OSImageItem, to newName: String) async throws -> URL {
+        try await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            let cleaned = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else {
+                throw NSError(domain: "YesRestoreBackup", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "New image name cannot be empty."
+                ])
+            }
+            let finalFileName = cleaned.lowercased().hasSuffix(".dmg") ? cleaned : "\(cleaned).dmg"
+            let destURL = image.fileURL.deletingLastPathComponent().appendingPathComponent(finalFileName)
+            guard !fm.fileExists(atPath: destURL.path) else {
+                throw NSError(domain: "YesRestoreBackup", code: 3, userInfo: [
+                    NSLocalizedDescriptionKey: "An image named '\(finalFileName)' already exists."
+                ])
+            }
+
+            try fm.moveItem(at: image.fileURL, to: destURL)
+            let oldManifest = image.fileURL.deletingPathExtension().appendingPathExtension("json")
+            if fm.fileExists(atPath: oldManifest.path) {
+                let newManifest = destURL.deletingPathExtension().appendingPathExtension("json")
+                try? fm.moveItem(at: oldManifest, to: newManifest)
+            }
+            return destURL
         }.value
     }
 
@@ -166,7 +207,6 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
                     return
                 }
 
-                // Fallback: list any locally downloaded Install macOS*.app bundles in /Applications
                 let fallback = localApps.map { (name, path) in
                     let inferred = ModelCatalogService.inferOS(fromFileName: name)
                     return OfficialInstallerItem(
@@ -227,7 +267,6 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
             )
         }
 
-        // Deduplicate by version+build and sort newest first
         var seen = Set<String>()
         return items
             .filter { seen.insert($0.id).inserted }

@@ -26,8 +26,6 @@ final class DiskHotPlugWatcher: @unchecked Sendable {
         stop()
         queue.sync {
             self.onChange = onChange
-            // Ignore DiskArbitration's initial flood of already-attached disks on startup;
-            // ContentView.task already performs the initial full refresh.
             self.readyAfterUptime = ProcessInfo.processInfo.systemUptime + 2.0
 
             guard let session = DASessionCreate(kCFAllocatorDefault) else { return }
@@ -54,7 +52,6 @@ final class DiskHotPlugWatcher: @unchecked Sendable {
     }
 
     private func scheduleDebouncedNotification() {
-        // Called on `queue` by DiskArbitration callbacks
         guard ProcessInfo.processInfo.systemUptime >= readyAfterUptime else { return }
         debounceWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -82,7 +79,7 @@ final class DiskHotPlugWatcher: @unchecked Sendable {
 }
 
 /// Parses native `diskutil list -plist` and `diskutil info -plist` output to enumerate
-/// disks, Thunderbolt TDM targets, mounted macOS volumes, and safety locks.
+/// disks, Thunderbolt TDM targets, mounted macOS volumes, OOBE/MDM flags, and safety locks.
 nonisolated struct DiskDiscoveryService: Sendable {
     private static let discoveryQueue = DispatchQueue(
         label: "com.yesrestorebackup.diskdiscovery",
@@ -90,8 +87,6 @@ nonisolated struct DiskDiscoveryService: Sendable {
     )
 
     nonisolated func discoverDisks(activeImagingDrivePath: String) async -> [ConnectedDiskInfo] {
-        // Run blocking subprocess calls on a dedicated DispatchQueue instead of Swift's
-        // cooperative thread pool so disk discovery can never starve actors or CLI execution.
         await withCheckedContinuation { continuation in
             Self.discoveryQueue.async {
                 let disks = Self.discoverDisksSync(activeImagingDrivePath: activeImagingDrivePath)
@@ -113,8 +108,6 @@ nonisolated struct DiskDiscoveryService: Sendable {
             ? (Self.diskInfo(for: activeImagingDrivePath)?["ParentWholeDisk"] as? String)
             : nil
 
-        // Preserve full child dictionaries from `diskutil list -plist` so we only inspect mounted volumes
-        // instead of spawning `diskutil info` for dozens of unmounted/helper partitions.
         var partitionMap: [String: [[String: Any]]] = [:]
         for entry in allDisksAndPartitions {
             if let devID = entry["DeviceIdentifier"] as? String {
@@ -129,7 +122,6 @@ nonisolated struct DiskDiscoveryService: Sendable {
             }
         }
 
-        // Map APFS synthesized containers back to their physical store whole disks
         var physicalToSynthesized: [String: [String]] = [:]
         for entry in allDisksAndPartitions {
             if let synthID = entry["DeviceIdentifier"] as? String,
@@ -148,7 +140,6 @@ nonisolated struct DiskDiscoveryService: Sendable {
         for wholeID in wholeDisks {
             guard let info = Self.diskInfo(for: wholeID) else { continue }
 
-            // Skip synthesized APFS container pseudo-disks at the top level (we attach their volumes to their physical disk)
             let isVirtualOrSynthesized = (info["VirtualOrPhysical"] as? String)?.lowercased() == "virtual"
             let isDiskImage = (info["BusProtocol"] as? String)?.localizedCaseInsensitiveContains("Disk Image") == true
             if isVirtualOrSynthesized && !isDiskImage {
@@ -188,13 +179,12 @@ nonisolated struct DiskDiscoveryService: Sendable {
                 let vSize = (child["Size"] as? Int64)
                     ?? Int64((child["Size"] as? NSNumber)?.int64Value ?? 0)
 
-                // Read free space natively via URL resourceValues (instant, zero subprocesses)
                 let mountURL = URL(fileURLWithPath: mountPoint)
                 let capVals = try? mountURL.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey])
                 let resolvedTotal = vSize > 0 ? vSize : Int64(capVals?.volumeTotalCapacity ?? 0)
                 let resolvedFree = Int64(capVals?.volumeAvailableCapacity ?? 0)
 
-                let (osVer, osBuild, isIntelOS) = Self.inspectMountedSystemVolume(at: mountPoint)
+                let inspection = Self.inspectMountedSystemVolume(at: mountPoint)
 
                 mountedVolumes.append(
                     MountedVolumeInfo(
@@ -206,9 +196,13 @@ nonisolated struct DiskDiscoveryService: Sendable {
                         fileSystem: fs,
                         sizeBytes: resolvedTotal,
                         freeBytes: resolvedFree,
-                        detectedOSVersion: osVer,
-                        detectedOSBuild: osBuild,
-                        isIntelSystemVolume: isIntelOS
+                        detectedOSVersion: inspection.osVersion,
+                        detectedOSBuild: inspection.osBuild,
+                        isIntelSystemVolume: inspection.isIntel,
+                        isOOBEReady: inspection.isOOBEReady,
+                        hasMDMProfile: inspection.hasMDM,
+                        detectedModelHint: inspection.modelHint,
+                        detectedSerialHint: inspection.serialHint
                     )
                 )
             }
@@ -264,6 +258,17 @@ nonisolated struct DiskDiscoveryService: Sendable {
         return stripped
     }
 
+    /// Extracts an Intel Mac model identifier (e.g., `MacBookPro16,1`) from any text/plist string.
+    nonisolated static func extractIntelModelIdentifier(from text: String) -> String? {
+        let pattern = #"\b(MacBookPro|MacBookAir|MacBook|iMacPro|iMac|Macmini|MacPro)\d+,\d+\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range, in: text) else {
+            return nil
+        }
+        return String(text[range])
+    }
+
     private nonisolated static func diskInfo(for target: String) -> [String: Any]? {
         guard let data = runSync("/usr/sbin/diskutil", arguments: ["info", "-plist", target]),
               let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
@@ -272,25 +277,106 @@ nonisolated struct DiskDiscoveryService: Sendable {
         return dict
     }
 
-    private nonisolated static func inspectMountedSystemVolume(at mountPoint: String) -> (String?, String?, Bool) {
-        let sysVerURL = URL(fileURLWithPath: mountPoint)
-            .appendingPathComponent("System/Library/CoreServices/SystemVersion.plist")
+    private nonisolated struct VolumeInspectionResult {
+        let osVersion: String?
+        let osBuild: String?
+        let isIntel: Bool
+        let isOOBEReady: Bool
+        let hasMDM: Bool
+        let modelHint: String?
+        let serialHint: String?
+    }
+
+    private nonisolated static func inspectMountedSystemVolume(at mountPoint: String) -> VolumeInspectionResult {
+        let fm = FileManager.default
+        let mountURL = URL(fileURLWithPath: mountPoint)
+        let dataCompanionPath = mountPoint == "/" ? "/" : "\(mountPoint) - Data"
+        let dataRoots = fm.fileExists(atPath: dataCompanionPath) && dataCompanionPath != mountPoint
+            ? [mountPoint, dataCompanionPath]
+            : [mountPoint]
+
+        // 1. Check MDM/DEP enrollment markers on volume or companion Data volume
+        var hasMDM = false
+        for root in dataRoots {
+            let mdmMarkers = [
+                "\(root)/private/var/db/ConfigurationProfiles/Settings/.cloudConfigHasActivationRecord",
+                "\(root)/private/var/db/ConfigurationProfiles/Settings/.cloudConfigRecordFound",
+                "\(root)/private/var/db/ConfigurationProfiles/Settings/.cloudConfigProfileInstalled"
+            ]
+            if mdmMarkers.contains(where: { fm.fileExists(atPath: $0) }) {
+                hasMDM = true
+                break
+            }
+        }
+
+        // 2. Check OOBE / "Hello" screen readiness (absence of .AppleSetupDone)
+        var setupDoneExists = false
+        for root in dataRoots {
+            let setupMarkers = [
+                "\(root)/var/db/.AppleSetupDone",
+                "\(root)/private/var/db/.AppleSetupDone"
+            ]
+            if setupMarkers.contains(where: { fm.fileExists(atPath: $0) }) {
+                setupDoneExists = true
+                break
+            }
+        }
+
+        // 3. Best-effort Model & Serial hint detection from SystemConfiguration / SystemProfiler plists
+        var modelHint: String?
+        var serialHint: String?
+        for root in dataRoots {
+            let profilerPath = "\(root)/Library/Preferences/SystemConfiguration/com.apple.SystemProfiler.plist"
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: profilerPath)),
+               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+                let dumped = String(describing: plist)
+                if modelHint == nil {
+                    modelHint = extractIntelModelIdentifier(from: dumped)
+                }
+            }
+            let activationPlist = "\(root)/private/var/db/ConfigurationProfiles/Settings/.cloudConfigRecordFound"
+            if serialHint == nil,
+               let data = try? Data(contentsOf: URL(fileURLWithPath: activationPlist)),
+               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+               let sn = plist["SerialNumber"] as? String, !sn.isEmpty {
+                serialHint = sn
+            }
+        }
+
+        // 4. Read SystemVersion.plist & verify x86_64 architecture
+        let sysVerURL = mountURL.appendingPathComponent("System/Library/CoreServices/SystemVersion.plist")
         guard let data = try? Data(contentsOf: sysVerURL),
               let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
-            return (nil, nil, false)
+            return VolumeInspectionResult(
+                osVersion: nil,
+                osBuild: nil,
+                isIntel: false,
+                isOOBEReady: !setupDoneExists,
+                hasMDM: hasMDM,
+                modelHint: modelHint,
+                serialHint: serialHint
+            )
         }
         let version = dict["ProductVersion"] as? String
         let build = dict["ProductBuildVersion"] as? String
 
-        // Verify Intel x86_64 binary presence via native /usr/bin/lipo
-        let launchdPath = URL(fileURLWithPath: mountPoint).appendingPathComponent("sbin/launchd").path
+        let launchdPath = mountURL.appendingPathComponent("sbin/launchd").path
         var isIntel = false
-        if FileManager.default.fileExists(atPath: launchdPath),
+        if fm.fileExists(atPath: launchdPath),
            let outData = runSync("/usr/bin/lipo", arguments: ["-archs", launchdPath]),
            let archs = String(data: outData, encoding: .utf8) {
             isIntel = archs.contains("x86_64")
         }
-        return (version, build, isIntel)
+
+        return VolumeInspectionResult(
+            osVersion: version,
+            osBuild: build,
+            isIntel: isIntel,
+            isOOBEReady: !setupDoneExists,
+            hasMDM: hasMDM,
+            modelHint: modelHint,
+            serialHint: serialHint
+        )
     }
 
     private nonisolated static func runSync(_ executable: String, arguments: [String]) -> Data? {

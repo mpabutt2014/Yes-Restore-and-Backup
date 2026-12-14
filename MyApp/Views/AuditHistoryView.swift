@@ -10,23 +10,46 @@ import SwiftUI
 struct AuditHistoryView: View {
     @Bindable var controller: AppController
     @State private var searchText = ""
+    @State private var statusFilter: AuditStatusFilter = .all
+    @State private var dateFilter: AuditDateFilter = .allTime
+
+    private var stats: AuditSummaryStats {
+        AuditAndSyncService.computeSummaryStats(entries: controller.auditEntries)
+    }
 
     private var filteredEntries: [AuditLogEntry] {
-        guard !searchText.isEmpty else { return controller.auditEntries }
-        return controller.auditEntries.filter { entry in
-            entry.serial.localizedCaseInsensitiveContains(searchText)
-            || entry.modelID.localizedCaseInsensitiveContains(searchText)
-            || entry.modelName.localizedCaseInsensitiveContains(searchText)
-            || entry.image.localizedCaseInsensitiveContains(searchText)
-            || entry.mode.localizedCaseInsensitiveContains(searchText)
-        }
+        AuditAndSyncService.filterEntries(
+            controller.auditEntries,
+            searchText: searchText,
+            statusFilter: statusFilter,
+            dateFilter: dateFilter
+        )
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                TextField("Filter by serial, model, image, or mode…", text: $searchText)
+        VStack(alignment: .leading, spacing: 14) {
+            kpiStrip
+                .padding([.horizontal, .top], 20)
+
+            HStack(spacing: 10) {
+                TextField("Filter by serial, model, image, mode, or notes…", text: $searchText)
                     .textFieldStyle(.roundedBorder)
+
+                Picker("Status", selection: $statusFilter) {
+                    ForEach(AuditStatusFilter.allCases) { f in
+                        Text(f.rawValue).tag(f)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 105)
+
+                Picker("Date", selection: $dateFilter) {
+                    ForEach(AuditDateFilter.allCases) { f in
+                        Text(f.rawValue).tag(f)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 125)
 
                 Button {
                     controller.exportAuditCSV()
@@ -41,18 +64,22 @@ struct AuditHistoryView: View {
                     Label("Reload", systemImage: "arrow.clockwise")
                 }
             }
-            .padding([.horizontal, .top], 20)
+            .padding(.horizontal, 20)
 
             if filteredEntries.isEmpty {
                 ContentUnavailableView(
-                    "No Audit Logs Yet",
+                    controller.auditEntries.isEmpty ? "No Audit Logs Yet" : "No Matching Audit Records",
                     systemImage: "list.bullet.clipboard",
-                    description: Text("Restore and QC records logged by Recovery Mode or Target Disk Mode will appear here from \(controller.activeDrivePath)/logs/restore_history.csv.")
+                    description: Text(
+                        controller.auditEntries.isEmpty
+                            ? "Restore and QC records logged by Recovery Mode or Target Disk Mode will appear here from \(controller.activeDrivePath)/logs/restore_history.csv."
+                            : "Try clearing the search text or status/date filters."
+                    )
                 )
             } else {
                 List(filteredEntries) { entry in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 8) {
                             Image(systemName: entry.isSuccess ? "checkmark.circle.fill" : "xmark.circle.fill")
                                 .foregroundStyle(entry.isSuccess ? .green : .red)
                             Text("\(entry.modelID) — \(entry.modelName)")
@@ -67,6 +94,13 @@ struct AuditHistoryView: View {
                             Text(entry.timestamp)
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                            Button {
+                                controller.exportQCPDF(for: entry)
+                            } label: {
+                                Label("PDF QC", systemImage: "doc.richtext")
+                            }
+                            .controlSize(.small)
+                            .help("Export printable 1-page PDF Quality Control Certificate")
                         }
 
                         HStack(spacing: 14) {
@@ -78,6 +112,12 @@ struct AuditHistoryView: View {
                         }
                         .font(.caption)
                         .foregroundStyle(.secondary)
+
+                        if !entry.notes.isEmpty {
+                            Text("Notes: \(entry.notes)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .padding(.vertical, 4)
                 }
@@ -85,5 +125,59 @@ struct AuditHistoryView: View {
             }
         }
         .navigationTitle("Audit & QC History")
+    }
+
+    private var kpiStrip: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 12)], spacing: 12) {
+            kpiTile(
+                title: "Total Restores",
+                value: "\(stats.totalCount)",
+                subtitle: "\(filteredEntries.count) matching filter",
+                icon: "checkmark.seal.fill",
+                tint: .blue
+            )
+            kpiTile(
+                title: "Restored Today",
+                value: "\(stats.todayCount)",
+                subtitle: "Today's throughput",
+                icon: "calendar",
+                tint: .purple
+            )
+            kpiTile(
+                title: "QC Pass Rate",
+                value: stats.totalCount > 0 ? String(format: "%.1f%%", stats.passRatePercent) : "—",
+                subtitle: "\(stats.successCount) passed / \(stats.totalCount - stats.successCount) failed",
+                icon: "chart.line.uptrend.xyaxis",
+                tint: stats.passRatePercent >= 90 || stats.totalCount == 0 ? .green : .orange
+            )
+            kpiTile(
+                title: "Avg Duration",
+                value: stats.totalCount > 0 ? stats.formattedAverageDuration : "—",
+                subtitle: "Per Intel Mac restore",
+                icon: "timer",
+                tint: .teal
+            )
+        }
+    }
+
+    private func kpiTile(title: String, value: String, subtitle: String, icon: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Image(systemName: icon)
+                    .foregroundStyle(tint)
+                Spacer()
+                Text(value)
+                    .font(.title3.bold().monospacedDigit())
+            }
+            Text(title)
+                .font(.caption.bold())
+            Text(subtitle)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.35))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 }
