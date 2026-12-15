@@ -15,7 +15,7 @@ SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.1.0"
+ENGINE_VERSION="2.2.0"
 
 # Resolve bundled data & helper paths
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
@@ -1507,17 +1507,470 @@ cmd_sysprep() {
 }
 
 # ------------------------------------------------------------------------------
-# Subcommand: create-usb (Bootable macOS Installer USB via createinstallmedia)
+# Local Installer Resolver (.app / .pkg / .dmg -> Install macOS*.app)
 # ------------------------------------------------------------------------------
 
-cmd_create_usb() {
-    local installer_app=""
+RESOLVED_INSTALLER_APP=""
+
+# Sets RESOLVED_INSTALLER_APP without running in a subshell so EXIT trap cleans up temp mounts/dirs.
+resolve_installer_app_from_input() {
+    local input_path="$1"
+    RESOLVED_INSTALLER_APP=""
+
+    if [[ -z "$input_path" ]]; then
+        emit_error "Installer path is required (.app, .pkg, or .dmg)."
+        return 1
+    fi
+
+    local lower_path="${input_path:l}"
+
+    if [[ "$lower_path" == *.app ]]; then
+        if [[ ! -d "$input_path" ]]; then
+            emit_error "Installer .app bundle not found: $input_path"
+            return 1
+        fi
+        RESOLVED_INSTALLER_APP="$input_path"
+        return 0
+    fi
+
+    if [[ "$lower_path" == *.pkg ]]; then
+        if [[ ! -f "$input_path" ]]; then
+            emit_error "Installer .pkg file not found: $input_path"
+            return 1
+        fi
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            emit_info "[DRY-RUN] Would expand $input_path via /usr/sbin/pkgutil --expand-full into temp staging dir and locate Install macOS*.app"
+            RESOLVED_INSTALLER_APP="/tmp/DryRun_Install_macOS.app"
+            return 0
+        fi
+
+        local stage_dir="${TMPDIR:-/tmp}/.yes_pkg_stage_$$"
+        CLEANUP_PATHS+=("$stage_dir")
+        /bin/rm -rf "$stage_dir" 2>/dev/null || true
+        emit_info "Expanding ${input_path:t} via pkgutil --expand-full (built-in macOS tool)..."
+        /usr/sbin/pkgutil --expand-full "$input_path" "$stage_dir"
+
+        local found_app
+        found_app="$(/usr/bin/find "$stage_dir" -maxdepth 5 -type d -name "Install macOS*.app" 2>/dev/null | /usr/bin/head -n 1 || true)"
+        if [[ -z "$found_app" || ! -d "$found_app" ]]; then
+            emit_error "Expanded ${input_path:t}, but no 'Install macOS*.app' bundle was found inside."
+            return 1
+        fi
+        emit_info "Resolved installer app from package: ${found_app:t}"
+        RESOLVED_INSTALLER_APP="$found_app"
+        return 0
+    fi
+
+    if [[ "$lower_path" == *.dmg ]]; then
+        if [[ ! -f "$input_path" ]]; then
+            emit_error "Installer .dmg file not found: $input_path"
+            return 1
+        fi
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            emit_info "[DRY-RUN] Would attach $input_path read-only via hdiutil and locate Install macOS*.app (or nested .pkg)"
+            RESOLVED_INSTALLER_APP="/tmp/DryRun_Install_macOS.app"
+            return 0
+        fi
+
+        emit_info "Mounting ${input_path:t} read-only to locate macOS installer..."
+        local attach_out base_dev mount_pt
+        attach_out="$(/usr/bin/hdiutil attach "$input_path" -nobrowse -readonly 2>&1)"
+        base_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+/{print $1; f=1}')"
+        base_dev="${base_dev%s*}"
+        [[ -n "$base_dev" ]] && CLEANUP_ATTACHED_DISKS+=("$base_dev")
+        mount_pt="$(echo "$attach_out" | /usr/bin/awk '!f && /\/Volumes\//{sub(/^.*\/Volumes\//, "/Volumes/"); print; f=1}')"
+
+        if [[ -z "$mount_pt" || ! -d "$mount_pt" ]]; then
+            emit_error "Failed to mount installer DMG: $input_path"
+            return 1
+        fi
+
+        local found_app
+        found_app="$(/usr/bin/find "$mount_pt" -maxdepth 3 -type d -name "Install macOS*.app" 2>/dev/null | /usr/bin/head -n 1 || true)"
+        if [[ -n "$found_app" && -d "$found_app" ]]; then
+            emit_info "Resolved installer app inside DMG: ${found_app:t}"
+            RESOLVED_INSTALLER_APP="$found_app"
+            return 0
+        fi
+
+        local nested_pkg
+        nested_pkg="$(/usr/bin/find "$mount_pt" -maxdepth 3 -type f -name "*.pkg" 2>/dev/null | /usr/bin/head -n 1 || true)"
+        if [[ -n "$nested_pkg" && -f "$nested_pkg" ]]; then
+            emit_info "Found nested installer package inside DMG: ${nested_pkg:t}"
+            resolve_installer_app_from_input "$nested_pkg"
+            return $?
+        fi
+
+        emit_error "No 'Install macOS*.app' or installer .pkg found inside mounted DMG: ${input_path:t}"
+        return 1
+    fi
+
+    emit_error "Unsupported installer format: ${input_path:t}. Select a macOS .app, .pkg, or .dmg file."
+    return 1
+}
+
+# ------------------------------------------------------------------------------
+# Subcommand: fetch-master (Resumable Golden Master "Hello"-Screen DMG Download)
+# ------------------------------------------------------------------------------
+
+cmd_fetch_master() {
+    local url=""
+    local drive="$DRIVE_ROOT"
+    local out_name=""
+    local expected_sha=""
+    local os_name=""
+    local os_version=""
+    local os_build=""
+    local start_sec=$SECONDS
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --url) url="${2:-}"; shift 2 ;;
+            --drive) drive="${2:-$DRIVE_ROOT}"; shift 2 ;;
+            --out-name) out_name="${2:-}"; shift 2 ;;
+            --sha256) expected_sha="${2:-}"; shift 2 ;;
+            --os-name) os_name="${2:-}"; shift 2 ;;
+            --os-version) os_version="${2:-}"; shift 2 ;;
+            --os-build) os_build="${2:-}"; shift 2 ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            *) emit_error "Unknown fetch-master option: $1"; exit 1 ;;
+        esac
+    done
+
+    banner
+    if [[ -z "$url" ]]; then
+        emit_error "fetch-master requires --url <https://... or file://...>."
+        exit 1
+    fi
+
+    # Normalize local paths into file:// URL for curl
+    if [[ "$url" == /* ]]; then
+        url="file://$url"
+    fi
+
+    if [[ -z "$out_name" ]]; then
+        local url_no_query="${url%%\?*}"
+        out_name="${url_no_query##*/}"
+        out_name="${out_name//%20/_}"
+    fi
+    [[ -z "$out_name" ]] && out_name="Master_Restore.dmg"
+    [[ "${out_name:l}" != *.dmg ]] && out_name="${out_name}.dmg"
+
+    local imgs_dir="$drive/imgs"
+    local dest_dmg="$imgs_dir/$out_name"
+    local part_file="$imgs_dir/.yes_master_dl_${out_name}.part"
+
+    emit_info "Source URL : $url"
+    emit_info "Target DMG : $dest_dmg"
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        emit_step "1/4" "Probing remote Master DMG size & resumable range support..."
+        emit_progress "15" "[DRY-RUN] Probing $out_name"
+        emit_info "[DRY-RUN] /usr/bin/curl -fL -C - -sS $url -o $part_file"
+        emit_step "2/4" "Downloading Master DMG with live progress..."
+        emit_progress "65" "[DRY-RUN] Downloading $out_name"
+        emit_step "3/4" "Verifying SHA-256 checksum & DMG structure..."
+        emit_progress "85" "[DRY-RUN] Verifying $out_name"
+        emit_step "4/4" "Running asr imagescan (--nostream) & writing manifest..."
+        emit_progress "100" "[DRY-RUN] Completed"
+        emit_done "Dry-run fetch-master completed for $out_name."
+        return 0
+    fi
+
+    /bin/mkdir -p "$imgs_dir"
+
+    emit_step "1/4" "Probing remote Master DMG size..."
+    emit_progress "5" "Connecting to source..."
+    local total_bytes=0
+    if [[ "$url" == file://* ]]; then
+        local local_src="${url#file://}"
+        total_bytes="$(/usr/bin/stat -f%z "$local_src" 2>/dev/null || echo 0)"
+    else
+        local hdr_cl
+        hdr_cl="$(/usr/bin/curl -sI -L --max-time 15 "$url" 2>/dev/null | /usr/bin/awk 'tolower($1) == "content-length:" { cl=$2 } END { gsub(/[^0-9]/, "", cl); print cl + 0 }' || echo 0)"
+        [[ "$hdr_cl" =~ ^[0-9]+$ ]] && total_bytes="$hdr_cl"
+    fi
+
+    if [[ "$total_bytes" -gt 0 ]]; then
+        emit_info "Remote size: $(( total_bytes / 1048576 )) MB ($total_bytes bytes)"
+    else
+        emit_info "Remote size: unknown (streaming resumable download)"
+    fi
+
+    emit_step "2/4" "Downloading $out_name (resumable stream)..."
+    emit_progress "6" "Downloading $out_name..."
+
+    local curl_err_file="/tmp/yes_curl_err_$$.log"
+    CLEANUP_PATHS+=("$curl_err_file")
+
+    /usr/bin/curl -fL -C - -sS --retry 3 --retry-delay 2 "$url" -o "$part_file" 2>"$curl_err_file" &
+    local curl_pid=$!
+
+    local prev_bytes=0
+    [[ -f "$part_file" ]] && prev_bytes="$(/usr/bin/stat -f%z "$part_file" 2>/dev/null || echo 0)"
+    local last_pct=5
+
+    while /bin/kill -0 "$curl_pid" 2>/dev/null; do
+        /bin/sleep 0.5
+        if [[ -f "$part_file" ]]; then
+            local cur_bytes
+            cur_bytes="$(/usr/bin/stat -f%z "$part_file" 2>/dev/null || echo 0)"
+            local cur_mb=$(( cur_bytes / 1048576 ))
+            local delta=$(( cur_bytes - prev_bytes ))
+            (( delta < 0 )) && delta=0
+            local speed_mbps=$(( (delta * 2) / 1048576 ))
+            prev_bytes="$cur_bytes"
+
+            if [[ "$total_bytes" -gt 0 ]]; then
+                local raw_pct=$(( (cur_bytes * 100) / total_bytes ))
+                (( raw_pct > 100 )) && raw_pct=100
+                local mapped=$(( 5 + (raw_pct * 75) / 100 ))
+                (( mapped < last_pct )) && mapped=$last_pct
+                last_pct=$mapped
+                local total_mb=$(( total_bytes / 1048576 ))
+                emit_progress "$mapped" "Downloading ${out_name}: ${cur_mb}/${total_mb} MB (${speed_mbps} MB/s)"
+            else
+                emit_progress "40" "Downloading ${out_name}: ${cur_mb} MB (${speed_mbps} MB/s)"
+            fi
+        fi
+    done
+
+    set +e
+    wait "$curl_pid"
+    local curl_rc=$?
+    set -e
+
+    if [[ "$curl_rc" -ne 0 ]]; then
+        local err_msg
+        err_msg="$(/bin/cat "$curl_err_file" 2>/dev/null | /usr/bin/tr '\n' ' ' || true)"
+        emit_error "Download failed (curl exit $curl_rc): ${err_msg:-Check URL and network connection. Partial file kept for resume.}"
+        exit 1
+    fi
+
+    emit_step "3/4" "Verifying SHA-256 integrity & DMG header..."
+    emit_progress "82" "Computing SHA-256 checksum..."
+    local computed_sha
+    computed_sha="$(/usr/bin/shasum -a 256 "$part_file" | /usr/bin/awk '{print $1}')"
+    emit_info "SHA-256: $computed_sha"
+
+    if [[ -n "$expected_sha" ]]; then
+        if [[ "${computed_sha:l}" != "${expected_sha:l}" ]]; then
+            emit_error "CHECKSUM MISMATCH for $out_name! Expected $expected_sha, got $computed_sha. Removing corrupt partial download."
+            /bin/rm -f "$part_file" 2>/dev/null || true
+            exit 1
+        fi
+        emit_info "SHA-256 verified OK against catalog."
+    fi
+
+    local fmt
+    fmt="$(/usr/bin/hdiutil imageinfo "$part_file" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Format:/{print $2; f=1}' || echo "")"
+    if [[ -z "$fmt" ]]; then
+        emit_error "Downloaded file is not a valid macOS disk image (.dmg). Removing partial file."
+        /bin/rm -f "$part_file" 2>/dev/null || true
+        exit 1
+    fi
+    emit_info "Verified DMG format: $fmt"
+
+    emit_step "4/4" "Running asr imagescan (--nostream) & writing sidecar manifest..."
+    emit_progress "90" "Scanning image for fast ASR restore..."
+    if ! /usr/sbin/asr imagescan --source "$part_file" --nostream >/dev/null 2>&1; then
+        emit_warn "asr imagescan reported image may already be scanned or read-only; continuing."
+    fi
+
+    /bin/mv -f "$part_file" "$dest_dmg"
+
+    local os_major=0
+    local infer_lower="${os_name:l} ${out_name:l}"
+    case "$infer_lower" in
+        *tahoe*|*26*) os_major=26; [[ -z "$os_name" ]] && os_name="Tahoe" ;;
+        *sequoia*|*15*) os_major=15; [[ -z "$os_name" ]] && os_name="Sequoia" ;;
+        *sonoma*|*14*) os_major=14; [[ -z "$os_name" ]] && os_name="Sonoma" ;;
+        *ventura*|*13*) os_major=13; [[ -z "$os_name" ]] && os_name="Ventura" ;;
+        *monterey*|*12*) os_major=12; [[ -z "$os_name" ]] && os_name="Monterey" ;;
+        *big*sur*|*11*) os_major=11; [[ -z "$os_name" ]] && os_name="Big Sur" ;;
+        *catalina*|*10.15*) os_major=10; [[ -z "$os_name" ]] && os_name="Catalina" ;;
+        *) [[ -z "$os_name" ]] && os_name="macOS" ;;
+    esac
+
+    write_sidecar_manifest "$dest_dmg" "$os_name" "${os_version:-$os_major.0}" "$os_major" "${os_build:-Master}" "" "$fmt" "$computed_sha" "master-dmg-download"
+
+    local elapsed=$(( SECONDS - start_sec ))
+    append_audit_log "$drive" "Backup" "Master-Download" "x86_64" "Intel macOS ${os_version:-$os_major}" "Intel" "0" "$url" "N/A" "N/A" "$out_name" "$os_name" "$elapsed" "SUCCESS" "Source=MasterFeed | SHA256=${computed_sha[1,12]}"
+
+    emit_progress "100" "Master DMG ready"
+    emit_done "Master Restore DMG verified & ready at $dest_dmg"
+}
+
+# ------------------------------------------------------------------------------
+# Subcommand: fetch-installer (Download Official Apple Installer .app Only)
+# ------------------------------------------------------------------------------
+
+cmd_fetch_installer() {
+    local target_version=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --version) target_version="${2:-}"; shift 2 ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            *) emit_error "Unknown fetch-installer option: $1"; exit 1 ;;
+        esac
+    done
+
+    banner
+    if [[ -z "$target_version" ]]; then
+        emit_error "fetch-installer requires --version <macOS version e.g. 15.4>."
+        exit 1
+    fi
+
+    emit_step "1/2" "Downloading official Apple Install macOS $target_version app into /Applications..."
+    emit_progress "15" "Running softwareupdate --fetch-full-installer..."
+    run_cmd /usr/sbin/softwareupdate --fetch-full-installer --full-installer-version "$target_version"
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        emit_step "2/2" "Dry-run verification complete."
+        emit_progress "100" "Simulated fetch-installer complete"
+        emit_done "Dry-run fetch-installer completed for macOS $target_version (no DMG written to imgs/)."
+        return 0
+    fi
+
+    emit_step "2/2" "Locating downloaded installer app in /Applications..."
+    emit_progress "92" "Scanning /Applications..."
+    local req_major="${target_version%%.*}"
+    local expected_hint=""
+    case "$req_major" in
+        11) expected_hint="big sur" ;;
+        12) expected_hint="monterey" ;;
+        13) expected_hint="ventura" ;;
+        14) expected_hint="sonoma" ;;
+        15) expected_hint="sequoia" ;;
+        26) expected_hint="tahoe" ;;
+    esac
+
+    local app found_app="" fallback_app=""
+    for app in /Applications/Install\ macOS*.app; do
+        [[ -d "$app" ]] || continue
+        fallback_app="$app"
+        local app_lower="${app:t:l}"
+        if [[ -n "$expected_hint" && "$app_lower" == *"$expected_hint"* ]]; then
+            found_app="$app"
+            break
+        fi
+    done
+    [[ -z "$found_app" ]] && found_app="$fallback_app"
+
+    if [[ -z "$found_app" ]]; then
+        emit_error "softwareupdate completed, but no 'Install macOS*.app' was found in /Applications."
+        exit 1
+    fi
+
+    emit_info "Downloaded installer ready at: $found_app"
+    emit_progress "100" "Installer app ready"
+    emit_done "Official installer ready at $found_app (use Flash -> USB or Install -> Disk)."
+}
+
+# ------------------------------------------------------------------------------
+# Subcommand: install-os (Install Clean macOS to External Disk -> "Hello" Screen)
+# ------------------------------------------------------------------------------
+
+cmd_install_os() {
+    local installer_input=""
     local target_disk=""
     local drive="$DRIVE_ROOT"
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --app) installer_app="${2:-}"; shift 2 ;;
+            --installer|--app) installer_input="${2:-}"; shift 2 ;;
+            --disk|--target) target_disk="${2:-}"; shift 2 ;;
+            --drive) drive="${2:-$DRIVE_ROOT}"; shift 2 ;;
+            --yes|-y) AUTO_YES=1; shift ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            *) emit_error "Unknown install-os option: $1"; exit 1 ;;
+        esac
+    done
+
+    banner
+    if [[ -z "$installer_input" ]]; then
+        emit_error "install-os requires --installer <Install macOS.app | InstallAssistant.pkg | installer.dmg>."
+        exit 1
+    fi
+    if [[ -z "$target_disk" ]]; then
+        emit_error "install-os requires --disk /dev/diskN."
+        exit 1
+    fi
+    [[ "$target_disk" != /dev/* ]] && target_disk="/dev/$target_disk"
+
+    # HARD SAFETY LOCKS: never allow wiping boot disk, internal disks, or imaging drive
+    local boot_disk drive_disk disk_location
+    boot_disk="$(get_root_boot_disk || true)"
+    drive_disk="$(get_drive_backing_disk "$drive" || true)"
+    disk_location="$(/usr/sbin/diskutil info "$target_disk" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Device Location:/{print $2; f=1}' || true)"
+
+    if [[ -n "$boot_disk" && "$target_disk" == "$boot_disk" ]]; then
+        emit_error "SAFETY BLOCK: $target_disk is the Host Mac's boot disk!"
+        exit 1
+    fi
+    if [[ "$disk_location" == "Internal" ]]; then
+        emit_error "SAFETY BLOCK: $target_disk is an INTERNAL disk! Select an external TDM/USB target disk."
+        exit 1
+    fi
+    if [[ -n "$drive_disk" && "$target_disk" == "$drive_disk" ]]; then
+        emit_error "SAFETY BLOCK: $target_disk is the active imaging drive ($drive)!"
+        exit 1
+    fi
+
+    # Architecture Guard: Apple restricts startosinstall from installing x86_64 macOS from an arm64 Host Mac
+    local host_arch
+    host_arch="$(get_host_arch)"
+    if [[ "$host_arch" != "x86_64" ]]; then
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+            emit_error "APPLE ARCHITECTURE LIMIT: Direct startosinstall to an Intel disk requires an Intel (x86_64) Host Mac (detected $host_arch). Use 'Flash -> Bootable USB' (create-usb) instead, boot the Intel Mac from that USB, and stop at the 'Hello' screen!"
+            exit 1
+        else
+            emit_warn "[DRY-RUN] Host is $host_arch — real install-os requires an Intel (x86_64) Host Mac; Apple Silicon hosts should use create-usb."
+        fi
+    fi
+
+    emit_step "1/3" "Resolving local macOS installer (${installer_input:t})..."
+    emit_progress "10" "Inspecting installer source..."
+    resolve_installer_app_from_input "$installer_input"
+    local installer_app="$RESOLVED_INSTALLER_APP"
+
+    local startos="$installer_app/Contents/Resources/startosinstall"
+    if [[ "$DRY_RUN" -eq 0 && ! -x "$startos" ]]; then
+        emit_error "Invalid macOS installer (missing startosinstall): $installer_app"
+        exit 1
+    fi
+
+    if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+        emit_error "Installing macOS directly to a disk requires root privileges."
+        exit 1
+    fi
+
+    emit_step "2/3" "Erasing $target_disk to APFS (Macintosh HD)..."
+    emit_progress "25" "Formatting target disk $target_disk..."
+    run_cmd /usr/sbin/diskutil unmountDisk force "$target_disk" || true
+    run_cmd /usr/sbin/diskutil eraseDisk APFS "Macintosh HD" GPT "$target_disk"
+
+    emit_step "3/3" "Installing full macOS via startosinstall (stops at clean 'Hello' screen)..."
+    emit_progress "40" "Running startosinstall onto /Volumes/Macintosh HD..."
+    run_cmd "$startos" --agreetolicense --volume "/Volumes/Macintosh HD" --nointeraction
+
+    emit_progress "100" "macOS installation complete"
+    emit_done "Clean macOS installed onto $target_disk. Boot Intel Mac to 'Hello' screen or capture via Backup & Capture."
+}
+
+# ------------------------------------------------------------------------------
+# Subcommand: create-usb (Bootable macOS Installer USB via createinstallmedia)
+# ------------------------------------------------------------------------------
+
+cmd_create_usb() {
+    local installer_input=""
+    local target_disk=""
+    local drive="$DRIVE_ROOT"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --installer|--app) installer_input="${2:-}"; shift 2 ;;
             --disk|--target) target_disk="${2:-}"; shift 2 ;;
             --drive) drive="${2:-$DRIVE_ROOT}"; shift 2 ;;
             --yes|-y) AUTO_YES=1; shift ;;
@@ -1527,8 +1980,8 @@ cmd_create_usb() {
     done
 
     banner
-    if [[ -z "$installer_app" || ! -d "$installer_app" ]]; then
-        emit_error "Installer app not found: $installer_app"
+    if [[ -z "$installer_input" ]]; then
+        emit_error "Bootable USB creation requires --installer <Install macOS.app | .pkg | .dmg>."
         exit 1
     fi
     if [[ -z "$target_disk" ]]; then
@@ -1537,17 +1990,11 @@ cmd_create_usb() {
     fi
     [[ "$target_disk" != /dev/* ]] && target_disk="/dev/$target_disk"
 
-    local cim="$installer_app/Contents/Resources/createinstallmedia"
-    if [[ ! -x "$cim" ]]; then
-        emit_error "Invalid macOS installer (missing createinstallmedia): $installer_app"
-        exit 1
-    fi
-
     # HARD SAFETY LOCKS: never allow wiping boot disk, internal disks, or imaging drive
     local boot_disk drive_disk disk_location
     boot_disk="$(get_root_boot_disk || true)"
     drive_disk="$(get_drive_backing_disk "$drive" || true)"
-    disk_location="$(/usr/sbin/diskutil info "$target_disk" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Device Location:/{print $2; f=1}')"
+    disk_location="$(/usr/sbin/diskutil info "$target_disk" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Device Location:/{print $2; f=1}' || true)"
 
     if [[ -n "$boot_disk" && "$target_disk" == "$boot_disk" ]]; then
         emit_error "SAFETY BLOCK: $target_disk is the Host Mac's boot disk!"
@@ -1562,21 +2009,32 @@ cmd_create_usb() {
         exit 1
     fi
 
+    emit_step "1/3" "Resolving installer source (${installer_input:t})..."
+    emit_progress "10" "Preparing installer source..."
+    resolve_installer_app_from_input "$installer_input"
+    local installer_app="$RESOLVED_INSTALLER_APP"
+
+    local cim="$installer_app/Contents/Resources/createinstallmedia"
+    if [[ "$DRY_RUN" -eq 0 && ! -x "$cim" ]]; then
+        emit_error "Invalid macOS installer (missing createinstallmedia): $installer_app"
+        exit 1
+    fi
+
     if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
         emit_error "Creating a bootable USB installer requires root privileges."
         exit 1
     fi
 
-    emit_step "1/2" "Erasing $target_disk as Mac OS Extended (Journaled) GPT..."
-    emit_progress "20" "Formatting USB drive $target_disk..."
+    emit_step "2/3" "Erasing $target_disk as Mac OS Extended (Journaled) GPT..."
+    emit_progress "25" "Formatting USB drive $target_disk..."
     run_cmd /usr/sbin/diskutil eraseDisk JHFS+ "YesUSBInstaller" GPT "$target_disk"
 
-    emit_step "2/2" "Writing bootable installer via createinstallmedia..."
+    emit_step "3/3" "Writing bootable installer via createinstallmedia..."
     emit_progress "45" "Copying macOS installer files to /Volumes/YesUSBInstaller..."
     run_cmd "$cim" --volume "/Volumes/YesUSBInstaller" --nointeraction
 
     emit_progress "100" "Bootable USB installer ready"
-    emit_done "Bootable USB created on $target_disk from ${installer_app:t}."
+    emit_done "Bootable USB created on $target_disk from ${installer_input:t}."
 }
 
 # ------------------------------------------------------------------------------
@@ -1762,9 +2220,12 @@ Usage:
   macdeploy restore [--drive <path>] [--image <file.dmg>] [--target </dev/diskN>] [--yes] [--dry-run]
   macdeploy tdm --disk </dev/diskN> [--drive <path>] [--model <ModelID>] [--image <file.dmg>] [--serial <SN>] [--notes <text>] [--force-erase-locked] [--verify] [--no-eject] [--no-rename] [--yes] [--dry-run]
   macdeploy backup --source <disk_or_vol> --out <out.dmg> [--drive <path>] [--format ULFO|UDZO] [--clean-oobe] [--yes] [--dry-run]
+  macdeploy fetch-master --url <https://...|file://...> [--drive <path>] [--out-name <file.dmg>] [--sha256 <hex>] [--os-name <name>] [--os-version <ver>] [--dry-run]
+  macdeploy fetch-installer --version <ver> [--dry-run]
+  macdeploy install-os --installer <app|pkg|dmg> --disk </dev/diskN> [--drive <path>] [--yes] [--dry-run]
+  macdeploy create-usb --installer <app|pkg|dmg> --disk </dev/diskN> [--drive <path>] [--yes] [--dry-run]
   macdeploy download --version <ver> --out-dir <imgs_dir> [--format ULFO|UDZO] [--dry-run]
   macdeploy package-installer --app <Install macOS *.app> --out-dir <imgs_dir> [--format ULFO|UDZO] [--dry-run]
-  macdeploy create-usb --app <Install macOS *.app> --disk </dev/diskN> [--drive <path>] [--yes] [--dry-run]
   macdeploy recompress --image <file.dmg> --format ULFO|UDZO [--keep-original] [--dry-run]
   macdeploy reset-oobe --volume </Volumes/Target> [--yes] [--dry-run]
   macdeploy sysprep [--user <Admin>] [--reboot | --shutdown] [--yes] [--dry-run]
@@ -1785,6 +2246,9 @@ case "$SUBCMD" in
     restore) cmd_restore "$@" ;;
     tdm) cmd_tdm "$@" ;;
     backup) cmd_backup "$@" ;;
+    fetch-master) cmd_fetch_master "$@" ;;
+    fetch-installer) cmd_fetch_installer "$@" ;;
+    install-os) cmd_install_os "$@" ;;
     download) cmd_download "$@" ;;
     package-installer) cmd_package_installer "$@" ;;
     create-usb) cmd_create_usb "$@" ;;

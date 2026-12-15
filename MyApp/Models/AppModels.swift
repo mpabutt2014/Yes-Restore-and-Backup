@@ -10,7 +10,7 @@ import Foundation
 nonisolated enum AppMetadata {
     static let appName = "Yes Restore & Backup"
     static let author = "Muhammad Muzammal Ashraf"
-    static let baseVersion = "2.1.0"
+    static let baseVersion = "2.2.0"
     static var version: String {
         if let bundleVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !bundleVer.isEmpty,
@@ -51,7 +51,8 @@ nonisolated enum AppSection: String, CaseIterable, Identifiable, Sendable {
 nonisolated enum BackupImagesTab: String, CaseIterable, Identifiable, Sendable {
     case library = "Image Library"
     case capture = "Backup & Capture"
-    case downloader = "macOS Downloader"
+    case masterDownloader = "Master Downloader"
+    case installerBuilder = "Installers & USB Builder"
 
     var id: String { rawValue }
 }
@@ -425,7 +426,46 @@ nonisolated struct SavedJobLogFile: Identifiable, Hashable, Sendable {
     }
 }
 
-// MARK: - Official Apple Installer Downloader
+// MARK: - Master Image Downloader Feed ("Hello"-Screen Restore DMGs)
+
+nonisolated struct MasterImageFeedCatalog: Codable, Sendable {
+    let name: String?
+    let updatedAt: String?
+    let images: [MasterImageFeedItem]
+}
+
+nonisolated struct MasterImageFeedItem: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let osName: String
+    let osVersion: String
+    let osMajor: Int
+    let osBuild: String?
+    let fileName: String
+    let downloadURL: String
+    let sizeBytes: Int64?
+    let sha256: String?
+    let notes: String?
+    let cleanOOBE: Bool?
+
+    var formattedSize: String {
+        guard let bytes = sizeBytes, bytes > 0 else { return "Master DMG" }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    var displayLabel: String {
+        osMajor > 0 ? "macOS \(osMajor) \(osName) (\(osVersion))" : "\(osName) \(osVersion)"
+    }
+}
+
+// MARK: - Official Apple & Local macOS Installers
+
+nonisolated enum InstallerSourceKind: String, Hashable, Sendable {
+    case appleCatalog = "APPLE CATALOG"
+    case applicationsFolder = "IN /APPLICATIONS"
+    case localApp = "LOCAL .APP"
+    case localPkg = "LOCAL .PKG"
+    case localDMG = "LOCAL .DMG"
+}
 
 nonisolated struct OfficialInstallerItem: Identifiable, Hashable, Sendable {
     let id: String
@@ -437,6 +477,34 @@ nonisolated struct OfficialInstallerItem: Identifiable, Hashable, Sendable {
     let osMajor: Int
     let isInstalledLocally: Bool
     let localAppPath: String?
+    let sourceKind: InstallerSourceKind
+    let isUserAddedLocal: Bool
+
+    init(
+        id: String,
+        title: String,
+        version: String,
+        build: String,
+        sizeBytes: Int64,
+        osName: String,
+        osMajor: Int,
+        isInstalledLocally: Bool,
+        localAppPath: String?,
+        sourceKind: InstallerSourceKind = .appleCatalog,
+        isUserAddedLocal: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.version = version
+        self.build = build
+        self.sizeBytes = sizeBytes
+        self.osName = osName
+        self.osMajor = osMajor
+        self.isInstalledLocally = isInstalledLocally
+        self.localAppPath = localAppPath
+        self.sourceKind = sourceKind
+        self.isUserAddedLocal = isUserAddedLocal
+    }
 
     var formattedSize: String {
         sizeBytes > 0 ? ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file) : "Full Installer"

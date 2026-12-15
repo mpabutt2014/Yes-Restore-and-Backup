@@ -37,6 +37,14 @@ final class AppController {
     var images: [OSImageItem] = []
     var storageBreakdown: DriveStorageBreakdown?
     var officialInstallers: [OfficialInstallerItem] = []
+    var localInstallers: [OfficialInstallerItem] = []
+    var savedLocalInstallerPaths: [String] = []
+    var masterFeedURL: String = "" {
+        didSet { libraryService.saveMasterFeedURL(masterFeedURL) }
+    }
+    var masterFeedItems: [MasterImageFeedItem] = []
+    var isRefreshingMasterFeed = false
+    var masterFeedError: String?
     var auditEntries: [AuditLogEntry] = []
     var preflightChecks: [PreflightCheckItem] = []
     var savedJobLogs: [SavedJobLogFile] = []
@@ -171,6 +179,29 @@ final class AppController {
         Set(runningJobs.filter { $0.category == .download }.compactMap(\.resourceKey))
     }
 
+    var runningMasterDownloadIDs: Set<String> {
+        runningDownloadInstallerIDs
+    }
+
+    var isHostIntel: Bool {
+        #if arch(x86_64)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// Combines user-selected / `/Applications` / `<drive>/installers` local installers with Apple Software Update items without duplicating `/Applications` apps.
+    var allAvailableInstallers: [OfficialInstallerItem] {
+        let localPaths = Set(localInstallers.compactMap { $0.localAppPath.map { URL(fileURLWithPath: $0).standardizedFileURL.path } })
+        let filteredRemote = officialInstallers.filter { item in
+            guard let path = item.localAppPath else { return true }
+            let std = URL(fileURLWithPath: path).standardizedFileURL.path
+            return !localPaths.contains(std)
+        }
+        return localInstallers + filteredRemote
+    }
+
     var missingRequiredOSVersions: [(osName: String, osMajor: Int, modelsCount: Int)] {
         let grouped = Dictionary(grouping: intelModels, by: { $0.latestOSMajor })
         let presentMajors = Set(images.map { $0.effectiveOSMajor })
@@ -212,11 +243,12 @@ final class AppController {
     func refreshAll() async {
         async let preflightTask: Void = refreshPreflight()
         async let imagesTask: Void = refreshImages()
+        async let localInstallersTask: Void = refreshLocalInstallers()
         async let auditTask: Void = refreshAuditLogs()
         async let savedLogsTask: Void = refreshSavedJobLogs()
         async let permissionsTask: Void = refreshPermissions()
         async let disksTask: Void = refreshDisks()
-        _ = await (preflightTask, imagesTask, auditTask, savedLogsTask, permissionsTask, disksTask)
+        _ = await (preflightTask, imagesTask, localInstallersTask, auditTask, savedLogsTask, permissionsTask, disksTask)
         await checkForUpdatesIfScheduled()
     }
 
@@ -441,8 +473,269 @@ final class AppController {
 
     func refreshOfficialInstallers() async {
         isRefreshingInstallers = true
-        officialInstallers = await libraryService.fetchOfficialAppleInstallers()
+        async let remoteTask = libraryService.fetchOfficialAppleInstallers()
+        async let localTask = libraryService.scanLocalInstallers(
+            inDrive: activeDrivePath,
+            savedPaths: savedLocalInstallerPaths
+        )
+        let (remote, local) = await (remoteTask, localTask)
+        officialInstallers = remote
+        localInstallers = local
         isRefreshingInstallers = false
+    }
+
+    func refreshLocalInstallers() async {
+        localInstallers = await libraryService.scanLocalInstallers(
+            inDrive: activeDrivePath,
+            savedPaths: savedLocalInstallerPaths
+        )
+    }
+
+    // MARK: - Master Image Downloader ("Hello"-Screen Restore DMGs)
+
+    func refreshMasterFeed() async {
+        let trimmed = masterFeedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            masterFeedError = "Enter an https://... or local images.json catalog path first."
+            return
+        }
+        isRefreshingMasterFeed = true
+        masterFeedError = nil
+        do {
+            let loaded = try await libraryService.fetchMasterImageFeed(from: trimmed)
+            masterFeedItems = loaded
+            if loaded.isEmpty {
+                masterFeedError = "Catalog loaded, but contains 0 Master DMG entries."
+            } else {
+                statusBanner = "Loaded \(loaded.count) Master Restore DMG(s) from catalog."
+            }
+        } catch {
+            masterFeedError = error.localizedDescription
+        }
+        isRefreshingMasterFeed = false
+    }
+
+    func downloadMasterImages(_ items: [MasterImageFeedItem]) async {
+        let eligible = items.filter { !runningMasterDownloadIDs.contains($0.id) }
+        guard !eligible.isEmpty else { return }
+
+        var batchItems: [BatchJobRequest] = []
+        for item in eligible {
+            var args = [
+                "fetch-master",
+                "--url", item.downloadURL,
+                "--drive", activeDrivePath,
+                "--out-name", item.fileName,
+                "--os-name", item.osName,
+                "--os-version", item.osVersion
+            ]
+            if let build = item.osBuild, !build.isEmpty {
+                args += ["--os-build", build]
+            }
+            if let sha = item.sha256, !sha.isEmpty {
+                args += ["--sha256", sha]
+            }
+            if dryRunMode {
+                args.append("--dry-run")
+            }
+            batchItems.append(
+                BatchJobRequest(
+                    title: "Master DMG -> \(item.fileName)",
+                    arguments: args,
+                    category: .download,
+                    resourceKey: item.id,
+                    targetDiskID: nil
+                )
+            )
+        }
+
+        await executeEngineBatch(items: batchItems, requiresAdmin: false)
+        await refreshImages()
+        await refreshAuditLogs()
+        await refreshPreflight()
+    }
+
+    func downloadDirectMasterURL(
+        urlString: String,
+        fileName: String? = nil,
+        expectedSHA256: String? = nil,
+        osName: String? = nil
+    ) async {
+        let trimmedURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty else {
+            statusBanner = "Enter a direct Master .dmg URL (https://..., http://..., or local file path)."
+            return
+        }
+
+        let cleanedName = fileName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let derivedName: String
+        if !cleanedName.isEmpty {
+            derivedName = cleanedName.lowercased().hasSuffix(".dmg") ? cleanedName : "\(cleanedName).dmg"
+        } else {
+            let noQuery = trimmedURL.components(separatedBy: "?").first ?? trimmedURL
+            let last = (noQuery as NSString).lastPathComponent
+            derivedName = last.isEmpty ? "Master_Restore.dmg" : (last.lowercased().hasSuffix(".dmg") ? last : "\(last).dmg")
+        }
+
+        let inferred = ModelCatalogService.inferOS(fromFileName: osName?.isEmpty == false ? (osName ?? derivedName) : derivedName)
+        let item = MasterImageFeedItem(
+            id: "direct-\(derivedName)",
+            osName: (osName?.isEmpty == false ? osName! : inferred.name),
+            osVersion: inferred.major > 0 ? "\(inferred.major).0" : "Master",
+            osMajor: inferred.major,
+            osBuild: nil,
+            fileName: derivedName,
+            downloadURL: trimmedURL,
+            sizeBytes: nil,
+            sha256: expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            notes: "Direct Master DMG download",
+            cleanOOBE: true
+        )
+        await downloadMasterImages([item])
+    }
+
+    func importLocalMasterDMGs() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.diskImage]
+        panel.prompt = "Import Master .dmg to Drive"
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        Task { await importDroppedDMGs(panel.urls) }
+    }
+
+    func exportMasterFeedJSON(baseURL: String) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "images.json"
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+
+        let json = ImageLibraryAndDownloaderService.generateMasterFeedJSON(from: images, baseURL: baseURL)
+        do {
+            try json.write(to: dest, atomically: true, encoding: .utf8)
+            statusBanner = "Exported Master Image Catalog (\(images.isEmpty ? "sample template" : "\(images.count) drive image(s)")) to \(dest.lastPathComponent)."
+            NSWorkspace.shared.activateFileViewerSelecting([dest])
+        } catch {
+            statusBanner = "Failed to export images.json: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Local Installer Storage (.app / .pkg / .dmg) & Apple Installer Workbench
+
+    func pickLocalInstallerFiles() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.treatsFilePackagesAsDirectories = false
+        var types: [UTType] = [.applicationBundle, .diskImage]
+        if let pkgType = UTType(filenameExtension: "pkg") {
+            types.append(pkgType)
+        }
+        panel.allowedContentTypes = types
+        panel.prompt = "Select macOS Installer (.app / .pkg / .dmg)"
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        Task { await addLocalInstallerURLs(panel.urls) }
+    }
+
+    func addLocalInstallerURLs(_ urls: [URL]) async {
+        var addedCount = 0
+        var rejectedNames: [String] = []
+        var updatedPaths = savedLocalInstallerPaths
+
+        for url in urls {
+            let stdPath = url.standardizedFileURL.path
+            if ImageLibraryAndDownloaderService.inspectLocalInstaller(at: url, isUserAdded: true) != nil {
+                if !updatedPaths.contains(stdPath) {
+                    updatedPaths.append(stdPath)
+                    addedCount += 1
+                }
+            } else {
+                rejectedNames.append(url.lastPathComponent)
+            }
+        }
+
+        savedLocalInstallerPaths = updatedPaths
+        libraryService.saveLocalInstallerPaths(updatedPaths)
+        await refreshLocalInstallers()
+
+        if addedCount > 0 && rejectedNames.isEmpty {
+            statusBanner = "Added \(addedCount) local macOS installer(s) for USB flashing & OS installation."
+        } else if addedCount > 0 {
+            statusBanner = "Added \(addedCount) installer(s). Skipped invalid item(s): \(rejectedNames.joined(separator: ", "))."
+        } else if !rejectedNames.isEmpty {
+            statusBanner = "Unsupported file(s): \(rejectedNames.joined(separator: ", ")). Choose Install macOS*.app, InstallAssistant.pkg, or an installer .dmg."
+        } else {
+            statusBanner = "Selected local installer(s) are already in your list."
+        }
+    }
+
+    func removeLocalInstaller(_ item: OfficialInstallerItem) async {
+        guard let path = item.localAppPath else { return }
+        let std = URL(fileURLWithPath: path).standardizedFileURL.path
+        savedLocalInstallerPaths.removeAll { URL(fileURLWithPath: $0).standardizedFileURL.path == std }
+        libraryService.saveLocalInstallerPaths(savedLocalInstallerPaths)
+        await refreshLocalInstallers()
+        statusBanner = "Removed '\(item.title)' from local installers list (file on disk untouched)."
+    }
+
+    func fetchAppleInstallerApp(_ installer: OfficialInstallerItem) async {
+        guard !runningDownloadInstallerIDs.contains(installer.id) else {
+            statusBanner = "macOS \(installer.version) installer is already downloading."
+            return
+        }
+        var args = ["fetch-installer", "--version", installer.version]
+        if dryRunMode {
+            args.append("--dry-run")
+        }
+        await executeEngineJob(
+            title: "Download Installer -> macOS \(installer.version)",
+            arguments: args,
+            requiresAdmin: false,
+            category: .download,
+            resourceKey: installer.id,
+            targetDiskID: nil,
+            allowConcurrent: true
+        )
+        await refreshOfficialInstallers()
+    }
+
+    func installMacOSToTargetDisk(installer: OfficialInstallerItem, targetDisk: ConnectedDiskInfo) async {
+        guard targetDisk.isTDMTargetAllowed else {
+            statusBanner = targetDisk.safetyBlockReason ?? "Selected disk is protected."
+            return
+        }
+        guard !runningTargetDiskIDs.contains(targetDisk.id) else {
+            statusBanner = "Disk \(targetDisk.deviceIdentifier) already has an active job."
+            return
+        }
+        guard let localPath = installer.localAppPath, installer.isInstalledLocally else {
+            statusBanner = "Select a local .app, .pkg, or .dmg installer (or download from Apple first)."
+            return
+        }
+
+        var args = [
+            "install-os",
+            "--installer", localPath,
+            "--disk", targetDisk.deviceNode,
+            "--drive", activeDrivePath,
+            "--yes"
+        ]
+        if dryRunMode {
+            args.append("--dry-run")
+        }
+
+        await executeEngineJob(
+            title: "Install macOS \(installer.osName) -> \(targetDisk.deviceIdentifier)",
+            arguments: args,
+            requiresAdmin: !dryRunMode,
+            category: .tdmRestore,
+            resourceKey: targetDisk.id,
+            targetDiskID: targetDisk.id,
+            allowConcurrent: true
+        )
+        await refreshDisks()
     }
 
     // MARK: - Model Catalog & Overrides
@@ -771,7 +1064,7 @@ final class AppController {
 
         var args = [
             "create-usb",
-            "--app", localAppPath,
+            "--installer", localAppPath,
             "--disk", targetDisk.deviceNode,
             "--drive", activeDrivePath,
             "--yes"

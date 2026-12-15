@@ -624,4 +624,211 @@ struct YesRestoreBackupTests {
         #expect(unencrypted.isEncrypted == false)
         #expect(unencrypted.isLocked == false)
     }
+
+    // MARK: - v2.2.0 Master Downloader & Local Installer Workbench Tests
+
+    @Test func masterImageFeedJSONParseAndGenerationWorks() throws {
+        // 1. Sample template export when drive has no images
+        let sampleJSON = ImageLibraryAndDownloaderService.generateMasterFeedJSON(
+            from: [],
+            baseURL: "https://nas.local/masters/"
+        )
+        let sampleData = try #require(sampleJSON.data(using: .utf8))
+        let parsedSample = try ImageLibraryAndDownloaderService.parseMasterImageFeedData(sampleData)
+        #expect(parsedSample.count == 3)
+        #expect(parsedSample[0].osMajor == 26)
+        #expect(parsedSample[0].downloadURL == "https://nas.local/masters/Tahoe_26_Intel_Hello.dmg")
+        #expect(parsedSample[1].osMajor == 15)
+        #expect(parsedSample[2].osMajor == 12)
+
+        // 2. Drive image catalog export preserves SHA-256 and sorts descending by osMajor
+        let manifest = OSImageManifest(
+            app: AppMetadata.appName,
+            author: AppMetadata.author,
+            imageName: "Sequoia_15.4_Hello.dmg",
+            architecture: "x86_64",
+            osName: "Sequoia",
+            osVersion: "15.4",
+            osMajor: 15,
+            osBuild: "24E248",
+            sealedSnapshotUUID: "SNAP-1",
+            compressionFormat: "ULFO",
+            sourceType: "asr-ssv-capture",
+            asrScanned: true,
+            sizeBytes: 14_500_000_000,
+            sha256: "abcdef1234567890",
+            createdAt: "2026-12-15T00:00:00Z"
+        )
+        let driveImage = OSImageItem(
+            id: "/Volumes/os/imgs/Sequoia_15.4_Hello.dmg",
+            fileURL: URL(fileURLWithPath: "/Volumes/os/imgs/Sequoia_15.4_Hello.dmg"),
+            fileName: "Sequoia_15.4_Hello.dmg",
+            sizeBytes: 14_500_000_000,
+            modifiedDate: nil,
+            manifest: manifest,
+            inferredOSName: "Sequoia",
+            inferredOSMajor: 15,
+            isUnusedByCatalog: false
+        )
+        let driveJSON = ImageLibraryAndDownloaderService.generateMasterFeedJSON(
+            from: [driveImage],
+            baseURL: "https://shop.example.com/imgs"
+        )
+        let driveItems = try ImageLibraryAndDownloaderService.parseMasterImageFeedData(try #require(driveJSON.data(using: .utf8)))
+        #expect(driveItems.count == 1)
+        #expect(driveItems[0].fileName == "Sequoia_15.4_Hello.dmg")
+        #expect(driveItems[0].sha256 == "abcdef1234567890")
+        #expect(driveItems[0].downloadURL == "https://shop.example.com/imgs/Sequoia_15.4_Hello.dmg")
+
+        // 3. Raw array JSON also parses cleanly
+        let rawArrayJSON = """
+        [
+          {
+            "id": "monterey-12",
+            "osName": "Monterey",
+            "osVersion": "12.7.6",
+            "osMajor": 12,
+            "fileName": "Monterey.dmg",
+            "downloadURL": "https://cdn.example.com/Monterey.dmg"
+          }
+        ]
+        """.data(using: .utf8)!
+        let rawParsed = try ImageLibraryAndDownloaderService.parseMasterImageFeedData(rawArrayJSON)
+        #expect(rawParsed.count == 1)
+        #expect(rawParsed[0].osName == "Monterey")
+    }
+
+    @Test func localInstallerInspectionValidatesAppPkgDMGAndRejectsInvalid() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("YesRestoreLocalInst-\(UUID().uuidString)", isDirectory: true)
+        let driveInstallersDir = tempRoot.appendingPathComponent("installers", isDirectory: true)
+        try fm.createDirectory(at: driveInstallersDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        // Valid .app installer bundle
+        let appURL = tempRoot.appendingPathComponent("Install macOS Sequoia.app", isDirectory: true)
+        let appResDir = appURL.appendingPathComponent("Contents/Resources", isDirectory: true)
+        try fm.createDirectory(at: appResDir, withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: appResDir.appendingPathComponent("createinstallmedia"))
+        let plistDict: NSDictionary = [
+            "CFBundleShortVersionString": "15.4",
+            "DTSDKBuild": "24E248"
+        ]
+        plistDict.write(to: appURL.appendingPathComponent("Contents/Info.plist"), atomically: true)
+
+        let inspectedApp = try #require(ImageLibraryAndDownloaderService.inspectLocalInstaller(at: appURL, isUserAdded: true))
+        #expect(inspectedApp.sourceKind == .localApp)
+        #expect(inspectedApp.osName == "Sequoia")
+        #expect(inspectedApp.osMajor == 15)
+        #expect(inspectedApp.version == "15.4")
+        #expect(inspectedApp.isUserAddedLocal == true)
+
+        // Invalid .app missing createinstallmedia & startosinstall
+        let badAppURL = tempRoot.appendingPathComponent("RandomApp.app", isDirectory: true)
+        try fm.createDirectory(at: badAppURL.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        #expect(ImageLibraryAndDownloaderService.inspectLocalInstaller(at: badAppURL) == nil)
+
+        // Valid .pkg installer in <drive>/installers/
+        let pkgURL = driveInstallersDir.appendingPathComponent("InstallAssistant_15.4_Sequoia.pkg")
+        try Data(repeating: 0x50, count: 1024).write(to: pkgURL)
+        let inspectedPkg = try #require(ImageLibraryAndDownloaderService.inspectLocalInstaller(at: pkgURL))
+        #expect(inspectedPkg.sourceKind == .localPkg)
+        #expect(inspectedPkg.osMajor == 15)
+        #expect(inspectedPkg.version == "15.4")
+
+        // Valid .dmg installer in <drive>/installers/
+        let dmgURL = driveInstallersDir.appendingPathComponent("macOS_Monterey_12.7.6_Installer.dmg")
+        try Data(repeating: 0x44, count: 2048).write(to: dmgURL)
+        let inspectedDMG = try #require(ImageLibraryAndDownloaderService.inspectLocalInstaller(at: dmgURL))
+        #expect(inspectedDMG.sourceKind == .localDMG)
+        #expect(inspectedDMG.osMajor == 12)
+        #expect(inspectedDMG.version == "12.7.6")
+
+        // Invalid file type rejected
+        let txtURL = tempRoot.appendingPathComponent("readme.txt")
+        try Data("hello".utf8).write(to: txtURL)
+        #expect(ImageLibraryAndDownloaderService.inspectLocalInstaller(at: txtURL) == nil)
+
+        // scanLocalInstallers combines saved paths + <drive>/installers without duplicates
+        let service = ImageLibraryAndDownloaderService()
+        let scanned = await service.scanLocalInstallers(
+            inDrive: tempRoot.path,
+            savedPaths: [appURL.path, pkgURL.path]
+        )
+        let paths = scanned.compactMap(\.localAppPath)
+        #expect(paths.contains(appURL.standardizedFileURL.path))
+        #expect(paths.contains(pkgURL.standardizedFileURL.path))
+        #expect(paths.contains(dmgURL.standardizedFileURL.path))
+        #expect(paths.filter { $0 == pkgURL.standardizedFileURL.path }.count == 1)
+    }
+
+    @Test func cliMasterDownloaderAndLocalInstallerDryRunPass() async throws {
+        let appBundle = Bundle(for: AppController.self)
+        let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
+        let executor = CommandExecutionService()
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("YesRestoreV22CLI-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        // 1. fetch-master --dry-run completes with @@DONE
+        let fetchMasterDone = OSAllocatedUnfairLock(initialState: false)
+        let fetchMasterCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: [
+                "-f", scriptURL.path, "fetch-master",
+                "--url", "https://example.com/Sequoia_15_Hello.dmg",
+                "--drive", tempDir.path,
+                "--dry-run"
+            ]
+        ) { event in
+            if case .done = event { fetchMasterDone.withLock { $0 = true } }
+        }
+        #expect(fetchMasterCode == 0)
+        #expect(fetchMasterDone.withLock { $0 } == true)
+
+        // 2. fetch-installer --dry-run completes with @@DONE
+        let fetchInstDone = OSAllocatedUnfairLock(initialState: false)
+        let fetchInstCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "fetch-installer", "--version", "15.4", "--dry-run"]
+        ) { event in
+            if case .done = event { fetchInstDone.withLock { $0 = true } }
+        }
+        #expect(fetchInstCode == 0)
+        #expect(fetchInstDone.withLock { $0 } == true)
+
+        // 3. install-os & create-usb MUST refuse Host internal/boot disk (/dev/disk0) even in --dry-run
+        let fakePkg = tempDir.appendingPathComponent("InstallAssistant.pkg")
+        try Data("pkg".utf8).write(to: fakePkg)
+
+        let installBlockCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "install-os", "--installer", fakePkg.path, "--disk", "/dev/disk0", "--dry-run"]
+        ) { _ in }
+        #expect(installBlockCode != 0)
+
+        let usbBlockCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "create-usb", "--installer", fakePkg.path, "--disk", "/dev/disk0", "--dry-run"]
+        ) { _ in }
+        #expect(usbBlockCode != 0)
+
+        // 4. --help documents v2.2.0 commands
+        let helpLines = OSAllocatedUnfairLock(initialState: [String]())
+        let helpCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "--help"]
+        ) { event in
+            if case .rawLine(let line) = event {
+                helpLines.withLock { $0.append(line) }
+            }
+        }
+        let helpText = helpLines.withLock { $0.joined(separator: "\n") }
+        #expect(helpCode == 0)
+        #expect(helpText.contains("fetch-master"))
+        #expect(helpText.contains("fetch-installer"))
+        #expect(helpText.contains("install-os"))
+        #expect(helpText.contains("create-usb --installer"))
+    }
 }

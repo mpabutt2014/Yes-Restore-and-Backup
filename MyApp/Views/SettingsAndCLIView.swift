@@ -73,7 +73,10 @@ struct SettingsAndCLIView: View {
                         commandRow(label: "Safe 'Hello' Screen Sysprep (On Target Mac)", command: "sudo \(controller.activeDrivePath)/macdeploy sysprep --shutdown")
                         commandRow(label: "Remote OOBE Reset (Mounted Volume)", command: "sudo \(controller.activeDrivePath)/macdeploy reset-oobe --volume /Volumes/Macintosh\\ HD --yes")
                         commandRow(label: "Re-compress DMG (ULFO / UDZO + ASR Scan)", command: "\(controller.activeDrivePath)/macdeploy recompress --image \(controller.activeDrivePath)/imgs/Sequoia.dmg --format ULFO")
-                        commandRow(label: "Create Bootable USB Installer", command: "sudo \(controller.activeDrivePath)/macdeploy create-usb --app \"/Applications/Install macOS Sequoia.app\" --disk /dev/diskN --yes")
+                        commandRow(label: "Download Verified Master Restore DMG (Resumable)", command: "\(controller.activeDrivePath)/macdeploy fetch-master --url https://your-host/Sequoia_Master.dmg --drive \(controller.activeDrivePath)")
+                        commandRow(label: "Download Official Apple Installer (.app Only)", command: "\(controller.activeDrivePath)/macdeploy fetch-installer --version 15.4")
+                        commandRow(label: "Install Clean macOS to External Disk (Intel Host -> 'Hello')", command: "sudo \(controller.activeDrivePath)/macdeploy install-os --installer \"/path/to/InstallAssistant.pkg\" --disk /dev/diskN --yes")
+                        commandRow(label: "Create Bootable USB Installer (.app / .pkg / .dmg)", command: "sudo \(controller.activeDrivePath)/macdeploy create-usb --installer \"/Applications/Install macOS Sequoia.app\" --disk /dev/diskN --yes")
                         commandRow(label: "Bundled CLI Inside .app", command: bundledCLIPath)
                     }
                     .padding(8)
@@ -94,7 +97,7 @@ struct SettingsAndCLIView: View {
                                 .font(.headline)
                             Text("Developed by \(AppMetadata.author)")
                                 .font(.subheadline.weight(.semibold))
-                            Text("Standalone Intel Mac (x86_64) Mixed-Model Parallel Target Disk Mode Restore, Parallel ASR Backup Capture, Official Apple macOS Downloader, Locked SSD Security Erase, Bootable USB Creator & Batch PDF QC Reporting Engine. Zero third-party dependencies.")
+                            Text("Standalone Intel Mac (x86_64) Mixed-Model Parallel Target Disk Mode Restore, Parallel ASR Backup Capture, Resumable Master DMG Downloader, Local .app/.pkg/.dmg Installer & Bootable USB Builder, Locked SSD Security Erase & Batch PDF QC Reporting Engine. Zero third-party dependencies.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

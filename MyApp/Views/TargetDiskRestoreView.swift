@@ -623,8 +623,8 @@ struct TargetDiskRestoreView: View {
                         Text("No compatible .dmg found in \(controller.activeDrivePath)/imgs for this Intel model. Download or capture one in Backup & Images.")
                             .font(.caption)
                         Spacer()
-                        Button("Open Downloader") {
-                            controller.selectedBackupTab = .downloader
+                        Button("Open Master Downloader") {
+                            controller.selectedBackupTab = .masterDownloader
                             controller.selectedSection = .backupAndImages
                         }
                         .controlSize(.small)

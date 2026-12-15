@@ -10,6 +10,9 @@ import Foundation
 
 nonisolated struct ImageLibraryAndDownloaderService: Sendable {
 
+    private static let masterFeedURLDefaultsKey = "YesRestoreBackup.MasterImageFeedURL"
+    private static let savedLocalInstallersDefaultsKey = "YesRestoreBackup.SavedLocalInstallerPaths"
+
     /// Scans `<drive>/imgs` for `.dmg` files and their `.json` sidecar manifests,
     /// marking images that are not referenced by any Intel model rule.
     nonisolated func scanImages(
@@ -131,7 +134,7 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
         )
     }
 
-    /// Locates leftover hidden staging bundles/DMGs in `<drive>/imgs/` from interrupted runs.
+    /// Locates leftover hidden staging bundles/DMGs/partial downloads in `<drive>/imgs/` from interrupted runs.
     nonisolated static func findStaleStagingItems(inDrive drivePath: String) -> (urls: [URL], totalBytes: Int64) {
         let fm = FileManager.default
         let imgsURL = URL(fileURLWithPath: drivePath, isDirectory: true).appendingPathComponent("imgs", isDirectory: true)
@@ -150,6 +153,8 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
             let name = url.lastPathComponent
             let isStaleTemp = name.hasPrefix(".yes_stage_")
                 || name.hasPrefix(".yes_installer_stage_")
+                || name.hasPrefix(".yes_pkg_stage_")
+                || name.hasPrefix(".yes_master_dl_")
                 || (name.hasPrefix(".") && name.contains("_recompress_") && name.hasSuffix(".dmg"))
             guard isStaleTemp else { continue }
             matched.append(url)
@@ -158,7 +163,7 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
         return (matched, totalSize)
     }
 
-    private nonisolated static func directoryOrFileSize(at url: URL) -> Int64 {
+    nonisolated static func directoryOrFileSize(at url: URL) -> Int64 {
         let fm = FileManager.default
         let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
         if vals?.isDirectory != true {
@@ -285,6 +290,352 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
         }.value
     }
 
+    // MARK: - Master Image Catalog Feed ("Hello"-Screen Restore DMGs)
+
+    nonisolated func loadMasterFeedURL() -> String {
+        UserDefaults.standard.string(forKey: Self.masterFeedURLDefaultsKey) ?? ""
+    }
+
+    nonisolated func saveMasterFeedURL(_ urlString: String) {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        UserDefaults.standard.set(trimmed, forKey: Self.masterFeedURLDefaultsKey)
+    }
+
+    /// Loads a Master Image Catalog (`images.json`) from an `https://`, `http://`, `file://`, or local filesystem path.
+    nonisolated func fetchMasterImageFeed(from rawLocation: String) async throws -> [MasterImageFeedItem] {
+        let trimmed = rawLocation.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw NSError(domain: "YesRestoreBackup", code: 10, userInfo: [
+                NSLocalizedDescriptionKey: "Enter a Master Image Catalog URL (https://...) or local images.json path."
+            ])
+        }
+
+        let data: Data
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") {
+            let expanded = (trimmed as NSString).expandingTildeInPath
+            let fileURL = URL(fileURLWithPath: expanded)
+            data = try Data(contentsOf: fileURL)
+        } else if let url = URL(string: trimmed) {
+            if url.isFileURL {
+                data = try Data(contentsOf: url)
+            } else if url.scheme == "http" || url.scheme == "https" {
+                var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+                request.setValue("Yes-Restore-and-Backup/\(AppMetadata.version)", forHTTPHeaderField: "User-Agent")
+                let (fetched, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    throw NSError(domain: "YesRestoreBackup", code: http.statusCode, userInfo: [
+                        NSLocalizedDescriptionKey: "Feed server returned HTTP \(http.statusCode)."
+                    ])
+                }
+                data = fetched
+            } else {
+                throw NSError(domain: "YesRestoreBackup", code: 11, userInfo: [
+                    NSLocalizedDescriptionKey: "Unsupported URL scheme '\(url.scheme ?? "")'. Use https://, http://, file://, or a local path."
+                ])
+            }
+        } else {
+            throw NSError(domain: "YesRestoreBackup", code: 12, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid catalog URL or file path."
+            ])
+        }
+
+        return try Self.parseMasterImageFeedData(data)
+    }
+
+    /// Parses either `{ "name": ..., "images": [...] }` or a raw `[MasterImageFeedItem]` array.
+    nonisolated static func parseMasterImageFeedData(_ data: Data) throws -> [MasterImageFeedItem] {
+        let decoder = JSONDecoder()
+        let items: [MasterImageFeedItem]
+        if let catalog = try? decoder.decode(MasterImageFeedCatalog.self, from: data) {
+            items = catalog.images
+        } else {
+            items = try decoder.decode([MasterImageFeedItem].self, from: data)
+        }
+
+        return items.sorted { lhs, rhs in
+            if lhs.osMajor != rhs.osMajor { return lhs.osMajor > rhs.osMajor }
+            return lhs.osVersion.compare(rhs.osVersion, options: .numeric) == .orderedDescending
+        }
+    }
+
+    /// Generates a ready-to-host `images.json` catalog from existing drive `.dmg` files (or a sample template if empty).
+    nonisolated static func generateMasterFeedJSON(from images: [OSImageItem], baseURL: String) -> String {
+        let cleanedBase = baseURL
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let effectiveBase = cleanedBase.isEmpty ? "https://your-nas-or-bucket.example.com/mac-masters" : cleanedBase
+
+        let feedItems: [MasterImageFeedItem]
+        if images.isEmpty {
+            feedItems = [
+                MasterImageFeedItem(
+                    id: "tahoe-26-intel",
+                    osName: "Tahoe",
+                    osVersion: "26.0",
+                    osMajor: 26,
+                    osBuild: "25A354",
+                    fileName: "Tahoe_26_Intel_Hello.dmg",
+                    downloadURL: "\(effectiveBase)/Tahoe_26_Intel_Hello.dmg",
+                    sizeBytes: 15_500_000_000,
+                    sha256: nil,
+                    notes: "Clean OOBE 'Hello'-screen Golden Master for 2019–2020 Intel Macs",
+                    cleanOOBE: true
+                ),
+                MasterImageFeedItem(
+                    id: "sequoia-15-intel",
+                    osName: "Sequoia",
+                    osVersion: "15.4",
+                    osMajor: 15,
+                    osBuild: "24E248",
+                    fileName: "Sequoia_15_Intel_Hello.dmg",
+                    downloadURL: "\(effectiveBase)/Sequoia_15_Intel_Hello.dmg",
+                    sizeBytes: 14_800_000_000,
+                    sha256: nil,
+                    notes: "Clean OOBE 'Hello'-screen Golden Master for 2018–2020 Intel Macs",
+                    cleanOOBE: true
+                ),
+                MasterImageFeedItem(
+                    id: "monterey-12-intel",
+                    osName: "Monterey",
+                    osVersion: "12.7.6",
+                    osMajor: 12,
+                    osBuild: "21H1320",
+                    fileName: "Monterey_12_Intel_Hello.dmg",
+                    downloadURL: "\(effectiveBase)/Monterey_12_Intel_Hello.dmg",
+                    sizeBytes: 12_600_000_000,
+                    sha256: nil,
+                    notes: "Clean OOBE 'Hello'-screen Golden Master for 2015–2017 Intel Macs",
+                    cleanOOBE: true
+                )
+            ]
+        } else {
+            feedItems = images.map { img in
+                let osName = img.manifest?.osName ?? img.inferredOSName
+                let osMajor = img.effectiveOSMajor
+                let osVersion = img.manifest?.osVersion ?? (osMajor > 0 ? "\(osMajor).0" : "Unknown")
+                let encodedFile = img.fileName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? img.fileName
+                let sha = (img.manifest?.sha256.isEmpty == false && img.manifest?.sha256 != "not-computed")
+                    ? img.manifest?.sha256
+                    : nil
+                return MasterImageFeedItem(
+                    id: img.fileName.lowercased().replacingOccurrences(of: " ", with: "-"),
+                    osName: osName,
+                    osVersion: osVersion,
+                    osMajor: osMajor,
+                    osBuild: img.manifest?.osBuild,
+                    fileName: img.fileName,
+                    downloadURL: "\(effectiveBase)/\(encodedFile)",
+                    sizeBytes: img.sizeBytes,
+                    sha256: sha,
+                    notes: "Golden Master APFS SSV Restore DMG (\(img.manifest?.compressionFormat ?? "ULFO"))",
+                    cleanOOBE: true
+                )
+            }
+        }
+
+        let catalog = MasterImageFeedCatalog(
+            name: "Yes Restore & Backup — Intel Master Images",
+            updatedAt: ISO8601DateFormatter().string(from: Date()),
+            images: feedItems
+        )
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        if let data = try? encoder.encode(catalog), let json = String(data: data, encoding: .utf8) {
+            return json
+        }
+        return "{\n  \"images\": []\n}\n"
+    }
+
+    // MARK: - Local Installer Discovery (.app, .pkg, .dmg)
+
+    nonisolated func loadSavedLocalInstallerPaths() -> [String] {
+        UserDefaults.standard.stringArray(forKey: Self.savedLocalInstallersDefaultsKey) ?? []
+    }
+
+    nonisolated func saveLocalInstallerPaths(_ paths: [String]) {
+        var unique: [String] = []
+        var seen = Set<String>()
+        for path in paths {
+            let std = URL(fileURLWithPath: path).standardizedFileURL.path
+            if seen.insert(std).inserted {
+                unique.append(std)
+            }
+        }
+        UserDefaults.standard.set(unique, forKey: Self.savedLocalInstallersDefaultsKey)
+    }
+
+    /// Validates and extracts metadata from a user-selected or discovered local macOS installer (`.app`, `.pkg`, or `.dmg`).
+    nonisolated static func inspectLocalInstaller(at rawURL: URL, isUserAdded: Bool = false) -> OfficialInstallerItem? {
+        let url = rawURL.standardizedFileURL
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return nil }
+
+        let ext = url.pathExtension.lowercased()
+        let baseName = url.deletingPathExtension().lastPathComponent
+
+        switch ext {
+        case "app":
+            guard isDir.boolValue else { return nil }
+            let createMedia = url.appendingPathComponent("Contents/Resources/createinstallmedia")
+            let startOS = url.appendingPathComponent("Contents/Resources/startosinstall")
+            guard fm.fileExists(atPath: createMedia.path) || fm.fileExists(atPath: startOS.path) else {
+                return nil
+            }
+
+            let infoPlistURL = url.appendingPathComponent("Contents/Info.plist")
+            var version = ""
+            var build = "Local .app"
+            if let dict = NSDictionary(contentsOf: infoPlistURL) as? [String: Any] {
+                if let shortVer = dict["CFBundleShortVersionString"] as? String, !shortVer.isEmpty {
+                    version = shortVer
+                }
+                if let sdkBuild = dict["DTSDKBuild"] as? String, !sdkBuild.isEmpty {
+                    build = sdkBuild
+                } else if let bundleVer = dict["CFBundleVersion"] as? String, !bundleVer.isEmpty {
+                    build = bundleVer
+                }
+            }
+
+            let inferred = ModelCatalogService.inferOS(fromFileName: "\(baseName) \(version)")
+            let major = inferred.major > 0 ? inferred.major : (Int(version.split(separator: ".").first ?? "") ?? 0)
+            let displayVersion = version.isEmpty ? (major > 0 ? "\(major).0" : "Local") : version
+            let size = directoryOrFileSize(at: url)
+            let kind: InstallerSourceKind = url.path.hasPrefix("/Applications/") ? .applicationsFolder : .localApp
+
+            return OfficialInstallerItem(
+                id: "local-app-\(url.path)",
+                title: baseName,
+                version: displayVersion,
+                build: build,
+                sizeBytes: size,
+                osName: inferred.name,
+                osMajor: major,
+                isInstalledLocally: true,
+                localAppPath: url.path,
+                sourceKind: kind,
+                isUserAddedLocal: isUserAdded
+            )
+
+        case "pkg":
+            guard !isDir.boolValue else { return nil }
+            let inferred = ModelCatalogService.inferOS(fromFileName: baseName)
+            let size = directoryOrFileSize(at: url)
+            let version = Self.extractVersionHint(from: baseName) ?? (inferred.major > 0 ? "\(inferred.major).0" : "PKG")
+            return OfficialInstallerItem(
+                id: "local-pkg-\(url.path)",
+                title: url.lastPathComponent,
+                version: version,
+                build: "InstallAssistant.pkg",
+                sizeBytes: size,
+                osName: inferred.name,
+                osMajor: inferred.major,
+                isInstalledLocally: true,
+                localAppPath: url.path,
+                sourceKind: .localPkg,
+                isUserAddedLocal: isUserAdded
+            )
+
+        case "dmg":
+            guard !isDir.boolValue else { return nil }
+            let inferred = ModelCatalogService.inferOS(fromFileName: baseName)
+            let size = directoryOrFileSize(at: url)
+            let version = Self.extractVersionHint(from: baseName) ?? (inferred.major > 0 ? "\(inferred.major).0" : "DMG")
+            return OfficialInstallerItem(
+                id: "local-dmg-\(url.path)",
+                title: url.lastPathComponent,
+                version: version,
+                build: "Local DMG Installer",
+                sizeBytes: size,
+                osName: inferred.name,
+                osMajor: inferred.major,
+                isInstalledLocally: true,
+                localAppPath: url.path,
+                sourceKind: .localDMG,
+                isUserAddedLocal: isUserAdded
+            )
+
+        default:
+            return nil
+        }
+    }
+
+    private nonisolated static func extractVersionHint(from text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: #"(?:^|[^0-9])((?:1[0-5]|26)\.\d+(?:\.\d+)?)(?:[^0-9]|$)"#) else {
+            return nil
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, range: range),
+              match.numberOfRanges > 1,
+              let swiftRange = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return String(text[swiftRange])
+    }
+
+    /// Scans `/Applications`, `<drive>/installers/`, and all user-added local installer paths.
+    nonisolated func scanLocalInstallers(
+        inDrive drivePath: String,
+        savedPaths: [String]
+    ) async -> [OfficialInstallerItem] {
+        await Task.detached(priority: .userInitiated) {
+            var results: [OfficialInstallerItem] = []
+            var seenPaths = Set<String>()
+
+            // 1. User-selected local installers (persisted in UserDefaults)
+            for path in savedPaths {
+                let url = URL(fileURLWithPath: path).standardizedFileURL
+                if let item = Self.inspectLocalInstaller(at: url, isUserAdded: true),
+                   seenPaths.insert(url.path).inserted {
+                    results.append(item)
+                }
+            }
+
+            // 2. Auto-scan `/Applications/Install macOS*.app`
+            let appsURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+            if let appEntries = try? FileManager.default.contentsOfDirectory(
+                at: appsURL,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) {
+                for entry in appEntries where entry.pathExtension.lowercased() == "app" && entry.lastPathComponent.hasPrefix("Install macOS") {
+                    let std = entry.standardizedFileURL
+                    if seenPaths.contains(std.path) { continue }
+                    if let item = Self.inspectLocalInstaller(at: std, isUserAdded: false) {
+                        seenPaths.insert(std.path)
+                        results.append(item)
+                    }
+                }
+            }
+
+            // 3. Auto-scan `<drive>/installers/` for `.app`, `.pkg`, and `.dmg`
+            let driveInstallersURL = URL(fileURLWithPath: drivePath, isDirectory: true)
+                .appendingPathComponent("installers", isDirectory: true)
+            if let driveEntries = try? FileManager.default.contentsOfDirectory(
+                at: driveInstallersURL,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) {
+                for entry in driveEntries {
+                    let ext = entry.pathExtension.lowercased()
+                    guard ext == "app" || ext == "pkg" || ext == "dmg" else { continue }
+                    let std = entry.standardizedFileURL
+                    if seenPaths.contains(std.path) { continue }
+                    if let item = Self.inspectLocalInstaller(at: std, isUserAdded: false) {
+                        seenPaths.insert(std.path)
+                        results.append(item)
+                    }
+                }
+            }
+
+            return results.sorted { lhs, rhs in
+                if lhs.osMajor != rhs.osMajor { return lhs.osMajor > rhs.osMajor }
+                return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+            }
+        }.value
+    }
+
     // MARK: - Native Official Apple macOS Full Installer Discovery (Zero External Tools)
 
     nonisolated func fetchOfficialAppleInstallers() async -> [OfficialInstallerItem] {
@@ -329,7 +680,9 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
                         osName: inferred.name,
                         osMajor: inferred.major,
                         isInstalledLocally: true,
-                        localAppPath: path
+                        localAppPath: path,
+                        sourceKind: .applicationsFolder,
+                        isUserAddedLocal: false
                     )
                 }
                 continuation.resume(returning: fallback)
@@ -373,7 +726,9 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
                     osName: inferred.name,
                     osMajor: majorFromVer,
                     isInstalledLocally: matchedLocal != nil,
-                    localAppPath: matchedLocal?.path
+                    localAppPath: matchedLocal?.path,
+                    sourceKind: matchedLocal != nil ? .applicationsFolder : .appleCatalog,
+                    isUserAddedLocal: false
                 )
             )
         }
