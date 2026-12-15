@@ -34,6 +34,7 @@ final class AppController {
     var intelModels: [IntelMacModel] = []
     var modelOverrides: [String: String] = [:]
     var connectedDisks: [ConnectedDiskInfo] = []
+    var usbDFUDevices: [USBDFUDeviceInfo] = []
     var images: [OSImageItem] = []
     var officialInstallers: [OfficialInstallerItem] = []
     var auditEntries: [AuditLogEntry] = []
@@ -56,8 +57,9 @@ final class AppController {
     var lastUpdateCheckDate: Date?
     var skippedUpdateVersion: String?
 
-    // Loading & Active Job State (Single + Multi-Mac Parallel Queue)
+    // Loading & Active Job State (Multi-Mac Parallel Queue across Restore, Backup, Download & DFU)
     var isRefreshingDisks = false
+    var isRefreshingDFU = false
     var isRefreshingInstallers = false
     var verifyingImageID: String?
     var verificationProgress: Double = 0
@@ -77,6 +79,7 @@ final class AppController {
     // Services
     private let catalogService = ModelCatalogService()
     private let diskService = DiskDiscoveryService()
+    private let dfuService = USBDFUDeviceService()
     private let libraryService = ImageLibraryAndDownloaderService()
     private let auditSyncService = AuditAndSyncService()
     private let permissionService = PermissionManagerService()
@@ -121,6 +124,10 @@ final class AppController {
         }
     }
 
+    var isCfgutilInstalled: Bool {
+        USBDFUDeviceService.isCfgutilInstalled
+    }
+
     var permissionsActionRequiredCount: Int {
         managedPermissions.filter { $0.state == .actionRequired || $0.state == .notDetermined }.count
     }
@@ -157,7 +164,19 @@ final class AppController {
     }
 
     var runningTargetDiskIDs: Set<String> {
-        Set(runningJobs.compactMap(\.targetDiskID))
+        Set(runningJobs.filter { $0.category == .tdmRestore }.compactMap(\.targetDiskID))
+    }
+
+    var runningBackupVolumeIDs: Set<String> {
+        Set(runningJobs.filter { $0.category == .backup }.compactMap(\.resourceKey))
+    }
+
+    var runningDownloadInstallerIDs: Set<String> {
+        Set(runningJobs.filter { $0.category == .download }.compactMap(\.resourceKey))
+    }
+
+    var runningDFUDeviceIDs: Set<String> {
+        Set(runningJobs.filter { $0.category == .dfuSignal }.compactMap(\.resourceKey))
     }
 
     var missingRequiredOSVersions: [(osName: String, osMajor: Int, modelsCount: Int)] {
@@ -177,32 +196,44 @@ final class AppController {
         DriveSpaceGuard.evaluate(drivePath: activeDrivePath, requiredBytes: requiredBytes)
     }
 
-    func backupSpaceReport(for volume: MountedVolumeInfo?) -> DriveSpaceReport {
-        let required = DriveSpaceGuard.requiredBytesForBackup(sourceUsedBytes: volume?.usedBytes ?? 0)
-        return DriveSpaceGuard.evaluate(drivePath: activeDrivePath, requiredBytes: required)
+    func backupSpaceReport(for volumes: [MountedVolumeInfo]) -> DriveSpaceReport {
+        if volumes.isEmpty {
+            let minReq = DriveSpaceGuard.requiredBytesForBackup(sourceUsedBytes: 0)
+            return DriveSpaceGuard.evaluate(drivePath: activeDrivePath, requiredBytes: minReq)
+        }
+        let totalRequired = volumes.reduce(Int64(0)) { partial, vol in
+            partial + DriveSpaceGuard.requiredBytesForBackup(sourceUsedBytes: vol.usedBytes)
+        }
+        return DriveSpaceGuard.evaluate(drivePath: activeDrivePath, requiredBytes: totalRequired)
     }
 
-    func downloadSpaceReport() -> DriveSpaceReport {
-        DriveSpaceGuard.evaluate(
+    func downloadSpaceReport(count: Int = 1) -> DriveSpaceReport {
+        let multiplier = Int64(max(1, count))
+        return DriveSpaceGuard.evaluate(
             drivePath: activeDrivePath,
-            requiredBytes: DriveSpaceGuard.minimumDownloadAndPackageBytes
+            requiredBytes: DriveSpaceGuard.minimumDownloadAndPackageBytes * multiplier
         )
     }
 
     // MARK: - Refresh All
 
     func refreshAll() async {
-        // Run independent dashboard sections concurrently so fast local checks
-        // (preflight, images, audit logs, permissions, saved logs) populate immediately and
-        // are never blocked behind external disk discovery.
         async let preflightTask: Void = refreshPreflight()
         async let imagesTask: Void = refreshImages()
         async let auditTask: Void = refreshAuditLogs()
         async let savedLogsTask: Void = refreshSavedJobLogs()
         async let permissionsTask: Void = refreshPermissions()
         async let disksTask: Void = refreshDisks()
-        _ = await (preflightTask, imagesTask, auditTask, savedLogsTask, permissionsTask, disksTask)
+        async let dfuTask: Void = refreshDFUDevices()
+        _ = await (preflightTask, imagesTask, auditTask, savedLogsTask, permissionsTask, disksTask, dfuTask)
         await checkForUpdatesIfScheduled()
+    }
+
+    func refreshDFUDevices() async {
+        guard !isRefreshingDFU else { return }
+        isRefreshingDFU = true
+        defer { isRefreshingDFU = false }
+        usbDFUDevices = await dfuService.scanDFUDevices()
     }
 
     // MARK: - Permission Manager Actions
@@ -303,7 +334,6 @@ final class AppController {
                     }
                 }
             )
-            // Terminate current instance so the detached atomic updater swaps & relaunches immediately
             try? await Task.sleep(for: .milliseconds(450))
             NSApp.terminate(nil)
         } catch {
@@ -350,7 +380,6 @@ final class AppController {
     }
 
     func refreshDisks() async {
-        // Coalesce concurrent disk discovery requests so only one scan executes at a time
         if isRefreshingDisks {
             pendingDiskRefresh = true
             return
@@ -452,7 +481,6 @@ final class AppController {
     }
 
     func recompressImage(_ image: OSImageItem, to format: DMGCompressionFormat) async {
-        guard !hasRunningJob else { return }
         var args = ["recompress", "--image", image.fileURL.path, "--format", format.rawValue]
         if dryRunMode {
             args.append("--dry-run")
@@ -461,21 +489,86 @@ final class AppController {
             title: "Re-compress \(image.fileName) -> \(format.rawValue)",
             arguments: args,
             requiresAdmin: false,
+            category: .maintenance,
+            resourceKey: image.id,
             targetDiskID: nil,
-            allowConcurrent: false
+            allowConcurrent: true
         )
         await refreshImages()
         await refreshPreflight()
     }
 
-    // MARK: - Actions via Unified Bundled CLI Engine (Single & Multi-Mac Parallel)
+    // MARK: - USB-C DFU Port Signal, Revive & Complete Erase
+
+    func sendTDMSignal(device: USBDFUDeviceInfo?, sshTarget: String?) async {
+        let cleanedSSH = (sshTarget ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var args = ["dfu-signal", "--action", "tdm", "--yes"]
+        if let ecid = device?.ecid, !ecid.isEmpty {
+            args += ["--ecid", ecid]
+        }
+        if !cleanedSSH.isEmpty {
+            args += ["--ssh-host", cleanedSSH]
+        }
+        if dryRunMode {
+            args.append("--dry-run")
+        }
+
+        let label = !cleanedSSH.isEmpty
+            ? "TDM Signal -> \(cleanedSSH)"
+            : "USB-C DFU Signal -> \(device?.displayIdentifier ?? "All Ports")"
+
+        await executeEngineJob(
+            title: label,
+            arguments: args,
+            requiresAdmin: false,
+            category: .dfuSignal,
+            resourceKey: device?.id ?? cleanedSSH,
+            targetDiskID: nil,
+            allowConcurrent: true
+        )
+        await refreshDFUDevices()
+        await refreshDisks()
+    }
+
+    func runParallelDFUAction(_ action: String, devices: [USBDFUDeviceInfo]) async {
+        let targets = devices.filter { !runningDFUDeviceIDs.contains($0.id) }
+        guard !targets.isEmpty else { return }
+
+        await withTaskGroup(of: Void.self) { group in
+            for dev in targets {
+                group.addTask { @MainActor in
+                    var args = ["dfu-signal", "--action", action, "--yes"]
+                    if let ecid = dev.ecid, !ecid.isEmpty {
+                        args += ["--ecid", ecid]
+                    }
+                    if self.dryRunMode {
+                        args.append("--dry-run")
+                    }
+                    await self.executeEngineJob(
+                        title: "DFU \(action.capitalized) -> \(dev.displayIdentifier)",
+                        arguments: args,
+                        requiresAdmin: false,
+                        category: .dfuSignal,
+                        resourceKey: dev.id,
+                        targetDiskID: nil,
+                        allowConcurrent: true
+                    )
+                }
+            }
+        }
+        await refreshDFUDevices()
+        await refreshDisks()
+    }
+
+    // MARK: - Multi-Mac Parallel Target Disk Mode Restore
 
     func runTDMRestore(
         targetDisk: ConnectedDiskInfo,
         model: IntelMacModel?,
         overrideImage: OSImageItem?,
         serialOverride: String? = nil,
-        notes: String? = nil
+        notes: String? = nil,
+        forceEraseLocked: Bool = false
     ) async {
         guard targetDisk.isTDMTargetAllowed else {
             statusBanner = targetDisk.safetyBlockReason ?? "Disk is protected."
@@ -502,6 +595,9 @@ final class AppController {
         if !cleanedNotes.isEmpty {
             args += ["--notes", cleanedNotes]
         }
+        if forceEraseLocked || targetDisk.isFileVaultLocked {
+            args.append("--force-erase-locked")
+        }
         if dryRunMode {
             args.append("--dry-run")
         }
@@ -510,6 +606,8 @@ final class AppController {
             title: "TDM Restore -> \(targetDisk.deviceIdentifier)",
             arguments: args,
             requiresAdmin: !dryRunMode,
+            category: .tdmRestore,
+            resourceKey: targetDisk.id,
             targetDiskID: targetDisk.id,
             allowConcurrent: true
         )
@@ -522,7 +620,8 @@ final class AppController {
         model: IntelMacModel?,
         overrideImage: OSImageItem?,
         serialOverride: String? = nil,
-        notes: String? = nil
+        notes: String? = nil,
+        forceEraseLocked: Bool = false
     ) async {
         let eligible = targets.filter { $0.isTDMTargetAllowed && !runningTargetDiskIDs.contains($0.id) }
         guard !eligible.isEmpty else { return }
@@ -537,19 +636,25 @@ final class AppController {
                         model: model,
                         overrideImage: overrideImage,
                         serialOverride: effectiveSerial,
-                        notes: notes
+                        notes: notes,
+                        forceEraseLocked: forceEraseLocked || disk.isFileVaultLocked
                     )
                 }
             }
         }
     }
 
+    // MARK: - Multi-Volume Parallel ASR Backup Capture
+
     func runBackupCapture(
         sourceVolume: MountedVolumeInfo,
         outputFileName: String,
         format: DMGCompressionFormat
     ) async {
-        guard !hasRunningJob else { return }
+        guard !runningBackupVolumeIDs.contains(sourceVolume.id) else {
+            statusBanner = "A backup capture is already running for '\(sourceVolume.volumeName)'."
+            return
+        }
         let sanitized = outputFileName.hasSuffix(".dmg") ? outputFileName : "\(outputFileName).dmg"
         let outPath = URL(fileURLWithPath: activeDrivePath)
             .appendingPathComponent("imgs/\(sanitized)").path
@@ -569,15 +674,50 @@ final class AppController {
             title: "ASR Backup -> \(sanitized)",
             arguments: args,
             requiresAdmin: !dryRunMode,
+            category: .backup,
+            resourceKey: sourceVolume.id,
             targetDiskID: nil,
-            allowConcurrent: false
+            allowConcurrent: true
         )
         await refreshImages()
         await refreshPreflight()
     }
 
+    func runParallelBackupCaptures(
+        volumes: [MountedVolumeInfo],
+        format: DMGCompressionFormat,
+        singleCustomFileName: String? = nil
+    ) async {
+        let eligible = volumes.filter { $0.isIntelSystemVolume && !runningBackupVolumeIDs.contains($0.id) }
+        guard !eligible.isEmpty else { return }
+
+        await withTaskGroup(of: Void.self) { group in
+            for vol in eligible {
+                let fileName: String
+                if eligible.count == 1, let custom = singleCustomFileName?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+                    fileName = custom
+                } else {
+                    let ver = vol.detectedOSVersion ?? "Unknown"
+                    let major = ver.split(separator: ".").first.map(String.init) ?? "macOS"
+                    let cleanVol = vol.volumeName
+                        .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                        .filter { !$0.isEmpty }
+                        .joined(separator: "_")
+                    fileName = "Intel_macOS_\(major)_\(ver)_\(cleanVol.isEmpty ? vol.deviceIdentifier : cleanVol).dmg"
+                }
+
+                group.addTask { @MainActor in
+                    await self.runBackupCapture(
+                        sourceVolume: vol,
+                        outputFileName: fileName,
+                        format: format
+                    )
+                }
+            }
+        }
+    }
+
     func resetVolumeOOBE(volume: MountedVolumeInfo) async {
-        guard !hasRunningJob else { return }
         guard volume.mountPoint != "/" else {
             statusBanner = "Refusing to reset OOBE on Host Mac root volume (/)."
             return
@@ -590,14 +730,21 @@ final class AppController {
             title: "OOBE Reset -> \(volume.volumeName)",
             arguments: args,
             requiresAdmin: !dryRunMode,
+            category: .maintenance,
+            resourceKey: volume.id,
             targetDiskID: nil,
-            allowConcurrent: false
+            allowConcurrent: true
         )
         await refreshDisks()
     }
 
+    // MARK: - Multi-Version Parallel Official Apple macOS Downloader
+
     func downloadAndBuildOfficialDMG(installer: OfficialInstallerItem, format: DMGCompressionFormat) async {
-        guard !hasRunningJob else { return }
+        guard !runningDownloadInstallerIDs.contains(installer.id) else {
+            statusBanner = "macOS \(installer.version) is already downloading/packaging."
+            return
+        }
         let outDir = URL(fileURLWithPath: activeDrivePath).appendingPathComponent("imgs").path
 
         var args: [String]
@@ -611,21 +758,42 @@ final class AppController {
         }
 
         await executeEngineJob(
-            title: "macOS \(installer.version) -> DMG",
+            title: "macOS \(installer.version) (\(installer.osName)) -> DMG",
             arguments: args,
             requiresAdmin: !dryRunMode,
+            category: .download,
+            resourceKey: installer.id,
             targetDiskID: nil,
-            allowConcurrent: false
+            allowConcurrent: true
         )
         await refreshImages()
         await refreshOfficialInstallers()
         await refreshPreflight()
     }
 
+    func runParallelOfficialDownloads(
+        installers: [OfficialInstallerItem],
+        format: DMGCompressionFormat
+    ) async {
+        let eligible = installers.filter { !runningDownloadInstallerIDs.contains($0.id) }
+        guard !eligible.isEmpty else { return }
+
+        await withTaskGroup(of: Void.self) { group in
+            for item in eligible {
+                group.addTask { @MainActor in
+                    await self.downloadAndBuildOfficialDMG(installer: item, format: format)
+                }
+            }
+        }
+    }
+
     func flashInstallerToUSB(installer: OfficialInstallerItem, targetDisk: ConnectedDiskInfo) async {
-        guard !hasRunningJob else { return }
         guard targetDisk.isTDMTargetAllowed else {
             statusBanner = targetDisk.safetyBlockReason ?? "Selected disk is protected."
+            return
+        }
+        guard !runningTargetDiskIDs.contains(targetDisk.id) else {
+            statusBanner = "Disk \(targetDisk.deviceIdentifier) already has an active job."
             return
         }
         guard let localAppPath = installer.localAppPath, installer.isInstalledLocally else {
@@ -648,20 +816,23 @@ final class AppController {
             title: "Bootable USB -> \(targetDisk.deviceIdentifier)",
             arguments: args,
             requiresAdmin: !dryRunMode,
+            category: .tdmRestore,
+            resourceKey: targetDisk.id,
             targetDiskID: targetDisk.id,
-            allowConcurrent: false
+            allowConcurrent: true
         )
         await refreshDisks()
     }
 
     func generateMissingManifests() async {
-        guard !hasRunningJob else { return }
         await executeEngineJob(
             title: "Generate Legacy Image Manifests",
             arguments: ["verify", "--drive", activeDrivePath, "--all", "--generate-manifests"],
             requiresAdmin: false,
+            category: .maintenance,
+            resourceKey: "verify-all",
             targetDiskID: nil,
-            allowConcurrent: false
+            allowConcurrent: true
         )
         await refreshImages()
     }
@@ -722,13 +893,14 @@ final class AppController {
     }
 
     func runQuickHardwareInfoCLI() async {
-        guard !hasRunningJob else { return }
         await executeEngineJob(
             title: "Hardware & Catalog Diagnostics",
             arguments: ["info", "--drive", activeDrivePath],
             requiresAdmin: false,
+            category: .maintenance,
+            resourceKey: "info-self-test",
             targetDiskID: nil,
-            allowConcurrent: false
+            allowConcurrent: true
         )
     }
 
@@ -848,6 +1020,8 @@ final class AppController {
         title: String,
         arguments: [String],
         requiresAdmin: Bool,
+        category: JobCategory,
+        resourceKey: String?,
         targetDiskID: String?,
         allowConcurrent: Bool
     ) async {
@@ -857,6 +1031,8 @@ final class AppController {
         let startHeader = "=== \(title)\(dryRunMode ? " [DRY-RUN]" : "") ==="
         let job = ParallelJobState(
             id: jobID,
+            category: category,
+            resourceKey: resourceKey,
             targetDiskID: targetDiskID,
             title: title,
             currentStep: "Starting...",
@@ -989,7 +1165,7 @@ final class AppController {
     }
 
     private func trimOldCompletedJobs() {
-        while jobs.count > 12 {
+        while jobs.count > 16 {
             if let removableIdx = jobs.firstIndex(where: { !$0.isRunning && $0.id != selectedJobID }) {
                 jobs.remove(at: removableIdx)
             } else {
@@ -1005,6 +1181,7 @@ final class AppController {
                 self.hotPlugTask?.cancel()
                 self.hotPlugTask = Task { @MainActor in
                     await self.refreshDisks()
+                    await self.refreshDFUDevices()
                     await self.refreshImages()
                     await self.refreshPreflight()
                 }

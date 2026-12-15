@@ -325,11 +325,37 @@ append_audit_log() {
 # Core ASR Restore Helper (with --toSnapshot, -shadow fallback, & Cryptexes check)
 # ------------------------------------------------------------------------------
 
+destroy_locked_apfs_containers() {
+    local target_disk="$1"
+    local base_id="${target_disk:t}"
+    local containers
+    containers="$(/usr/sbin/diskutil list 2>/dev/null | /usr/bin/awk -v base="$base_id" '
+        /^\/dev\/disk[0-9]+ \(synthesized\):/ { cur=$1; sub(/^\/dev\//, "", cur); next }
+        /Physical Store / && cur != "" {
+            if (index($0, base "s") > 0 || $NF == base) {
+                print cur
+                cur=""
+            }
+        }
+    ' || true)"
+
+    if [[ -n "$containers" ]]; then
+        local c
+        while IFS= read -r c; do
+            [[ -z "$c" ]] && continue
+            emit_info "Destroying locked/encrypted APFS container /dev/$c on $target_disk..."
+            run_cmd /usr/sbin/diskutil unmountDisk force "/dev/$c" || true
+            run_cmd /usr/sbin/diskutil apfs deleteContainer "/dev/$c" || true
+        done <<< "$containers"
+    fi
+}
+
 perform_asr_restore() {
     local target_disk="$1"
     local dmg_path="$2"
     local mode_label="$3"
     local has_t2="$4"
+    local force_erase_locked="${5:-0}"
     local start_sec=$SECONDS
 
     local manifest="${dmg_path%.dmg}.json"
@@ -338,12 +364,34 @@ perform_asr_restore() {
         snap_uuid="$(read_manifest_field "$manifest" "sealedSnapshotUUID")"
     fi
 
+    local vol_label="YesRestore_${target_disk:t}_$$"
     emit_step "1/4" "Erasing target disk $target_disk to APFS (GPT)..."
     emit_progress "15" "Erasing $target_disk..."
     run_cmd /usr/sbin/diskutil unmountDisk force "$target_disk" || true
-    run_cmd /usr/sbin/diskutil eraseDisk APFS "Restore" GPT "$target_disk"
 
-    local target_vol="/Volumes/Restore"
+    if [[ "$force_erase_locked" -eq 1 ]]; then
+        emit_warn "Security Complete-Erase requested (no password / recovery key): cryptographically wiping existing APFS containers on $target_disk..."
+        destroy_locked_apfs_containers "$target_disk"
+    fi
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        emit_info "[DRY-RUN] /usr/sbin/diskutil eraseDisk APFS $vol_label GPT $target_disk"
+    else
+        if ! /usr/sbin/diskutil eraseDisk APFS "$vol_label" GPT "$target_disk"; then
+            emit_warn "Initial APFS erase reported locked/busy container; running secure container wipe & header zeroing..."
+            destroy_locked_apfs_containers "$target_disk"
+            /usr/sbin/diskutil unmountDisk force "$target_disk" || true
+            /usr/sbin/diskutil zeroDisk short "$target_disk" || true
+            /usr/sbin/diskutil eraseDisk APFS "$vol_label" GPT "$target_disk"
+        fi
+    fi
+
+    local target_vol="/Volumes/$vol_label"
+    if [[ "$DRY_RUN" -eq 0 && ! -d "$target_vol" ]]; then
+        local resolved_mnt
+        resolved_mnt="$(/usr/sbin/diskutil info "$vol_label" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        [[ -n "$resolved_mnt" ]] && target_vol="$resolved_mnt"
+    fi
     emit_step "2/4" "Restoring ${dmg_path:t} via Apple Software Restore (asr)..."
     emit_progress "30" "Running asr restore..."
 
@@ -640,6 +688,7 @@ cmd_tdm() {
     local override_image=""
     local custom_serial=""
     local custom_notes=""
+    local force_erase_locked=0
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -649,6 +698,7 @@ cmd_tdm() {
             --image) override_image="${2:-}"; shift 2 ;;
             --serial) custom_serial="${2:-}"; shift 2 ;;
             --notes) custom_notes="${2:-}"; shift 2 ;;
+            --force-erase-locked) force_erase_locked=1; shift ;;
             --yes|-y) AUTO_YES=1; shift ;;
             --dry-run) DRY_RUN=1; shift ;;
             *) emit_error "Unknown tdm option: $1"; exit 1 ;;
@@ -743,8 +793,9 @@ cmd_tdm() {
     local start_sec=$SECONDS
     local log_serial="${custom_serial:-TDM-Target}"
     local log_notes="T2=$has_t2"
+    [[ "$force_erase_locked" -eq 1 ]] && log_notes="$log_notes | SECURE_LOCKED_ERASE=1"
     [[ -n "$custom_notes" ]] && log_notes="$log_notes | $custom_notes"
-    if perform_asr_restore "$target_disk" "$dmg_path" "Target Disk Mode" "$has_t2"; then
+    if perform_asr_restore "$target_disk" "$dmg_path" "Target Disk Mode" "$has_t2" "$force_erase_locked"; then
         emit_info "Ejecting TDM disk $target_disk..."
         run_cmd /usr/sbin/diskutil eject "$target_disk" || true
         local elapsed=$(( SECONDS - start_sec ))
@@ -928,17 +979,18 @@ cmd_backup() {
 
     emit_step "3/6" "Creating GPT-wrapped APFS staging image (${used_gb}G, Spotlight disabled)..."
     emit_progress "30" "Creating staging sparsebundle..."
+    local stage_vol_name="YesStaging_$$"
     local stage_dev=""
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        emit_info "[DRY-RUN] /usr/bin/hdiutil create -size ${used_gb}g -fs APFS -layout GPTSPUD -type SPARSEBUNDLE -nospotlight -volname YesStaging -attach $stage_bundle"
+        emit_info "[DRY-RUN] /usr/bin/hdiutil create -size ${used_gb}g -fs APFS -layout GPTSPUD -type SPARSEBUNDLE -nospotlight -volname $stage_vol_name -attach $stage_bundle"
         stage_dev="/dev/disk99"
     else
         local create_out
-        create_out="$(/usr/bin/hdiutil create -size "${used_gb}g" -fs APFS -layout GPTSPUD -type SPARSEBUNDLE -nospotlight -volname "YesStaging" -attach "$stage_bundle")"
+        create_out="$(/usr/bin/hdiutil create -size "${used_gb}g" -fs APFS -layout GPTSPUD -type SPARSEBUNDLE -nospotlight -volname "$stage_vol_name" -attach "$stage_bundle")"
         stage_dev="$(echo "$create_out" | /usr/bin/awk '/^\/dev\/disk[0-9]+/{dev=$1} !f && /Apple_APFS/{print $1; f=1} END{if (!f) print dev}')"
         # Prefer the synthesized APFS container / volume for asr target
         local synth_vol
-        synth_vol="$(echo "$create_out" | /usr/bin/awk '!f && /\/Volumes\/YesStaging/{print $1; f=1}')"
+        synth_vol="$(echo "$create_out" | /usr/bin/awk -v vn="$stage_vol_name" '!f && index($0, "/Volumes/" vn) > 0 {print $1; f=1}')"
         local base_stage="${stage_dev%s*}"
         CLEANUP_ATTACHED_DISKS+=("$base_stage")
         stage_dev="${synth_vol:-$stage_dev}"
@@ -1051,11 +1103,12 @@ cmd_package_installer() {
 
     run_cmd /bin/mkdir -p "$out_dir"
 
+    local stage_vol_name="YesInstallerStage_$$"
     emit_step "1/4" "Creating GPT staging disk image for $app_base..."
     emit_progress "20" "Creating staging image..."
-    run_cmd /usr/bin/hdiutil create -o "$stage_dmg" -size 22g -layout GPTSPUD -fs HFS+J -volname "YesInstallerStage"
+    run_cmd /usr/bin/hdiutil create -o "$stage_dmg" -size 22g -layout GPTSPUD -fs HFS+J -volname "$stage_vol_name"
 
-    local stage_dev="" stage_vol="/Volumes/YesInstallerStage"
+    local stage_dev="" stage_vol="/Volumes/$stage_vol_name"
     emit_step "2/4" "Writing full macOS installer with createinstallmedia..."
     emit_progress "40" "Running createinstallmedia..."
     if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -1123,11 +1176,28 @@ cmd_download() {
         return 0
     fi
 
-    local app
+    local req_major="${target_version%%.*}"
+    local expected_hint=""
+    case "$req_major" in
+        11) expected_hint="big sur" ;;
+        12) expected_hint="monterey" ;;
+        13) expected_hint="ventura" ;;
+        14) expected_hint="sonoma" ;;
+        15) expected_hint="sequoia" ;;
+        26) expected_hint="tahoe" ;;
+    esac
+
+    local app fallback_app=""
     for app in /Applications/Install\ macOS*.app; do
         [[ -d "$app" ]] || continue
-        found_app="$app"
+        fallback_app="$app"
+        local app_lower="${app:t:l}"
+        if [[ -n "$expected_hint" && "$app_lower" == *"$expected_hint"* ]]; then
+            found_app="$app"
+            break
+        fi
     done
+    [[ -z "$found_app" ]] && found_app="$fallback_app"
 
     if [[ -z "$found_app" ]]; then
         emit_error "Download finished, but no 'Install macOS*.app' was found in /Applications."
@@ -1440,6 +1510,110 @@ cmd_reset_oobe() {
 }
 
 # ------------------------------------------------------------------------------
+# Subcommand: dfu-signal (USB-C DFU Port Detection, TDM Signal, Revive & Restore)
+# ------------------------------------------------------------------------------
+
+find_cfgutil_bin() {
+    local candidate
+    for candidate in         "/Applications/Apple Configurator.app/Contents/MacOS/cfgutil"         "/Applications/Apple Configurator 2.app/Contents/MacOS/cfgutil"         "/usr/local/bin/cfgutil"; do
+        if [[ -x "$candidate" ]]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+cmd_dfu_signal() {
+    local action="tdm"
+    local ecid=""
+    local ssh_host=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --action) action="${2:-tdm}"; shift 2 ;;
+            --ecid) ecid="${2:-}"; shift 2 ;;
+            --ssh-host) ssh_host="${2:-}"; shift 2 ;;
+            --yes|-y) AUTO_YES=1; shift ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            *) emit_error "Unknown dfu-signal option: $1"; exit 1 ;;
+        esac
+    done
+
+    banner
+    local cfgutil_bin=""
+    cfgutil_bin="$(find_cfgutil_bin || true)"
+
+    case "$action" in
+        tdm)
+            emit_step "1/2" "Checking USB-C DFU port & Target Disk Mode signal path..."
+            emit_progress "30" "Probing connected Apple USB-C / bridge devices..."
+
+            if [[ -n "$ssh_host" ]]; then
+                emit_info "Sending NVRAM Target Disk Mode reboot signal via SSH to $ssh_host..."
+                emit_step "2/2" "Setting target-mode=1 and rebooting into Target Disk Mode..."
+                emit_progress "75" "Dispatching target-mode reboot..."
+                run_cmd /usr/bin/ssh -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new "$ssh_host" "sudo /usr/sbin/nvram target-mode=1 && sudo /sbin/reboot"
+                emit_progress "100" "Target Disk Mode signal delivered"
+                emit_done "Sent Target Disk Mode reboot signal to $ssh_host. Wait ~15s for the Thunderbolt disk to appear."
+                return 0
+            fi
+
+            local dfu_hits=""
+            dfu_hits="$(/usr/sbin/ioreg -p IOUSB -l -w 0 2>/dev/null | /usr/bin/awk '
+                /"idVendor" = 1452/ { in_apple=1 }
+                in_apple && /"idProduct" = (4647|4737|6273)/ { print $0; in_apple=0 }
+            ' || true)"
+
+            emit_step "2/2" "Evaluating Apple T2 USB-C DFU port state..."
+            emit_progress "85" "Evaluating DFU hardware state..."
+
+            if [[ -n "$ecid" || -n "$dfu_hits" ]]; then
+                emit_info "Detected Apple Mac on USB-C DFU/Recovery port (${ecid:-USB-C DFU})."
+                emit_warn "Apple Hardware Security Notice: T2 BootROM DFU mode does not accept an unsigned USB command to jump directly into Target Disk Mode."
+                if [[ -n "$cfgutil_bin" ]]; then
+                    emit_info "Apple Configurator cfgutil is available ($cfgutil_bin)."
+                    emit_info "Use 'DFU Revive' to wake bridgeOS (keeps data), or 'DFU Complete Erase & Restore' to wipe a locked T2 Mac, then hold T on power-on to enter Target Disk Mode."
+                else
+                    emit_info "Install Apple Configurator from the Mac App Store (free) to enable 1-click DFU Revive & DFU Restore, or hold T while powering on the target Intel Mac to enter Target Disk Mode."
+                fi
+                emit_progress "100" "USB-C DFU port probe completed"
+                emit_done "USB-C DFU device detected (${ecid:-Apple DFU}). Follow DFU Revive/Restore or Hold-T step to mount Target Disk Mode."
+            else
+                emit_warn "No Apple Mac currently detected in USB-C DFU/Recovery mode, and no SSH/Bridge target was provided."
+                emit_info "Connect a USB-C cable to the target Mac's dedicated DFU port (or provide a Thunderbolt/USB-C Bridge SSH target such as admin@target-mac.local)."
+                emit_progress "100" "Probe finished"
+                emit_done "No DFU device detected on USB-C ports."
+            fi
+            ;;
+
+        revive|restore)
+            if [[ -z "$cfgutil_bin" ]]; then
+                emit_error "Apple Configurator CLI (cfgutil) not found at /Applications/Apple Configurator.app/Contents/MacOS/cfgutil."
+                emit_info "Install Apple Configurator from the Mac App Store to run native DFU $action."
+                exit 1
+            fi
+            emit_step "1/2" "Preparing Apple Configurator DFU $action ${ecid:+for ECID $ecid}..."
+            emit_progress "25" "Connecting to USB-C DFU device..."
+            local -a cfg_args
+            cfg_args=()
+            [[ -n "$ecid" ]] && cfg_args+=(-e "$ecid")
+            cfg_args+=(--progress "$action")
+            emit_step "2/2" "Executing cfgutil ${cfg_args[*]}..."
+            emit_progress "60" "Running Apple DFU $action (do not unplug USB-C cable)..."
+            run_cmd "$cfgutil_bin" "${cfg_args[@]}"
+            emit_progress "100" "DFU $action complete"
+            emit_done "DFU $action completed ${ecid:+for ECID $ecid}. You can now hold T to boot into Target Disk Mode."
+            ;;
+
+        *)
+            emit_error "Unsupported dfu-signal action '$action'. Use tdm, revive, or restore."
+            exit 1
+            ;;
+    esac
+}
+
+# ------------------------------------------------------------------------------
 # Interactive Menu (Ideal for macOS Recovery Terminal)
 # ------------------------------------------------------------------------------
 
@@ -1487,7 +1661,8 @@ Usage:
   macdeploy                         Interactive menu (ideal for macOS Recovery)
   macdeploy info [--drive <path>]
   macdeploy restore [--drive <path>] [--image <file.dmg>] [--target </dev/diskN>] [--yes] [--dry-run]
-  macdeploy tdm --disk </dev/diskN> [--drive <path>] [--model <ModelID>] [--image <file.dmg>] [--serial <SN>] [--notes <text>] [--yes] [--dry-run]
+  macdeploy tdm --disk </dev/diskN> [--drive <path>] [--model <ModelID>] [--image <file.dmg>] [--serial <SN>] [--notes <text>] [--force-erase-locked] [--yes] [--dry-run]
+  macdeploy dfu-signal --action tdm|revive|restore [--ecid <ECID>] [--ssh-host <user@host>] [--yes] [--dry-run]
   macdeploy backup --source <disk_or_vol> --out <out.dmg> [--format ULFO|UDZO] [--dry-run]
   macdeploy download --version <ver> --out-dir <imgs_dir> [--format ULFO|UDZO] [--dry-run]
   macdeploy package-installer --app <Install macOS *.app> --out-dir <imgs_dir> [--format ULFO|UDZO] [--dry-run]
@@ -1511,6 +1686,7 @@ case "$SUBCMD" in
     info) cmd_info "$@" ;;
     restore) cmd_restore "$@" ;;
     tdm) cmd_tdm "$@" ;;
+    dfu-signal) cmd_dfu_signal "$@" ;;
     backup) cmd_backup "$@" ;;
     download) cmd_download "$@" ;;
     package-installer) cmd_package_installer "$@" ;;

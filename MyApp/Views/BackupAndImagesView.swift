@@ -12,10 +12,13 @@ import UniformTypeIdentifiers
 struct BackupAndImagesView: View {
     @Bindable var controller: AppController
 
-    // Backup capture state
-    @State private var selectedSourceVolumeID: String?
+    // Multi-volume parallel backup capture state
+    @State private var selectedSourceVolumeIDs: Set<String> = []
     @State private var backupFileName: String = "Intel_macOS_Backup.dmg"
     @State private var isDropTargeted: Bool = false
+
+    // Multi-version parallel downloader state
+    @State private var selectedInstallerIDs: Set<String> = []
 
     // Image management state
     @State private var inspectingImage: OSImageItem?
@@ -29,8 +32,33 @@ struct BackupAndImagesView: View {
     // Bootable USB creator sheet state
     @State private var usbFlashInstaller: OfficialInstallerItem?
 
-    private var selectedSourceVolume: MountedVolumeInfo? {
-        controller.mountedIntelSourceVolumes.first { $0.id == selectedSourceVolumeID }
+    private var eligibleIdleIntelVolumes: [MountedVolumeInfo] {
+        controller.mountedIntelSourceVolumes.filter {
+            $0.isIntelSystemVolume && !controller.runningBackupVolumeIDs.contains($0.id)
+        }
+    }
+
+    private var selectedSourceVolumes: [MountedVolumeInfo] {
+        controller.mountedIntelSourceVolumes.filter {
+            selectedSourceVolumeIDs.contains($0.id)
+            && $0.isIntelSystemVolume
+            && !controller.runningBackupVolumeIDs.contains($0.id)
+        }
+    }
+
+    private var selectedInstallers: [OfficialInstallerItem] {
+        controller.officialInstallers.filter {
+            selectedInstallerIDs.contains($0.id)
+            && !controller.runningDownloadInstallerIDs.contains($0.id)
+        }
+    }
+
+    private var backupQueueJobs: [ParallelJobState] {
+        controller.jobs.filter { $0.category == .backup }.reversed()
+    }
+
+    private var downloadQueueJobs: [ParallelJobState] {
+        controller.jobs.filter { $0.category == .download }.reversed()
     }
 
     var body: some View {
@@ -161,7 +189,7 @@ struct BackupAndImagesView: View {
                 } label: {
                     Label("Generate Missing Manifests", systemImage: "doc.badge.plus")
                 }
-                .disabled(controller.hasRunningJob || controller.images.isEmpty)
+                .disabled(controller.images.isEmpty)
             }
 
             if let verifyMsg = controller.verificationResultText {
@@ -249,14 +277,12 @@ struct BackupAndImagesView: View {
                                 } label: {
                                     Label("Re-compress to ULFO (Fast LZFSE)", systemImage: "arrow.triangle.2.circlepath")
                                 }
-                                .disabled(controller.hasRunningJob)
 
                                 Button {
                                     Task { await controller.recompressImage(img, to: .udzo) }
                                 } label: {
                                     Label("Re-compress to UDZO (Legacy zlib)", systemImage: "archivebox")
                                 }
-                                .disabled(controller.hasRunningJob)
 
                                 Divider()
 
@@ -307,53 +333,84 @@ struct BackupAndImagesView: View {
         }
     }
 
-    // MARK: - Tab 2: Error-Proof Intel Backup & Capture
+    // MARK: - Tab 2: Multi-Volume Parallel Intel Backup & Capture
 
     private var backupCaptureSection: some View {
-        let spaceReport = controller.backupSpaceReport(for: selectedSourceVolume)
+        let spaceReport = controller.backupSpaceReport(for: selectedSourceVolumes)
 
         return VStack(alignment: .leading, spacing: 14) {
-            GroupBox("Error-Proof Intel macOS ASR Backup Pipeline") {
+            GroupBox("Error-Proof Multi-Mac Parallel ASR Backup Pipeline") {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Automatically executes the 6-stage APFS Signed System Volume (SSV) capture pipeline:")
+                    Text("Select 1 or multiple mounted Intel macOS volumes to capture in parallel using isolated per-job staging volumes:")
                         .font(.subheadline.weight(.medium))
-                    Text("1. Verifies Intel (x86_64) architecture & checks Sequoia 15.2 bug  •  2. Purges local Time Machine snapshots  •  3. Creates GPT-wrapped APFS staging bundle (-nospotlight)  •  4. Replicates via asr (--toSnapshot UUID) + verifies Preboot/Cryptexes  •  5. Converts to compressed read-only ULFO/UDZO DMG  •  6. Runs asr imagescan --nostream & writes .json manifest.")
+                    Text("1. Verifies Intel (x86_64) & Sequoia 15.2 check  •  2. Purges local snapshots  •  3. Creates isolated GPT APFS staging bundle (-nospotlight)  •  4. Replicates via asr (--toSnapshot UUID) + Preboot/Cryptexes check  •  5. Converts to ULFO/UDZO DMG  •  6. Runs asr imagescan --nostream & writes .json manifest.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 .padding(6)
             }
 
-            spaceGuardBanner(report: spaceReport, label: "Pre-Flight Capture Space Guard")
+            spaceGuardBanner(report: spaceReport, label: "Pre-Flight Capture Space Guard (\(max(1, selectedSourceVolumes.count)) Volume(s))")
 
-            GroupBox("1. Select Source Intel macOS Volume & OOBE Check") {
+            GroupBox {
                 VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("1. Select Source Intel macOS Volume(s) & OOBE Check")
+                            .font(.headline)
+                        Spacer()
+                        if eligibleIdleIntelVolumes.count > 1 {
+                            Button("Select All Intel (\(eligibleIdleIntelVolumes.count))") {
+                                selectedSourceVolumeIDs = Set(eligibleIdleIntelVolumes.map(\.id))
+                            }
+                            .controlSize(.small)
+                        }
+                        if !selectedSourceVolumeIDs.isEmpty {
+                            Button("Clear") {
+                                selectedSourceVolumeIDs.removeAll()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.bottom, 2)
+
                     if controller.mountedIntelSourceVolumes.isEmpty {
-                        Text("No mounted macOS system volumes detected. Connect an Intel Mac in Target Disk Mode or external bootable Intel SSD and click Refresh.")
+                        Text("No mounted macOS system volumes detected. Connect one or more Intel Macs in Target Disk Mode or external bootable Intel SSDs and click Refresh.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .padding(6)
                     } else {
                         ForEach(controller.mountedIntelSourceVolumes) { vol in
+                            let isBusy = controller.runningBackupVolumeIDs.contains(vol.id)
+                            let isSelected = selectedSourceVolumeIDs.contains(vol.id)
+                            let canSelect = vol.isIntelSystemVolume && !isBusy
+
                             HStack(spacing: 10) {
                                 Button {
-                                    if vol.isIntelSystemVolume {
-                                        selectedSourceVolumeID = vol.id
-                                        if let ver = vol.detectedOSVersion {
+                                    guard canSelect else { return }
+                                    if isSelected {
+                                        selectedSourceVolumeIDs.remove(vol.id)
+                                    } else {
+                                        selectedSourceVolumeIDs.insert(vol.id)
+                                        if selectedSourceVolumeIDs.count == 1, let ver = vol.detectedOSVersion {
                                             let major = ver.split(separator: ".").first.map(String.init) ?? "macOS"
                                             backupFileName = "Intel_macOS_\(major)_\(ver).dmg"
                                         }
                                     }
                                 } label: {
                                     HStack(spacing: 10) {
-                                        Image(systemName: vol.isIntelSystemVolume
-                                              ? (selectedSourceVolumeID == vol.id ? "checkmark.circle.fill" : "circle")
-                                              : "xmark.octagon.fill")
-                                            .foregroundStyle(vol.isIntelSystemVolume ? .blue : .red)
+                                        Image(systemName: isBusy
+                                              ? "arrow.triangle.2.circlepath.circle.fill"
+                                              : (vol.isIntelSystemVolume
+                                                 ? (isSelected ? "checkmark.square.fill" : "square")
+                                                 : "xmark.octagon.fill"))
+                                            .foregroundStyle(isBusy ? .orange : (vol.isIntelSystemVolume ? .blue : .red))
                                         VStack(alignment: .leading, spacing: 3) {
                                             HStack(spacing: 6) {
                                                 Text("\(vol.volumeName) (\(vol.mountPoint))")
                                                     .font(.subheadline.bold())
+                                                if isBusy {
+                                                    badge("CAPTURING", color: .orange)
+                                                }
                                                 if vol.isIntelSystemVolume {
                                                     badge(
                                                         vol.isOOBEReady ? "OOBE Ready ('Hello')" : "Needs Sysprep / OOBE",
@@ -369,26 +426,25 @@ struct BackupAndImagesView: View {
                                                 .foregroundStyle(.secondary)
                                         }
                                         Spacer()
-                                        Text(vol.isIntelSystemVolume ? "Intel x86_64 OK" : "Blocked: Non-Intel")
+                                        Text(isBusy ? "Active Backup" : (vol.isIntelSystemVolume ? "Intel x86_64 OK" : "Blocked: Non-Intel"))
                                             .font(.caption2.bold())
-                                            .foregroundStyle(vol.isIntelSystemVolume ? .green : .red)
+                                            .foregroundStyle(isBusy ? .orange : (vol.isIntelSystemVolume ? .green : .red))
                                     }
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .disabled(!vol.isIntelSystemVolume)
+                                .disabled(!canSelect)
 
-                                if vol.isIntelSystemVolume && !vol.isOOBEReady && vol.mountPoint != "/" {
+                                if vol.isIntelSystemVolume && !vol.isOOBEReady && vol.mountPoint != "/" && !isBusy {
                                     Button("Reset OOBE") {
                                         oobeResetVolume = vol
                                     }
                                     .controlSize(.small)
-                                    .disabled(controller.hasRunningJob)
                                     .help("Removes .AppleSetupDone so this volume boots directly to the macOS 'Hello' screen.")
                                 }
                             }
                             .padding(8)
-                            .background(selectedSourceVolumeID == vol.id ? Color.accentColor.opacity(0.12) : Color.clear)
+                            .background(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                         }
                     }
@@ -398,11 +454,22 @@ struct BackupAndImagesView: View {
 
             GroupBox("2. Output DMG Configuration") {
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("Filename:")
-                            .frame(width: 90, alignment: .trailing)
-                        TextField("e.g. Sequoia_15.3.dmg", text: $backupFileName)
-                            .textFieldStyle(.roundedBorder)
+                    if selectedSourceVolumes.count <= 1 {
+                        HStack {
+                            Text("Filename:")
+                                .frame(width: 90, alignment: .trailing)
+                            TextField("e.g. Sequoia_15.3.dmg", text: $backupFileName)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    } else {
+                        HStack {
+                            Text("Batch Names:")
+                                .frame(width: 90, alignment: .trailing)
+                            Text("Auto-named per volume (Intel_macOS_<ver>_<VolumeName>.dmg) for all \(selectedSourceVolumes.count) parallel backups.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
                     }
                     HStack {
                         Text("Compression:")
@@ -417,7 +484,9 @@ struct BackupAndImagesView: View {
                     HStack {
                         Text("Destination:")
                             .frame(width: 90, alignment: .trailing)
-                        Text("\(controller.activeDrivePath)/imgs/\(backupFileName)")
+                        Text(selectedSourceVolumes.count > 1
+                             ? "\(controller.activeDrivePath)/imgs/ (\(selectedSourceVolumes.count) images)"
+                             : "\(controller.activeDrivePath)/imgs/\(backupFileName)")
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -432,42 +501,52 @@ struct BackupAndImagesView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    guard let src = selectedSourceVolume else { return }
+                    let targets = selectedSourceVolumes
+                    let customName = targets.count == 1 ? backupFileName : nil
+                    let fmt = controller.defaultFormat
+                    selectedSourceVolumeIDs.removeAll()
                     Task {
-                        await controller.runBackupCapture(
-                            sourceVolume: src,
-                            outputFileName: backupFileName,
-                            format: controller.defaultFormat
+                        await controller.runParallelBackupCaptures(
+                            volumes: targets,
+                            format: fmt,
+                            singleCustomFileName: customName
                         )
                     }
                 } label: {
-                    Label(
-                        controller.dryRunMode ? "Simulate Backup (Dry-Run)" : "Start ASR Backup Capture",
-                        systemImage: "externaldrive.badge.plus"
-                    )
+                    let count = selectedSourceVolumes.count
+                    let text: String = {
+                        if controller.dryRunMode {
+                            return count > 1 ? "Simulate Parallel Backups (\(count))" : "Simulate Backup (Dry-Run)"
+                        }
+                        return count > 1 ? "Start Parallel Backups (\(count) Volumes)" : "Start ASR Backup Capture"
+                    }()
+                    Label(text, systemImage: "externaldrive.badge.plus")
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(
-                    selectedSourceVolume == nil
-                    || backupFileName.trimmingCharacters(in: .whitespaces).isEmpty
-                    || controller.hasRunningJob
+                    selectedSourceVolumes.isEmpty
+                    || (selectedSourceVolumes.count == 1 && backupFileName.trimmingCharacters(in: .whitespaces).isEmpty)
                     || (!controller.dryRunMode && !spaceReport.hasEnoughSpace)
                 )
+            }
+
+            if !backupQueueJobs.isEmpty {
+                jobQueueCard(title: "Active & Recent Backup Queue (\(backupQueueJobs.count))", jobs: backupQueueJobs)
             }
         }
     }
 
-    // MARK: - Tab 3: Native Official Apple macOS Full Downloader -> DMG & Bootable USB
+    // MARK: - Tab 3: Multi-Version Parallel Official Apple macOS Downloader
 
     private var downloaderSection: some View {
-        let spaceReport = controller.downloadSpaceReport()
+        let spaceReport = controller.downloadSpaceReport(count: max(1, selectedInstallers.count))
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Official Apple macOS Full Installer Downloader → DMG / Bootable USB")
                         .font(.headline)
-                    Text("100% native via Apple's built-in softwareupdate catalog (zero external tools). Downloads full macOS versions, packages ASR-scanned .dmg images, or creates bootable USB installers.")
+                    Text("100% native via Apple's built-in softwareupdate catalog. Download or package multiple macOS versions simultaneously, or flash a bootable USB installer.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -486,7 +565,7 @@ struct BackupAndImagesView: View {
                 .disabled(controller.isRefreshingInstallers)
             }
 
-            spaceGuardBanner(report: spaceReport, label: "Pre-Flight Download & Packaging Space Guard")
+            spaceGuardBanner(report: spaceReport, label: "Pre-Flight Download Space Guard (\(max(1, selectedInstallers.count)) Version(s))")
 
             if !controller.missingRequiredOSVersions.isEmpty {
                 HStack(spacing: 8) {
@@ -499,6 +578,38 @@ struct BackupAndImagesView: View {
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.orange.opacity(0.1))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
+            if !selectedInstallers.isEmpty {
+                HStack {
+                    Text("\(selectedInstallers.count) macOS version(s) queued for simultaneous download/packaging")
+                        .font(.subheadline.bold())
+                    Spacer()
+                    Button("Clear Selection") {
+                        selectedInstallerIDs.removeAll()
+                    }
+                    .controlSize(.small)
+                    Button {
+                        let batch = selectedInstallers
+                        let fmt = controller.defaultFormat
+                        selectedInstallerIDs.removeAll()
+                        Task {
+                            await controller.runParallelOfficialDownloads(installers: batch, format: fmt)
+                        }
+                    } label: {
+                        Label(
+                            controller.dryRunMode
+                                ? "Simulate Parallel Downloads (\(selectedInstallers.count))"
+                                : "Download / Package Selected (\(selectedInstallers.count) Parallel)",
+                            systemImage: "arrow.down.circle.fill"
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!controller.dryRunMode && !spaceReport.hasEnoughSpace)
+                }
+                .padding(10)
+                .background(Color.accentColor.opacity(0.1))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
@@ -521,7 +632,26 @@ struct BackupAndImagesView: View {
             } else {
                 VStack(spacing: 8) {
                     ForEach(controller.officialInstallers) { item in
+                        let isBusy = controller.runningDownloadInstallerIDs.contains(item.id)
+                        let isSelected = selectedInstallerIDs.contains(item.id)
+
                         HStack(spacing: 12) {
+                            Button {
+                                guard !isBusy else { return }
+                                if isSelected {
+                                    selectedInstallerIDs.remove(item.id)
+                                } else {
+                                    selectedInstallerIDs.insert(item.id)
+                                }
+                            } label: {
+                                Image(systemName: isBusy
+                                      ? "arrow.triangle.2.circlepath.circle.fill"
+                                      : (isSelected ? "checkmark.square.fill" : "square"))
+                                    .foregroundStyle(isBusy ? .orange : .blue)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isBusy)
+
                             Image(systemName: item.isInstalledLocally ? "app.badge.checkmark.fill" : "icloud.and.arrow.down.fill")
                                 .font(.title3)
                                 .foregroundStyle(item.isInstalledLocally ? .green : .blue)
@@ -539,6 +669,9 @@ struct BackupAndImagesView: View {
                                     if item.isInstalledLocally {
                                         badge("IN /APPLICATIONS", color: .green)
                                     }
+                                    if isBusy {
+                                        badge("IN PROGRESS", color: .orange)
+                                    }
                                 }
                                 let modelCount = controller.intelModels.filter { $0.latestOSMajor == item.osMajor }.count
                                 Text("Size: \(item.formattedSize) • Latest official OS for \(modelCount) Intel Mac model(s)")
@@ -555,7 +688,6 @@ struct BackupAndImagesView: View {
                                     Label("Flash → USB", systemImage: "externaldrive.badge.bolt")
                                 }
                                 .controlSize(.small)
-                                .disabled(controller.hasRunningJob)
                                 .help("Create a bootable macOS USB installer via Apple's createinstallmedia.")
                             }
 
@@ -563,19 +695,85 @@ struct BackupAndImagesView: View {
                                 Task { await controller.downloadAndBuildOfficialDMG(installer: item, format: controller.defaultFormat) }
                             } label: {
                                 Label(
-                                    item.isInstalledLocally ? "Package → DMG" : "Download → DMG",
+                                    isBusy ? "Running…" : (item.isInstalledLocally ? "Package → DMG" : "Download → DMG"),
                                     systemImage: item.isInstalledLocally ? "shippingbox.fill" : "arrow.down.circle.fill"
                                 )
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
-                            .disabled(controller.hasRunningJob || (!controller.dryRunMode && !spaceReport.hasEnoughSpace))
+                            .disabled(isBusy || (!controller.dryRunMode && !controller.downloadSpaceReport(count: 1).hasEnoughSpace))
                         }
                         .padding(10)
-                        .background(.quaternary.opacity(0.35))
+                        .background(isSelected ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.08))
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                 }
+            }
+
+            if !downloadQueueJobs.isEmpty {
+                jobQueueCard(title: "Active & Recent Download Queue (\(downloadQueueJobs.count))", jobs: downloadQueueJobs)
+            }
+        }
+    }
+
+    private func jobQueueCard(title: String, jobs: [ParallelJobState]) -> some View {
+        GroupBox(title) {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                VStack(spacing: 8) {
+                    ForEach(jobs) { job in
+                        let state = job.asActiveJobState()
+                        let isSelected = controller.selectedJobID == job.id
+                        HStack(spacing: 10) {
+                            Image(systemName: job.isRunning
+                                  ? "gearshape.2.fill"
+                                  : (job.didFail ? "xmark.circle.fill" : "checkmark.circle.fill"))
+                                .foregroundStyle(job.isRunning ? .blue : (job.didFail ? .red : .green))
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(job.title)
+                                        .font(.subheadline.bold())
+                                    if job.isDryRun {
+                                        badge("DRY-RUN", color: .orange)
+                                    }
+                                    Spacer()
+                                    Text(state.formattedElapsed(now: context.date))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    if let eta = state.formattedETA(now: context.date) {
+                                        Text("• \(eta)")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.blue)
+                                    }
+                                    Text("\(Int(job.progress * 100))%")
+                                        .font(.caption.bold().monospacedDigit())
+                                }
+                                ProgressView(value: job.progress)
+                                    .progressViewStyle(.linear)
+                                    .tint(job.didFail ? .red : .accentColor)
+                                Text(job.isRunning ? job.currentStep : (job.lastResultMessage ?? "Finished"))
+                                    .font(.caption)
+                                    .foregroundStyle(job.didFail ? .red : .secondary)
+                                    .lineLimit(1)
+                            }
+
+                            if job.isRunning {
+                                Button("Cancel", role: .destructive) {
+                                    Task { await controller.cancelJob(id: job.id) }
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(8)
+                        .background(isSelected ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.06))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            controller.selectJob(job.id)
+                        }
+                    }
+                }
+                .padding(4)
             }
         }
     }
@@ -817,7 +1015,7 @@ private struct BootableUSBSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(controller.dryRunMode ? .orange : .red)
-                .disabled(selectedDisk == nil || controller.hasRunningJob)
+                .disabled(selectedDisk == nil)
             }
         }
         .padding(18)

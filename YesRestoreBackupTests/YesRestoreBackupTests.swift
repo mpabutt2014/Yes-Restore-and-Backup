@@ -486,4 +486,146 @@ struct YesRestoreBackupTests {
         ) { _ in }
         #expect(recompressCode == 0)
     }
+
+    // MARK: - USB-C DFU, Locked TDM Erase & Parallelism Tests
+
+    @Test func fileVaultLockedVolumeDetectionWorks() {
+        // Explicit Locked flag
+        let lockedFlag = DiskDiscoveryService.detectFileVaultLock(inVolumeInfo: [
+            "FileVault": true,
+            "Locked": true,
+            "MountPoint": ""
+        ])
+        #expect(lockedFlag.isEncrypted == true)
+        #expect(lockedFlag.isLocked == true)
+
+        // Encrypted & unmounted APFS volume (typical locked TDM SSD without password)
+        let encryptedUnmounted = DiskDiscoveryService.detectFileVaultLock(inVolumeInfo: [
+            "Encryption": true,
+            "MountPoint": ""
+        ])
+        #expect(encryptedUnmounted.isEncrypted == true)
+        #expect(encryptedUnmounted.isLocked == true)
+
+        // Encrypted but already unlocked & mounted
+        let unlockedMounted = DiskDiscoveryService.detectFileVaultLock(inVolumeInfo: [
+            "FileVault": true,
+            "Locked": false,
+            "MountPoint": "/Volumes/Macintosh HD"
+        ])
+        #expect(unlockedMounted.isEncrypted == true)
+        #expect(unlockedMounted.isLocked == false)
+
+        // Unencrypted standard volume
+        let unencrypted = DiskDiscoveryService.detectFileVaultLock(inVolumeInfo: [
+            "FileVault": false,
+            "Encryption": false,
+            "MountPoint": "/Volumes/Macintosh HD"
+        ])
+        #expect(unencrypted.isEncrypted == false)
+        #expect(unencrypted.isLocked == false)
+    }
+
+    @Test func usbDFUParserDetectsDFUAndRecoveryDevices() throws {
+        // 1. Native ioreg -p IOUSB output: detects 0x1227 (DFU) and 0x1281 (Recovery), ignores host internal 0x12AC
+        let sampleIOReg = """
+        +-o Apple T2 Controller@80200000  <class IOUSBHostDevice>
+          {
+            "idVendor" = 1452
+            "idProduct" = 4780
+            "USB Product Name" = "Apple T2 Controller"
+            "locationID" = 2149580800
+          }
+        +-o Apple Mobile Device (DFU Mode)@01100000  <class IOUSBHostDevice>
+          {
+            "idVendor" = 1452
+            "idProduct" = 4647
+            "USB Product Name" = "Apple Mobile Device (DFU Mode)"
+            "USB Serial Number" = "CPID:8012 CPRV:10 CPFM:03 SCEP:01 BDID:04 ECID:0011223344556677 IBFL:3D"
+            "locationID" = 17825792
+          }
+        +-o Apple Mobile Device (Recovery Mode)@02100000  <class IOUSBHostDevice>
+          {
+            "idVendor" = 1452
+            "idProduct" = 4737
+            "USB Product Name" = "Apple Mobile Device (Recovery Mode)"
+            "USB Serial Number" = "SDOM:01 CPID:8012 ECID:AABBCCDDEEFF0011"
+            "locationID" = 34603008
+          }
+        """
+
+        let ioDevices = USBDFUDeviceService.parseIORegUSBOutput(sampleIOReg, cfgutilAvailable: true)
+        #expect(ioDevices.count == 2)
+        #expect(ioDevices[0].mode == .dfu)
+        #expect(ioDevices[0].ecid == "0x0011223344556677")
+        #expect(ioDevices[0].productIDHex == "0x1227")
+        #expect(ioDevices[0].canUseCfgutil == true)
+        #expect(ioDevices[1].mode == .recovery)
+        #expect(ioDevices[1].ecid == "0xAABBCCDDEEFF0011")
+        #expect(ioDevices[1].productIDHex == "0x1281")
+
+        // 2. Apple Configurator cfgutil JSON output
+        let cfgJSON = """
+        {
+          "Command": "list",
+          "Output": {
+            "0x123456789ABCDEF": {
+              "ECID": "0x123456789ABCDEF",
+              "Type": "iBridge2,14 (DFU Mode)",
+              "locationID": 17825792
+            }
+          }
+        }
+        """.data(using: .utf8)!
+
+        let cfgDevices = try #require(USBDFUDeviceService.parseCfgutilJSON(cfgJSON))
+        #expect(cfgDevices.count == 1)
+        #expect(cfgDevices[0].ecid == "0x123456789ABCDEF")
+        #expect(cfgDevices[0].mode == .dfu)
+        #expect(cfgDevices[0].canUseCfgutil == true)
+    }
+
+    @Test func cliDFUSignalAndLockedTDMEraseDryRunPass() async throws {
+        let appBundle = Bundle(for: AppController.self)
+        let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
+        let executor = CommandExecutionService()
+
+        // 1. USB-C DFU TDM Signal probe dry-run
+        let probeState = OSAllocatedUnfairLock(initialState: (sawDone: false, lines: [String]()))
+        let probeExit = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "dfu-signal", "--action", "tdm", "--dry-run"]
+        ) { event in
+            probeState.withLock { state in
+                if case .done(let msg) = event {
+                    state.sawDone = true
+                    state.lines.append(msg)
+                } else if case .rawLine(let line) = event {
+                    state.lines.append(line)
+                }
+            }
+        }
+        let probeResult = probeState.withLock { $0 }
+        #expect(probeExit == 0, "lines=\(probeResult.lines)")
+        #expect(probeResult.sawDone == true)
+
+        // 2. SSH Bridge TDM Signal dry-run
+        let sshState = OSAllocatedUnfairLock(initialState: (sawDone: false, lines: [String]()))
+        let sshExit = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "dfu-signal", "--action", "tdm", "--ssh-host", "tech@192.168.1.50", "--dry-run"]
+        ) { event in
+            sshState.withLock { state in
+                if case .done(let msg) = event {
+                    state.sawDone = true
+                    state.lines.append(msg)
+                } else if case .rawLine(let line) = event {
+                    state.lines.append(line)
+                }
+            }
+        }
+        let sshResult = sshState.withLock { $0 }
+        #expect(sshExit == 0, "lines=\(sshResult.lines)")
+        #expect(sshResult.sawDone == true)
+    }
 }

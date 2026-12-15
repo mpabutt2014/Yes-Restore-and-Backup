@@ -151,7 +151,7 @@ nonisolated struct OSImageItem: Identifiable, Hashable, Sendable {
     }
 }
 
-// MARK: - Disk & Volume Models
+// MARK: - Disk, Volume & USB-C DFU Models
 
 nonisolated struct MountedVolumeInfo: Identifiable, Hashable, Sendable {
     let id: String
@@ -231,6 +231,42 @@ nonisolated struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
     let isImagingDrive: Bool
     let smartStatus: String
     let volumes: [MountedVolumeInfo]
+    let isFileVaultLocked: Bool
+    let encryptedVolumeCount: Int
+
+    init(
+        id: String,
+        deviceIdentifier: String,
+        deviceNode: String,
+        mediaName: String,
+        sizeBytes: Int64,
+        busProtocol: String,
+        isInternal: Bool,
+        isRemovable: Bool,
+        isDiskImage: Bool,
+        isBootDisk: Bool,
+        isImagingDrive: Bool,
+        smartStatus: String,
+        volumes: [MountedVolumeInfo],
+        isFileVaultLocked: Bool = false,
+        encryptedVolumeCount: Int = 0
+    ) {
+        self.id = id
+        self.deviceIdentifier = deviceIdentifier
+        self.deviceNode = deviceNode
+        self.mediaName = mediaName
+        self.sizeBytes = sizeBytes
+        self.busProtocol = busProtocol
+        self.isInternal = isInternal
+        self.isRemovable = isRemovable
+        self.isDiskImage = isDiskImage
+        self.isBootDisk = isBootDisk
+        self.isImagingDrive = isImagingDrive
+        self.smartStatus = smartStatus
+        self.volumes = volumes
+        self.isFileVaultLocked = isFileVaultLocked
+        self.encryptedVolumeCount = encryptedVolumeCount
+    }
 
     var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
@@ -280,6 +316,30 @@ nonisolated struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
 
     var isTDMTargetAllowed: Bool {
         safetyBlockReason == nil
+    }
+}
+
+nonisolated enum USBDFUDeviceMode: String, Sendable {
+    case dfu = "DFU Mode (USB-C)"
+    case recovery = "Recovery / iBoot"
+    case bridgeOS = "T2 Bridge Connected"
+    case unknown = "Apple USB-C"
+}
+
+nonisolated struct USBDFUDeviceInfo: Identifiable, Hashable, Sendable {
+    let id: String
+    let ecid: String?
+    let productName: String
+    let productIDHex: String
+    let locationID: String
+    let mode: USBDFUDeviceMode
+    let canUseCfgutil: Bool
+
+    var displayIdentifier: String {
+        if let ecid, !ecid.isEmpty {
+            return "ECID \(ecid)"
+        }
+        return "Port \(locationID)"
     }
 }
 
@@ -418,7 +478,7 @@ nonisolated struct AuditLogEntry: Identifiable, Hashable, Sendable {
     }
 }
 
-// MARK: - Preflight & Task Progress (Single + Parallel Multi-Mac Queue)
+// MARK: - Preflight & Task Progress (Multi-Mac Parallel Queue across Restore, Backup, Download & DFU)
 
 nonisolated enum CheckSeverity: Sendable {
     case ok
@@ -431,6 +491,14 @@ nonisolated struct PreflightCheckItem: Identifiable, Sendable {
     let title: String
     let detail: String
     let severity: CheckSeverity
+}
+
+nonisolated enum JobCategory: String, Sendable {
+    case tdmRestore
+    case backup
+    case download
+    case dfuSignal
+    case maintenance
 }
 
 nonisolated struct ActiveJobState: Sendable {
@@ -478,6 +546,8 @@ nonisolated struct ActiveJobState: Sendable {
 
 nonisolated struct ParallelJobState: Identifiable, Sendable {
     let id: UUID
+    let category: JobCategory
+    let resourceKey: String?
     let targetDiskID: String?
     var title: String
     var currentStep: String

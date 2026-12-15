@@ -67,6 +67,8 @@ struct SettingsAndCLIView: View {
 
                         commandRow(label: "Interactive Recovery Menu", command: "\(controller.activeDrivePath)/macdeploy")
                         commandRow(label: "Auto-Restore Latest OS", command: "\(controller.activeDrivePath)/macdeploy restore --yes")
+                        commandRow(label: "TDM Restore + Locked FileVault Complete Erase", command: "sudo \(controller.activeDrivePath)/macdeploy tdm --disk /dev/diskN --model MacBookPro16,1 --force-erase-locked --yes")
+                        commandRow(label: "USB-C DFU Signal / Revive / Complete Erase", command: "\(controller.activeDrivePath)/macdeploy dfu-signal --action tdm --ssh-host admin@target-mac.local")
                         commandRow(label: "Hardware & OS Diagnostics", command: "\(controller.activeDrivePath)/macdeploy info")
                         commandRow(label: "Safe 'Hello' Screen Sysprep (On Target Mac)", command: "sudo \(controller.activeDrivePath)/macdeploy sysprep --shutdown")
                         commandRow(label: "Remote OOBE Reset (Mounted Volume)", command: "sudo \(controller.activeDrivePath)/macdeploy reset-oobe --volume /Volumes/Macintosh\\ HD --yes")
@@ -92,7 +94,7 @@ struct SettingsAndCLIView: View {
                                 .font(.headline)
                             Text("Developed by \(AppMetadata.author)")
                                 .font(.subheadline.weight(.semibold))
-                            Text("Standalone Intel Mac (x86_64) Restore, Multi-Mac Parallel Target Disk Mode, ASR SSV Backup, Official macOS Downloader, Bootable USB Creator & QC PDF Reporting Engine. Zero third-party dependencies.")
+                            Text("Standalone Intel Mac (x86_64) Multi-Device Parallel Restore, Parallel ASR Backup, Parallel macOS Downloader, USB-C DFU Signal, Locked SSD Security Erase, Bootable USB Creator & QC PDF Reporting Engine. Zero third-party dependencies.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

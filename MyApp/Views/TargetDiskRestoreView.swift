@@ -10,6 +10,7 @@ import SwiftUI
 struct TargetDiskRestoreView: View {
     @Bindable var controller: AppController
 
+    // TDM Disk multi-selection
     @State private var selectedDiskIDs: Set<String> = []
     @State private var selectedModelID: String = "MacBookPro16,1"
     @State private var useManualImageOverride: Bool = false
@@ -17,7 +18,13 @@ struct TargetDiskRestoreView: View {
     @State private var modelSearchText: String = ""
     @State private var serialInput: String = ""
     @State private var notesInput: String = ""
+    @State private var forceCompleteSecurityErase: Bool = false
     @State private var showingEraseConfirmation: Bool = false
+
+    // USB-C DFU & TDM Signal state
+    @State private var selectedDFUIDs: Set<String> = []
+    @State private var sshBridgeTarget: String = ""
+    @State private var showingDFURestoreConfirmation: Bool = false
 
     private var selectedDisks: [ConnectedDiskInfo] {
         controller.connectedDisks.filter { selectedDiskIDs.contains($0.id) && $0.isTDMTargetAllowed }
@@ -25,6 +32,14 @@ struct TargetDiskRestoreView: View {
 
     private var eligibleIdleDisks: [ConnectedDiskInfo] {
         controller.tdmCandidateDisks.filter { !controller.runningTargetDiskIDs.contains($0.id) }
+    }
+
+    private var selectedDFUDevices: [USBDFUDeviceInfo] {
+        controller.usbDFUDevices.filter { selectedDFUIDs.contains($0.id) }
+    }
+
+    private var hasLockedDiskSelected: Bool {
+        selectedDisks.contains(where: \.isFileVaultLocked)
     }
 
     private var selectedModel: IntelMacModel? {
@@ -48,19 +63,22 @@ struct TargetDiskRestoreView: View {
         return controller.bestImage(for: selectedModel)
     }
 
-    private var activeOrRecentTDMJobs: [ParallelJobState] {
-        controller.jobs.filter { $0.targetDiskID != nil }.reversed()
+    private var activeOrRecentTDMAndDFUJobs: [ParallelJobState] {
+        controller.jobs
+            .filter { $0.category == .tdmRestore || $0.category == .dfuSignal }
+            .reversed()
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 instructionsBanner
+                usbDFUSignalSection
                 diskSelectionSection
                 modelAndImageSection
                 qcMetadataSection
                 actionRow
-                if !activeOrRecentTDMJobs.isEmpty {
+                if !activeOrRecentTDMAndDFUJobs.isEmpty {
                     parallelQueueSection
                 }
                 LiveConsoleView(controller: controller)
@@ -79,21 +97,31 @@ struct TargetDiskRestoreView: View {
                     )
                 }
                 .tint(controller.dryRunMode ? .orange : .secondary)
-                .help("Simulates restore commands without erasing target disks.")
+                .help("Simulates restore and DFU commands without erasing target disks.")
 
                 Button {
-                    Task { await controller.refreshDisks() }
+                    Task {
+                        await controller.refreshDisks()
+                        await controller.refreshDFUDevices()
+                    }
                 } label: {
-                    Label("Rescan Disks", systemImage: "arrow.clockwise")
+                    Label("Rescan Ports & Disks", systemImage: "arrow.clockwise")
                 }
             }
         }
-        .alert("Confirm Destructive Erase & Restore", isPresented: $showingEraseConfirmation) {
+        .alert(
+            (hasLockedDiskSelected || forceCompleteSecurityErase)
+                ? "Locked SSD — Confirm Complete Security Erase & Restore"
+                : "Confirm Destructive Erase & Restore",
+            isPresented: $showingEraseConfirmation
+        ) {
             Button("Cancel", role: .cancel) {}
             Button(
                 controller.dryRunMode
                     ? "Run Dry-Run Simulation (\(selectedDisks.count))"
-                    : "Erase & Restore \(selectedDisks.count == 1 ? "Now" : "\(selectedDisks.count) Macs")",
+                    : ((hasLockedDiskSelected || forceCompleteSecurityErase)
+                       ? "Complete Security Erase & Restore (\(selectedDisks.count))"
+                       : "Erase & Restore \(selectedDisks.count == 1 ? "Now" : "\(selectedDisks.count) Macs")"),
                 role: .destructive
             ) {
                 let targets = selectedDisks
@@ -101,6 +129,7 @@ struct TargetDiskRestoreView: View {
                 let model = selectedModel
                 let serial = serialInput
                 let notes = notesInput
+                let forceLocked = forceCompleteSecurityErase || hasLockedDiskSelected
                 selectedDiskIDs.removeAll()
                 Task {
                     await controller.runParallelTDMRestores(
@@ -108,12 +137,29 @@ struct TargetDiskRestoreView: View {
                         model: model,
                         overrideImage: overrideImg,
                         serialOverride: serial,
-                        notes: notes
+                        notes: notes,
+                        forceEraseLocked: forceLocked
                     )
                 }
             }
         } message: {
             Text(confirmationAlertMessage)
+        }
+        .alert("Confirm USB-C DFU Complete Erase & Restore", isPresented: $showingDFURestoreConfirmation) {
+            Button("Cancel", role: .cancel) {}
+            Button(
+                controller.dryRunMode
+                    ? "Simulate DFU Restore (\(selectedDFUDevices.count))"
+                    : "Complete DFU Erase & Restore (\(selectedDFUDevices.count))",
+                role: .destructive
+            ) {
+                let targets = selectedDFUDevices
+                selectedDFUIDs.removeAll()
+                Task { await controller.runParallelDFUAction("restore", devices: targets) }
+            }
+        } message: {
+            let list = selectedDFUDevices.map(\.displayIdentifier).joined(separator: ", ")
+            Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")This will run Apple Configurator DFU Restore on \(list), cryptographically wiping bridgeOS and all internal SSD data to reset a locked T2 Mac cleanly.")
         }
     }
 
@@ -121,15 +167,19 @@ struct TargetDiskRestoreView: View {
         guard let img = resolvedImage else { return "" }
         let prefix = controller.dryRunMode ? "[DRY-RUN SIMULATION] " : ""
         let diskSummary = selectedDisks.map { "\($0.deviceNode) (\($0.mediaName) — \($0.formattedSize))" }.joined(separator: ", ")
-        var warnings: [String] = []
+
+        var notices: [String] = []
+        if hasLockedDiskSelected || forceCompleteSecurityErase {
+            notices.append("SECURITY COMPLETE ERASE: No password or FileVault Recovery Key is required. To maintain data security, Yes Restore & Backup will destroy all locked APFS containers and wipe the partition table before restoring a clean macOS image.")
+        }
         if selectedDisks.contains(where: \.hasSMARTWarning) {
-            warnings.append("WARNING: At least one selected SSD reports a SMART failure.")
+            notices.append("WARNING: At least one selected SSD reports a SMART failure.")
         }
         if selectedDisks.contains(where: \.hasMDMProfile) {
-            warnings.append("NOTICE: MDM/DEP enrollment markers were detected on a selected disk.")
+            notices.append("NOTICE: MDM/DEP enrollment markers were detected on a selected disk.")
         }
-        let warnSuffix = warnings.isEmpty ? "" : "\n\n" + warnings.joined(separator: "\n")
-        return "\(prefix)This will ERASE \(diskSummary) and restore \(img.fileName) for \(selectedModel?.marketingName ?? "Intel Mac").\(warnSuffix)"
+        let extra = notices.isEmpty ? "" : "\n\n" + notices.joined(separator: "\n\n")
+        return "\(prefix)This will ERASE \(diskSummary) and restore \(img.fileName) for \(selectedModel?.marketingName ?? "Intel Mac").\(extra)"
     }
 
     private var instructionsBanner: some View {
@@ -138,9 +188,9 @@ struct TargetDiskRestoreView: View {
                 .font(.title2)
                 .foregroundStyle(.blue)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Intel Mac Target Disk Mode — Single & Multi-Mac Parallel Queue")
+                Text("Intel Mac Target Disk Mode — Multi-Device Parallel Restore & USB-C DFU Control")
                     .font(.headline)
-                Text("Power on 1–4 target Intel Macs while holding T until the Thunderbolt icon appears, then connect via Thunderbolt cables. Select multiple targets to restore them in parallel. Host internal disks and your imaging drive are permanently locked.")
+                Text("Connect 1–4 target Intel Macs over Thunderbolt/USB-C. Restore multiple Macs simultaneously, send Target Disk Mode / DFU signals, and securely erase FileVault-locked SSDs without needing passwords or recovery keys.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -151,11 +201,133 @@ struct TargetDiskRestoreView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
+    // MARK: - USB-C DFU Port & Target Disk Mode Signal Panel
+
+    private var usbDFUSignalSection: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("USB-C DFU Port Detector & Target Disk Mode Signal", systemImage: "cable.connector.horizontal")
+                        .font(.headline)
+                    Spacer()
+                    if controller.isCfgutilInstalled {
+                        badge("Apple Configurator Ready", color: .green)
+                    } else {
+                        badge("Native IOUSB Only", color: .secondary)
+                    }
+                    Button {
+                        Task { await controller.refreshDFUDevices() }
+                    } label: {
+                        Label("Scan USB-C DFU", systemImage: "antenna.radiowaves.left.and.right")
+                    }
+                    .controlSize(.small)
+                    .disabled(controller.isRefreshingDFU)
+                }
+
+                if controller.usbDFUDevices.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(.secondary)
+                        Text("No Apple Mac detected on USB-C DFU/Recovery ports. Connect a USB-C cable to the target Mac's DFU port, or enter a USB-C/Thunderbolt Bridge SSH target below to send a remote Target Disk Mode reboot signal.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    ForEach(controller.usbDFUDevices) { dev in
+                        let isBusy = controller.runningDFUDeviceIDs.contains(dev.id)
+                        let isSelected = selectedDFUIDs.contains(dev.id)
+                        Button {
+                            guard !isBusy else { return }
+                            if isSelected {
+                                selectedDFUIDs.remove(dev.id)
+                            } else {
+                                selectedDFUIDs.insert(dev.id)
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: isBusy
+                                      ? "arrow.triangle.2.circlepath.circle.fill"
+                                      : (isSelected ? "checkmark.square.fill" : "square"))
+                                    .foregroundStyle(isBusy ? .orange : .blue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(dev.productName)
+                                            .font(.subheadline.bold())
+                                        badge(dev.mode.rawValue, color: dev.mode == .dfu ? .purple : .orange)
+                                        if isBusy {
+                                            badge("RUNNING", color: .orange)
+                                        }
+                                    }
+                                    Text("\(dev.displayIdentifier) • USB PID: \(dev.productIDHex) • Port: \(dev.locationID)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                            .padding(8)
+                            .background(isSelected ? Color.purple.opacity(0.12) : Color.secondary.opacity(0.06))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBusy)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    TextField("Optional USB-C/Thunderbolt Bridge SSH target (e.g. admin@target-mac.local)", text: $sshBridgeTarget)
+                        .textFieldStyle(.roundedBorder)
+
+                    Button {
+                        let firstSelected = selectedDFUDevices.first ?? controller.usbDFUDevices.first
+                        Task {
+                            await controller.sendTDMSignal(device: firstSelected, sshTarget: sshBridgeTarget)
+                        }
+                    } label: {
+                        Label("Send TDM Signal", systemImage: "paperplane.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+
+                    if !controller.usbDFUDevices.isEmpty {
+                        Button {
+                            let targets = selectedDFUDevices.isEmpty ? controller.usbDFUDevices : selectedDFUDevices
+                            Task { await controller.runParallelDFUAction("revive", devices: targets) }
+                        } label: {
+                            Label(
+                                "DFU Revive (\(selectedDFUDevices.isEmpty ? controller.usbDFUDevices.count : selectedDFUDevices.count))",
+                                systemImage: "bolt.heart.fill"
+                            )
+                        }
+                        .disabled(!controller.isCfgutilInstalled)
+
+                        Button {
+                            if selectedDFUIDs.isEmpty {
+                                selectedDFUIDs = Set(controller.usbDFUDevices.map(\.id))
+                            }
+                            showingDFURestoreConfirmation = true
+                        } label: {
+                            Label("DFU Erase & Restore", systemImage: "trash.circle.fill")
+                        }
+                        .tint(.red)
+                        .disabled(!controller.isCfgutilInstalled)
+                    }
+                }
+
+                Text("Apple Hardware Note: Remote TDM reboot (`nvram target-mode=1 && reboot`) works over USB-C/Thunderbolt Bridge SSH when macOS/Recovery is reachable. In raw T2 BootROM DFU mode, Apple's signed firmware blocks unsigned TDM commands — use **DFU Revive** or **DFU Erase & Restore** here, then hold **T** on power-on to mount Target Disk Mode.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(6)
+        }
+    }
+
+    // MARK: - 1. Target Disk Selection (Multi-Mac Parallel + FileVault Lock Detection)
+
     private var diskSelectionSection: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("1. Select Target Disk(s) — Live DiskArbitration Hot-Plug")
+                    Text("1. Select Target Disk(s) — Multi-Mac Parallel Queue")
                         .font(.headline)
                     Spacer()
                     if eligibleIdleDisks.count > 1 {
@@ -174,7 +346,7 @@ struct TargetDiskRestoreView: View {
                 .padding(.bottom, 2)
 
                 if controller.connectedDisks.isEmpty {
-                    Text("No disks detected. Click Rescan Disks.")
+                    Text("No disks detected. Click Rescan Ports & Disks.")
                         .foregroundStyle(.secondary)
                         .padding(8)
                 } else {
@@ -205,6 +377,11 @@ struct TargetDiskRestoreView: View {
                                         if isBusy {
                                             badge("RESTORING", color: .orange)
                                         }
+                                        if disk.isFileVaultLocked {
+                                            badge("LOCKED / NO PASSWORD", color: .red)
+                                        } else if disk.encryptedVolumeCount > 0 && disk.isTDMTargetAllowed {
+                                            badge("FILEVAULT", color: .orange)
+                                        }
                                         if disk.hasSMARTWarning {
                                             badge("SMART FAILING", color: .red)
                                         }
@@ -222,6 +399,9 @@ struct TargetDiskRestoreView: View {
                                         Text("\(disk.formattedSize) • Bus: \(disk.busProtocol) • SMART: \(disk.smartStatus)")
                                         if let osDesc = disk.detectedOSDescription {
                                             Text("• Installed: \(osDesc)")
+                                        } else if disk.isFileVaultLocked {
+                                            Text("• Encrypted APFS locked (complete erase available)")
+                                                .foregroundStyle(.red)
                                         }
                                     }
                                     .font(.caption)
@@ -250,6 +430,18 @@ struct TargetDiskRestoreView: View {
                         .disabled(!canSelect)
                     }
                 }
+
+                Divider()
+
+                Toggle(isOn: $forceCompleteSecurityErase) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Complete Security Erase (No Password / No Recovery Key)")
+                            .font(.subheadline.weight(.medium))
+                        Text("Automatically destroys locked/FileVault APFS containers and wipes partition tables before restoring macOS. Always enforced automatically for locked disks.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             .padding(4)
         }
@@ -260,12 +452,10 @@ struct TargetDiskRestoreView: View {
             selectedDiskIDs.remove(disk.id)
         } else {
             selectedDiskIDs.insert(disk.id)
-            // Auto-select Intel model if detected from the mounted disk
             if let hint = disk.detectedModelHint,
                controller.intelModels.contains(where: { $0.modelIdentifier == hint }) {
                 selectedModelID = hint
             }
-            // Auto-fill serial hint when selecting a single disk
             if selectedDiskIDs.count == 1, let sn = disk.detectedSerialHint, !sn.isEmpty {
                 serialInput = sn
             }
@@ -374,7 +564,11 @@ struct TargetDiskRestoreView: View {
 
     private var actionRow: some View {
         HStack {
-            if let model = selectedModel, model.hasT2 {
+            if hasLockedDiskSelected {
+                Label("Locked FileVault SSD detected — will prompt for Complete Security Erase before restore.", systemImage: "lock.trianglebadge.exclamationmark.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            } else if let model = selectedModel, model.hasT2 {
                 Label("T2 Mac reminder: Re-enable Full Security in Startup Security Utility after restore.", systemImage: "info.circle")
                     .font(.caption)
                     .foregroundStyle(.orange)
@@ -388,6 +582,9 @@ struct TargetDiskRestoreView: View {
                     if controller.dryRunMode {
                         return count > 1 ? "Simulate Parallel TDM Restore (\(count))" : "Simulate TDM Restore (Dry-Run)"
                     }
+                    if hasLockedDiskSelected || forceCompleteSecurityErase {
+                        return count > 1 ? "Complete Security Erase & Restore (\(count) Parallel)" : "Complete Security Erase & Restore"
+                    }
                     return count > 1 ? "Erase & Restore Selected (\(count) Parallel)" : "Erase & Restore Target Mac"
                 }()
                 Label(labelText, systemImage: "bolt.fill")
@@ -399,10 +596,10 @@ struct TargetDiskRestoreView: View {
     }
 
     private var parallelQueueSection: some View {
-        GroupBox("Active & Recent TDM Restore Queue (\(activeOrRecentTDMJobs.count))") {
+        GroupBox("Active & Recent TDM / DFU Queue (\(activeOrRecentTDMAndDFUJobs.count))") {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 VStack(spacing: 8) {
-                    ForEach(activeOrRecentTDMJobs) { job in
+                    ForEach(activeOrRecentTDMAndDFUJobs) { job in
                         let jobState = job.asActiveJobState()
                         let isSelected = controller.selectedJobID == job.id
                         HStack(spacing: 10) {

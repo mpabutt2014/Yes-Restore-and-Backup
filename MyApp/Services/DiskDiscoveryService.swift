@@ -79,7 +79,7 @@ final class DiskHotPlugWatcher: @unchecked Sendable {
 }
 
 /// Parses native `diskutil list -plist` and `diskutil info -plist` output to enumerate
-/// disks, Thunderbolt TDM targets, mounted macOS volumes, OOBE/MDM flags, and safety locks.
+/// disks, Thunderbolt TDM targets, FileVault lock states, mounted macOS volumes, OOBE/MDM flags, and safety locks.
 nonisolated struct DiskDiscoveryService: Sendable {
     private static let discoveryQueue = DispatchQueue(
         label: "com.yesrestorebackup.diskdiscovery",
@@ -166,13 +166,37 @@ nonisolated struct DiskDiscoveryService: Sendable {
                 candidateChildren.append(contentsOf: partitionMap[synthID] ?? [])
             }
 
+            var isFileVaultLocked = false
+            var encryptedVolumeCount = 0
+            let isExternalPhysical = !isInternal && !isBootDisk && !isImagingDrive && !isDiskImage
+
             var mountedVolumes: [MountedVolumeInfo] = []
             for child in candidateChildren {
-                guard let volID = child["DeviceIdentifier"] as? String,
-                      let mountPoint = child["MountPoint"] as? String,
-                      !mountPoint.isEmpty else {
-                    continue
+                guard let volID = child["DeviceIdentifier"] as? String else { continue }
+                let mountPoint = (child["MountPoint"] as? String) ?? ""
+
+                // Inspect FileVault / encryption lock state for external TDM target volumes
+                if isExternalPhysical {
+                    let directLock = Self.detectFileVaultLock(inVolumeInfo: child)
+                    if directLock.isEncrypted { encryptedVolumeCount += 1 }
+                    if directLock.isLocked { isFileVaultLocked = true }
+
+                    // Unmounted APFS volumes on external TDM drives often hide FileVault lock in diskutil info
+                    if mountPoint.isEmpty,
+                       let volName = child["VolumeName"] as? String,
+                       !["Preboot", "Recovery", "VM", "Update"].contains(volName),
+                       let volInfo = Self.diskInfo(for: volID) {
+                        let detailed = Self.detectFileVaultLock(inVolumeInfo: volInfo)
+                        if detailed.isEncrypted && !directLock.isEncrypted {
+                            encryptedVolumeCount += 1
+                        }
+                        if detailed.isLocked {
+                            isFileVaultLocked = true
+                        }
+                    }
                 }
+
+                guard !mountPoint.isEmpty else { continue }
 
                 let volName = (child["VolumeName"] as? String) ?? volID
                 let fs = (child["Content"] as? String) ?? "APFS"
@@ -221,7 +245,9 @@ nonisolated struct DiskDiscoveryService: Sendable {
                     isBootDisk: isBootDisk,
                     isImagingDrive: isImagingDrive,
                     smartStatus: smartStatus,
-                    volumes: mountedVolumes
+                    volumes: mountedVolumes,
+                    isFileVaultLocked: isFileVaultLocked,
+                    encryptedVolumeCount: encryptedVolumeCount
                 )
             )
         }
@@ -235,6 +261,28 @@ nonisolated struct DiskDiscoveryService: Sendable {
             }
             return lhs.deviceIdentifier < rhs.deviceIdentifier
         }
+    }
+
+    /// Evaluates a `diskutil info -plist` or `APFSVolumes` dictionary for FileVault / APFS encryption lock state.
+    nonisolated static func detectFileVaultLock(inVolumeInfo info: [String: Any]) -> (isEncrypted: Bool, isLocked: Bool) {
+        let fileVaultBool = (info["FileVault"] as? Bool) ?? false
+        let encryptionBool = (info["Encryption"] as? Bool) ?? false
+        let lockedBool = (info["Locked"] as? Bool) ?? false
+        let apfsLockedBool = (info["APFSVolumeLocked"] as? Bool) ?? false
+        let encStatus = (info["EncryptionStatus"] as? String) ?? ""
+        let mountPoint = (info["MountPoint"] as? String) ?? ""
+
+        let isEncrypted = fileVaultBool
+            || encryptionBool
+            || encStatus.localizedCaseInsensitiveContains("encrypted")
+            || encStatus.localizedCaseInsensitiveContains("locked")
+
+        let isLocked = lockedBool
+            || apfsLockedBool
+            || encStatus.localizedCaseInsensitiveContains("locked")
+            || (isEncrypted && mountPoint.isEmpty)
+
+        return (isEncrypted, isLocked)
     }
 
     /// Parses a raw `diskutil list -plist` buffer (exposed for unit testing).
@@ -295,7 +343,6 @@ nonisolated struct DiskDiscoveryService: Sendable {
             ? [mountPoint, dataCompanionPath]
             : [mountPoint]
 
-        // 1. Check MDM/DEP enrollment markers on volume or companion Data volume
         var hasMDM = false
         for root in dataRoots {
             let mdmMarkers = [
@@ -309,7 +356,6 @@ nonisolated struct DiskDiscoveryService: Sendable {
             }
         }
 
-        // 2. Check OOBE / "Hello" screen readiness (absence of .AppleSetupDone)
         var setupDoneExists = false
         for root in dataRoots {
             let setupMarkers = [
@@ -322,7 +368,6 @@ nonisolated struct DiskDiscoveryService: Sendable {
             }
         }
 
-        // 3. Best-effort Model & Serial hint detection from SystemConfiguration / SystemProfiler plists
         var modelHint: String?
         var serialHint: String?
         for root in dataRoots {
@@ -343,7 +388,6 @@ nonisolated struct DiskDiscoveryService: Sendable {
             }
         }
 
-        // 4. Read SystemVersion.plist & verify x86_64 architecture
         let sysVerURL = mountURL.appendingPathComponent("System/Library/CoreServices/SystemVersion.plist")
         guard let data = try? Data(contentsOf: sysVerURL),
               let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
@@ -379,7 +423,7 @@ nonisolated struct DiskDiscoveryService: Sendable {
         )
     }
 
-    private nonisolated static func runSync(_ executable: String, arguments: [String]) -> Data? {
+    nonisolated static func runSync(_ executable: String, arguments: [String]) -> Data? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -397,5 +441,186 @@ nonisolated struct DiskDiscoveryService: Sendable {
         } catch {
             return nil
         }
+    }
+}
+
+/// Detects Apple Macs connected over the USB-C DFU / Recovery port using native `ioreg`
+/// and optional Apple Configurator `cfgutil` (zero hard external dependencies).
+nonisolated struct USBDFUDeviceService: Sendable {
+    private static let dfuQueue = DispatchQueue(
+        label: "com.yesrestorebackup.usbdfu",
+        qos: .userInitiated
+    )
+
+    nonisolated static var cfgutilPath: String? {
+        let candidates = [
+            "/Applications/Apple Configurator.app/Contents/MacOS/cfgutil",
+            "/Applications/Apple Configurator 2.app/Contents/MacOS/cfgutil",
+            "/usr/local/bin/cfgutil"
+        ]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    nonisolated static var isCfgutilInstalled: Bool {
+        cfgutilPath != nil
+    }
+
+    nonisolated func scanDFUDevices() async -> [USBDFUDeviceInfo] {
+        await withCheckedContinuation { continuation in
+            Self.dfuQueue.async {
+                let hasCfgutil = Self.isCfgutilInstalled
+                var discovered: [USBDFUDeviceInfo] = []
+
+                // 1. Query Apple Configurator cfgutil if present (authoritative ECID & device type)
+                if let cfgPath = Self.cfgutilPath,
+                   let data = DiskDiscoveryService.runSync(cfgPath, arguments: ["list", "--format", "JSON"]),
+                   let parsed = Self.parseCfgutilJSON(data) {
+                    discovered.append(contentsOf: parsed)
+                }
+
+                // 2. Always scan native IORegistry IOUSB tree (works even without Apple Configurator)
+                if let ioData = DiskDiscoveryService.runSync("/usr/sbin/ioreg", arguments: ["-p", "IOUSB", "-l", "-w", "0"]),
+                   let ioText = String(data: ioData, encoding: .utf8) {
+                    let ioDevices = Self.parseIORegUSBOutput(ioText, cfgutilAvailable: hasCfgutil)
+                    for dev in ioDevices {
+                        let alreadySeen = discovered.contains { existing in
+                            if let e1 = existing.ecid, let e2 = dev.ecid, !e1.isEmpty, e1.caseInsensitiveCompare(e2) == .orderedSame {
+                                return true
+                            }
+                            return existing.locationID == dev.locationID
+                        }
+                        if !alreadySeen {
+                            discovered.append(dev)
+                        }
+                    }
+                }
+
+                continuation.resume(returning: discovered)
+            }
+        }
+    }
+
+    /// Parses `cfgutil list --format JSON` output (exposed for unit testing).
+    nonisolated static func parseCfgutilJSON(_ data: Data) -> [USBDFUDeviceInfo]? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let output = root["Output"] as? [String: Any] else {
+            return nil
+        }
+
+        var devices: [USBDFUDeviceInfo] = []
+        for (ecidKey, rawValue) in output {
+            guard let info = rawValue as? [String: Any] else { continue }
+            let ecid = (info["ECID"] as? String) ?? ecidKey
+            let typeName = (info["Type"] as? String) ?? "Apple USB-C Mac"
+            let locID: String
+            if let locNum = info["locationID"] as? NSNumber {
+                locID = String(format: "0x%08x", locNum.uint32Value)
+            } else if let locStr = info["locationID"] as? String {
+                locID = locStr
+            } else {
+                locID = ecid
+            }
+
+            let mode: USBDFUDeviceMode
+            let lowerType = typeName.lowercased()
+            if lowerType.contains("dfu") {
+                mode = .dfu
+            } else if lowerType.contains("recovery") || lowerType.contains("iboot") {
+                mode = .recovery
+            } else {
+                mode = .dfu
+            }
+
+            devices.append(
+                USBDFUDeviceInfo(
+                    id: ecid,
+                    ecid: ecid,
+                    productName: typeName,
+                    productIDHex: mode == .recovery ? "0x1281" : "0x1227",
+                    locationID: locID,
+                    mode: mode,
+                    canUseCfgutil: true
+                )
+            )
+        }
+        return devices.sorted { $0.id < $1.id }
+    }
+
+    /// Parses `ioreg -p IOUSB -l -w 0` text for external Apple DFU (`0x1227`), Recovery (`0x1281`),
+    /// and external T2 Bridge (`0x1881`) devices while ignoring the host's built-in internal T2 controller.
+    nonisolated static func parseIORegUSBOutput(_ text: String, cfgutilAvailable: Bool) -> [USBDFUDeviceInfo] {
+        var devices: [USBDFUDeviceInfo] = []
+        let blocks = text.components(separatedBy: "+-o ")
+
+        for block in blocks {
+            // Apple Vendor ID = 0x05AC (1452)
+            guard block.contains("\"idVendor\" = 1452") else { continue }
+
+            let productID = extractIntField("idProduct", in: block) ?? 0
+            // 0x1227 (4647) = DFU, 0x1281 (4737) = Recovery/iBoot, 0x1881 (6273) = External T2 Bridge DFU/Recovery
+            let mode: USBDFUDeviceMode
+            switch productID {
+            case 0x1227:
+                mode = .dfu
+            case 0x1281:
+                mode = .recovery
+            case 0x1881:
+                mode = .bridgeOS
+            default:
+                continue
+            }
+
+            let productName = extractStringField("USB Product Name", in: block)
+                ?? (mode == .dfu ? "Apple Mobile Device (DFU Mode)" : "Apple Recovery Device")
+            let serialStr = extractStringField("USB Serial Number", in: block) ?? ""
+            let ecid = extractECID(from: serialStr)
+            let locNum = extractIntField("locationID", in: block) ?? 0
+            let locationHex = String(format: "0x%08x", UInt32(truncatingIfNeeded: locNum))
+            let pidHex = String(format: "0x%04x", productID)
+            let id = ecid ?? "\(pidHex)-\(locationHex)"
+
+            devices.append(
+                USBDFUDeviceInfo(
+                    id: id,
+                    ecid: ecid,
+                    productName: productName,
+                    productIDHex: pidHex,
+                    locationID: locationHex,
+                    mode: mode,
+                    canUseCfgutil: cfgutilAvailable
+                )
+            )
+        }
+        return devices
+    }
+
+    private nonisolated static func extractIntField(_ key: String, in block: String) -> Int? {
+        let pattern = "\"\(key)\"\\s*=\\s*(\\d+)"
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: block, range: NSRange(block.startIndex..., in: block)),
+              let range = Range(match.range(at: 1), in: block) else {
+            return nil
+        }
+        return Int(block[range])
+    }
+
+    private nonisolated static func extractStringField(_ key: String, in block: String) -> String? {
+        let pattern = "\"\(key)\"\\s*=\\s*\"([^\"]+)\""
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: block, range: NSRange(block.startIndex..., in: block)),
+              let range = Range(match.range(at: 1), in: block) else {
+            return nil
+        }
+        return String(block[range])
+    }
+
+    private nonisolated static func extractECID(from serial: String) -> String? {
+        let pattern = #"ECID:([0-9A-Fa-f]+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: serial, range: NSRange(serial.startIndex..., in: serial)),
+              let range = Range(match.range(at: 1), in: serial) else {
+            return nil
+        }
+        return "0x" + String(serial[range]).uppercased()
     }
 }
