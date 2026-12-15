@@ -287,7 +287,7 @@ struct YesRestoreBackupTests {
         #expect(summary.total == 3)
     }
 
-    // MARK: - New Feature Tests (PDF QC, Space Guard, Audit Filters, Model Hints, ETA, Job Logs, Image Ops, New CLI Subcommands)
+    // MARK: - PDF QC, Space Guard, Audit Filters, Model Hints, ETA, Job Logs, Image Ops & CLI Tests
 
     @Test func qcPDFGeneratorProducesValidPDFDocument() throws {
         let entry = AuditLogEntry(
@@ -328,7 +328,7 @@ struct YesRestoreBackupTests {
         #expect(backupReq >= DriveSpaceGuard.minimumBackupBytes)
     }
 
-    @Test func auditSummaryStatsAndFilteringWorkAccurately() {
+    @Test func auditSummaryStatsModeFilterAndCSVExportWorkAccurately() {
         let now = Date()
         let iso = ISO8601DateFormatter()
         let todayStamp = iso.string(from: now)
@@ -338,7 +338,7 @@ struct YesRestoreBackupTests {
         let entries: [AuditLogEntry] = [
             AuditLogEntry(id: UUID(), timestamp: todayStamp, mode: "TDM", serial: "C02AAA111111", modelID: "MacBookPro16,1", modelName: "MacBook Pro 16", cpu: "i9", ramGB: "16", ssd: "1TB", smart: "Verified", batteryCycles: "90", image: "Tahoe.dmg", osLabel: "Tahoe", durationSeconds: 200, status: "SUCCESS", notes: "Clean"),
             AuditLogEntry(id: UUID(), timestamp: todayStamp, mode: "Recovery", serial: "C02BBB222222", modelID: "MacBookAir9,1", modelName: "MacBook Air 2020", cpu: "i5", ramGB: "8", ssd: "256GB", smart: "Failing", batteryCycles: "410", image: "Sequoia.dmg", osLabel: "Sequoia", durationSeconds: 100, status: "FAILED", notes: "Bad SSD"),
-            AuditLogEntry(id: UUID(), timestamp: oldStamp, mode: "TDM", serial: "C02CCC333333", modelID: "iMac20,1", modelName: "iMac 27 2020", cpu: "i7", ramGB: "32", ssd: "512GB", smart: "Verified", batteryCycles: "N/A", image: "Tahoe.dmg", osLabel: "Tahoe", durationSeconds: 300, status: "SUCCESS", notes: "")
+            AuditLogEntry(id: UUID(), timestamp: oldStamp, mode: "Backup", serial: "Master-Capture", modelID: "x86_64", modelName: "Intel macOS 15.3", cpu: "Intel", ramGB: "0", ssd: "Macintosh HD", smart: "N/A", batteryCycles: "N/A", image: "Sequoia_Master.dmg", osLabel: "Sequoia", durationSeconds: 300, status: "SUCCESS", notes: "Format=ULFO | CLEAN_OOBE=1")
         ]
 
         let stats = AuditAndSyncService.computeSummaryStats(entries: entries, now: now)
@@ -352,11 +352,26 @@ struct YesRestoreBackupTests {
         #expect(failedToday.count == 1)
         #expect(failedToday[0].serial == "C02BBB222222")
 
+        let backupOnly = AuditAndSyncService.filterEntries(entries, searchText: "", statusFilter: .all, modeFilter: .backup, dateFilter: .allTime, now: now)
+        #expect(backupOnly.count == 1)
+        #expect(backupOnly[0].image == "Sequoia_Master.dmg")
+
+        let tdmOnly = AuditAndSyncService.filterEntries(entries, searchText: "", statusFilter: .all, modeFilter: .tdm, dateFilter: .allTime, now: now)
+        #expect(tdmOnly.count == 1)
+        #expect(tdmOnly[0].serial == "C02AAA111111")
+
         let searchNotes = AuditAndSyncService.filterEntries(entries, searchText: "Bad SSD", statusFilter: .all, dateFilter: .allTime, now: now)
         #expect(searchNotes.count == 1)
 
         let last7 = AuditAndSyncService.filterEntries(entries, searchText: "", statusFilter: .all, dateFilter: .last7Days, now: now)
         #expect(last7.count == 2)
+
+        // CSV formatting round-trip
+        let exportedCSV = AuditAndSyncService.formatAuditCSV(entries: backupOnly)
+        let reparsed = AuditAndSyncService.parseAuditCSV(exportedCSV)
+        #expect(reparsed.count == 1)
+        #expect(reparsed[0].mode == "Backup")
+        #expect(reparsed[0].notes.contains("CLEAN_OOBE=1"))
     }
 
     @Test func intelModelHintExtractorIdentifiesIntelMacs() {
@@ -449,6 +464,43 @@ struct YesRestoreBackupTests {
         #expect(!fm.fileExists(atPath: tempDir.appendingPathComponent("Renamed_Sequoia.json").path))
     }
 
+    @Test func staleStagingFileDetectionAndCleanupWorks() async throws {
+        let fm = FileManager.default
+        let tempDrive = fm.temporaryDirectory.appendingPathComponent("YesRestoreStaleTest-\(UUID().uuidString)", isDirectory: true)
+        let imgsDir = tempDrive.appendingPathComponent("imgs", isDirectory: true)
+        try fm.createDirectory(at: imgsDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDrive) }
+
+        let goodDMG = imgsDir.appendingPathComponent("Sequoia.dmg")
+        try Data(repeating: 0x41, count: 1024).write(to: goodDMG)
+
+        let staleBundle = imgsDir.appendingPathComponent(".yes_stage_1234.sparsebundle", isDirectory: true)
+        try fm.createDirectory(at: staleBundle, withIntermediateDirectories: true)
+        try Data(repeating: 0x42, count: 2048).write(to: staleBundle.appendingPathComponent("band0"))
+
+        let staleInstaller = imgsDir.appendingPathComponent(".yes_installer_stage_5678.dmg")
+        try Data(repeating: 0x43, count: 512).write(to: staleInstaller)
+
+        let staleRecompress = imgsDir.appendingPathComponent(".Sequoia_recompress_9999.dmg")
+        try Data(repeating: 0x44, count: 256).write(to: staleRecompress)
+
+        let detected = ImageLibraryAndDownloaderService.findStaleStagingItems(inDrive: tempDrive.path)
+        #expect(detected.urls.count == 3)
+        #expect(detected.totalBytes == 2048 + 512 + 256)
+
+        let breakdown = ImageLibraryAndDownloaderService.analyzeDriveStorageSync(inDrive: tempDrive.path, images: [])
+        #expect(breakdown.isMounted == true)
+        #expect(breakdown.hasStaleStagingFiles == true)
+        #expect(breakdown.staleStagingBytes == 2816)
+
+        let service = ImageLibraryAndDownloaderService()
+        let cleaned = try await service.cleanStaleStagingFiles(inDrive: tempDrive.path)
+        #expect(cleaned.removedCount == 3)
+        #expect(cleaned.reclaimedBytes == 2816)
+        #expect(fm.fileExists(atPath: goodDMG.path) == true)
+        #expect(ImageLibraryAndDownloaderService.findStaleStagingItems(inDrive: tempDrive.path).urls.isEmpty)
+    }
+
     @Test func cliNewSubcommandsDryRunAndSafetyChecksPass() async throws {
         let appBundle = Bundle(for: AppController.self)
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
@@ -474,7 +526,6 @@ struct YesRestoreBackupTests {
             arguments: ["-f", scriptURL.path, "reset-oobe", "--volume", tempVol.path, "--dry-run"]
         ) { _ in }
         #expect(oobeCode == 0)
-        // Dry-run must NOT delete the actual file
         #expect(fm.fileExists(atPath: marker.path))
 
         // 3. recompress --dry-run succeeds on a temp DMG
@@ -485,9 +536,57 @@ struct YesRestoreBackupTests {
             arguments: ["-f", scriptURL.path, "recompress", "--image", fakeDMG.path, "--format", "ULFO", "--dry-run"]
         ) { _ in }
         #expect(recompressCode == 0)
+
+        // 4. backup --clean-oobe --dry-run succeeds and emits clean-OOBE dry-run notice
+        let outDMG = tempVol.appendingPathComponent("Captured.dmg")
+        let backupState = OSAllocatedUnfairLock(initialState: (sawCleanOOBE: false, sawDone: false))
+        let backupCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "backup", "--drive", tempVol.path, "--source", tempVol.path, "--out", outDMG.path, "--format", "ULFO", "--clean-oobe", "--yes", "--dry-run"]
+        ) { event in
+            backupState.withLock { st in
+                switch event {
+                case .info(let msg):
+                    if msg.contains(".AppleSetupDone") { st.sawCleanOOBE = true }
+                case .done:
+                    st.sawDone = true
+                default:
+                    break
+                }
+            }
+        }
+        let backupRes = backupState.withLock { $0 }
+        #expect(backupCode == 0)
+        #expect(backupRes.sawCleanOOBE == true)
+        #expect(backupRes.sawDone == true)
+
+        // 5. Usage text advertises v2.1.0 flags and has zero dfu-signal references
+        let helpLines = OSAllocatedUnfairLock(initialState: [String]())
+        let helpCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "--help"]
+        ) { event in
+            if case .rawLine(let line) = event {
+                helpLines.withLock { $0.append(line) }
+            }
+        }
+        let helpText = helpLines.withLock { $0.joined(separator: "\n") }
+        #expect(helpCode == 0)
+        #expect(helpText.contains("--verify"))
+        #expect(helpText.contains("--no-eject"))
+        #expect(helpText.contains("--no-rename"))
+        #expect(helpText.contains("--clean-oobe"))
+        #expect(!helpText.contains("dfu-signal"))
+
+        // 6. Removed dfu-signal subcommand exits non-zero
+        let removedDFUCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "dfu-signal", "--dry-run"]
+        ) { _ in }
+        #expect(removedDFUCode != 0)
     }
 
-    // MARK: - USB-C DFU, Locked TDM Erase & Parallelism Tests
+    // MARK: - Locked FileVault Volume Detection Tests
 
     @Test func fileVaultLockedVolumeDetectionWorks() {
         // Explicit Locked flag
@@ -524,108 +623,5 @@ struct YesRestoreBackupTests {
         ])
         #expect(unencrypted.isEncrypted == false)
         #expect(unencrypted.isLocked == false)
-    }
-
-    @Test func usbDFUParserDetectsDFUAndRecoveryDevices() throws {
-        // 1. Native ioreg -p IOUSB output: detects 0x1227 (DFU) and 0x1281 (Recovery), ignores host internal 0x12AC
-        let sampleIOReg = """
-        +-o Apple T2 Controller@80200000  <class IOUSBHostDevice>
-          {
-            "idVendor" = 1452
-            "idProduct" = 4780
-            "USB Product Name" = "Apple T2 Controller"
-            "locationID" = 2149580800
-          }
-        +-o Apple Mobile Device (DFU Mode)@01100000  <class IOUSBHostDevice>
-          {
-            "idVendor" = 1452
-            "idProduct" = 4647
-            "USB Product Name" = "Apple Mobile Device (DFU Mode)"
-            "USB Serial Number" = "CPID:8012 CPRV:10 CPFM:03 SCEP:01 BDID:04 ECID:0011223344556677 IBFL:3D"
-            "locationID" = 17825792
-          }
-        +-o Apple Mobile Device (Recovery Mode)@02100000  <class IOUSBHostDevice>
-          {
-            "idVendor" = 1452
-            "idProduct" = 4737
-            "USB Product Name" = "Apple Mobile Device (Recovery Mode)"
-            "USB Serial Number" = "SDOM:01 CPID:8012 ECID:AABBCCDDEEFF0011"
-            "locationID" = 34603008
-          }
-        """
-
-        let ioDevices = USBDFUDeviceService.parseIORegUSBOutput(sampleIOReg, cfgutilAvailable: true)
-        #expect(ioDevices.count == 2)
-        #expect(ioDevices[0].mode == .dfu)
-        #expect(ioDevices[0].ecid == "0x0011223344556677")
-        #expect(ioDevices[0].productIDHex == "0x1227")
-        #expect(ioDevices[0].canUseCfgutil == true)
-        #expect(ioDevices[1].mode == .recovery)
-        #expect(ioDevices[1].ecid == "0xAABBCCDDEEFF0011")
-        #expect(ioDevices[1].productIDHex == "0x1281")
-
-        // 2. Apple Configurator cfgutil JSON output
-        let cfgJSON = """
-        {
-          "Command": "list",
-          "Output": {
-            "0x123456789ABCDEF": {
-              "ECID": "0x123456789ABCDEF",
-              "Type": "iBridge2,14 (DFU Mode)",
-              "locationID": 17825792
-            }
-          }
-        }
-        """.data(using: .utf8)!
-
-        let cfgDevices = try #require(USBDFUDeviceService.parseCfgutilJSON(cfgJSON))
-        #expect(cfgDevices.count == 1)
-        #expect(cfgDevices[0].ecid == "0x123456789ABCDEF")
-        #expect(cfgDevices[0].mode == .dfu)
-        #expect(cfgDevices[0].canUseCfgutil == true)
-    }
-
-    @Test func cliDFUSignalAndLockedTDMEraseDryRunPass() async throws {
-        let appBundle = Bundle(for: AppController.self)
-        let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
-        let executor = CommandExecutionService()
-
-        // 1. USB-C DFU TDM Signal probe dry-run
-        let probeState = OSAllocatedUnfairLock(initialState: (sawDone: false, lines: [String]()))
-        let probeExit = await executor.runUnprivileged(
-            executable: "/bin/zsh",
-            arguments: ["-f", scriptURL.path, "dfu-signal", "--action", "tdm", "--dry-run"]
-        ) { event in
-            probeState.withLock { state in
-                if case .done(let msg) = event {
-                    state.sawDone = true
-                    state.lines.append(msg)
-                } else if case .rawLine(let line) = event {
-                    state.lines.append(line)
-                }
-            }
-        }
-        let probeResult = probeState.withLock { $0 }
-        #expect(probeExit == 0, "lines=\(probeResult.lines)")
-        #expect(probeResult.sawDone == true)
-
-        // 2. SSH Bridge TDM Signal dry-run
-        let sshState = OSAllocatedUnfairLock(initialState: (sawDone: false, lines: [String]()))
-        let sshExit = await executor.runUnprivileged(
-            executable: "/bin/zsh",
-            arguments: ["-f", scriptURL.path, "dfu-signal", "--action", "tdm", "--ssh-host", "tech@192.168.1.50", "--dry-run"]
-        ) { event in
-            sshState.withLock { state in
-                if case .done(let msg) = event {
-                    state.sawDone = true
-                    state.lines.append(msg)
-                } else if case .rawLine(let line) = event {
-                    state.lines.append(line)
-                }
-            }
-        }
-        let sshResult = sshState.withLock { $0 }
-        #expect(sshExit == 0, "lines=\(sshResult.lines)")
-        #expect(sshResult.sawDone == true)
     }
 }

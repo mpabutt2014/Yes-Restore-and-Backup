@@ -11,6 +11,7 @@ struct AuditHistoryView: View {
     @Bindable var controller: AppController
     @State private var searchText = ""
     @State private var statusFilter: AuditStatusFilter = .all
+    @State private var modeFilter: AuditModeFilter = .all
     @State private var dateFilter: AuditDateFilter = .allTime
 
     private var stats: AuditSummaryStats {
@@ -22,6 +23,7 @@ struct AuditHistoryView: View {
             controller.auditEntries,
             searchText: searchText,
             statusFilter: statusFilter,
+            modeFilter: modeFilter,
             dateFilter: dateFilter
         )
     }
@@ -31,9 +33,17 @@ struct AuditHistoryView: View {
             kpiStrip
                 .padding([.horizontal, .top], 20)
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 TextField("Filter by serial, model, image, mode, or notes…", text: $searchText)
                     .textFieldStyle(.roundedBorder)
+
+                Picker("Mode", selection: $modeFilter) {
+                    ForEach(AuditModeFilter.allCases) { f in
+                        Text(f.rawValue).tag(f)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 112)
 
                 Picker("Status", selection: $statusFilter) {
                     ForEach(AuditStatusFilter.allCases) { f in
@@ -41,7 +51,7 @@ struct AuditHistoryView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 105)
+                .frame(width: 96)
 
                 Picker("Date", selection: $dateFilter) {
                     ForEach(AuditDateFilter.allCases) { f in
@@ -49,14 +59,22 @@ struct AuditHistoryView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 125)
+                .frame(width: 118)
 
                 Button {
-                    controller.exportAuditCSV()
+                    controller.exportAuditCSV(entries: filteredEntries)
                 } label: {
-                    Label("Export CSV", systemImage: "square.and.arrow.up")
+                    Label("Export CSV (\(filteredEntries.count))", systemImage: "square.and.arrow.up")
                 }
-                .disabled(controller.auditEntries.isEmpty)
+                .disabled(filteredEntries.isEmpty)
+
+                Button {
+                    controller.exportBatchQCPDFs(entries: filteredEntries)
+                } label: {
+                    Label("Batch PDFs (\(filteredEntries.count))", systemImage: "doc.on.doc")
+                }
+                .disabled(filteredEntries.isEmpty)
+                .help("Export individual printable 1-page PDF QC Certificates for all matching records into a folder.")
 
                 Button {
                     Task { await controller.refreshAuditLogs() }
@@ -72,8 +90,8 @@ struct AuditHistoryView: View {
                     systemImage: "list.bullet.clipboard",
                     description: Text(
                         controller.auditEntries.isEmpty
-                            ? "Restore and QC records logged by Recovery Mode or Target Disk Mode will appear here from \(controller.activeDrivePath)/logs/restore_history.csv."
-                            : "Try clearing the search text or status/date filters."
+                            ? "Restore and Backup QC records logged by Target Disk Mode, Recovery Mode, or ASR Backup will appear here from \(controller.activeDrivePath)/logs/restore_history.csv."
+                            : "Try clearing the search text or mode/status/date filters."
                     )
                 )
             } else {
@@ -88,7 +106,8 @@ struct AuditHistoryView: View {
                                 .font(.caption2.bold())
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1)
-                                .background(Color.accentColor.opacity(0.15))
+                                .background(modeTint(for: entry.mode).opacity(0.16))
+                                .foregroundStyle(modeTint(for: entry.mode))
                                 .clipShape(Capsule())
                             Spacer()
                             Text(entry.timestamp)
@@ -127,17 +146,26 @@ struct AuditHistoryView: View {
         .navigationTitle("Audit & QC History")
     }
 
+    private func modeTint(for mode: String) -> Color {
+        switch mode.lowercased() {
+        case "tdm": return .blue
+        case "recovery": return .purple
+        case "backup": return .teal
+        default: return .accentColor
+        }
+    }
+
     private var kpiStrip: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 12)], spacing: 12) {
             kpiTile(
-                title: "Total Restores",
+                title: "Total Operations",
                 value: "\(stats.totalCount)",
                 subtitle: "\(filteredEntries.count) matching filter",
                 icon: "checkmark.seal.fill",
                 tint: .blue
             )
             kpiTile(
-                title: "Restored Today",
+                title: "Completed Today",
                 value: "\(stats.todayCount)",
                 subtitle: "Today's throughput",
                 icon: "calendar",
@@ -153,7 +181,7 @@ struct AuditHistoryView: View {
             kpiTile(
                 title: "Avg Duration",
                 value: stats.totalCount > 0 ? stats.formattedAverageDuration : "—",
-                subtitle: "Per Intel Mac restore",
+                subtitle: "Per Intel Mac operation",
                 icon: "timer",
                 tint: .teal
             )

@@ -10,7 +10,7 @@ import Foundation
 nonisolated enum AppMetadata {
     static let appName = "Yes Restore & Backup"
     static let author = "Muhammad Muzammal Ashraf"
-    static let baseVersion = "2.0.0"
+    static let baseVersion = "2.1.0"
     static var version: String {
         if let bundleVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !bundleVer.isEmpty,
@@ -151,7 +151,7 @@ nonisolated struct OSImageItem: Identifiable, Hashable, Sendable {
     }
 }
 
-// MARK: - Disk, Volume & USB-C DFU Models
+// MARK: - Disk & Volume Models
 
 nonisolated struct MountedVolumeInfo: Identifiable, Hashable, Sendable {
     let id: String
@@ -319,31 +319,24 @@ nonisolated struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
     }
 }
 
-nonisolated enum USBDFUDeviceMode: String, Sendable {
-    case dfu = "DFU Mode (USB-C)"
-    case recovery = "Recovery / iBoot"
-    case bridgeOS = "T2 Bridge Connected"
-    case unknown = "Apple USB-C"
+// MARK: - Mixed-Model TDM Restore Assignment & Options
+
+nonisolated struct TDMTargetAssignment: Sendable {
+    let disk: ConnectedDiskInfo
+    let model: IntelMacModel?
+    let overrideImage: OSImageItem?
+    let serialOverride: String?
+    let forceEraseLocked: Bool
 }
 
-nonisolated struct USBDFUDeviceInfo: Identifiable, Hashable, Sendable {
-    let id: String
-    let ecid: String?
-    let productName: String
-    let productIDHex: String
-    let locationID: String
-    let mode: USBDFUDeviceMode
-    let canUseCfgutil: Bool
-
-    var displayIdentifier: String {
-        if let ecid, !ecid.isEmpty {
-            return "ECID \(ecid)"
-        }
-        return "Port \(locationID)"
-    }
+nonisolated struct TDMRestoreOptions: Sendable {
+    var verifyChecksum: Bool = false
+    var autoEject: Bool = true
+    var renameToMacintoshHD: Bool = true
+    var notes: String = ""
 }
 
-// MARK: - Free-Space Guard & Saved Job Logs
+// MARK: - Free-Space Guard, Storage Breakdown & Saved Job Logs
 
 nonisolated struct DriveSpaceReport: Sendable {
     let drivePath: String
@@ -374,6 +367,49 @@ nonisolated struct DriveSpaceReport: Sendable {
 
     var formattedDeficit: String {
         ByteCountFormatter.string(fromByteCount: deficitBytes, countStyle: .file)
+    }
+}
+
+nonisolated struct DriveStorageBreakdown: Sendable {
+    let drivePath: String
+    let isMounted: Bool
+    let totalBytes: Int64
+    let availableBytes: Int64
+    let activeImagesBytes: Int64
+    let unusedImagesBytes: Int64
+    let staleStagingBytes: Int64
+    let staleStagingURLs: [URL]
+
+    var usedBytes: Int64 {
+        max(0, totalBytes - availableBytes)
+    }
+
+    var otherUsedBytes: Int64 {
+        max(0, usedBytes - activeImagesBytes - unusedImagesBytes - staleStagingBytes)
+    }
+
+    var hasStaleStagingFiles: Bool {
+        !staleStagingURLs.isEmpty
+    }
+
+    var formattedTotal: String {
+        ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+    }
+
+    var formattedAvailable: String {
+        ByteCountFormatter.string(fromByteCount: availableBytes, countStyle: .file)
+    }
+
+    var formattedActiveImages: String {
+        ByteCountFormatter.string(fromByteCount: activeImagesBytes, countStyle: .file)
+    }
+
+    var formattedUnusedImages: String {
+        ByteCountFormatter.string(fromByteCount: unusedImagesBytes, countStyle: .file)
+    }
+
+    var formattedStaleStaging: String {
+        ByteCountFormatter.string(fromByteCount: staleStagingBytes, countStyle: .file)
     }
 }
 
@@ -413,6 +449,15 @@ nonisolated enum AuditStatusFilter: String, CaseIterable, Identifiable, Sendable
     case all = "All"
     case passed = "Passed"
     case failed = "Failed"
+
+    var id: String { rawValue }
+}
+
+nonisolated enum AuditModeFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "All Modes"
+    case tdm = "TDM"
+    case recovery = "Recovery"
+    case backup = "Backup"
 
     var id: String { rawValue }
 }
@@ -478,7 +523,7 @@ nonisolated struct AuditLogEntry: Identifiable, Hashable, Sendable {
     }
 }
 
-// MARK: - Preflight & Task Progress (Multi-Mac Parallel Queue across Restore, Backup, Download & DFU)
+// MARK: - Preflight & Task Progress (Multi-Mac Parallel Queue across Restore, Backup & Download)
 
 nonisolated enum CheckSeverity: Sendable {
     case ok
@@ -497,7 +542,6 @@ nonisolated enum JobCategory: String, Sendable {
     case tdmRestore
     case backup
     case download
-    case dfuSignal
     case maintenance
 }
 

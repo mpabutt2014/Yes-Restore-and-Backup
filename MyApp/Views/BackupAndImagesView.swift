@@ -15,7 +15,14 @@ struct BackupAndImagesView: View {
     // Multi-volume parallel backup capture state
     @State private var selectedSourceVolumeIDs: Set<String> = []
     @State private var backupFileName: String = "Intel_macOS_Backup.dmg"
+    @State private var cleanOOBEInImage: Bool = true
     @State private var isDropTargeted: Bool = false
+
+    // Overwrite protection state for Backup Capture
+    @State private var pendingBackupTargets: [MountedVolumeInfo] = []
+    @State private var pendingBackupCustomName: String?
+    @State private var conflictingBackupNames: [String] = []
+    @State private var showingOverwriteAlert: Bool = false
 
     // Multi-version parallel downloader state
     @State private var selectedInstallerIDs: Set<String> = []
@@ -169,6 +176,33 @@ struct BackupAndImagesView: View {
                 Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")Removes .AppleSetupDone from '\(vol.volumeName)' (\(vol.mountPoint)) so restored Intel Macs boot straight to the clean macOS 'Hello' Setup Assistant.")
             }
         }
+        .alert("Overwrite Existing Disk Image(s)?", isPresented: $showingOverwriteAlert) {
+            Button("Cancel", role: .cancel) {
+                pendingBackupTargets.removeAll()
+                pendingBackupCustomName = nil
+                conflictingBackupNames.removeAll()
+            }
+            Button("Overwrite & Capture", role: .destructive) {
+                let targets = pendingBackupTargets
+                let customName = pendingBackupCustomName
+                let fmt = controller.defaultFormat
+                let cleanOOBE = cleanOOBEInImage
+                pendingBackupTargets.removeAll()
+                pendingBackupCustomName = nil
+                conflictingBackupNames.removeAll()
+                selectedSourceVolumeIDs.removeAll()
+                Task {
+                    await controller.runParallelBackupCaptures(
+                        volumes: targets,
+                        format: fmt,
+                        singleCustomFileName: customName,
+                        cleanOOBEInImage: cleanOOBE
+                    )
+                }
+            }
+        } message: {
+            Text("The following image(s) already exist in \(controller.activeDrivePath)/imgs and will be replaced:\n\n\(conflictingBackupNames.joined(separator: "\n"))")
+        }
     }
 
     // MARK: - Tab 1: Image Library & Verification
@@ -185,11 +219,62 @@ struct BackupAndImagesView: View {
                 }
                 Spacer()
                 Button {
+                    Task { await controller.verifyAllImagesSHA256() }
+                } label: {
+                    Label(
+                        controller.isVerifyingAllImages ? "Verifying…" : "Verify All SHA-256",
+                        systemImage: "checkmark.shield"
+                    )
+                }
+                .disabled(controller.images.isEmpty || controller.verifyingImageID != nil || controller.isVerifyingAllImages)
+
+                Button {
                     Task { await controller.generateMissingManifests() }
                 } label: {
                     Label("Generate Missing Manifests", systemImage: "doc.badge.plus")
                 }
                 .disabled(controller.images.isEmpty)
+            }
+
+            if let breakdown = controller.storageBreakdown, breakdown.hasStaleStagingFiles {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Stale Temporary Staging Files Detected (\(breakdown.staleStagingURLs.count) item(s))")
+                            .font(.subheadline.bold())
+                        Text("Interrupted backup/recompress runs left hidden staging files consuming \(breakdown.formattedStaleStaging) in \(controller.activeDrivePath)/imgs.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        Task { await controller.cleanStaleStagingFiles() }
+                    } label: {
+                        Label("Clean Stale Temp (\(breakdown.formattedStaleStaging))", systemImage: "trash.slash")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
+            if let progressText = controller.verifyAllProgressText {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(progressText)
+                        .font(.callout)
+                    Spacer()
+                    ProgressView(value: controller.verificationProgress)
+                        .frame(width: 140)
+                }
+                .padding(10)
+                .background(Color.blue.opacity(0.09))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
             if let verifyMsg = controller.verificationResultText {
@@ -249,7 +334,7 @@ struct BackupAndImagesView: View {
                                     Task { await controller.verifyImageSHA256(img) }
                                 }
                                 .controlSize(.small)
-                                .disabled(controller.verifyingImageID != nil)
+                                .disabled(controller.verifyingImageID != nil || controller.isVerifyingAllImages)
                             }
 
                             Button("Inspect") {
@@ -341,9 +426,9 @@ struct BackupAndImagesView: View {
         return VStack(alignment: .leading, spacing: 14) {
             GroupBox("Error-Proof Multi-Mac Parallel ASR Backup Pipeline") {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Select 1 or multiple mounted Intel macOS volumes to capture in parallel using isolated per-job staging volumes:")
+                    Text("Select 1 or multiple mounted Intel macOS volumes to capture in parallel (1 Admin prompt, isolated per-job staging):")
                         .font(.subheadline.weight(.medium))
-                    Text("1. Verifies Intel (x86_64) & Sequoia 15.2 check  •  2. Purges local snapshots  •  3. Creates isolated GPT APFS staging bundle (-nospotlight)  •  4. Replicates via asr (--toSnapshot UUID) + Preboot/Cryptexes check  •  5. Converts to ULFO/UDZO DMG  •  6. Runs asr imagescan --nostream & writes .json manifest.")
+                    Text("1. Verifies Intel (x86_64) & Sequoia 15.2 check  •  2. Purges local snapshots  •  3. Creates isolated GPT APFS staging bundle (-nospotlight)  •  4. Replicates via asr (--toSnapshot UUID) + optional non-destructive OOBE strip  •  5. Converts to ULFO/UDZO DMG with live % progress  •  6. Runs asr imagescan --nostream, writes .json manifest & logs to Audit History.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -440,7 +525,7 @@ struct BackupAndImagesView: View {
                                         oobeResetVolume = vol
                                     }
                                     .controlSize(.small)
-                                    .help("Removes .AppleSetupDone so this volume boots directly to the macOS 'Hello' screen.")
+                                    .help("Removes .AppleSetupDone directly on the source volume so it boots to the macOS 'Hello' screen.")
                                 }
                             }
                             .padding(8)
@@ -452,7 +537,7 @@ struct BackupAndImagesView: View {
                 .padding(4)
             }
 
-            GroupBox("2. Output DMG Configuration") {
+            GroupBox("2. Output DMG Configuration & Non-Destructive OOBE") {
                 VStack(alignment: .leading, spacing: 10) {
                     if selectedSourceVolumes.count <= 1 {
                         HStack {
@@ -491,27 +576,29 @@ struct BackupAndImagesView: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                     }
+
+                    Divider()
+
+                    Toggle(isOn: $cleanOOBEInImage) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Ensure Clean 'Hello' Screen (OOBE) Inside Captured Image Only")
+                                .font(.subheadline.weight(.medium))
+                            Text("Removes .AppleSetupDone inside the staged backup copy so restored Macs boot directly to Setup Assistant, without modifying the source Mac's disk.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 .padding(6)
             }
 
             HStack {
-                Text("Tip: For a spotless master image, reset OOBE above or run 'macdeploy sysprep --shutdown' on the source Intel Mac before capturing.")
+                Text("Overwrite protection is active: you will be prompted before replacing any existing .dmg with the same filename.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    let targets = selectedSourceVolumes
-                    let customName = targets.count == 1 ? backupFileName : nil
-                    let fmt = controller.defaultFormat
-                    selectedSourceVolumeIDs.removeAll()
-                    Task {
-                        await controller.runParallelBackupCaptures(
-                            volumes: targets,
-                            format: fmt,
-                            singleCustomFileName: customName
-                        )
-                    }
+                    triggerBackupWithOverwriteCheck()
                 } label: {
                     let count = selectedSourceVolumes.count
                     let text: String = {
@@ -533,6 +620,42 @@ struct BackupAndImagesView: View {
             if !backupQueueJobs.isEmpty {
                 jobQueueCard(title: "Active & Recent Backup Queue (\(backupQueueJobs.count))", jobs: backupQueueJobs)
             }
+        }
+    }
+
+    private func triggerBackupWithOverwriteCheck() {
+        let targets = selectedSourceVolumes
+        guard !targets.isEmpty else { return }
+        let customName = targets.count == 1 ? backupFileName.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+
+        let plannedNames: [String] = targets.map { vol in
+            let raw = (targets.count == 1 && !(customName ?? "").isEmpty)
+                ? (customName ?? "")
+                : AppController.defaultBackupFileName(for: vol)
+            return raw.lowercased().hasSuffix(".dmg") ? raw : "\(raw).dmg"
+        }
+
+        let existingLower = Set(controller.images.map { $0.fileName.lowercased() })
+        let conflicts = plannedNames.filter { existingLower.contains($0.lowercased()) }
+
+        if !conflicts.isEmpty && !controller.dryRunMode {
+            pendingBackupTargets = targets
+            pendingBackupCustomName = customName
+            conflictingBackupNames = conflicts
+            showingOverwriteAlert = true
+            return
+        }
+
+        let fmt = controller.defaultFormat
+        let cleanOOBE = cleanOOBEInImage
+        selectedSourceVolumeIDs.removeAll()
+        Task {
+            await controller.runParallelBackupCaptures(
+                volumes: targets,
+                format: fmt,
+                singleCustomFileName: customName,
+                cleanOOBEInImage: cleanOOBE
+            )
         }
     }
 
@@ -583,7 +706,7 @@ struct BackupAndImagesView: View {
 
             if !selectedInstallers.isEmpty {
                 HStack {
-                    Text("\(selectedInstallers.count) macOS version(s) queued for simultaneous download/packaging")
+                    Text("\(selectedInstallers.count) macOS version(s) queued for simultaneous download/packaging (1 Admin prompt)")
                         .font(.subheadline.bold())
                     Spacer()
                     Button("Clear Selection") {

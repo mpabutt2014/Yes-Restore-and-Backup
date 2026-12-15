@@ -37,9 +37,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Read base major.minor from AppModels.swift (e.g., baseVersion = "2.0.0" -> 2.0)
+          # Read base major.minor from AppModels.swift (e.g., baseVersion = "2.1.0" -> 2.1)
           BASE_FULL=$(grep -E 'static let baseVersion\s*=' MyApp/Models/AppModels.swift | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/' | head -n 1)
-          BASE_FULL="${BASE_FULL:-2.0.0}"
+          BASE_FULL="${BASE_FULL:-2.1.0}"
           BASE_MAJOR=$(echo "$BASE_FULL" | cut -d. -f1)
           BASE_MINOR=$(echo "$BASE_FULL" | cut -d. -f2)
           BASE_PATCH=$(echo "$BASE_FULL" | cut -d. -f3)
@@ -66,7 +66,7 @@ jobs:
             if [[ "$HIGHEST_PATCH" -ge 0 ]]; then
               NEXT_PATCH=$((HIGHEST_PATCH + 1))
             else
-              NEXT_PATCH=$((BASE_PATCH + 1))
+              NEXT_PATCH=$((BASE_PATCH))
             fi
             NEW_VERSION="${BASE_MAJOR}.${BASE_MINOR}.${NEXT_PATCH}"
           fi

@@ -82,6 +82,117 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
         }.value
     }
 
+    /// Analyzes imaging drive storage: Active DMGs, Unused DMGs, Stale hidden staging files, and Free Space.
+    nonisolated func analyzeDriveStorage(
+        inDrive drivePath: String,
+        images: [OSImageItem]
+    ) async -> DriveStorageBreakdown {
+        await Task.detached(priority: .utility) {
+            Self.analyzeDriveStorageSync(inDrive: drivePath, images: images)
+        }.value
+    }
+
+    nonisolated static func analyzeDriveStorageSync(
+        inDrive drivePath: String,
+        images: [OSImageItem]
+    ) -> DriveStorageBreakdown {
+        let fm = FileManager.default
+        let driveURL = URL(fileURLWithPath: drivePath, isDirectory: true)
+        guard fm.fileExists(atPath: driveURL.path) else {
+            return DriveStorageBreakdown(
+                drivePath: drivePath,
+                isMounted: false,
+                totalBytes: 0,
+                availableBytes: 0,
+                activeImagesBytes: 0,
+                unusedImagesBytes: 0,
+                staleStagingBytes: 0,
+                staleStagingURLs: []
+            )
+        }
+
+        let vals = try? driveURL.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey])
+        let avail = Int64(vals?.volumeAvailableCapacity ?? 0)
+        let total = Int64(vals?.volumeTotalCapacity ?? 0)
+
+        let activeBytes = images.filter { !$0.isUnusedByCatalog }.reduce(Int64(0)) { $0 + $1.sizeBytes }
+        let unusedBytes = images.filter { $0.isUnusedByCatalog }.reduce(Int64(0)) { $0 + $1.sizeBytes }
+
+        let stale = findStaleStagingItems(inDrive: drivePath)
+        return DriveStorageBreakdown(
+            drivePath: drivePath,
+            isMounted: true,
+            totalBytes: total,
+            availableBytes: avail,
+            activeImagesBytes: activeBytes,
+            unusedImagesBytes: unusedBytes,
+            staleStagingBytes: stale.totalBytes,
+            staleStagingURLs: stale.urls
+        )
+    }
+
+    /// Locates leftover hidden staging bundles/DMGs in `<drive>/imgs/` from interrupted runs.
+    nonisolated static func findStaleStagingItems(inDrive drivePath: String) -> (urls: [URL], totalBytes: Int64) {
+        let fm = FileManager.default
+        let imgsURL = URL(fileURLWithPath: drivePath, isDirectory: true).appendingPathComponent("imgs", isDirectory: true)
+        guard let entries = try? fm.contentsOfDirectory(
+            at: imgsURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
+            options: []
+        ) else {
+            return ([], 0)
+        }
+
+        var matched: [URL] = []
+        var totalSize: Int64 = 0
+
+        for url in entries {
+            let name = url.lastPathComponent
+            let isStaleTemp = name.hasPrefix(".yes_stage_")
+                || name.hasPrefix(".yes_installer_stage_")
+                || (name.hasPrefix(".") && name.contains("_recompress_") && name.hasSuffix(".dmg"))
+            guard isStaleTemp else { continue }
+            matched.append(url)
+            totalSize += directoryOrFileSize(at: url)
+        }
+        return (matched, totalSize)
+    }
+
+    private nonisolated static func directoryOrFileSize(at url: URL) -> Int64 {
+        let fm = FileManager.default
+        let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+        if vals?.isDirectory != true {
+            return Int64(vals?.fileSize ?? 0)
+        }
+        guard let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) else {
+            return 0
+        }
+        var sum: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            if let fVals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+               fVals.isRegularFile == true {
+                sum += Int64(fVals.fileSize ?? 0)
+            }
+        }
+        return sum
+    }
+
+    /// Removes leftover staging files in `<drive>/imgs/` and returns how many items & bytes were reclaimed.
+    nonisolated func cleanStaleStagingFiles(inDrive drivePath: String) async throws -> (removedCount: Int, reclaimedBytes: Int64) {
+        try await Task.detached(priority: .userInitiated) {
+            let stale = Self.findStaleStagingItems(inDrive: drivePath)
+            let fm = FileManager.default
+            var removed = 0
+            for url in stale.urls {
+                if fm.fileExists(atPath: url.path) {
+                    try fm.removeItem(at: url)
+                    removed += 1
+                }
+            }
+            return (removed, stale.totalBytes)
+        }.value
+    }
+
     /// Permanently deletes a `.dmg` image and its optional sidecar `.json` manifest.
     nonisolated func deleteImage(_ image: OSImageItem) async throws {
         try await Task.detached(priority: .userInitiated) {

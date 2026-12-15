@@ -132,6 +132,11 @@ struct DashboardView: View {
                     .disabled(controller.hasRunningJob)
                 }
 
+                if let breakdown = controller.storageBreakdown, breakdown.isMounted, breakdown.totalBytes > 0 {
+                    Divider()
+                    storageBreakdownBar(breakdown)
+                }
+
                 if let banner = controller.statusBanner {
                     HStack(spacing: 8) {
                         Image(systemName: "info.circle.fill")
@@ -150,6 +155,87 @@ struct DashboardView: View {
                 }
             }
             .padding(6)
+        }
+    }
+
+    private func storageBreakdownBar(_ breakdown: DriveStorageBreakdown) -> some View {
+        let total = max(Double(breakdown.totalBytes), 1)
+        let activeFrac = min(max(Double(breakdown.activeImagesBytes) / total, 0), 1)
+        let unusedFrac = min(max(Double(breakdown.unusedImagesBytes) / total, 0), 1)
+        let staleFrac = min(max(Double(breakdown.staleStagingBytes) / total, 0), 1)
+        let otherFrac = min(max(Double(breakdown.otherUsedBytes) / total, 0), 1)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Imaging Drive Storage Breakdown")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(breakdown.formattedAvailable) free of \(breakdown.formattedTotal)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            GeometryReader { geo in
+                HStack(spacing: 1) {
+                    if activeFrac > 0 {
+                        Rectangle()
+                            .fill(Color.blue)
+                            .frame(width: max(4, geo.size.width * activeFrac))
+                    }
+                    if unusedFrac > 0 {
+                        Rectangle()
+                            .fill(Color.orange)
+                            .frame(width: max(4, geo.size.width * unusedFrac))
+                    }
+                    if staleFrac > 0 {
+                        Rectangle()
+                            .fill(Color.red)
+                            .frame(width: max(4, geo.size.width * staleFrac))
+                    }
+                    if otherFrac > 0 {
+                        Rectangle()
+                            .fill(Color.secondary.opacity(0.45))
+                            .frame(width: max(2, geo.size.width * otherFrac))
+                    }
+                    Rectangle()
+                        .fill(Color.green.opacity(0.22))
+                }
+                .clipShape(Capsule())
+            }
+            .frame(height: 10)
+
+            HStack(spacing: 14) {
+                storageLegendDot(color: .blue, label: "Active DMGs: \(breakdown.formattedActiveImages)")
+                storageLegendDot(color: .orange, label: "Unused DMGs: \(breakdown.formattedUnusedImages)")
+                if breakdown.hasStaleStagingFiles {
+                    storageLegendDot(color: .red, label: "Stale Temp: \(breakdown.formattedStaleStaging)")
+                }
+                storageLegendDot(color: .green.opacity(0.6), label: "Free: \(breakdown.formattedAvailable)")
+
+                Spacer()
+
+                if breakdown.hasStaleStagingFiles {
+                    Button {
+                        Task { await controller.cleanStaleStagingFiles() }
+                    } label: {
+                        Label("Clean Stale Temp (\(breakdown.formattedStaleStaging))", systemImage: "trash.slash")
+                    }
+                    .controlSize(.small)
+                    .tint(.orange)
+                }
+            }
+        }
+    }
+
+    private func storageLegendDot(color: Color, label: String) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(color)
+                .frame(width: 7, height: 7)
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
     }
 

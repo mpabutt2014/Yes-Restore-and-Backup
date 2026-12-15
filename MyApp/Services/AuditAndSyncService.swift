@@ -10,7 +10,7 @@ import UserNotifications
 
 nonisolated struct AuditAndSyncService: Sendable {
 
-    // MARK: - Audit CSV Loading, Filtering & Summary Stats
+    // MARK: - Audit CSV Loading, Filtering, Formatting & Summary Stats
 
     nonisolated func loadAuditHistory(fromDrive drivePath: String) async -> [AuditLogEntry] {
         await Task.detached(priority: .userInitiated) {
@@ -55,6 +55,7 @@ nonisolated struct AuditAndSyncService: Sendable {
         _ entries: [AuditLogEntry],
         searchText: String,
         statusFilter: AuditStatusFilter,
+        modeFilter: AuditModeFilter = .all,
         dateFilter: AuditDateFilter,
         now: Date = Date()
     ) -> [AuditLogEntry] {
@@ -64,6 +65,16 @@ nonisolated struct AuditAndSyncService: Sendable {
             case .all: break
             case .passed: if !entry.isSuccess { return false }
             case .failed: if entry.isSuccess { return false }
+            }
+
+            switch modeFilter {
+            case .all: break
+            case .tdm:
+                if !entry.mode.localizedCaseInsensitiveContains("tdm") { return false }
+            case .recovery:
+                if !entry.mode.localizedCaseInsensitiveContains("recovery") { return false }
+            case .backup:
+                if !entry.mode.localizedCaseInsensitiveContains("backup") { return false }
             }
 
             if dateFilter != .allTime {
@@ -94,6 +105,19 @@ nonisolated struct AuditAndSyncService: Sendable {
 
             return true
         }
+    }
+
+    nonisolated static func formatAuditCSV(entries: [AuditLogEntry]) -> String {
+        var lines = ["Timestamp,Mode,Serial,ModelID,ModelName,CPU,RAM_GB,SSD,SMART,BatteryCycles,Image,OSLabel,DurationSeconds,Status,Notes"]
+        for e in entries {
+            let cols = [
+                e.timestamp, e.mode, e.serial, e.modelID, e.modelName,
+                e.cpu, e.ramGB, e.ssd, e.smart, e.batteryCycles,
+                e.image, e.osLabel, String(e.durationSeconds), e.status, e.notes
+            ].map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }
+            lines.append(cols.joined(separator: ","))
+        }
+        return lines.joined(separator: "\n")
     }
 
     nonisolated static func parseAuditCSV(_ text: String) -> [AuditLogEntry] {

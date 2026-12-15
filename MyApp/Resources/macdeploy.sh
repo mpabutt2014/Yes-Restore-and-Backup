@@ -15,7 +15,7 @@ SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.0.0"
+ENGINE_VERSION="2.1.0"
 
 # Resolve bundled data & helper paths
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
@@ -322,8 +322,145 @@ append_audit_log() {
 }
 
 # ------------------------------------------------------------------------------
-# Core ASR Restore Helper (with --toSnapshot, -shadow fallback, & Cryptexes check)
+# Live Percentage Progress Streamers (asr --puppetstrings & hdiutil -puppetstrings)
 # ------------------------------------------------------------------------------
+
+# Streams `/usr/sbin/asr ... --puppetstrings` and maps 0..100 into [start_pct..end_pct]
+run_asr_with_progress() {
+    local start_pct="$1"
+    local end_pct="$2"
+    local label="$3"
+    shift 3
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        emit_info "[DRY-RUN] /usr/sbin/asr $* --puppetstrings"
+        return 0
+    fi
+
+    local span=$(( end_pct - start_pct ))
+    local last_emitted=-1
+    local line raw_pct mapped
+
+    set +e
+    /usr/sbin/asr "$@" --puppetstrings 2>&1 | while IFS= read -r line; do
+        # Match classic puppetstrings lines (e.g. `PSTA\t45\t...` or `XSTA\t...` or `\t45\t...`)
+        if [[ "$line" == PSTA* || "$line" == $'\t'* ]]; then
+            raw_pct="$(echo "$line" | /usr/bin/awk '{for(i=1;i<=NF;i++){if($i ~ /^[0-9]+(\.[0-9]+)?$/){printf "%d", $i; exit}}}')"
+            if [[ "$raw_pct" =~ ^[0-9]+$ ]]; then
+                (( raw_pct > 100 )) && raw_pct=100
+                mapped=$(( start_pct + (raw_pct * span) / 100 ))
+                if (( mapped > last_emitted )); then
+                    last_emitted=$mapped
+                    emit_progress "$mapped" "$label (${raw_pct}%)"
+                fi
+                continue
+            fi
+        elif [[ "$line" =~ ([0-9]{1,3})(\.[0-9]+)?% ]]; then
+            raw_pct="${match[1]}"
+            if [[ "$raw_pct" =~ ^[0-9]+$ && "$raw_pct" -le 100 ]]; then
+                mapped=$(( start_pct + (raw_pct * span) / 100 ))
+                if (( mapped > last_emitted )); then
+                    last_emitted=$mapped
+                    emit_progress "$mapped" "$label (${raw_pct}%)"
+                fi
+                continue
+            fi
+        elif [[ "$line" == XSTA* ]]; then
+            continue
+        fi
+        [[ -n "$line" ]] && echo "$line"
+    done
+    local pipe_rc=${pipestatus[1]}
+    set -e
+    return "$pipe_rc"
+}
+
+# Streams `/usr/bin/hdiutil convert ... -puppetstrings` and maps PERCENT:xx.x into [start_pct..end_pct]
+run_hdiutil_convert_with_progress() {
+    local start_pct="$1"
+    local end_pct="$2"
+    local label="$3"
+    shift 3
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        emit_info "[DRY-RUN] /usr/bin/hdiutil convert $* -puppetstrings"
+        return 0
+    fi
+
+    local span=$(( end_pct - start_pct ))
+    local last_emitted=-1
+    local line raw_pct mapped
+
+    set +e
+    /usr/bin/hdiutil convert "$@" -puppetstrings 2>&1 | while IFS= read -r line; do
+        if [[ "$line" == PERCENT:* ]]; then
+            raw_pct="${line#PERCENT:}"
+            raw_pct="${raw_pct%%.*}"
+            if [[ "$raw_pct" =~ ^[0-9]+$ ]]; then
+                (( raw_pct > 100 )) && raw_pct=100
+                mapped=$(( start_pct + (raw_pct * span) / 100 ))
+                if (( mapped > last_emitted )); then
+                    last_emitted=$mapped
+                    emit_progress "$mapped" "$label (${raw_pct}%)"
+                fi
+                continue
+            fi
+        elif [[ "$line" == MESSAGE:* ]]; then
+            emit_info "${line#MESSAGE:}"
+            continue
+        fi
+        [[ -n "$line" ]] && echo "$line"
+    done
+    local pipe_rc=${pipestatus[1]}
+    set -e
+    return "$pipe_rc"
+}
+
+# ------------------------------------------------------------------------------
+# Core ASR Restore Helper (Capacity Guard, Live Progress, Rename & Cryptexes)
+# ------------------------------------------------------------------------------
+
+get_disk_total_bytes() {
+    local disk="$1"
+    /usr/sbin/diskutil info "$disk" 2>/dev/null \
+        | /usr/bin/awk -F'[()]' '/Disk Size:/ { gsub(/[^0-9]/, "", $2); print $2; exit }' || echo "0"
+}
+
+rename_restored_system_volume() {
+    local target_disk="$1"
+    local desired_name="${2:-Macintosh HD}"
+    local base_id="${target_disk:t}"
+
+    # Find synthesized APFS containers backed by this physical disk
+    local containers
+    containers="$(/usr/sbin/diskutil list 2>/dev/null | /usr/bin/awk -v base="$base_id" '
+        /^\/dev\/disk[0-9]+ \(synthesized\):/ { cur=$1; sub(/^\/dev\//, "", cur); next }
+        /Physical Store / && cur != "" {
+            if (index($0, base "s") > 0 || $NF == base) {
+                print cur
+                cur=""
+            }
+        }
+    ' || true)"
+
+    [[ -z "$containers" ]] && return 0
+
+    local c vol_line vol_id vol_name
+    while IFS= read -r c; do
+        [[ -z "$c" ]] && continue
+        while IFS= read -r vol_line; do
+            vol_id="$(echo "$vol_line" | /usr/bin/awk '{print $NF}')"
+            [[ -z "$vol_id" ]] && continue
+            vol_name="$(/usr/sbin/diskutil info "/dev/$vol_id" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Volume Name:/{print $2; f=1}' || true)"
+            case "$vol_name" in
+                YesRestore_*|YesStaging*|Restore|Untitled)
+                    emit_info "Renaming restored volume '$vol_name' (/dev/$vol_id) -> '$desired_name'..."
+                    /usr/sbin/diskutil rename "/dev/$vol_id" "$desired_name" >/dev/null 2>&1 || true
+                    ;;
+            esac
+        done < <(/usr/sbin/diskutil list "/dev/$c" 2>/dev/null | /usr/bin/awk '/APFS Volume/ && !/Preboot|Recovery|VM|Update| - Data/{print}')
+    done <<< "$containers"
+}
 
 destroy_locked_apfs_containers() {
     local target_disk="$1"
@@ -356,7 +493,20 @@ perform_asr_restore() {
     local mode_label="$3"
     local has_t2="$4"
     local force_erase_locked="${5:-0}"
+    local verify_checksum="${6:-0}"
+    local rename_to_machd="${7:-1}"
     local start_sec=$SECONDS
+
+    # Pre-Restore Capacity Guard: ensure target disk is large enough for the DMG before erasing
+    if [[ -f "$dmg_path" ]]; then
+        local dmg_bytes target_bytes
+        dmg_bytes="$(/usr/bin/stat -f%z "$dmg_path" 2>/dev/null || echo 0)"
+        target_bytes="$(get_disk_total_bytes "$target_disk" || echo 0)"
+        if [[ "$dmg_bytes" =~ ^[0-9]+$ && "$target_bytes" =~ ^[0-9]+$ && "$target_bytes" -gt 0 && "$dmg_bytes" -gt "$target_bytes" ]]; then
+            emit_error "CAPACITY BLOCK: Image ${dmg_path:t} ($(( dmg_bytes / 1073741824 )) GB) exceeds target disk $target_disk capacity ($(( target_bytes / 1073741824 )) GB). Aborting before erase."
+            return 1
+        fi
+    fi
 
     local manifest="${dmg_path%.dmg}.json"
     local snap_uuid=""
@@ -366,7 +516,7 @@ perform_asr_restore() {
 
     local vol_label="YesRestore_${target_disk:t}_$$"
     emit_step "1/4" "Erasing target disk $target_disk to APFS (GPT)..."
-    emit_progress "15" "Erasing $target_disk..."
+    emit_progress "12" "Erasing $target_disk..."
     run_cmd /usr/sbin/diskutil unmountDisk force "$target_disk" || true
 
     if [[ "$force_erase_locked" -eq 1 ]]; then
@@ -392,11 +542,17 @@ perform_asr_restore() {
         resolved_mnt="$(/usr/sbin/diskutil info "$vol_label" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
         [[ -n "$resolved_mnt" ]] && target_vol="$resolved_mnt"
     fi
+
     emit_step "2/4" "Restoring ${dmg_path:t} via Apple Software Restore (asr)..."
-    emit_progress "30" "Running asr restore..."
+    emit_progress "20" "Starting asr restore..."
 
     local -a asr_args
-    asr_args=(restore --source "$dmg_path" --target "$target_vol" --erase --noprompt --noverify)
+    asr_args=(restore --source "$dmg_path" --target "$target_vol" --erase --noprompt)
+    if [[ "$verify_checksum" -eq 1 ]]; then
+        emit_info "Post-restore checksum verification enabled (strict QA mode)."
+    else
+        asr_args+=(--noverify)
+    fi
     if [[ -n "$snap_uuid" ]]; then
         emit_info "Using Sealed System Volume snapshot UUID: $snap_uuid"
         asr_args+=(--toSnapshot "$snap_uuid")
@@ -404,14 +560,15 @@ perform_asr_restore() {
 
     local restore_ok=0
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        emit_info "[DRY-RUN] /usr/sbin/asr ${asr_args[*]}"
+        emit_info "[DRY-RUN] /usr/sbin/asr ${asr_args[*]} --puppetstrings"
+        emit_progress "85" "Simulated asr restore"
         restore_ok=1
     else
-        if /usr/sbin/asr "${asr_args[@]}"; then
+        if run_asr_with_progress 20 85 "Restoring ${dmg_path:t}" "${asr_args[@]}"; then
             restore_ok=1
         else
             emit_warn "Direct DMG asr restore failed; retrying with temporary -shadow mount fallback..."
-            emit_progress "45" "Retrying with -shadow attach fallback..."
+            emit_progress "35" "Retrying with -shadow attach fallback..."
             local shadow_file="/tmp/yes_restore_shadow_$$.shadow"
             CLEANUP_PATHS+=("$shadow_file")
 
@@ -425,7 +582,6 @@ perform_asr_restore() {
             if [[ -n "$attached_dev" ]]; then
                 local base_dev="${attached_dev%s*}"
                 CLEANUP_ATTACHED_DISKS+=("$base_dev")
-                # Locate synthesized APFS container / system volume if available
                 local synth_dev
                 synth_dev="$(/usr/sbin/diskutil list "$base_dev" 2>/dev/null | /usr/bin/awk '!f && /APFS Container Scheme/{getline; print $NF; f=1}')"
                 local fallback_src="${synth_dev:+/dev/$synth_dev}"
@@ -433,12 +589,13 @@ perform_asr_restore() {
                 emit_info "Fallback ASR source device: $fallback_src"
 
                 local -a fb_args
-                fb_args=(restore --source "$fallback_src" --target "$target_vol" --erase --noprompt --noverify)
+                fb_args=(restore --source "$fallback_src" --target "$target_vol" --erase --noprompt)
+                [[ "$verify_checksum" -ne 1 ]] && fb_args+=(--noverify)
                 if [[ -n "$snap_uuid" ]]; then
                     fb_args+=(--toSnapshot "$snap_uuid")
                 fi
 
-                if /usr/sbin/asr "${fb_args[@]}"; then
+                if run_asr_with_progress 35 85 "Restoring (fallback)" "${fb_args[@]}"; then
                     restore_ok=1
                 fi
                 /usr/bin/hdiutil detach "$base_dev" -force >/dev/null 2>&1 || true
@@ -451,8 +608,8 @@ perform_asr_restore() {
         return 1
     fi
 
-    # Step 3: Verify Preboot/Cryptexes on modern macOS (Ventura/Sonoma/Sequoia/Tahoe)
-    emit_step "3/4" "Checking Preboot & Cryptexes integrity..."
+    # Step 3: Verify Preboot/Cryptexes and clean volume naming
+    emit_step "3/4" "Checking Preboot, Cryptexes & volume naming..."
     emit_progress "88" "Verifying Preboot/Cryptexes..."
     if [[ "$DRY_RUN" -eq 0 ]]; then
         local preboot_dev
@@ -467,6 +624,13 @@ perform_asr_restore() {
             fi
             /usr/sbin/diskutil unmount "/dev/$preboot_dev" >/dev/null 2>&1 || true
         fi
+
+        if [[ "$rename_to_machd" -eq 1 ]]; then
+            emit_progress "93" "Ensuring volume named Macintosh HD..."
+            rename_restored_system_volume "$target_disk" "Macintosh HD"
+        fi
+    elif [[ "$rename_to_machd" -eq 1 ]]; then
+        emit_info "[DRY-RUN] Would ensure restored APFS volume is named 'Macintosh HD'"
     fi
 
     local elapsed=$(( SECONDS - start_sec ))
@@ -689,6 +853,9 @@ cmd_tdm() {
     local custom_serial=""
     local custom_notes=""
     local force_erase_locked=0
+    local verify_checksum=0
+    local auto_eject=1
+    local rename_to_machd=1
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -699,6 +866,9 @@ cmd_tdm() {
             --serial) custom_serial="${2:-}"; shift 2 ;;
             --notes) custom_notes="${2:-}"; shift 2 ;;
             --force-erase-locked) force_erase_locked=1; shift ;;
+            --verify) verify_checksum=1; shift ;;
+            --no-eject) auto_eject=0; shift ;;
+            --no-rename) rename_to_machd=0; shift ;;
             --yes|-y) AUTO_YES=1; shift ;;
             --dry-run) DRY_RUN=1; shift ;;
             *) emit_error "Unknown tdm option: $1"; exit 1 ;;
@@ -794,13 +964,20 @@ cmd_tdm() {
     local log_serial="${custom_serial:-TDM-Target}"
     local log_notes="T2=$has_t2"
     [[ "$force_erase_locked" -eq 1 ]] && log_notes="$log_notes | SECURE_LOCKED_ERASE=1"
+    [[ "$verify_checksum" -eq 1 ]] && log_notes="$log_notes | VERIFIED=1"
     [[ -n "$custom_notes" ]] && log_notes="$log_notes | $custom_notes"
-    if perform_asr_restore "$target_disk" "$dmg_path" "Target Disk Mode" "$has_t2" "$force_erase_locked"; then
-        emit_info "Ejecting TDM disk $target_disk..."
-        run_cmd /usr/sbin/diskutil eject "$target_disk" || true
+    if perform_asr_restore "$target_disk" "$dmg_path" "Target Disk Mode" "$has_t2" "$force_erase_locked" "$verify_checksum" "$rename_to_machd"; then
+        if [[ "$auto_eject" -eq 1 ]]; then
+            emit_info "Ejecting TDM disk $target_disk..."
+            run_cmd /usr/sbin/diskutil eject "$target_disk" || true
+        else
+            emit_info "Auto-eject disabled (--no-eject); leaving $target_disk mounted for technician inspection."
+        fi
         local elapsed=$(( SECONDS - start_sec ))
+        local eject_suffix=""
+        [[ "$auto_eject" -eq 1 ]] && eject_suffix=" and ejected"
         append_audit_log "$drive" "TDM" "$log_serial" "${model_id:-Manual}" "$marketing" "Intel" "0" "$ssd_name ($ssd_size)" "$smart" "N/A" "${dmg_path:t}" "$latest_os" "$elapsed" "SUCCESS" "$log_notes"
-        emit_done "Target Disk Mode restore completed and ejected."
+        emit_done "Target Disk Mode restore completed${eject_suffix}."
     else
         local elapsed=$(( SECONDS - start_sec ))
         append_audit_log "$drive" "TDM" "$log_serial" "${model_id:-Manual}" "$marketing" "Intel" "0" "$ssd_name ($ssd_size)" "$smart" "N/A" "${dmg_path:t}" "$latest_os" "$elapsed" "FAILED" "asr error${custom_notes:+ | $custom_notes}"
@@ -853,21 +1030,26 @@ EOF
 }
 
 cmd_backup() {
+    local drive="$DRIVE_ROOT"
     local source_path=""
     local out_dmg=""
     local format="ULFO"
     local os_name=""
     local os_version=""
     local os_build=""
+    local clean_oobe_in_stage=0
+    local start_sec=$SECONDS
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            --drive) drive="${2:-$DRIVE_ROOT}"; shift 2 ;;
             --source) source_path="${2:-}"; shift 2 ;;
             --out) out_dmg="${2:-}"; shift 2 ;;
             --format) format="${2:-ULFO}"; shift 2 ;;
             --os-name) os_name="${2:-}"; shift 2 ;;
             --os-version) os_version="${2:-}"; shift 2 ;;
             --os-build) os_build="${2:-}"; shift 2 ;;
+            --clean-oobe) clean_oobe_in_stage=1; shift ;;
             --yes|-y) AUTO_YES=1; shift ;;
             --dry-run) DRY_RUN=1; shift ;;
             *) emit_error "Unknown backup option: $1"; exit 1 ;;
@@ -899,7 +1081,7 @@ cmd_backup() {
     if [[ -d "$source_path" ]]; then
         mount_point="$source_path"
     else
-        mount_point="$(/usr/sbin/diskutil info "$source_path" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}')"
+        mount_point="$(/usr/sbin/diskutil info "$source_path" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
     fi
 
     # Detect macOS version & verify x86_64 compatibility on source
@@ -938,13 +1120,13 @@ cmd_backup() {
     # Resolve source device node
     local src_dev="$source_path"
     if [[ -d "$source_path" ]]; then
-        src_dev="$(/usr/sbin/diskutil info "$source_path" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Device Node:/{print $2; f=1}')"
+        src_dev="$(/usr/sbin/diskutil info "$source_path" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Device Node:/{print $2; f=1}' || true)"
     fi
 
     # Extract Sealed SSV Snapshot UUID if present
     local snap_uuid=""
     if [[ -n "$src_dev" ]]; then
-        snap_uuid="$(/usr/sbin/diskutil apfs listSnapshots "$src_dev" 2>/dev/null | /usr/bin/awk '/\+--/{uuid=$2} !f && /com\.apple\.os\.update/{print uuid; f=1}')"
+        snap_uuid="$(/usr/sbin/diskutil apfs listSnapshots "$src_dev" 2>/dev/null | /usr/bin/awk '/\+--/{uuid=$2} !f && /com\.apple\.os\.update/{print uuid; f=1}' || true)"
     fi
     emit_info "Source Device : ${src_dev:-$source_path}"
     emit_info "Detected OS   : $os_name ${os_version:-Unknown} (${os_build:-Unknown})"
@@ -970,7 +1152,7 @@ cmd_backup() {
     local used_gb=45
     if [[ -n "$mount_point" ]]; then
         local used_kb
-        used_kb="$(/bin/df -k "$mount_point" 2>/dev/null | /usr/bin/awk 'NR==2{print $3}')"
+        used_kb="$(/bin/df -k "$mount_point" 2>/dev/null | /usr/bin/awk 'NR==2{print $3}' || true)"
         if [[ "$used_kb" =~ ^[0-9]+$ ]]; then
             used_gb=$(( (used_kb / 1048576) + 20 ))
             (( used_gb < 45 )) && used_gb=45
@@ -997,15 +1179,15 @@ cmd_backup() {
     fi
 
     emit_step "4/6" "Replicating APFS volume group via asr..."
-    emit_progress "45" "Replicating OS into staging image..."
+    emit_progress "35" "Replicating OS into staging image..."
     local -a cap_args
     cap_args=(restore --source "${src_dev:-$source_path}" --target "$stage_dev" --erase --no-personalization --noprompt --noverify)
     if [[ -n "$snap_uuid" ]]; then
         cap_args+=(--toSnapshot "$snap_uuid")
     fi
-    run_cmd /usr/sbin/asr "${cap_args[@]}"
+    run_asr_with_progress 35 70 "Replicating ${source_path:t}" "${cap_args[@]}"
 
-    # Verify Cryptexes inside staging Preboot
+    # Verify Cryptexes & optionally strip .AppleSetupDone inside staged copy ONLY (non-destructive to source)
     if [[ "$DRY_RUN" -eq 0 ]]; then
         local base_stage="${stage_dev%s*}"
         local st_preboot
@@ -1020,24 +1202,45 @@ cmd_backup() {
             fi
             /usr/sbin/diskutil unmount "/dev/$st_preboot" >/dev/null 2>&1 || true
         fi
+
+        if [[ "$clean_oobe_in_stage" -eq 1 ]]; then
+            emit_info "Stripping .AppleSetupDone inside staged backup copy only (source volume remains untouched)..."
+            local st_vol_line st_vol_id st_vol_mnt
+            while IFS= read -r st_vol_line; do
+                st_vol_id="$(echo "$st_vol_line" | /usr/bin/awk '{print $NF}')"
+                [[ -z "$st_vol_id" ]] && continue
+                /usr/sbin/diskutil mount "/dev/$st_vol_id" >/dev/null 2>&1 || true
+                st_vol_mnt="$(/usr/sbin/diskutil info "/dev/$st_vol_id" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+                if [[ -n "$st_vol_mnt" ]]; then
+                    /bin/rm -f "$st_vol_mnt/var/db/.AppleSetupDone" "$st_vol_mnt/private/var/db/.AppleSetupDone" 2>/dev/null || true
+                fi
+            done < <(/usr/sbin/diskutil list "$base_stage" 2>/dev/null | /usr/bin/awk '/APFS Volume/ && !/Preboot|Recovery|VM|Update/{print}')
+        fi
+
         /usr/bin/hdiutil detach "$base_stage" -force >/dev/null 2>&1 || true
+    elif [[ "$clean_oobe_in_stage" -eq 1 ]]; then
+        emit_info "[DRY-RUN] Would strip .AppleSetupDone inside staged backup copy only (source untouched)"
     fi
 
     emit_step "5/6" "Converting staging bundle to compressed read-only DMG ($format)..."
-    emit_progress "75" "Converting to $format..."
+    emit_progress "72" "Converting to $format..."
     [[ -f "$out_dmg" && "$DRY_RUN" -eq 0 ]] && /bin/rm -f "$out_dmg"
-    run_cmd /usr/bin/hdiutil convert "$stage_bundle" -format "$format" -o "$out_dmg"
+    run_hdiutil_convert_with_progress 72 90 "Compressing ${out_dmg:t} ($format)" "$stage_bundle" -format "$format" -o "$out_dmg"
 
     emit_step "6/6" "Running asr imagescan (--nostream) & writing manifest..."
-    emit_progress "90" "Scanning image & computing SHA-256..."
+    emit_progress "92" "Scanning image & computing SHA-256..."
     run_cmd /usr/sbin/asr imagescan --source "$out_dmg" --nostream
 
     local sha=""
+    local elapsed=$(( SECONDS - start_sec ))
+    local oobe_note=""
+    [[ "$clean_oobe_in_stage" -eq 1 ]] && oobe_note=" | CLEAN_OOBE=1"
     if [[ "$DRY_RUN" -eq 0 ]]; then
         sha="$(/usr/bin/shasum -a 256 "$out_dmg" | /usr/bin/awk '{print $1}')"
         write_sidecar_manifest "$out_dmg" "$os_name" "${os_version:-Unknown}" "$os_major" "${os_build:-Unknown}" "$snap_uuid" "$format" "$sha" "asr-ssv-capture"
+        append_audit_log "$drive" "Backup" "Master-Capture" "x86_64" "Intel macOS ${os_version:-Unknown}" "Intel" "0" "${source_path:t}" "N/A" "N/A" "${out_dmg:t}" "$os_name" "$elapsed" "SUCCESS" "Format=$format${oobe_note}"
     else
-        emit_info "[DRY-RUN] Would write sidecar manifest ${out_dmg%.dmg}.json"
+        emit_info "[DRY-RUN] Would write sidecar manifest ${out_dmg%.dmg}.json and log Backup entry to $drive/logs/restore_history.csv"
     fi
 
     emit_progress "100" "Backup completed"
@@ -1125,9 +1328,9 @@ cmd_package_installer() {
     fi
 
     emit_step "3/4" "Converting installer image to read-only $format DMG..."
-    emit_progress "75" "Converting to ${out_dmg:t}..."
+    emit_progress "70" "Converting to ${out_dmg:t}..."
     [[ -f "$out_dmg" && "$DRY_RUN" -eq 0 ]] && /bin/rm -f "$out_dmg"
-    run_cmd /usr/bin/hdiutil convert "$stage_dmg" -format "$format" -o "$out_dmg"
+    run_hdiutil_convert_with_progress 70 90 "Compressing ${out_dmg:t} ($format)" "$stage_dmg" -format "$format" -o "$out_dmg"
 
     emit_step "4/4" "Running asr imagescan (--nostream) & writing manifest..."
     emit_progress "92" "Scanning DMG & computing SHA-256..."
@@ -1418,8 +1621,8 @@ cmd_recompress() {
     old_size="$(/usr/bin/stat -f%z "$src_dmg" 2>/dev/null || echo 0)"
 
     emit_step "1/3" "Converting ${src_dmg:t} to $format..."
-    emit_progress "25" "Compressing image as $format..."
-    run_cmd /usr/bin/hdiutil convert "$src_dmg" -format "$format" -o "$tmp_dmg"
+    emit_progress "10" "Compressing image as $format..."
+    run_hdiutil_convert_with_progress 10 72 "Converting ${src_dmg:t} ($format)" "$src_dmg" -format "$format" -o "$tmp_dmg"
 
     emit_step "2/3" "Running asr imagescan (--nostream)..."
     emit_progress "75" "Scanning converted image for ASR..."
@@ -1510,110 +1713,6 @@ cmd_reset_oobe() {
 }
 
 # ------------------------------------------------------------------------------
-# Subcommand: dfu-signal (USB-C DFU Port Detection, TDM Signal, Revive & Restore)
-# ------------------------------------------------------------------------------
-
-find_cfgutil_bin() {
-    local candidate
-    for candidate in         "/Applications/Apple Configurator.app/Contents/MacOS/cfgutil"         "/Applications/Apple Configurator 2.app/Contents/MacOS/cfgutil"         "/usr/local/bin/cfgutil"; do
-        if [[ -x "$candidate" ]]; then
-            echo "$candidate"
-            return 0
-        fi
-    done
-    return 1
-}
-
-cmd_dfu_signal() {
-    local action="tdm"
-    local ecid=""
-    local ssh_host=""
-
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --action) action="${2:-tdm}"; shift 2 ;;
-            --ecid) ecid="${2:-}"; shift 2 ;;
-            --ssh-host) ssh_host="${2:-}"; shift 2 ;;
-            --yes|-y) AUTO_YES=1; shift ;;
-            --dry-run) DRY_RUN=1; shift ;;
-            *) emit_error "Unknown dfu-signal option: $1"; exit 1 ;;
-        esac
-    done
-
-    banner
-    local cfgutil_bin=""
-    cfgutil_bin="$(find_cfgutil_bin || true)"
-
-    case "$action" in
-        tdm)
-            emit_step "1/2" "Checking USB-C DFU port & Target Disk Mode signal path..."
-            emit_progress "30" "Probing connected Apple USB-C / bridge devices..."
-
-            if [[ -n "$ssh_host" ]]; then
-                emit_info "Sending NVRAM Target Disk Mode reboot signal via SSH to $ssh_host..."
-                emit_step "2/2" "Setting target-mode=1 and rebooting into Target Disk Mode..."
-                emit_progress "75" "Dispatching target-mode reboot..."
-                run_cmd /usr/bin/ssh -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new "$ssh_host" "sudo /usr/sbin/nvram target-mode=1 && sudo /sbin/reboot"
-                emit_progress "100" "Target Disk Mode signal delivered"
-                emit_done "Sent Target Disk Mode reboot signal to $ssh_host. Wait ~15s for the Thunderbolt disk to appear."
-                return 0
-            fi
-
-            local dfu_hits=""
-            dfu_hits="$(/usr/sbin/ioreg -p IOUSB -l -w 0 2>/dev/null | /usr/bin/awk '
-                /"idVendor" = 1452/ { in_apple=1 }
-                in_apple && /"idProduct" = (4647|4737|6273)/ { print $0; in_apple=0 }
-            ' || true)"
-
-            emit_step "2/2" "Evaluating Apple T2 USB-C DFU port state..."
-            emit_progress "85" "Evaluating DFU hardware state..."
-
-            if [[ -n "$ecid" || -n "$dfu_hits" ]]; then
-                emit_info "Detected Apple Mac on USB-C DFU/Recovery port (${ecid:-USB-C DFU})."
-                emit_warn "Apple Hardware Security Notice: T2 BootROM DFU mode does not accept an unsigned USB command to jump directly into Target Disk Mode."
-                if [[ -n "$cfgutil_bin" ]]; then
-                    emit_info "Apple Configurator cfgutil is available ($cfgutil_bin)."
-                    emit_info "Use 'DFU Revive' to wake bridgeOS (keeps data), or 'DFU Complete Erase & Restore' to wipe a locked T2 Mac, then hold T on power-on to enter Target Disk Mode."
-                else
-                    emit_info "Install Apple Configurator from the Mac App Store (free) to enable 1-click DFU Revive & DFU Restore, or hold T while powering on the target Intel Mac to enter Target Disk Mode."
-                fi
-                emit_progress "100" "USB-C DFU port probe completed"
-                emit_done "USB-C DFU device detected (${ecid:-Apple DFU}). Follow DFU Revive/Restore or Hold-T step to mount Target Disk Mode."
-            else
-                emit_warn "No Apple Mac currently detected in USB-C DFU/Recovery mode, and no SSH/Bridge target was provided."
-                emit_info "Connect a USB-C cable to the target Mac's dedicated DFU port (or provide a Thunderbolt/USB-C Bridge SSH target such as admin@target-mac.local)."
-                emit_progress "100" "Probe finished"
-                emit_done "No DFU device detected on USB-C ports."
-            fi
-            ;;
-
-        revive|restore)
-            if [[ -z "$cfgutil_bin" ]]; then
-                emit_error "Apple Configurator CLI (cfgutil) not found at /Applications/Apple Configurator.app/Contents/MacOS/cfgutil."
-                emit_info "Install Apple Configurator from the Mac App Store to run native DFU $action."
-                exit 1
-            fi
-            emit_step "1/2" "Preparing Apple Configurator DFU $action ${ecid:+for ECID $ecid}..."
-            emit_progress "25" "Connecting to USB-C DFU device..."
-            local -a cfg_args
-            cfg_args=()
-            [[ -n "$ecid" ]] && cfg_args+=(-e "$ecid")
-            cfg_args+=(--progress "$action")
-            emit_step "2/2" "Executing cfgutil ${cfg_args[*]}..."
-            emit_progress "60" "Running Apple DFU $action (do not unplug USB-C cable)..."
-            run_cmd "$cfgutil_bin" "${cfg_args[@]}"
-            emit_progress "100" "DFU $action complete"
-            emit_done "DFU $action completed ${ecid:+for ECID $ecid}. You can now hold T to boot into Target Disk Mode."
-            ;;
-
-        *)
-            emit_error "Unsupported dfu-signal action '$action'. Use tdm, revive, or restore."
-            exit 1
-            ;;
-    esac
-}
-
-# ------------------------------------------------------------------------------
 # Interactive Menu (Ideal for macOS Recovery Terminal)
 # ------------------------------------------------------------------------------
 
@@ -1661,9 +1760,8 @@ Usage:
   macdeploy                         Interactive menu (ideal for macOS Recovery)
   macdeploy info [--drive <path>]
   macdeploy restore [--drive <path>] [--image <file.dmg>] [--target </dev/diskN>] [--yes] [--dry-run]
-  macdeploy tdm --disk </dev/diskN> [--drive <path>] [--model <ModelID>] [--image <file.dmg>] [--serial <SN>] [--notes <text>] [--force-erase-locked] [--yes] [--dry-run]
-  macdeploy dfu-signal --action tdm|revive|restore [--ecid <ECID>] [--ssh-host <user@host>] [--yes] [--dry-run]
-  macdeploy backup --source <disk_or_vol> --out <out.dmg> [--format ULFO|UDZO] [--dry-run]
+  macdeploy tdm --disk </dev/diskN> [--drive <path>] [--model <ModelID>] [--image <file.dmg>] [--serial <SN>] [--notes <text>] [--force-erase-locked] [--verify] [--no-eject] [--no-rename] [--yes] [--dry-run]
+  macdeploy backup --source <disk_or_vol> --out <out.dmg> [--drive <path>] [--format ULFO|UDZO] [--clean-oobe] [--yes] [--dry-run]
   macdeploy download --version <ver> --out-dir <imgs_dir> [--format ULFO|UDZO] [--dry-run]
   macdeploy package-installer --app <Install macOS *.app> --out-dir <imgs_dir> [--format ULFO|UDZO] [--dry-run]
   macdeploy create-usb --app <Install macOS *.app> --disk </dev/diskN> [--drive <path>] [--yes] [--dry-run]
@@ -1686,7 +1784,6 @@ case "$SUBCMD" in
     info) cmd_info "$@" ;;
     restore) cmd_restore "$@" ;;
     tdm) cmd_tdm "$@" ;;
-    dfu-signal) cmd_dfu_signal "$@" ;;
     backup) cmd_backup "$@" ;;
     download) cmd_download "$@" ;;
     package-installer) cmd_package_installer "$@" ;;
