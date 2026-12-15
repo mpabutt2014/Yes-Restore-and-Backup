@@ -161,11 +161,7 @@ struct BackupAndImagesView: View {
         .sheet(item: $installOSInstaller) { installer in
             InstallOSToDiskSheet(
                 controller: controller,
-                installer: installer,
-                onSwitchToUSB: {
-                    installOSInstaller = nil
-                    usbFlashInstaller = installer
-                }
+                installer: installer
             )
         }
         .sheet(isPresented: $showingExportMasterFeedSheet) {
@@ -965,7 +961,7 @@ struct BackupAndImagesView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("1. Select a local macOS installer (.app, InstallAssistant.pkg, or .dmg) below — or download an official Apple installer app into /Applications.")
                             .font(.caption)
-                        Text("2. Click 'Install → Disk (\"Hello\")' (Intel Host Mac) OR 'Flash → USB' (works on Apple Silicon & Intel Host Macs), boot a clean Intel Mac from it, and stop at the 'Hello' screen (do NOT create a user account).")
+                        Text("2. Click 'Install → External Drive' to prepare an external USB/Thunderbolt hard drive or SSD (GUI Installer, Bootable External Drive / Single Partition, or Direct CLI startosinstall — works on Apple Silicon & Intel Host Macs), then boot to the 'Hello' screen (do NOT create a user account).")
                             .font(.caption)
                         Text("3. Connect that Intel Mac in Target Disk Mode (hold T) and capture it once in Backup & Capture → you now have a reusable 3–5 minute 'Hello'-screen Golden Master .dmg!")
                             .font(.caption)
@@ -1087,19 +1083,19 @@ struct BackupAndImagesView: View {
                                 Button {
                                     installOSInstaller = item
                                 } label: {
-                                    Label("Install → Disk (\"Hello\")", systemImage: "internaldrive.fill")
+                                    Label("Install → External Drive", systemImage: "externaldrive.fill.badge.plus")
                                 }
+                                .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
-                                .help("Erase an external target disk and install clean macOS via startosinstall (Intel Host Mac; .pkg & .dmg auto-unpacked).")
+                                .help("Install macOS onto an external USB/Thunderbolt hard drive, SSD, or single external partition (supports Prepare Drive + Apple Installer GUI, Bootable External Drive, and Direct CLI startosinstall on Apple Silicon & Intel).")
 
                                 Button {
                                     usbFlashInstaller = item
                                 } label: {
-                                    Label("Flash → USB", systemImage: "externaldrive.badge.bolt")
+                                    Label("Flash → USB / Drive", systemImage: "externaldrive.badge.bolt")
                                 }
-                                .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
-                                .help("Create a bootable macOS USB installer via createinstallmedia (supports .app, .pkg, and .dmg).")
+                                .help("Create a bootable macOS installer on a whole USB / external drive OR a single external partition (supports .app, .pkg, and .dmg).")
 
                                 if item.isUserAddedLocal {
                                     Button(role: .destructive) {
@@ -1408,23 +1404,47 @@ private struct RenameImageSheet: View {
     }
 }
 
+private enum ExternalTargetScope: String, CaseIterable, Identifiable {
+    case wholeDisk = "Whole External Drive (Erase All)"
+    case singlePartition = "Single External Partition (Keep Others)"
+
+    var id: String { rawValue }
+}
+
 private struct BootableUSBSheet: View {
     @Bindable var controller: AppController
     let installer: OfficialInstallerItem
     @Environment(\.dismiss) private var dismiss
 
+    @State private var targetScope: ExternalTargetScope = .wholeDisk
     @State private var selectedDiskID: String?
+    @State private var selectedVolumeID: String?
+    @State private var volumeName: String
     @State private var showingConfirm = false
+
+    init(controller: AppController, installer: OfficialInstallerItem) {
+        self.controller = controller
+        self.installer = installer
+        self._volumeName = State(initialValue: "Install macOS \(installer.osName)")
+    }
 
     private var selectedDisk: ConnectedDiskInfo? {
         controller.tdmCandidateDisks.first { $0.id == selectedDiskID }
+    }
+
+    private var selectedVolume: MountedVolumeInfo? {
+        controller.externalPartitionVolumes.first { $0.id == selectedVolumeID }
+    }
+
+    private var canProceed: Bool {
+        targetScope == .wholeDisk ? (selectedDisk != nil) : (selectedVolume != nil)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Create Bootable macOS USB Installer")
+                    Text("Create Bootable macOS USB / External Drive Installer")
                         .font(.title3.bold())
                     Text("Installer: \(installer.title) (\(installer.sourceKind.rawValue) — auto-supports .app, .pkg & .dmg via createinstallmedia)")
                         .font(.caption)
@@ -1436,64 +1456,130 @@ private struct BootableUSBSheet: View {
 
             Divider()
 
-            if controller.tdmCandidateDisks.isEmpty {
-                ContentUnavailableView(
-                    "No Eligible External USB Drives Found",
-                    systemImage: "externaldrive.badge.xmark",
-                    description: Text("Insert an external USB flash drive (16 GB+ recommended). Host internal disks and your active imaging drive are automatically excluded.")
-                )
-                .frame(minHeight: 160)
-            } else {
-                Text("Select External USB Target Disk (will be ERASED):")
-                    .font(.caption.bold())
-                    .foregroundStyle(.secondary)
-                List(controller.tdmCandidateDisks, selection: $selectedDiskID) { disk in
-                    HStack {
-                        Image(systemName: "externaldrive.fill")
-                            .foregroundStyle(.blue)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("\(disk.deviceNode) — \(disk.mediaName)")
-                                .font(.subheadline.bold())
-                            Text("\(disk.formattedSize) • Bus: \(disk.busProtocol)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                    }
-                    .tag(disk.id)
+            Picker("Target Scope", selection: $targetScope) {
+                ForEach(ExternalTargetScope.allCases) { scope in
+                    Text(scope.rawValue).tag(scope)
                 }
-                .frame(minHeight: 150)
+            }
+            .pickerStyle(.segmented)
+
+            if targetScope == .wholeDisk {
+                if controller.tdmCandidateDisks.isEmpty {
+                    ContentUnavailableView(
+                        "No Eligible External USB / Hard Drives Found",
+                        systemImage: "externaldrive.badge.xmark",
+                        description: Text("Connect an external USB flash drive, SSD, or hard drive (16 GB+ recommended). Host internal disks and your active imaging drive are automatically excluded.")
+                    )
+                    .frame(minHeight: 150)
+                } else {
+                    Text("Select External Drive (whole disk will be ERASED to Mac OS Extended + GPT):")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                    List(controller.tdmCandidateDisks, selection: $selectedDiskID) { disk in
+                        HStack {
+                            Image(systemName: disk.isThunderbolt ? "bolt.horizontal.circle.fill" : "externaldrive.fill")
+                                .foregroundStyle(disk.isThunderbolt ? .orange : .blue)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(disk.deviceNode) — \(disk.mediaName)")
+                                    .font(.subheadline.bold())
+                                Text("\(disk.formattedSize) • Bus: \(disk.busProtocol)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .tag(disk.id)
+                    }
+                    .frame(minHeight: 140)
+
+                    HStack {
+                        Text("Volume Name:")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        TextField("Install macOS \(installer.osName)", text: $volumeName)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                }
+            } else {
+                if controller.externalPartitionVolumes.isEmpty {
+                    ContentUnavailableView(
+                        "No Eligible External Partitions Found",
+                        systemImage: "externaldrive.badge.xmark",
+                        description: Text("Mount an external hard drive partition (16 GB+ recommended). Host internal volumes and your active imaging volume (\(controller.activeDrivePath)) are automatically protected.")
+                    )
+                    .frame(minHeight: 150)
+                } else {
+                    Text("Select External Partition (ONLY this partition will be erased; other partitions stay untouched):")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                    List(controller.externalPartitionVolumes, selection: $selectedVolumeID) { vol in
+                        HStack {
+                            Image(systemName: "externaldrive.fill.badge.checkmark")
+                                .foregroundStyle(.teal)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(vol.volumeName)  (\(vol.mountPoint))")
+                                    .font(.subheadline.bold())
+                                Text("\(vol.formattedSize) • \(vol.formattedFree) free • \(vol.deviceIdentifier)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .tag(vol.id)
+                    }
+                    .frame(minHeight: 150)
+                }
             }
 
             HStack {
                 Button {
                     Task { await controller.refreshDisks() }
                 } label: {
-                    Label("Rescan USBs", systemImage: "arrow.clockwise")
+                    Label("Rescan Drives", systemImage: "arrow.clockwise")
                 }
                 Spacer()
-                Button(controller.dryRunMode ? "Simulate USB Flash (Dry-Run)" : "Erase & Create Bootable USB") {
+                Button(
+                    controller.dryRunMode
+                        ? "Simulate Flash (Dry-Run)"
+                        : (targetScope == .wholeDisk ? "Erase Drive & Create Bootable Installer" : "Erase Partition & Write Installer")
+                ) {
                     showingConfirm = true
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(controller.dryRunMode ? .orange : .red)
-                .disabled(selectedDisk == nil)
+                .disabled(!canProceed)
             }
         }
         .padding(18)
-        .frame(minWidth: 500, minHeight: 340)
-        .alert("Confirm USB Erase & Flash", isPresented: $showingConfirm) {
+        .frame(minWidth: 560, minHeight: 390)
+        .alert("Confirm Erase & Create Bootable Installer", isPresented: $showingConfirm) {
             Button("Cancel", role: .cancel) {}
-            Button(controller.dryRunMode ? "Simulate Flash" : "Erase & Flash USB", role: .destructive) {
-                guard let disk = selectedDisk else { return }
-                dismiss()
-                Task {
-                    await controller.flashInstallerToUSB(installer: installer, targetDisk: disk)
+            Button(controller.dryRunMode ? "Simulate Flash" : "Erase & Write Installer", role: .destructive) {
+                if targetScope == .wholeDisk, let disk = selectedDisk {
+                    let chosenName = volumeName
+                    dismiss()
+                    Task {
+                        await controller.flashInstallerToUSB(
+                            installer: installer,
+                            targetDisk: disk,
+                            volumeName: chosenName
+                        )
+                    }
+                } else if targetScope == .singlePartition, let vol = selectedVolume {
+                    dismiss()
+                    Task {
+                        await controller.flashInstallerToExternalVolume(
+                            installer: installer,
+                            targetVolume: vol
+                        )
+                    }
                 }
             }
         } message: {
-            if let disk = selectedDisk {
-                Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")This will ERASE \(disk.deviceNode) (\(disk.mediaName) — \(disk.formattedSize)) and write a bootable \(installer.title) USB installer.")
+            if targetScope == .wholeDisk, let disk = selectedDisk {
+                Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")This will ERASE ALL DATA on \(disk.deviceNode) (\(disk.mediaName) — \(disk.formattedSize)) and write a bootable \(installer.title) installer.")
+            } else if let vol = selectedVolume {
+                Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")This will ERASE ONLY the partition '\(vol.volumeName)' (\(vol.mountPoint) • \(vol.formattedSize)) and write a bootable \(installer.title) installer. Other partitions on the same external hard drive will remain untouched.")
             }
         }
     }
@@ -1502,23 +1588,68 @@ private struct BootableUSBSheet: View {
 private struct InstallOSToDiskSheet: View {
     @Bindable var controller: AppController
     let installer: OfficialInstallerItem
-    let onSwitchToUSB: () -> Void
     @Environment(\.dismiss) private var dismiss
 
+    @State private var selectedMode: ExternalInstallMode
+    @State private var targetScope: ExternalTargetScope = .wholeDisk
     @State private var selectedDiskID: String?
+    @State private var selectedVolumeID: String?
+    @State private var volumeName: String
+    @State private var ownerUser: String = NSUserName()
     @State private var showingConfirm = false
+
+    init(controller: AppController, installer: OfficialInstallerItem) {
+        self.controller = controller
+        self.installer = installer
+        let isOlderThanHost = installer.osMajor > 0 && installer.osMajor < controller.hostOSMajor
+        let initialMode: ExternalInstallMode = isOlderThanHost ? .bootableExternalDrive : .prepareAndLaunchGUI
+        self._selectedMode = State(initialValue: initialMode)
+        self._volumeName = State(initialValue: initialMode == .bootableExternalDrive ? "Install macOS \(installer.osName)" : "Macintosh HD")
+    }
+
+    private var isInstallerOlderThanHost: Bool {
+        installer.osMajor > 0 && installer.osMajor < controller.hostOSMajor
+    }
 
     private var selectedDisk: ConnectedDiskInfo? {
         controller.tdmCandidateDisks.first { $0.id == selectedDiskID }
+    }
+
+    private var selectedVolume: MountedVolumeInfo? {
+        controller.externalPartitionVolumes.first { $0.id == selectedVolumeID }
+    }
+
+    private var usesSinglePartition: Bool {
+        selectedMode == .bootableExternalDrive && targetScope == .singlePartition
+    }
+
+    private var canProceed: Bool {
+        usesSinglePartition ? (selectedVolume != nil) : (selectedDisk != nil)
+    }
+
+    private var primaryButtonTitle: String {
+        if controller.dryRunMode {
+            return "Simulate External Drive Action (Dry-Run)"
+        }
+        switch selectedMode {
+        case .prepareAndLaunchGUI:
+            return "Erase Drive & Open macOS Installer"
+        case .bootableExternalDrive:
+            return usesSinglePartition
+                ? "Erase Partition & Write Bootable Installer"
+                : "Erase Drive & Create Bootable Installer"
+        case .directStartOSInstall:
+            return "Erase & Run Direct startosinstall"
+        }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Install Clean macOS to External Disk (\"Hello\" Screen)")
+                    Text("Install macOS to External Hard Drive / SSD")
                         .font(.title3.bold())
-                    Text("Source: \(installer.title) (\(installer.sourceKind.rawValue)) — erases disk to APFS and runs Apple's startosinstall")
+                    Text("Source: \(installer.title) (\(installer.sourceKind.rawValue)) — supports external USB & Thunderbolt hard drives, SSDs, and partitions")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1528,57 +1659,164 @@ private struct InstallOSToDiskSheet: View {
 
             Divider()
 
-            if !controller.isHostIntel {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Apple Silicon Host Mac Detected (arm64)")
-                            .font(.subheadline.bold())
-                        Text("Apple restricts startosinstall from installing Intel (x86_64) macOS directly onto an external disk from an Apple Silicon Host Mac. Use 'Flash → Bootable USB' instead (works on all Macs), boot the Intel Mac from USB, install to 'Hello', and capture your Golden Master .dmg!")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Button {
-                            onSwitchToUSB()
-                        } label: {
-                            Label("Switch to Flash → Bootable USB", systemImage: "externaldrive.badge.bolt")
-                        }
-                        .controlSize(.small)
-                        .buttonStyle(.borderedProminent)
-                    }
-                }
-                .padding(10)
-                .background(Color.orange.opacity(0.12))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            }
-
-            if controller.tdmCandidateDisks.isEmpty {
-                ContentUnavailableView(
-                    "No Eligible External Target Disks Found",
-                    systemImage: "externaldrive.badge.xmark",
-                    description: Text("Connect an Intel Mac in Target Disk Mode (T) or an external SSD. Host internal disks and your active imaging drive are automatically protected.")
-                )
-                .frame(minHeight: 150)
-            } else {
-                Text("Select External Target Disk (will be ERASED to APFS 'Macintosh HD'):")
+            // Install Mode Selector (3 working modes across Apple Silicon & Intel Host Macs)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("External Hard Drive Install Method:")
                     .font(.caption.bold())
                     .foregroundStyle(.secondary)
-                List(controller.tdmCandidateDisks, selection: $selectedDiskID) { disk in
-                    HStack {
-                        Image(systemName: disk.isThunderbolt ? "bolt.horizontal.circle.fill" : "externaldrive.fill")
-                            .foregroundStyle(disk.isThunderbolt ? .orange : .blue)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("\(disk.deviceNode) — \(disk.mediaName)")
-                                .font(.subheadline.bold())
-                            Text("\(disk.formattedSize) • Bus: \(disk.busProtocol)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
+                Picker("Install Mode", selection: $selectedMode) {
+                    ForEach(ExternalInstallMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
                     }
-                    .tag(disk.id)
                 }
-                .frame(minHeight: 140)
+                .pickerStyle(.segmented)
+                .onChange(of: selectedMode) { _, newMode in
+                    if newMode == .bootableExternalDrive {
+                        if volumeName == "Macintosh HD" || volumeName.isEmpty {
+                            volumeName = "Install macOS \(installer.osName)"
+                        }
+                    } else {
+                        targetScope = .wholeDisk
+                        if volumeName.hasPrefix("Install macOS") || volumeName.isEmpty {
+                            volumeName = "Macintosh HD"
+                        }
+                    }
+                }
+
+                Text(selectedMode.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            // Informative (Non-Blocking) Host Environment & Compatibility Guidance
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(isInstallerOlderThanHost ? .orange : .blue)
+                    Text("Host: \(controller.isHostIntel ? "Intel (x86_64)" : "Apple Silicon (arm64)") • macOS \(controller.hostOSVersionString) • SIP \(controller.isSIPEnabled ? "Enabled" : "Disabled")")
+                        .font(.caption.bold())
+                    Spacer()
+                }
+
+                if isInstallerOlderThanHost {
+                    Text("Apple prevents running an older macOS \(installer.osMajor) installer GUI from inside newer macOS \(controller.hostOSVersionString). 'Bootable External Drive' is pre-selected and works immediately for ANY macOS version — or restore a Golden Master .dmg directly onto your external SSD in 3–5 minutes.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button {
+                        dismiss()
+                        controller.selectedSection = .tdmRestore
+                    } label: {
+                        Label("Or Restore Master .dmg to External Hard Drive (3–5 min) →", systemImage: "bolt.horizontal.circle.fill")
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                } else if selectedMode == .directStartOSInstall && controller.isSIPEnabled {
+                    Text("SIP is currently Enabled — Apple's startosinstall typically hides --volume in normal macOS boot (the engine checks before erasing your drive). Use 'Prepare Drive + Open Installer' for SIP-safe installation onto an external hard drive.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background((isInstallerOlderThanHost ? Color.orange : Color.blue).opacity(0.09))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            // Whole Drive vs Single Partition toggle (for Bootable External Drive mode)
+            if selectedMode == .bootableExternalDrive {
+                Picker("Target Scope", selection: $targetScope) {
+                    ForEach(ExternalTargetScope.allCases) { scope in
+                        Text(scope.rawValue).tag(scope)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            // Target External Drive or External Partition Picker
+            if usesSinglePartition {
+                if controller.externalPartitionVolumes.isEmpty {
+                    ContentUnavailableView(
+                        "No Eligible External Partitions Found",
+                        systemImage: "externaldrive.badge.xmark",
+                        description: Text("Connect an external hard drive with a mounted partition (16 GB+ recommended). Host internal volumes and \(controller.activeDrivePath) are automatically protected.")
+                    )
+                    .frame(minHeight: 130)
+                } else {
+                    Text("Select External Partition (ONLY this partition will be erased; other partitions stay safe):")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                    List(controller.externalPartitionVolumes, selection: $selectedVolumeID) { vol in
+                        HStack {
+                            Image(systemName: "externaldrive.fill.badge.checkmark")
+                                .foregroundStyle(.teal)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(vol.volumeName)  (\(vol.mountPoint))")
+                                    .font(.subheadline.bold())
+                                Text("\(vol.formattedSize) • \(vol.formattedFree) free • \(vol.deviceIdentifier)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .tag(vol.id)
+                    }
+                    .frame(minHeight: 130)
+                }
+            } else {
+                if controller.tdmCandidateDisks.isEmpty {
+                    ContentUnavailableView(
+                        "No Eligible External Hard Drives / SSDs Found",
+                        systemImage: "externaldrive.badge.xmark",
+                        description: Text("Connect an external USB or Thunderbolt hard drive / SSD, or an Intel Mac in Target Disk Mode (T). Host internal disks and your active imaging drive are automatically protected.")
+                    )
+                    .frame(minHeight: 130)
+                } else {
+                    Text(
+                        selectedMode == .bootableExternalDrive
+                            ? "Select External Hard Drive / SSD (will be ERASED to Mac OS Extended + GPT):"
+                            : "Select External Hard Drive / SSD (will be ERASED to APFS '\(volumeName.isEmpty ? "Macintosh HD" : volumeName)'):"
+                    )
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+
+                    List(controller.tdmCandidateDisks, selection: $selectedDiskID) { disk in
+                        HStack {
+                            Image(systemName: disk.isThunderbolt ? "bolt.horizontal.circle.fill" : "externaldrive.fill")
+                                .foregroundStyle(disk.isThunderbolt ? .orange : .blue)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(disk.deviceNode) — \(disk.mediaName)")
+                                    .font(.subheadline.bold())
+                                Text("\(disk.formattedSize) • Bus: \(disk.busProtocol)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .tag(disk.id)
+                    }
+                    .frame(minHeight: 130)
+                }
+
+                // Volume Name & Optional Apple Silicon Owner Username
+                HStack(spacing: 12) {
+                    HStack(spacing: 6) {
+                        Text("Volume Name:")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        TextField("Macintosh HD", text: $volumeName)
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    if selectedMode == .directStartOSInstall && !controller.isHostIntel {
+                        HStack(spacing: 6) {
+                            Text("Admin User:")
+                                .font(.caption.bold())
+                                .foregroundStyle(.secondary)
+                            TextField("Volume Owner", text: $ownerUser)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 140)
+                        }
+                    }
+                }
             }
 
             HStack {
@@ -1588,28 +1826,49 @@ private struct InstallOSToDiskSheet: View {
                     Label("Rescan Disks", systemImage: "arrow.clockwise")
                 }
                 Spacer()
-                Button(controller.dryRunMode ? "Simulate OS Install (Dry-Run)" : "Erase & Install Clean macOS") {
+                Button(primaryButtonTitle) {
                     showingConfirm = true
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(controller.dryRunMode ? .orange : .red)
-                .disabled(selectedDisk == nil || (!controller.isHostIntel && !controller.dryRunMode))
+                .tint(controller.dryRunMode ? .orange : (selectedMode == .prepareAndLaunchGUI ? .blue : .red))
+                .disabled(!canProceed)
             }
         }
         .padding(18)
-        .frame(minWidth: 540, minHeight: 380)
-        .alert("Confirm Erase & Clean macOS Install", isPresented: $showingConfirm) {
+        .frame(minWidth: 620, minHeight: 500)
+        .alert("Confirm External Drive Operation", isPresented: $showingConfirm) {
             Button("Cancel", role: .cancel) {}
-            Button(controller.dryRunMode ? "Simulate Install" : "Erase & Install macOS", role: .destructive) {
-                guard let disk = selectedDisk else { return }
+            Button(controller.dryRunMode ? "Run Simulation" : "Erase & Continue", role: .destructive) {
+                let mode = selectedMode
+                let disk = selectedDisk
+                let vol = usesSinglePartition ? selectedVolume : nil
+                let chosenName = volumeName
+                let user = (mode == .directStartOSInstall && !controller.isHostIntel) ? ownerUser : nil
                 dismiss()
                 Task {
-                    await controller.installMacOSToTargetDisk(installer: installer, targetDisk: disk)
+                    await controller.installMacOSToTargetDisk(
+                        installer: installer,
+                        targetDisk: disk,
+                        targetVolume: vol,
+                        mode: mode,
+                        volumeName: chosenName,
+                        ownerUser: user
+                    )
                 }
             }
         } message: {
-            if let disk = selectedDisk {
-                Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")This will ERASE \(disk.deviceNode) (\(disk.mediaName) — \(disk.formattedSize)) and install clean macOS from \(installer.title). After installation, stop at the 'Hello' screen and capture a 3–5 min Golden Master .dmg!")
+            if usesSinglePartition, let vol = selectedVolume {
+                Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")This will ERASE ONLY partition '\(vol.volumeName)' (\(vol.mountPoint) — \(vol.formattedSize)) and write a bootable \(installer.title) installer. Other partitions on the same external drive remain untouched.")
+            } else if let disk = selectedDisk {
+                let effectiveName = volumeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Macintosh HD" : volumeName
+                switch selectedMode {
+                case .prepareAndLaunchGUI:
+                    Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")This will ERASE \(disk.deviceNode) (\(disk.mediaName) — \(disk.formattedSize)) to APFS '\(effectiveName)' and launch Apple's '\(installer.title)' GUI installer so you can select '\(effectiveName)' via 'Show All Disks…'.")
+                case .bootableExternalDrive:
+                    Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")This will ERASE \(disk.deviceNode) (\(disk.mediaName) — \(disk.formattedSize)) and write a full bootable \(installer.title) external drive installer.")
+                case .directStartOSInstall:
+                    Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")This will pre-check startosinstall --volume support, then ERASE \(disk.deviceNode) (\(disk.mediaName) — \(disk.formattedSize)) to APFS '\(effectiveName)' and install clean macOS from \(installer.title).")
+                }
             }
         }
     }

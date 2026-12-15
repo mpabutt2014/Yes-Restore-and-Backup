@@ -255,9 +255,9 @@ struct TargetDiskRestoreView: View {
                 .font(.title2)
                 .foregroundStyle(.blue)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Intel Mac Target Disk Mode — Multi-Mac Parallel Restore")
+                Text("Intel Mac Target Disk Mode & External Hard Drive / SSD Restore")
                     .font(.headline)
-                Text("Connect 1–4 Intel Macs via Thunderbolt. Assign different models/OS images per disk, authorize the entire batch with one Admin prompt, and securely erase FileVault-locked SSDs with live percentage progress.")
+                Text("Connect 1–4 Intel Macs in Target Disk Mode (Thunderbolt) OR External USB/Thunderbolt Hard Drives & SSDs. Assign any Golden Master .dmg per disk for a 3–5 minute 'Hello'-screen restore (works from both Apple Silicon & Intel Host Macs).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

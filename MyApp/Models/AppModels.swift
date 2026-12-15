@@ -10,7 +10,7 @@ import Foundation
 nonisolated enum AppMetadata {
     static let appName = "Yes Restore & Backup"
     static let author = "Muhammad Muzammal Ashraf"
-    static let baseVersion = "2.2.0"
+    static let baseVersion = "2.2.1"
     static var version: String {
         if let bundleVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !bundleVer.isEmpty,
@@ -465,6 +465,25 @@ nonisolated enum InstallerSourceKind: String, Hashable, Sendable {
     case localApp = "LOCAL .APP"
     case localPkg = "LOCAL .PKG"
     case localDMG = "LOCAL .DMG"
+}
+
+nonisolated enum ExternalInstallMode: String, CaseIterable, Identifiable, Sendable {
+    case prepareAndLaunchGUI = "Prepare Drive + Open Installer"
+    case bootableExternalDrive = "Bootable External Drive"
+    case directStartOSInstall = "Direct CLI (startosinstall)"
+
+    var id: String { rawValue }
+
+    var subtitle: String {
+        switch self {
+        case .prepareAndLaunchGUI:
+            return "Erases external drive to APFS (GPT) and opens Apple's official Install macOS app so you can install cleanly onto the external hard drive (works with SIP enabled on Apple Silicon & Intel)."
+        case .bootableExternalDrive:
+            return "Writes a full bootable macOS installer onto an external hard drive or single partition (works for ANY macOS version — even older installers like Monterey on Apple Silicon)."
+        case .directStartOSInstall:
+            return "Erases external drive to APFS (GPT) and runs headless startosinstall --volume directly (requires SIP to allow --volume or macOS Recovery)."
+        }
+    }
 }
 
 nonisolated struct OfficialInstallerItem: Identifiable, Hashable, Sendable {

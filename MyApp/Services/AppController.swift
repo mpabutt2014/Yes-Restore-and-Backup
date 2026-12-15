@@ -191,6 +191,33 @@ final class AppController {
         #endif
     }
 
+    var hostOSMajor: Int {
+        ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+    }
+
+    var hostOSVersionString: String {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return v.patchVersion > 0
+            ? "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
+            : "\(v.majorVersion).\(v.minorVersion)"
+    }
+
+    var isSIPEnabled: Bool = true
+
+    /// Mounted volumes on external physical drives excluding Host Boot/Internal disks and the active imaging volume itself.
+    /// Ideal for flashing a bootable installer onto a single partition of a multi-partition external hard drive.
+    var externalPartitionVolumes: [MountedVolumeInfo] {
+        let normalizedDrive = URL(fileURLWithPath: activeDrivePath).standardizedFileURL.path
+        return connectedDisks
+            .filter { !$0.isBootDisk && !$0.isInternal && !$0.isDiskImage }
+            .flatMap(\.volumes)
+            .filter { vol in
+                let mnt = URL(fileURLWithPath: vol.mountPoint).standardizedFileURL.path
+                return !mnt.isEmpty && mnt != "/" && mnt != normalizedDrive
+            }
+            .sorted { $0.volumeName.localizedCaseInsensitiveCompare($1.volumeName) == .orderedAscending }
+    }
+
     /// Combines user-selected / `/Applications` / `<drive>/installers` local installers with Apple Software Update items without duplicating `/Applications` apps.
     var allAvailableInstallers: [OfficialInstallerItem] {
         let localPaths = Set(localInstallers.compactMap { $0.localAppPath.map { URL(fileURLWithPath: $0).standardizedFileURL.path } })
@@ -248,8 +275,33 @@ final class AppController {
         async let savedLogsTask: Void = refreshSavedJobLogs()
         async let permissionsTask: Void = refreshPermissions()
         async let disksTask: Void = refreshDisks()
-        _ = await (preflightTask, imagesTask, localInstallersTask, auditTask, savedLogsTask, permissionsTask, disksTask)
+        async let sipTask: Void = refreshSIPStatus()
+        _ = await (preflightTask, imagesTask, localInstallersTask, auditTask, savedLogsTask, permissionsTask, disksTask, sipTask)
         await checkForUpdatesIfScheduled()
+    }
+
+    func refreshSIPStatus() async {
+        let enabled: Bool = await Task.detached(priority: .utility) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/csrutil")
+            process.arguments = ["status"]
+            process.standardInput = FileHandle.nullDevice
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+            do {
+                try process.run()
+                try? pipe.fileHandleForWriting.close()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                try? pipe.fileHandleForReading.close()
+                process.waitUntilExit()
+                let out = String(data: data, encoding: .utf8) ?? ""
+                return !out.localizedCaseInsensitiveContains("disabled")
+            } catch {
+                return true
+            }
+        }.value
+        isSIPEnabled = enabled
     }
 
     // MARK: - Permission Manager Actions
@@ -701,24 +753,102 @@ final class AppController {
         await refreshOfficialInstallers()
     }
 
-    func installMacOSToTargetDisk(installer: OfficialInstallerItem, targetDisk: ConnectedDiskInfo) async {
-        guard targetDisk.isTDMTargetAllowed else {
-            statusBanner = targetDisk.safetyBlockReason ?? "Selected disk is protected."
-            return
-        }
-        guard !runningTargetDiskIDs.contains(targetDisk.id) else {
-            statusBanner = "Disk \(targetDisk.deviceIdentifier) already has an active job."
-            return
-        }
+    func installMacOSToTargetDisk(
+        installer: OfficialInstallerItem,
+        targetDisk: ConnectedDiskInfo?,
+        targetVolume: MountedVolumeInfo? = nil,
+        mode: ExternalInstallMode = .prepareAndLaunchGUI,
+        volumeName: String = "Macintosh HD",
+        ownerUser: String? = nil
+    ) async {
         guard let localPath = installer.localAppPath, installer.isInstalledLocally else {
             statusBanner = "Select a local .app, .pkg, or .dmg installer (or download from Apple first)."
             return
         }
 
+        let cleanedVolName = volumeName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveVolName = cleanedVolName.isEmpty ? "Macintosh HD" : cleanedVolName
+
+        if mode == .bootableExternalDrive {
+            if let vol = targetVolume {
+                await flashInstallerToExternalVolume(installer: installer, targetVolume: vol)
+                return
+            }
+            guard let disk = targetDisk else {
+                statusBanner = "Select an external hard drive or partition first."
+                return
+            }
+            await flashInstallerToUSB(
+                installer: installer,
+                targetDisk: disk,
+                volumeName: cleanedVolName.isEmpty ? "Install macOS \(installer.osName)" : cleanedVolName
+            )
+            return
+        }
+
+        guard let disk = targetDisk else {
+            statusBanner = "Select an external hard drive / SSD first."
+            return
+        }
+        guard disk.isTDMTargetAllowed else {
+            statusBanner = disk.safetyBlockReason ?? "Selected disk is protected."
+            return
+        }
+        guard !runningTargetDiskIDs.contains(disk.id) else {
+            statusBanner = "Disk \(disk.deviceIdentifier) already has an active job."
+            return
+        }
+
+        let cliModeFlag = (mode == .directStartOSInstall) ? "cli" : "gui"
         var args = [
             "install-os",
             "--installer", localPath,
-            "--disk", targetDisk.deviceNode,
+            "--disk", disk.deviceNode,
+            "--mode", cliModeFlag,
+            "--volume-name", effectiveVolName,
+            "--drive", activeDrivePath,
+            "--yes"
+        ]
+        if let user = ownerUser?.trimmingCharacters(in: .whitespacesAndNewlines), !user.isEmpty {
+            args += ["--user", user]
+        }
+        if dryRunMode {
+            args.append("--dry-run")
+        }
+
+        let requiresAdmin = !dryRunMode && (mode == .directStartOSInstall)
+        let jobTitle = mode == .prepareAndLaunchGUI
+            ? "Prepare External Drive -> \(disk.deviceIdentifier) (\(effectiveVolName))"
+            : "Install macOS \(installer.osName) -> \(disk.deviceIdentifier)"
+
+        await executeEngineJob(
+            title: jobTitle,
+            arguments: args,
+            requiresAdmin: requiresAdmin,
+            category: .tdmRestore,
+            resourceKey: disk.id,
+            targetDiskID: disk.id,
+            allowConcurrent: true
+        )
+        await refreshDisks()
+    }
+
+    func flashInstallerToExternalVolume(installer: OfficialInstallerItem, targetVolume: MountedVolumeInfo) async {
+        let normalizedDrive = URL(fileURLWithPath: activeDrivePath).standardizedFileURL.path
+        let normalizedVol = URL(fileURLWithPath: targetVolume.mountPoint).standardizedFileURL.path
+        guard normalizedVol != "/" && normalizedVol != normalizedDrive else {
+            statusBanner = "Refusing to erase protected volume '\(targetVolume.volumeName)'."
+            return
+        }
+        guard let localPath = installer.localAppPath, installer.isInstalledLocally else {
+            statusBanner = "Select a local .app, .pkg, or .dmg installer first."
+            return
+        }
+
+        var args = [
+            "create-usb",
+            "--installer", localPath,
+            "--volume", targetVolume.mountPoint,
             "--drive", activeDrivePath,
             "--yes"
         ]
@@ -727,12 +857,12 @@ final class AppController {
         }
 
         await executeEngineJob(
-            title: "Install macOS \(installer.osName) -> \(targetDisk.deviceIdentifier)",
+            title: "Bootable Partition -> \(targetVolume.volumeName)",
             arguments: args,
             requiresAdmin: !dryRunMode,
             category: .tdmRestore,
-            resourceKey: targetDisk.id,
-            targetDiskID: targetDisk.id,
+            resourceKey: targetVolume.id,
+            targetDiskID: nil,
             allowConcurrent: true
         )
         await refreshDisks()
@@ -1048,7 +1178,11 @@ final class AppController {
         await refreshPreflight()
     }
 
-    func flashInstallerToUSB(installer: OfficialInstallerItem, targetDisk: ConnectedDiskInfo) async {
+    func flashInstallerToUSB(
+        installer: OfficialInstallerItem,
+        targetDisk: ConnectedDiskInfo,
+        volumeName: String? = nil
+    ) async {
         guard targetDisk.isTDMTargetAllowed else {
             statusBanner = targetDisk.safetyBlockReason ?? "Selected disk is protected."
             return
@@ -1058,7 +1192,7 @@ final class AppController {
             return
         }
         guard let localAppPath = installer.localAppPath, installer.isInstalledLocally else {
-            statusBanner = "Download '\(installer.title)' to /Applications first before flashing to USB."
+            statusBanner = "Download '\(installer.title)' to /Applications first before flashing to external drive."
             return
         }
 
@@ -1069,12 +1203,15 @@ final class AppController {
             "--drive", activeDrivePath,
             "--yes"
         ]
+        if let cleanedVol = volumeName?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanedVol.isEmpty {
+            args += ["--volume-name", cleanedVol]
+        }
         if dryRunMode {
             args.append("--dry-run")
         }
 
         await executeEngineJob(
-            title: "Bootable USB -> \(targetDisk.deviceIdentifier)",
+            title: "Bootable External Drive -> \(targetDisk.deviceIdentifier)",
             arguments: args,
             requiresAdmin: !dryRunMode,
             category: .tdmRestore,

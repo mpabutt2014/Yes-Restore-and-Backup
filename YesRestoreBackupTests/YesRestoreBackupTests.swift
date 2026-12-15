@@ -829,6 +829,56 @@ struct YesRestoreBackupTests {
         #expect(helpText.contains("fetch-master"))
         #expect(helpText.contains("fetch-installer"))
         #expect(helpText.contains("install-os"))
+        #expect(helpText.contains("--mode gui|cli"))
+        #expect(helpText.contains("--volume-name"))
+        #expect(helpText.contains("--volume </Volumes/Part>"))
         #expect(helpText.contains("create-usb --installer"))
+    }
+
+    @Test func externalHardDriveInstallModesAndPartitionSafetyPass() async throws {
+        // 1. ExternalInstallMode covers all 3 external hard drive install modes with non-empty subtitles
+        #expect(ExternalInstallMode.allCases.count == 3)
+        for mode in ExternalInstallMode.allCases {
+            #expect(!mode.rawValue.isEmpty)
+            #expect(!mode.subtitle.isEmpty)
+        }
+
+        let appBundle = Bundle(for: AppController.self)
+        let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
+        let executor = CommandExecutionService()
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("YesRestoreExtDrive-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let fakePkg = tempDir.appendingPathComponent("InstallAssistant.pkg")
+        try Data("pkg".utf8).write(to: fakePkg)
+
+        // 2. install-os --mode gui and --mode cli MUST refuse Host boot/internal disk (/dev/disk0)
+        let guiBlockCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "install-os", "--installer", fakePkg.path, "--disk", "/dev/disk0", "--mode", "gui", "--volume-name", "ExtHD", "--dry-run"]
+        ) { _ in }
+        #expect(guiBlockCode != 0)
+
+        let cliBlockCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "install-os", "--installer", fakePkg.path, "--disk", "/dev/disk0", "--mode", "cli", "--volume-name", "ExtHD", "--dry-run"]
+        ) { _ in }
+        #expect(cliBlockCode != 0)
+
+        // 3. create-usb --volume MUST refuse Host root volume (/)
+        let rootVolBlockCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "create-usb", "--installer", fakePkg.path, "--volume", "/", "--dry-run"]
+        ) { _ in }
+        #expect(rootVolBlockCode != 0)
+
+        // 4. create-usb --volume MUST refuse the active imaging drive itself
+        let imagingDriveBlockCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "create-usb", "--installer", fakePkg.path, "--volume", tempDir.path, "--drive", tempDir.path, "--dry-run"]
+        ) { _ in }
+        #expect(imagingDriveBlockCode != 0)
     }
 }

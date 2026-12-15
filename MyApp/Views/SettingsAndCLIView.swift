@@ -75,8 +75,9 @@ struct SettingsAndCLIView: View {
                         commandRow(label: "Re-compress DMG (ULFO / UDZO + ASR Scan)", command: "\(controller.activeDrivePath)/macdeploy recompress --image \(controller.activeDrivePath)/imgs/Sequoia.dmg --format ULFO")
                         commandRow(label: "Download Verified Master Restore DMG (Resumable)", command: "\(controller.activeDrivePath)/macdeploy fetch-master --url https://your-host/Sequoia_Master.dmg --drive \(controller.activeDrivePath)")
                         commandRow(label: "Download Official Apple Installer (.app Only)", command: "\(controller.activeDrivePath)/macdeploy fetch-installer --version 15.4")
-                        commandRow(label: "Install Clean macOS to External Disk (Intel Host -> 'Hello')", command: "sudo \(controller.activeDrivePath)/macdeploy install-os --installer \"/path/to/InstallAssistant.pkg\" --disk /dev/diskN --yes")
-                        commandRow(label: "Create Bootable USB Installer (.app / .pkg / .dmg)", command: "sudo \(controller.activeDrivePath)/macdeploy create-usb --installer \"/Applications/Install macOS Sequoia.app\" --disk /dev/diskN --yes")
+                        commandRow(label: "Prepare External Hard Drive & Open macOS Installer (SIP-Safe GUI)", command: "\(controller.activeDrivePath)/macdeploy install-os --installer \"/Applications/Install macOS Sequoia.app\" --disk /dev/diskN --mode gui --volume-name \"Macintosh HD\" --yes")
+                        commandRow(label: "Direct Headless CLI Install to External Hard Drive (startosinstall)", command: "sudo \(controller.activeDrivePath)/macdeploy install-os --installer \"/path/to/InstallAssistant.pkg\" --disk /dev/diskN --mode cli --volume-name \"Macintosh HD\" --yes")
+                        commandRow(label: "Bootable External Drive / USB (Whole Disk or Single Partition)", command: "sudo \(controller.activeDrivePath)/macdeploy create-usb --installer \"/Applications/Install macOS Monterey.app\" --disk /dev/diskN --yes  # or --volume \"/Volumes/MyPartition\"")
                         commandRow(label: "Bundled CLI Inside .app", command: bundledCLIPath)
                     }
                     .padding(8)

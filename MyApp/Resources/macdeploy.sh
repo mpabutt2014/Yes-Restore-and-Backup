@@ -15,7 +15,7 @@ SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.2.0"
+ENGINE_VERSION="2.2.1"
 
 # Resolve bundled data & helper paths
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
@@ -1515,6 +1515,7 @@ RESOLVED_INSTALLER_APP=""
 # Sets RESOLVED_INSTALLER_APP without running in a subshell so EXIT trap cleans up temp mounts/dirs.
 resolve_installer_app_from_input() {
     local input_path="$1"
+    local keep_alive="${2:-0}"
     RESOLVED_INSTALLER_APP=""
 
     if [[ -z "$input_path" ]]; then
@@ -1545,7 +1546,11 @@ resolve_installer_app_from_input() {
         fi
 
         local stage_dir="${TMPDIR:-/tmp}/.yes_pkg_stage_$$"
-        CLEANUP_PATHS+=("$stage_dir")
+        if [[ "$keep_alive" -eq 1 ]]; then
+            stage_dir="/tmp/YesRestoreExpanded_${input_path:t:r}_$$"
+        else
+            CLEANUP_PATHS+=("$stage_dir")
+        fi
         /bin/rm -rf "$stage_dir" 2>/dev/null || true
         emit_info "Expanding ${input_path:t} via pkgutil --expand-full (built-in macOS tool)..."
         /usr/sbin/pkgutil --expand-full "$input_path" "$stage_dir"
@@ -1577,7 +1582,9 @@ resolve_installer_app_from_input() {
         attach_out="$(/usr/bin/hdiutil attach "$input_path" -nobrowse -readonly 2>&1)"
         base_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+/{print $1; f=1}')"
         base_dev="${base_dev%s*}"
-        [[ -n "$base_dev" ]] && CLEANUP_ATTACHED_DISKS+=("$base_dev")
+        if [[ -n "$base_dev" && "$keep_alive" -eq 0 ]]; then
+            CLEANUP_ATTACHED_DISKS+=("$base_dev")
+        fi
         mount_pt="$(echo "$attach_out" | /usr/bin/awk '!f && /\/Volumes\//{sub(/^.*\/Volumes\//, "/Volumes/"); print; f=1}')"
 
         if [[ -z "$mount_pt" || ! -d "$mount_pt" ]]; then
@@ -1597,7 +1604,7 @@ resolve_installer_app_from_input() {
         nested_pkg="$(/usr/bin/find "$mount_pt" -maxdepth 3 -type f -name "*.pkg" 2>/dev/null | /usr/bin/head -n 1 || true)"
         if [[ -n "$nested_pkg" && -f "$nested_pkg" ]]; then
             emit_info "Found nested installer package inside DMG: ${nested_pkg:t}"
-            resolve_installer_app_from_input "$nested_pkg"
+            resolve_installer_app_from_input "$nested_pkg" "$keep_alive"
             return $?
         fi
 
@@ -1869,19 +1876,25 @@ cmd_fetch_installer() {
 }
 
 # ------------------------------------------------------------------------------
-# Subcommand: install-os (Install Clean macOS to External Disk -> "Hello" Screen)
+# Subcommand: install-os (Install Clean macOS to External Hard Drive / SSD)
 # ------------------------------------------------------------------------------
 
 cmd_install_os() {
     local installer_input=""
     local target_disk=""
     local drive="$DRIVE_ROOT"
+    local volume_name="Macintosh HD"
+    local install_mode="gui"
+    local owner_user=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --installer|--app) installer_input="${2:-}"; shift 2 ;;
             --disk|--target) target_disk="${2:-}"; shift 2 ;;
             --drive) drive="${2:-$DRIVE_ROOT}"; shift 2 ;;
+            --volume-name) volume_name="${2:-Macintosh HD}"; shift 2 ;;
+            --mode) install_mode="${2:-gui}"; shift 2 ;;
+            --user) owner_user="${2:-}"; shift 2 ;;
             --yes|-y) AUTO_YES=1; shift ;;
             --dry-run) DRY_RUN=1; shift ;;
             *) emit_error "Unknown install-os option: $1"; exit 1 ;;
@@ -1897,7 +1910,12 @@ cmd_install_os() {
         emit_error "install-os requires --disk /dev/diskN."
         exit 1
     fi
+    if [[ "$install_mode" != "gui" && "$install_mode" != "cli" ]]; then
+        emit_error "Unsupported install-os --mode '$install_mode'. Use 'gui' or 'cli'."
+        exit 1
+    fi
     [[ "$target_disk" != /dev/* ]] && target_disk="/dev/$target_disk"
+    [[ -z "$volume_name" ]] && volume_name="Macintosh HD"
 
     # HARD SAFETY LOCKS: never allow wiping boot disk, internal disks, or imaging drive
     local boot_disk drive_disk disk_location
@@ -1910,7 +1928,7 @@ cmd_install_os() {
         exit 1
     fi
     if [[ "$disk_location" == "Internal" ]]; then
-        emit_error "SAFETY BLOCK: $target_disk is an INTERNAL disk! Select an external TDM/USB target disk."
+        emit_error "SAFETY BLOCK: $target_disk is an INTERNAL disk! Select an external hard drive / SSD."
         exit 1
     fi
     if [[ -n "$drive_disk" && "$target_disk" == "$drive_disk" ]]; then
@@ -1918,60 +1936,102 @@ cmd_install_os() {
         exit 1
     fi
 
-    # Architecture Guard: Apple restricts startosinstall from installing x86_64 macOS from an arm64 Host Mac
     local host_arch
     host_arch="$(get_host_arch)"
-    if [[ "$host_arch" != "x86_64" ]]; then
-        if [[ "$DRY_RUN" -eq 0 ]]; then
-            emit_error "APPLE ARCHITECTURE LIMIT: Direct startosinstall to an Intel disk requires an Intel (x86_64) Host Mac (detected $host_arch). Use 'Flash -> Bootable USB' (create-usb) instead, boot the Intel Mac from that USB, and stop at the 'Hello' screen!"
-            exit 1
-        else
-            emit_warn "[DRY-RUN] Host is $host_arch — real install-os requires an Intel (x86_64) Host Mac; Apple Silicon hosts should use create-usb."
-        fi
-    fi
+    emit_info "Host Architecture : $host_arch | Mode: $install_mode"
+    emit_info "External Target   : $target_disk (Volume Name: $volume_name)"
 
     emit_step "1/3" "Resolving local macOS installer (${installer_input:t})..."
     emit_progress "10" "Inspecting installer source..."
-    resolve_installer_app_from_input "$installer_input"
+    local keep_alive=0
+    [[ "$install_mode" == "gui" ]] && keep_alive=1
+    resolve_installer_app_from_input "$installer_input" "$keep_alive"
     local installer_app="$RESOLVED_INSTALLER_APP"
 
+    if [[ "$install_mode" == "gui" ]]; then
+        emit_step "2/3" "Erasing external drive $target_disk to APFS ('$volume_name', GPT)..."
+        emit_progress "45" "Formatting external hard drive $target_disk..."
+        run_cmd /usr/sbin/diskutil unmountDisk force "$target_disk" || true
+        run_cmd /usr/sbin/diskutil eraseDisk APFS "$volume_name" GPT "$target_disk"
+
+        emit_step "3/3" "Launching official Apple macOS Installer GUI..."
+        emit_progress "85" "Opening ${installer_app:t}..."
+        emit_info "In Apple's installer window, click 'Show All Disks...' and select '$volume_name' ($target_disk)."
+        run_cmd /usr/bin/open -a "$installer_app"
+
+        emit_progress "100" "External drive ready & installer launched"
+        emit_done "Formatted $target_disk as APFS ('$volume_name') and launched ${installer_app:t}. Select '$volume_name' in the installer window."
+        return 0
+    fi
+
+    # Direct Headless CLI Mode (startosinstall --volume)
     local startos="$installer_app/Contents/Resources/startosinstall"
     if [[ "$DRY_RUN" -eq 0 && ! -x "$startos" ]]; then
         emit_error "Invalid macOS installer (missing startosinstall): $installer_app"
         exit 1
     fi
 
+    # Pre-check whether Apple's startosinstall exposes --volume BEFORE erasing the external drive
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        local usage_out
+        usage_out="$("$startos" --usage 2>&1 || true)"
+        if [[ "$usage_out" != *"--volume"* ]]; then
+            emit_error "SIP RESTRICTION: Apple's startosinstall hides '--volume' while System Integrity Protection (SIP) is enabled in normal macOS boot (drive $target_disk was NOT erased). Use 'Prepare Drive + Open Installer' (--mode gui) or 'Bootable External Drive' (create-usb), or run in macOS Recovery / SIP-disabled host."
+            exit 1
+        fi
+    fi
+
     if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
-        emit_error "Installing macOS directly to a disk requires root privileges."
+        emit_error "Direct CLI macOS installation requires root privileges."
         exit 1
     fi
 
-    emit_step "2/3" "Erasing $target_disk to APFS (Macintosh HD)..."
-    emit_progress "25" "Formatting target disk $target_disk..."
+    emit_step "2/3" "Erasing external drive $target_disk to APFS ('$volume_name', GPT)..."
+    emit_progress "25" "Formatting external hard drive $target_disk..."
     run_cmd /usr/sbin/diskutil unmountDisk force "$target_disk" || true
-    run_cmd /usr/sbin/diskutil eraseDisk APFS "Macintosh HD" GPT "$target_disk"
+    run_cmd /usr/sbin/diskutil eraseDisk APFS "$volume_name" GPT "$target_disk"
 
-    emit_step "3/3" "Installing full macOS via startosinstall (stops at clean 'Hello' screen)..."
-    emit_progress "40" "Running startosinstall onto /Volumes/Macintosh HD..."
-    run_cmd "$startos" --agreetolicense --volume "/Volumes/Macintosh HD" --nointeraction
+    local target_vol="/Volumes/$volume_name"
+    if [[ "$DRY_RUN" -eq 0 && ! -d "$target_vol" ]]; then
+        local resolved_mnt
+        resolved_mnt="$(/usr/sbin/diskutil info "$volume_name" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        [[ -n "$resolved_mnt" ]] && target_vol="$resolved_mnt"
+    fi
+
+    emit_step "3/3" "Installing clean macOS onto external drive via startosinstall..."
+    emit_progress "40" "Running startosinstall onto $target_vol..."
+    local -a sos_args
+    sos_args=(--agreetolicense --volume "$target_vol" --forcequitapps)
+    if [[ "$host_arch" == "arm64" ]]; then
+        if [[ -n "$owner_user" ]]; then
+            sos_args+=(--user "$owner_user" --cloneuser)
+        fi
+    else
+        sos_args+=(--nointeraction)
+    fi
+    run_cmd "$startos" "${sos_args[@]}"
 
     emit_progress "100" "macOS installation complete"
-    emit_done "Clean macOS installed onto $target_disk. Boot Intel Mac to 'Hello' screen or capture via Backup & Capture."
+    emit_done "Clean macOS installed onto external drive $target_disk ('$volume_name')."
 }
 
 # ------------------------------------------------------------------------------
-# Subcommand: create-usb (Bootable macOS Installer USB via createinstallmedia)
+# Subcommand: create-usb (Bootable macOS Installer on External Drive / Partition)
 # ------------------------------------------------------------------------------
 
 cmd_create_usb() {
     local installer_input=""
     local target_disk=""
+    local target_volume=""
+    local volume_name="YesUSBInstaller"
     local drive="$DRIVE_ROOT"
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --installer|--app) installer_input="${2:-}"; shift 2 ;;
             --disk|--target) target_disk="${2:-}"; shift 2 ;;
+            --volume) target_volume="${2:-}"; shift 2 ;;
+            --volume-name) volume_name="${2:-YesUSBInstaller}"; shift 2 ;;
             --drive) drive="${2:-$DRIVE_ROOT}"; shift 2 ;;
             --yes|-y) AUTO_YES=1; shift ;;
             --dry-run) DRY_RUN=1; shift ;;
@@ -1981,19 +2041,80 @@ cmd_create_usb() {
 
     banner
     if [[ -z "$installer_input" ]]; then
-        emit_error "Bootable USB creation requires --installer <Install macOS.app | .pkg | .dmg>."
+        emit_error "Bootable external installer requires --installer <Install macOS.app | .pkg | .dmg>."
         exit 1
     fi
-    if [[ -z "$target_disk" ]]; then
-        emit_error "Bootable USB creation requires --disk /dev/diskN."
+    if [[ -z "$target_disk" && -z "$target_volume" ]]; then
+        emit_error "Bootable external installer requires either --disk /dev/diskN (whole external drive) or --volume /Volumes/<Partition> (single external partition)."
         exit 1
     fi
-    [[ "$target_disk" != /dev/* ]] && target_disk="/dev/$target_disk"
 
-    # HARD SAFETY LOCKS: never allow wiping boot disk, internal disks, or imaging drive
     local boot_disk drive_disk disk_location
     boot_disk="$(get_root_boot_disk || true)"
     drive_disk="$(get_drive_backing_disk "$drive" || true)"
+
+    if [[ -n "$target_volume" ]]; then
+        # Single-partition mode on an external hard drive (preserves other partitions!)
+        local norm_vol="${target_volume%/}"
+        [[ -z "$norm_vol" ]] && norm_vol="/"
+        local norm_drive="${drive%/}"
+
+        if [[ "$norm_vol" == "/" ]]; then
+            emit_error "SAFETY BLOCK: Refusing to flash bootable installer onto Host Mac root volume (/)!"
+            exit 1
+        fi
+        if [[ -n "$norm_drive" && "$norm_vol" == "$norm_drive" ]]; then
+            emit_error "SAFETY BLOCK: $target_volume is the active imaging drive ($drive)!"
+            exit 1
+        fi
+        if [[ ! -d "$target_volume" ]]; then
+            emit_error "Target external volume is not mounted: $target_volume"
+            exit 1
+        fi
+
+        local vol_whole
+        vol_whole="$(/usr/sbin/diskutil info "$target_volume" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Part of Whole:/{print $2; f=1}' || true)"
+        if [[ -n "$vol_whole" ]]; then
+            local vol_disk="/dev/$vol_whole"
+            disk_location="$(/usr/sbin/diskutil info "$vol_disk" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Device Location:/{print $2; f=1}' || true)"
+            if [[ -n "$boot_disk" && "$vol_disk" == "$boot_disk" ]]; then
+                emit_error "SAFETY BLOCK: $target_volume is on the Host Mac's boot disk ($vol_disk)!"
+                exit 1
+            fi
+            if [[ "$disk_location" == "Internal" ]]; then
+                emit_error "SAFETY BLOCK: $target_volume is on an INTERNAL disk ($vol_disk)! Select an external hard drive partition."
+                exit 1
+            fi
+        fi
+
+        emit_step "1/2" "Resolving installer source (${installer_input:t})..."
+        emit_progress "15" "Preparing installer source..."
+        resolve_installer_app_from_input "$installer_input"
+        local installer_app="$RESOLVED_INSTALLER_APP"
+
+        local cim="$installer_app/Contents/Resources/createinstallmedia"
+        if [[ "$DRY_RUN" -eq 0 && ! -x "$cim" ]]; then
+            emit_error "Invalid macOS installer (missing createinstallmedia): $installer_app"
+            exit 1
+        fi
+        if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+            emit_error "Creating a bootable external installer requires root privileges."
+            exit 1
+        fi
+
+        emit_step "2/2" "Writing bootable installer to partition '$target_volume' via createinstallmedia (other partitions untouched)..."
+        emit_progress "45" "Copying macOS installer files to $target_volume..."
+        run_cmd "$cim" --volume "$target_volume" --nointeraction
+
+        emit_progress "100" "Bootable external partition ready"
+        emit_done "Bootable installer created on external partition '$target_volume' from ${installer_input:t}."
+        return 0
+    fi
+
+    [[ "$target_disk" != /dev/* ]] && target_disk="/dev/$target_disk"
+    [[ -z "$volume_name" ]] && volume_name="YesUSBInstaller"
+
+    # HARD SAFETY LOCKS: never allow wiping boot disk, internal disks, or imaging drive
     disk_location="$(/usr/sbin/diskutil info "$target_disk" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Device Location:/{print $2; f=1}' || true)"
 
     if [[ -n "$boot_disk" && "$target_disk" == "$boot_disk" ]]; then
@@ -2001,7 +2122,7 @@ cmd_create_usb() {
         exit 1
     fi
     if [[ "$disk_location" == "Internal" ]]; then
-        emit_error "SAFETY BLOCK: $target_disk is an INTERNAL disk! Select an external USB drive."
+        emit_error "SAFETY BLOCK: $target_disk is an INTERNAL disk! Select an external USB / hard drive."
         exit 1
     fi
     if [[ -n "$drive_disk" && "$target_disk" == "$drive_disk" ]]; then
@@ -2021,20 +2142,27 @@ cmd_create_usb() {
     fi
 
     if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
-        emit_error "Creating a bootable USB installer requires root privileges."
+        emit_error "Creating a bootable external installer requires root privileges."
         exit 1
     fi
 
-    emit_step "2/3" "Erasing $target_disk as Mac OS Extended (Journaled) GPT..."
-    emit_progress "25" "Formatting USB drive $target_disk..."
-    run_cmd /usr/sbin/diskutil eraseDisk JHFS+ "YesUSBInstaller" GPT "$target_disk"
+    emit_step "2/3" "Erasing external drive $target_disk as Mac OS Extended (Journaled) GPT ('$volume_name')..."
+    emit_progress "25" "Formatting external drive $target_disk..."
+    run_cmd /usr/sbin/diskutil eraseDisk JHFS+ "$volume_name" GPT "$target_disk"
+
+    local mount_path="/Volumes/$volume_name"
+    if [[ "$DRY_RUN" -eq 0 && ! -d "$mount_path" ]]; then
+        local resolved_mnt
+        resolved_mnt="$(/usr/sbin/diskutil info "$volume_name" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        [[ -n "$resolved_mnt" ]] && mount_path="$resolved_mnt"
+    fi
 
     emit_step "3/3" "Writing bootable installer via createinstallmedia..."
-    emit_progress "45" "Copying macOS installer files to /Volumes/YesUSBInstaller..."
-    run_cmd "$cim" --volume "/Volumes/YesUSBInstaller" --nointeraction
+    emit_progress "45" "Copying macOS installer files to $mount_path..."
+    run_cmd "$cim" --volume "$mount_path" --nointeraction
 
-    emit_progress "100" "Bootable USB installer ready"
-    emit_done "Bootable USB created on $target_disk from ${installer_input:t}."
+    emit_progress "100" "Bootable external installer ready"
+    emit_done "Bootable external drive installer created on $target_disk from ${installer_input:t}."
 }
 
 # ------------------------------------------------------------------------------
@@ -2222,8 +2350,8 @@ Usage:
   macdeploy backup --source <disk_or_vol> --out <out.dmg> [--drive <path>] [--format ULFO|UDZO] [--clean-oobe] [--yes] [--dry-run]
   macdeploy fetch-master --url <https://...|file://...> [--drive <path>] [--out-name <file.dmg>] [--sha256 <hex>] [--os-name <name>] [--os-version <ver>] [--dry-run]
   macdeploy fetch-installer --version <ver> [--dry-run]
-  macdeploy install-os --installer <app|pkg|dmg> --disk </dev/diskN> [--drive <path>] [--yes] [--dry-run]
-  macdeploy create-usb --installer <app|pkg|dmg> --disk </dev/diskN> [--drive <path>] [--yes] [--dry-run]
+  macdeploy install-os --installer <app|pkg|dmg> --disk </dev/diskN> [--mode gui|cli] [--volume-name <name>] [--user <admin>] [--drive <path>] [--yes] [--dry-run]
+  macdeploy create-usb --installer <app|pkg|dmg> (--disk </dev/diskN> | --volume </Volumes/Part>) [--volume-name <name>] [--drive <path>] [--yes] [--dry-run]
   macdeploy download --version <ver> --out-dir <imgs_dir> [--format ULFO|UDZO] [--dry-run]
   macdeploy package-installer --app <Install macOS *.app> --out-dir <imgs_dir> [--format ULFO|UDZO] [--dry-run]
   macdeploy recompress --image <file.dmg> --format ULFO|UDZO [--keep-original] [--dry-run]
