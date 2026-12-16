@@ -2,7 +2,7 @@
 
 **Standalone Intel Mac (`x86_64`) macOS Restore, External Hard Drive / SSD & Single-Partition Installer Engine, Mixed-Model Parallel Target Disk Mode, APFS SSV ASR Backup & Master DMG Downloader Workbench**
 
-> **Version:** `2.2.2`  
+> **Version:** `2.2.3`  
 > **Author:** Muhammad Muzammal Ashraf  
 > **Target Hardware:** Intel Mac Series (`x86_64`) exclusively (Apple Silicon M-series target Macs excluded by design; **both Apple Silicon & Intel Macs can run the Host Desktop App**)  
 > **Host Requirements:** macOS 14.0+ (SwiftUI App) & macOS Recovery (`zsh` CLI) — **zero external dependencies**  
@@ -125,7 +125,7 @@ MyApp/
 ├── Resources/
 │   ├── intel_models.json      # Intel Mac model catalog (44 models, JSON)
 │   ├── intel_models.tsv       # Recovery-safe Intel Mac catalog (44 models, TSV)
-│   ├── macdeploy.sh           # Standalone Recovery & macOS CLI engine (v2.2.2)
+│   ├── macdeploy.sh           # Standalone Recovery & macOS CLI engine (v2.2.3)
 │   └── sysprep.sh             # Safe OOBE / Hello-screen preparation script
 ├── Services/
 │   ├── AppController.swift
@@ -149,7 +149,7 @@ MyApp/
     ├── SettingsAndCLIView.swift
     └── TargetDiskRestoreView.swift
 YesRestoreBackupTests/
-└── YesRestoreBackupTests.swift # Swift Testing unit test suite (25 tests)
+└── YesRestoreBackupTests.swift # Swift Testing unit test suite (28 tests)
 ```
 
 ---
@@ -158,7 +158,7 @@ YesRestoreBackupTests/
 
 1. Open `Untitled Project.xcodeproj` in Xcode on macOS 14.0+.
 2. Select the **`MyApp`** scheme (builds `Yes Restore & Backup.app`) and press **⌘R** to build and run.
-3. Run the unit test suite (`YesRestoreBackupTests`) with **⌘U** (25/25 tests).
+3. Run the unit test suite (`YesRestoreBackupTests`) with **⌘U** (28/28 tests).
 
 ---
 

@@ -952,6 +952,11 @@ final class AppController {
             if let overrideImage = assignment.overrideImage {
                 args += ["--image", overrideImage.fileURL.path]
             }
+            let resolvedImg = assignment.overrideImage ?? assignment.model.flatMap { bestImage(for: $0) }
+            if let snapUUID = resolvedImg?.manifest?.sealedSnapshotUUID.trimmingCharacters(in: .whitespacesAndNewlines),
+               !snapUUID.isEmpty {
+                args += ["--snapshot-uuid", snapUUID]
+            }
             let cleanedSerial = (assignment.serialOverride ?? disk.detectedSerialHint ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleanedSerial.isEmpty {
@@ -1697,6 +1702,14 @@ final class AppController {
             jobs[idx].lastResultMessage = msg
             jobs[idx].progress = 1.0
             appendConsoleLine("[DONE] \(msg)", toJobIndex: idx)
+        case .auditCSVRow(let csvRow):
+            let drive = activeDrivePath
+            Task { @MainActor in
+                let saved = await self.auditSyncService.appendRawAuditCSVRow(csvRow, toDrive: drive)
+                if saved {
+                    await self.refreshAuditLogs()
+                }
+            }
         case .rawLine(let line):
             appendConsoleLine(line, toJobIndex: idx)
         }

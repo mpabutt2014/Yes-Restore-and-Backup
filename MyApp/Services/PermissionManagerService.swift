@@ -23,7 +23,7 @@ struct PermissionManagerService: Sendable {
                 ManagedPermissionItem(
                     id: .fullDiskAccess,
                     title: "Full Disk Access",
-                    subtitle: "Required for reading APFS snapshots, Preboot/Cryptexes, and TDM volumes without Operation Not Permitted errors.",
+                    subtitle: "Required for reading APFS snapshots, Preboot/Cryptexes, and streaming external-drive DMGs/audit logs during privileged root restores without Operation Not Permitted errors.",
                     detail: fdaGranted
                         ? "Granted — direct protected disk inspection is active."
                         : "Not granted. Add 'Yes Restore & Backup.app' in System Settings → Privacy & Security → Full Disk Access.",

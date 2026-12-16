@@ -881,4 +881,81 @@ struct YesRestoreBackupTests {
         ) { _ in }
         #expect(imagingDriveBlockCode != 0)
     }
+
+    @Test func engineStreamAuditEventAndPrivilegedStderrFilteringWork() {
+        let sampleRow = "\"2026-12-16T10:00:00Z\",\"TDM\",\"C02TEST123\",\"MacBookAir8,1\",\"MacBook Air\",\"Intel\",\"0\",\"SSD\",\"Verified\",\"N/A\",\"Sonoma.dmg\",\"Sonoma\",\"120\",\"SUCCESS\",\"T2=1\""
+        let parsed = EngineStreamEvent.parse(line: "@@AUDIT|\(sampleRow)")
+        #expect(parsed == .auditCSVRow(sampleRow))
+
+        // User clicking Cancel on macOS Admin prompt -> clean warning
+        let cancelEvent = CommandExecutionService.formatPrivilegedStderr(
+            "0:112: execution error: User canceled. (-128)",
+            hadStreamOutput: false
+        )
+        #expect(cancelEvent == .warning("Administrator authorization cancelled by user."))
+
+        // Redundant AppleScript execution error wrapper after script already streamed output -> suppressed (nil)
+        let dupEvent = CommandExecutionService.formatPrivilegedStderr(
+            "0:160: execution error: === giant duplicate dump === (1)",
+            hadStreamOutput: true
+        )
+        #expect(dupEvent == nil)
+
+        // Genuine osascript launch failure with zero stream output -> surfaced as error
+        let realErr = CommandExecutionService.formatPrivilegedStderr(
+            "osascript: unable to authenticate",
+            hadStreamOutput: false
+        )
+        #expect(realErr == .error("osascript: unable to authenticate"))
+    }
+
+    @Test func swiftFallbackAuditCSVRowAppendRoundTripsCleanly() async throws {
+        let fm = FileManager.default
+        let tempDrive = fm.temporaryDirectory.appendingPathComponent("YesRestoreAuditFallback-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDrive, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDrive) }
+
+        let service = AuditAndSyncService()
+        let row1 = "\"2026-12-16T10:00:00Z\",\"TDM\",\"SN001\",\"MacBookAir8,1\",\"MacBook Air 2018\",\"Intel\",\"0\",\"251 GB\",\"Verified\",\"N/A\",\"Sonoma.dmg\",\"macOS Sonoma\",\"185\",\"SUCCESS\",\"T2=1\""
+        let row2 = "\"2026-12-16T10:15:00Z\",\"TDM\",\"SN002\",\"MacBookPro16,1\",\"MacBook Pro 16\",\"Intel\",\"0\",\"1 TB\",\"Verified\",\"N/A\",\"Sequoia.dmg\",\"macOS Sequoia\",\"210\",\"FAILED\",\"asr error\""
+
+        let ok1 = await service.appendRawAuditCSVRow(row1, toDrive: tempDrive.path)
+        let ok2 = await service.appendRawAuditCSVRow(row2, toDrive: tempDrive.path)
+        #expect(ok1 == true)
+        #expect(ok2 == true)
+
+        let entries = await service.loadAuditHistory(fromDrive: tempDrive.path)
+        #expect(entries.count == 2)
+        #expect(entries[0].serial == "SN002")
+        #expect(entries[0].status == "FAILED")
+        #expect(entries[1].serial == "SN001")
+        #expect(entries[1].status == "SUCCESS")
+    }
+
+    @Test func tdmRestoreV223HardeningAndSyntaxChecksPass() async throws {
+        let appBundle = Bundle(for: AppController.self)
+        let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
+        let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
+
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.2.3\""))
+        #expect(scriptSource.contains("resolve_synthesized_apfs_container()"))
+        #expect(scriptSource.contains("inspect_dmg_asr_checksum_support()"))
+        #expect(scriptSource.contains("prepare_target_for_asr()"))
+        #expect(scriptSource.contains("echo \"@@AUDIT|$csv_row\""))
+        #expect(scriptSource.contains("--snapshot-uuid)"))
+
+        let executor = CommandExecutionService()
+        let syntaxCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-n", scriptURL.path]
+        ) { _ in }
+        #expect(syntaxCode == 0)
+
+        // Ensure tdm with --snapshot-uuid still blocks Host internal disk (/dev/disk0)
+        let blockCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "tdm", "--disk", "/dev/disk0", "--model", "MacBookAir8,1", "--snapshot-uuid", "11111111-2222-3333-4444-555555555555", "--yes", "--dry-run"]
+        ) { _ in }
+        #expect(blockCode != 0)
+    }
 }

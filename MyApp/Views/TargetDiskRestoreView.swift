@@ -657,10 +657,29 @@ struct TargetDiskRestoreView: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Verify Checksum After Restore (Strict QA)")
                             .font(.subheadline.weight(.medium))
-                        Text("Runs full ASR block verification after imaging. Adds time but guarantees bit-exact integrity on every restored Mac.")
+                        Text("Runs full ASR block verification on checksummed images (UDZO/ULFO). Legacy raw UDRW images without a UDIF checksum automatically switch to --noverify.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                }
+
+                if let fda = controller.managedPermissions.first(where: { $0.id == .fullDiskAccess }),
+                   fda.state != .granted {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.shield")
+                            .foregroundStyle(.orange)
+                        Text("Tip: Grant Full Disk Access in System Settings so root restores can stream DMGs and write audit CSVs directly on \(controller.activeDrivePath).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Open Full Disk Access") {
+                            controller.openFullDiskAccessSettings()
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(8)
+                    .background(Color.orange.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
 
                 HStack(spacing: 24) {

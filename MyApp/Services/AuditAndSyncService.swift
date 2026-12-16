@@ -107,8 +107,10 @@ nonisolated struct AuditAndSyncService: Sendable {
         }
     }
 
+    nonisolated static let auditCSVHeader = "Timestamp,Mode,Serial,ModelID,ModelName,CPU,RAM_GB,SSD,SMART,BatteryCycles,Image,OSLabel,DurationSeconds,Status,Notes"
+
     nonisolated static func formatAuditCSV(entries: [AuditLogEntry]) -> String {
-        var lines = ["Timestamp,Mode,Serial,ModelID,ModelName,CPU,RAM_GB,SSD,SMART,BatteryCycles,Image,OSLabel,DurationSeconds,Status,Notes"]
+        var lines = [auditCSVHeader]
         for e in entries {
             let cols = [
                 e.timestamp, e.mode, e.serial, e.modelID, e.modelName,
@@ -118,6 +120,36 @@ nonisolated struct AuditAndSyncService: Sendable {
             lines.append(cols.joined(separator: ","))
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// Appends a single pre-formatted CSV row to `<drivePath>/logs/restore_history.csv`
+    /// from the unprivileged Swift host app when a privileged `osascript` child lacked
+    /// macOS TCC write permission to the external imaging volume.
+    nonisolated func appendRawAuditCSVRow(_ csvRow: String, toDrive drivePath: String) async -> Bool {
+        let trimmed = csvRow.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            let logsDir = URL(fileURLWithPath: drivePath).appendingPathComponent("logs", isDirectory: true)
+            let csvURL = logsDir.appendingPathComponent("restore_history.csv")
+            do {
+                try fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+                if !fm.fileExists(atPath: csvURL.path) {
+                    let initial = Self.auditCSVHeader + "\n" + trimmed + "\n"
+                    try initial.write(to: csvURL, atomically: true, encoding: .utf8)
+                } else {
+                    let handle = try FileHandle(forWritingTo: csvURL)
+                    defer { try? handle.close() }
+                    try handle.seekToEnd()
+                    if let data = (trimmed + "\n").data(using: .utf8) {
+                        try handle.write(contentsOf: data)
+                    }
+                }
+                return true
+            } catch {
+                return false
+            }
+        }.value
     }
 
     nonisolated static func parseAuditCSV(_ text: String) -> [AuditLogEntry] {

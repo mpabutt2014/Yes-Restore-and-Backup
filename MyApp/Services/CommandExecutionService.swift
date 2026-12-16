@@ -8,13 +8,14 @@
 import Foundation
 import os
 
-nonisolated enum EngineStreamEvent: Sendable {
+nonisolated enum EngineStreamEvent: Sendable, Equatable {
     case step(phase: String, message: String)
     case progress(percent: Double, message: String)
     case info(String)
     case warning(String)
     case error(String)
     case done(String)
+    case auditCSVRow(String)
     case rawLine(String)
 
     nonisolated static func parse(line: String) -> EngineStreamEvent {
@@ -39,6 +40,9 @@ nonisolated enum EngineStreamEvent: Sendable {
         }
         if trimmed.hasPrefix("@@DONE|") {
             return .done(String(trimmed.dropFirst(7)))
+        }
+        if trimmed.hasPrefix("@@AUDIT|") {
+            return .auditCSVRow(String(trimmed.dropFirst(8)))
         }
         return .rawLine(trimmed)
     }
@@ -261,31 +265,37 @@ actor CommandExecutionService {
 
         let logSnapshot = jobLogURLs
         let exitSnapshot = jobExitURLs
+        let offsetsLock = OSAllocatedUnfairLock(initialState: [UUID: UInt64]())
 
-        let tailTask = Task.detached {
-            var offsets: [UUID: UInt64] = [:]
-            while !Task.isCancelled {
-                for spec in specs {
-                    if let logURL = logSnapshot[spec.jobID],
-                       let handle = try? FileHandle(forReadingFrom: logURL) {
-                        let off = offsets[spec.jobID] ?? 0
-                        try? handle.seek(toOffset: off)
-                        let data = handle.readDataToEndOfFile()
-                        offsets[spec.jobID] = off + UInt64(data.count)
-                        try? handle.close()
-                        if !data.isEmpty, let chunk = String(data: data, encoding: .utf8) {
+        let drainBatchLogs: @Sendable () -> Void = {
+            for spec in specs {
+                if let logURL = logSnapshot[spec.jobID],
+                   let handle = try? FileHandle(forReadingFrom: logURL) {
+                    let off = offsetsLock.withLock { $0[spec.jobID] ?? 0 }
+                    try? handle.seek(toOffset: off)
+                    let data = handle.readDataToEndOfFile()
+                    try? handle.close()
+                    if !data.isEmpty {
+                        offsetsLock.withLock { $0[spec.jobID] = off + UInt64(data.count) }
+                        if let chunk = String(data: data, encoding: .utf8) {
                             for line in chunk.components(separatedBy: .newlines) where !line.isEmpty {
                                 onEvent(spec.jobID, EngineStreamEvent.parse(line: line))
                             }
                         }
                     }
-                    if let exitURL = exitSnapshot[spec.jobID],
-                       FileManager.default.fileExists(atPath: exitURL.path),
-                       let raw = try? String(contentsOf: exitURL, encoding: .utf8) {
-                        let code = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1
-                        markFinishedOnce(spec.jobID, code)
-                    }
                 }
+                if let exitURL = exitSnapshot[spec.jobID],
+                   FileManager.default.fileExists(atPath: exitURL.path),
+                   let raw = try? String(contentsOf: exitURL, encoding: .utf8) {
+                    let code = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1
+                    markFinishedOnce(spec.jobID, code)
+                }
+            }
+        }
+
+        let tailTask = Task.detached {
+            while !Task.isCancelled {
+                drainBatchLogs()
                 try? await Task.sleep(for: .milliseconds(220))
             }
         }
@@ -317,11 +327,16 @@ actor CommandExecutionService {
                 let errData = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
                 try? errPipe.fileHandleForReading.close()
                 if proc.terminationStatus != 0,
-                   let errStr = String(data: errData, encoding: .utf8),
-                   !errStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let msg = errStr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    for spec in specs {
-                        onEvent(spec.jobID, .error(msg))
+                   let errStr = String(data: errData, encoding: .utf8) {
+                    let hasFileBytes = logSnapshot.values.contains { url in
+                        let sz = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
+                        return sz > 0
+                    }
+                    let hadOutput = hasFileBytes || offsetsLock.withLock { dict in dict.values.contains(where: { $0 > 0 }) }
+                    if let event = Self.formatPrivilegedStderr(errStr, hadStreamOutput: hadOutput) {
+                        for spec in specs {
+                            onEvent(spec.jobID, event)
+                        }
                     }
                 }
                 Task {
@@ -344,8 +359,9 @@ actor CommandExecutionService {
             }
         }
 
-        try? await Task.sleep(for: .milliseconds(350))
+        try? await Task.sleep(for: .milliseconds(250))
         tailTask.cancel()
+        drainBatchLogs()
 
         // Drain any remaining unnotified jobs (e.g., if user clicked Cancel on macOS Admin prompt)
         for spec in specs {
@@ -481,10 +497,11 @@ actor CommandExecutionService {
             FileManager.default.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
 
             let quotedArgs = ([scriptPath] + arguments).map { Self.shellQuote($0) }.joined(separator: " ")
+            // Redirect strictly to stream.log (NOT tee) so osascript never captures and re-dumps the full log on non-zero exit
             let runnerBody = """
             #!/bin/zsh -f
             export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
-            exec > >(tee -a \(Self.shellQuote(logURL.path))) 2>&1
+            exec >> \(Self.shellQuote(logURL.path)) 2>&1
             /bin/zsh -f \(quotedArgs)
             """
             try runnerBody.write(to: runnerURL, atomically: true, encoding: .utf8)
@@ -498,20 +515,27 @@ actor CommandExecutionService {
             try? FileManager.default.removeItem(at: tempDir)
         }
 
-        let tailTask = Task.detached {
-            var offset: UInt64 = 0
-            while !Task.isCancelled {
-                if let handle = try? FileHandle(forReadingFrom: logURL) {
-                    try? handle.seek(toOffset: offset)
-                    let data = handle.readDataToEndOfFile()
-                    offset += UInt64(data.count)
-                    try? handle.close()
-                    if !data.isEmpty, let chunk = String(data: data, encoding: .utf8) {
+        let offsetLock = OSAllocatedUnfairLock(initialState: UInt64(0))
+        let drainLog: @Sendable () -> Void = {
+            if let handle = try? FileHandle(forReadingFrom: logURL) {
+                let off = offsetLock.withLock { $0 }
+                try? handle.seek(toOffset: off)
+                let data = handle.readDataToEndOfFile()
+                try? handle.close()
+                if !data.isEmpty {
+                    offsetLock.withLock { $0 = off + UInt64(data.count) }
+                    if let chunk = String(data: data, encoding: .utf8) {
                         for line in chunk.components(separatedBy: .newlines) where !line.isEmpty {
                             onEvent(EngineStreamEvent.parse(line: line))
                         }
                     }
                 }
+            }
+        }
+
+        let tailTask = Task.detached {
+            while !Task.isCancelled {
+                drainLog()
                 try? await Task.sleep(for: .milliseconds(250))
             }
         }
@@ -543,9 +567,12 @@ actor CommandExecutionService {
                 let errData = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
                 try? errPipe.fileHandleForReading.close()
                 if proc.terminationStatus != 0,
-                   let errStr = String(data: errData, encoding: .utf8),
-                   !errStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    onEvent(.error(errStr.trimmingCharacters(in: .whitespacesAndNewlines)))
+                   let errStr = String(data: errData, encoding: .utf8) {
+                    let fileSize = (try? FileManager.default.attributesOfItem(atPath: logURL.path)[.size] as? NSNumber)?.uint64Value ?? 0
+                    let hadOutput = fileSize > 0 || offsetLock.withLock { $0 > 0 }
+                    if let event = Self.formatPrivilegedStderr(errStr, hadStreamOutput: hadOutput) {
+                        onEvent(event)
+                    }
                 }
                 Task {
                     await self?.clearProcess(id: jobID)
@@ -564,9 +591,24 @@ actor CommandExecutionService {
             }
         }
 
-        try? await Task.sleep(for: .milliseconds(350))
+        try? await Task.sleep(for: .milliseconds(250))
         tailTask.cancel()
+        drainLog()
         return exitCode
+    }
+
+    /// Filters raw `osascript` stderr so user cancellations produce clean warnings and
+    /// redundant AppleScript `execution error:` wrappers do not duplicate already-streamed logs.
+    nonisolated static func formatPrivilegedStderr(_ raw: String, hadStreamOutput: Bool) -> EngineStreamEvent? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.contains("(-128)") || trimmed.localizedCaseInsensitiveContains("User canceled") {
+            return .warning("Administrator authorization cancelled by user.")
+        }
+        if hadStreamOutput && trimmed.localizedCaseInsensitiveContains("execution error:") {
+            return nil
+        }
+        return .error(trimmed)
     }
 
     private func clearProcess(id: UUID) {

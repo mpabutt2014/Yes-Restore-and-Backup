@@ -15,7 +15,7 @@ SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.2.2"
+ENGINE_VERSION="2.2.3"
 
 # Resolve bundled data & helper paths
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
@@ -201,7 +201,7 @@ read_manifest_field() {
             print
             exit
         }
-    ' "$manifest"
+    ' "$manifest" 2>/dev/null || true
 }
 
 # Resolve best matching .dmg in imgs/ for a given Intel Model ID
@@ -311,14 +311,29 @@ append_audit_log() {
         return 0
     fi
 
-    /bin/mkdir -p "$logs_dir" 2>/dev/null || return 0
-    if [[ ! -f "$csv_file" ]]; then
-        echo "Timestamp,Mode,Serial,ModelID,ModelName,CPU,RAM_GB,SSD,SMART,BatteryCycles,Image,OSLabel,DurationSeconds,Status,Notes" > "$csv_file"
+    local ts csv_row csv_header
+    ts="$(/bin/date -u +"%Y-%m-%dT%H:%M:%SZ")"
+    csv_header="Timestamp,Mode,Serial,ModelID,ModelName,CPU,RAM_GB,SSD,SMART,BatteryCycles,Image,OSLabel,DurationSeconds,Status,Notes"
+    csv_row="$(csv_escape "$ts"),$(csv_escape "$mode"),$(csv_escape "$serial"),$(csv_escape "$model_id"),$(csv_escape "$model_name"),$(csv_escape "$cpu"),$(csv_escape "$ram_gb"),$(csv_escape "$ssd_desc"),$(csv_escape "$smart"),$(csv_escape "$battery"),$(csv_escape "$image_name"),$(csv_escape "$os_label"),$(csv_escape "$duration_sec"),$(csv_escape "$run_status"),$(csv_escape "$notes")"
+
+    local wrote_ok=0
+    if /bin/mkdir -p "$logs_dir" 2>/dev/null; then
+        if (
+            if [[ ! -f "$csv_file" ]]; then
+                echo "$csv_header" > "$csv_file"
+            fi
+            echo "$csv_row" >> "$csv_file"
+        ) 2>/dev/null; then
+            wrote_ok=1
+        fi
     fi
 
-    local ts
-    ts="$(/bin/date -u +"%Y-%m-%dT%H:%M:%SZ")"
-    echo "$(csv_escape "$ts"),$(csv_escape "$mode"),$(csv_escape "$serial"),$(csv_escape "$model_id"),$(csv_escape "$model_name"),$(csv_escape "$cpu"),$(csv_escape "$ram_gb"),$(csv_escape "$ssd_desc"),$(csv_escape "$smart"),$(csv_escape "$battery"),$(csv_escape "$image_name"),$(csv_escape "$os_label"),$(csv_escape "$duration_sec"),$(csv_escape "$run_status"),$(csv_escape "$notes")" >> "$csv_file"
+    if [[ "$wrote_ok" -ne 1 ]]; then
+        # Forward audit entry to unprivileged Swift host app (which holds Removable Volumes TCC access)
+        echo "@@AUDIT|$csv_row"
+        emit_warn "Direct root write to $csv_file was blocked by macOS privacy (TCC); forwarded audit record to host app."
+    fi
+    return 0
 }
 
 # ------------------------------------------------------------------------------
@@ -487,6 +502,63 @@ destroy_locked_apfs_containers() {
     fi
 }
 
+resolve_synthesized_apfs_container() {
+    local base_disk="$1"
+    local base_id="${base_disk:t}"
+    local container=""
+
+    # Method 1: Parse "Apple_APFS Container diskN" directly from `diskutil list <base_disk>`
+    container="$(/usr/sbin/diskutil list "$base_disk" 2>/dev/null \
+        | /usr/bin/awk '/Apple_APFS[[:space:]]+Container[[:space:]]+disk[0-9]+/ {
+            for (i = 1; i <= NF; i++) {
+                if ($i == "Container" && (i + 1) <= NF) { print $(i + 1); exit }
+            }
+        }' || true)"
+
+    # Method 2: Fallback via global `diskutil list` Physical Store mapping
+    if [[ -z "$container" ]]; then
+        container="$(/usr/sbin/diskutil list 2>/dev/null | /usr/bin/awk -v base="$base_id" '
+            /^\/dev\/disk[0-9]+ \(synthesized\):/ { cur=$1; sub(/^\/dev\//, "", cur); next }
+            /Physical Store / && cur != "" {
+                if (index($0, base "s") > 0 || $NF == base) {
+                    print cur
+                    exit
+                }
+            }
+        ' || true)"
+    fi
+    echo "$container"
+}
+
+find_apfs_system_volume_in_container() {
+    local synth_disk="$1"
+    local synth_id="${synth_disk#/dev/}"
+    /usr/sbin/diskutil list "/dev/$synth_id" 2>/dev/null \
+        | /usr/bin/awk '/APFS Volume/ && !/Preboot|Recovery|VM|Update| - Data/ { print $NF; exit }' || true
+}
+
+inspect_dmg_asr_checksum_support() {
+    local dmg_path="$1"
+    local info fmt csum
+    info="$(/usr/bin/hdiutil imageinfo "$dmg_path" 2>/dev/null || true)"
+    fmt="$(echo "$info" | /usr/bin/awk -F': *' '!f && /^[[:space:]]*Format:/{print $2; f=1}' || true)"
+    csum="$(echo "$info" | /usr/bin/awk -F': *' '!f && /^[[:space:]]*Checksum Type:/{print $2; f=1}' || true)"
+    echo "Format=${fmt:-Unknown}, Checksum=${csum:-Unknown}"
+    if [[ "${fmt:l}" == "udrw" || "${csum:l}" == "none" ]]; then
+        return 1
+    fi
+    return 0
+}
+
+prepare_target_for_asr() {
+    local target_vol="$1"
+    if [[ -n "$target_vol" && -d "$target_vol" ]]; then
+        # Prevent Spotlight (mds_stores) from locking the freshly formatted APFS staging volume
+        /usr/bin/mdutil -i off "$target_vol" >/dev/null 2>&1 || true
+        /bin/sleep 1
+    fi
+}
+
 perform_asr_restore() {
     local target_disk="$1"
     local dmg_path="$2"
@@ -495,6 +567,7 @@ perform_asr_restore() {
     local force_erase_locked="${5:-0}"
     local verify_checksum="${6:-0}"
     local rename_to_machd="${7:-1}"
+    local override_snap_uuid="${8:-}"
     local start_sec=$SECONDS
 
     # Pre-Restore Capacity Guard: ensure target disk is large enough for the DMG before erasing
@@ -509,9 +582,28 @@ perform_asr_restore() {
     fi
 
     local manifest="${dmg_path%.dmg}.json"
-    local snap_uuid=""
-    if [[ -f "$manifest" ]]; then
-        snap_uuid="$(read_manifest_field "$manifest" "sealedSnapshotUUID")"
+    local snap_uuid="$override_snap_uuid"
+    if [[ -z "$snap_uuid" && -f "$manifest" ]]; then
+        snap_uuid="$(read_manifest_field "$manifest" "sealedSnapshotUUID" || true)"
+    fi
+
+    # Detect UDRW / un-checksummed legacy images before calling asr with --verify
+    local effective_verify="$verify_checksum"
+    if [[ "$DRY_RUN" -eq 0 && "$verify_checksum" -eq 1 && -f "$dmg_path" ]]; then
+        local dmg_meta=""
+        if ! dmg_meta="$(inspect_dmg_asr_checksum_support "$dmg_path")"; then
+            emit_warn "Image ${dmg_path:t} has no embedded UDIF checksum ($dmg_meta); automatically switching to --noverify so Apple asr accepts it."
+            effective_verify=0
+        fi
+    fi
+
+    # Detect macOS TCC restriction on direct root reads of removable/external volumes
+    local direct_readable=1
+    if [[ "$DRY_RUN" -eq 0 && -f "$dmg_path" ]]; then
+        if ! /usr/bin/head -c 1 "$dmg_path" >/dev/null 2>&1; then
+            direct_readable=0
+            emit_warn "macOS Privacy (TCC) restricted direct root reads in '${dmg_path:h}'. Using hdiutil (diskimagesiod) attach pathway automatically. Tip: Enable Full Disk Access for Yes Restore & Backup in System Settings for direct DMG streaming."
+        fi
     fi
 
     local vol_label="YesRestore_${target_disk:t}_$$"
@@ -537,10 +629,15 @@ perform_asr_restore() {
     fi
 
     local target_vol="/Volumes/$vol_label"
-    if [[ "$DRY_RUN" -eq 0 && ! -d "$target_vol" ]]; then
-        local resolved_mnt
-        resolved_mnt="$(/usr/sbin/diskutil info "$vol_label" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
-        [[ -n "$resolved_mnt" ]] && target_vol="$resolved_mnt"
+    local target_synth=""
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        if [[ ! -d "$target_vol" ]]; then
+            local resolved_mnt
+            resolved_mnt="$(/usr/sbin/diskutil info "$vol_label" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+            [[ -n "$resolved_mnt" ]] && target_vol="$resolved_mnt"
+        fi
+        target_synth="$(resolve_synthesized_apfs_container "$target_disk" || true)"
+        prepare_target_for_asr "$target_vol"
     fi
 
     emit_step "2/4" "Restoring ${dmg_path:t} via Apple Software Restore (asr)..."
@@ -548,7 +645,7 @@ perform_asr_restore() {
 
     local -a asr_args
     asr_args=(restore --source "$dmg_path" --target "$target_vol" --erase --noprompt)
-    if [[ "$verify_checksum" -eq 1 ]]; then
+    if [[ "$effective_verify" -eq 1 ]]; then
         emit_info "Post-restore checksum verification enabled (strict QA mode)."
     else
         asr_args+=(--noverify)
@@ -564,41 +661,103 @@ perform_asr_restore() {
         emit_progress "85" "Simulated asr restore"
         restore_ok=1
     else
-        if run_asr_with_progress 20 85 "Restoring ${dmg_path:t}" "${asr_args[@]}"; then
-            restore_ok=1
-        else
-            emit_warn "Direct DMG asr restore failed; retrying with temporary -shadow mount fallback..."
-            emit_progress "35" "Retrying with -shadow attach fallback..."
+        if [[ "$direct_readable" -eq 1 ]]; then
+            if run_asr_with_progress 20 85 "Restoring ${dmg_path:t}" "${asr_args[@]}"; then
+                restore_ok=1
+            elif [[ -n "$target_synth" ]]; then
+                emit_warn "Direct asr against mounted volume failed (possible Spotlight/Resource busy); unmounting /dev/$target_synth and retrying direct DMG restore..."
+                emit_progress "25" "Retrying direct asr on unmounted container..."
+                /usr/sbin/diskutil unmountDisk force "/dev/$target_synth" >/dev/null 2>&1 || true
+                /bin/sleep 2
+                local -a direct_retry_args
+                direct_retry_args=(restore --source "$dmg_path" --target "/dev/$target_synth" --erase --noprompt)
+                [[ "$effective_verify" -ne 1 ]] && direct_retry_args+=(--noverify)
+                [[ -n "$snap_uuid" ]] && direct_retry_args+=(--toSnapshot "$snap_uuid")
+                if run_asr_with_progress 25 85 "Restoring ${dmg_path:t} (container target)" "${direct_retry_args[@]}"; then
+                    restore_ok=1
+                fi
+            fi
+        fi
+
+        if [[ "$restore_ok" -ne 1 ]]; then
+            emit_warn "Using hdiutil attach fallback for ${dmg_path:t}..."
+            emit_progress "30" "Attaching ${dmg_path:t} via hdiutil..."
             local shadow_file="/tmp/yes_restore_shadow_$$.shadow"
             CLEANUP_PATHS+=("$shadow_file")
 
-            local attach_out attached_dev
-            attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -noverify -nobrowse -shadow "$shadow_file" 2>&1 || true)"
-            attached_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /Apple_APFS_ISC|Apple_APFS|APFS/{print $1; f=1}')"
-            if [[ -z "$attached_dev" ]]; then
-                attached_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+/{print $1; f=1}')"
+            local attach_out attached_dev base_dev
+            attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -noverify -nobrowse -readonly -nomount 2>&1 || true)"
+            base_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+/{print $1; f=1}')"
+            if [[ -z "$base_dev" ]]; then
+                attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -noverify -nobrowse -shadow "$shadow_file" -nomount 2>&1 || true)"
+                base_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+/{print $1; f=1}')"
             fi
+            base_dev="${base_dev%s*}"
 
-            if [[ -n "$attached_dev" ]]; then
-                local base_dev="${attached_dev%s*}"
+            attached_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /Apple_APFS_ISC|Apple_APFS|APFS/{print $1; f=1}')"
+            [[ -z "$attached_dev" ]] && attached_dev="$base_dev"
+
+            if [[ -n "$base_dev" ]]; then
                 CLEANUP_ATTACHED_DISKS+=("$base_dev")
+                /bin/sleep 1
                 local synth_dev
-                synth_dev="$(/usr/sbin/diskutil list "$base_dev" 2>/dev/null | /usr/bin/awk '!f && /APFS Container Scheme/{getline; print $NF; f=1}')"
+                synth_dev="$(resolve_synthesized_apfs_container "$base_dev" || true)"
                 local fallback_src="${synth_dev:+/dev/$synth_dev}"
                 fallback_src="${fallback_src:-$attached_dev}"
-                emit_info "Fallback ASR source device: $fallback_src"
+                emit_info "Fallback ASR source device: $fallback_src (attached disk: $base_dev)"
 
+                # Ensure attached source volumes are unmounted for clean block/container read
+                if [[ -n "$synth_dev" ]]; then
+                    /usr/sbin/diskutil unmountDisk force "/dev/$synth_dev" >/dev/null 2>&1 || true
+                fi
+
+                # Release any Spotlight/Finder locks on target container before asr
+                local fb_target="$target_vol"
+                if [[ -n "$target_synth" ]]; then
+                    /usr/sbin/diskutil unmountDisk force "/dev/$target_synth" >/dev/null 2>&1 || true
+                    /bin/sleep 2
+                    fb_target="/dev/$target_synth"
+                fi
+
+                # Attached block devices / containers have no UDIF checksum, so always pass --noverify
                 local -a fb_args
-                fb_args=(restore --source "$fallback_src" --target "$target_vol" --erase --noprompt)
-                [[ "$verify_checksum" -ne 1 ]] && fb_args+=(--noverify)
+                fb_args=(restore --source "$fallback_src" --target "$fb_target" --erase --noprompt --noverify)
                 if [[ -n "$snap_uuid" ]]; then
                     fb_args+=(--toSnapshot "$snap_uuid")
                 fi
 
-                if run_asr_with_progress 35 85 "Restoring (fallback)" "${fb_args[@]}"; then
+                if run_asr_with_progress 35 85 "Restoring (container fallback)" "${fb_args[@]}"; then
                     restore_ok=1
+                elif [[ -n "$synth_dev" ]]; then
+                    # Final APFS ROSV fallback: mount source System volume read-only and replicate volume group
+                    local src_sys_vol src_sys_mnt
+                    src_sys_vol="$(find_apfs_system_volume_in_container "$synth_dev" || true)"
+                    if [[ -n "$src_sys_vol" ]]; then
+                        emit_warn "Container device fallback failed; retrying with read-only APFS System volume (/dev/$src_sys_vol)..."
+                        emit_progress "40" "Mounting source volume read-only..."
+                        /usr/sbin/diskutil mount readOnly "/dev/$src_sys_vol" >/dev/null 2>&1 || true
+                        /bin/sleep 1
+                        src_sys_mnt="$(/usr/sbin/diskutil info "/dev/$src_sys_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+                        if [[ -n "$src_sys_mnt" && -d "$src_sys_mnt" ]]; then
+                            # Re-ensure clean APFS target container before ROSV replication
+                            if [[ -n "$target_synth" ]]; then
+                                /usr/sbin/diskutil unmountDisk force "/dev/$target_synth" >/dev/null 2>&1 || true
+                                /bin/sleep 1
+                            fi
+                            local -a rosv_args
+                            rosv_args=(restore --source "$src_sys_mnt" --target "$fb_target" --erase --noprompt --noverify)
+                            if [[ -n "$snap_uuid" ]]; then
+                                rosv_args+=(--toSnapshot "$snap_uuid")
+                            fi
+                            if run_asr_with_progress 40 85 "Restoring (ROSV read-only fallback)" "${rosv_args[@]}"; then
+                                restore_ok=1
+                            fi
+                        fi
+                    fi
                 fi
                 /usr/bin/hdiutil detach "$base_dev" -force >/dev/null 2>&1 || true
+            else
+                emit_error "hdiutil attach failed for ${dmg_path:t}: ${attach_out:-unknown error}"
             fi
         fi
     fi
@@ -856,6 +1015,7 @@ cmd_tdm() {
     local verify_checksum=0
     local auto_eject=1
     local rename_to_machd=1
+    local snapshot_uuid=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -863,6 +1023,7 @@ cmd_tdm() {
             --disk|--target) target_disk="${2:-}"; shift 2 ;;
             --model) model_id="${2:-}"; shift 2 ;;
             --image) override_image="${2:-}"; shift 2 ;;
+            --snapshot-uuid) snapshot_uuid="${2:-}"; shift 2 ;;
             --serial) custom_serial="${2:-}"; shift 2 ;;
             --notes) custom_notes="${2:-}"; shift 2 ;;
             --force-erase-locked) force_erase_locked=1; shift ;;
@@ -966,7 +1127,7 @@ cmd_tdm() {
     [[ "$force_erase_locked" -eq 1 ]] && log_notes="$log_notes | SECURE_LOCKED_ERASE=1"
     [[ "$verify_checksum" -eq 1 ]] && log_notes="$log_notes | VERIFIED=1"
     [[ -n "$custom_notes" ]] && log_notes="$log_notes | $custom_notes"
-    if perform_asr_restore "$target_disk" "$dmg_path" "Target Disk Mode" "$has_t2" "$force_erase_locked" "$verify_checksum" "$rename_to_machd"; then
+    if perform_asr_restore "$target_disk" "$dmg_path" "Target Disk Mode" "$has_t2" "$force_erase_locked" "$verify_checksum" "$rename_to_machd" "$snapshot_uuid"; then
         if [[ "$auto_eject" -eq 1 ]]; then
             emit_info "Ejecting TDM disk $target_disk..."
             run_cmd /usr/sbin/diskutil eject "$target_disk" || true
