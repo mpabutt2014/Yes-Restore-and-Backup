@@ -10,7 +10,7 @@ import Foundation
 nonisolated enum AppMetadata {
     static let appName = "Yes Restore & Backup"
     static let author = "Muhammad Muzammal Ashraf"
-    static let baseVersion = "2.2.3"
+    static let baseVersion = "2.2.4"
     static var version: String {
         if let bundleVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !bundleVer.isEmpty,

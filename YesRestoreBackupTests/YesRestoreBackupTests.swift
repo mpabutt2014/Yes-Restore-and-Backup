@@ -937,12 +937,16 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.2.3\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.2.4\""))
+        #expect(scriptSource.contains("whole_disk_node()"))
+        #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
         #expect(scriptSource.contains("resolve_synthesized_apfs_container()"))
         #expect(scriptSource.contains("inspect_dmg_asr_checksum_support()"))
         #expect(scriptSource.contains("prepare_target_for_asr()"))
         #expect(scriptSource.contains("echo \"@@AUDIT|$csv_row\""))
         #expect(scriptSource.contains("--snapshot-uuid)"))
+        // Regression guard: never use broken `${var%s*}` which truncates `/dev/disk11` to `/dev/di`
+        #expect(!scriptSource.contains("%s*}"))
 
         let executor = CommandExecutionService()
         let syntaxCode = await executor.runUnprivileged(
@@ -957,5 +961,36 @@ struct YesRestoreBackupTests {
             arguments: ["-f", scriptURL.path, "tdm", "--disk", "/dev/disk0", "--model", "MacBookAir8,1", "--snapshot-uuid", "11111111-2222-3333-4444-555555555555", "--yes", "--dry-run"]
         ) { _ in }
         #expect(blockCode != 0)
+    }
+
+    @Test func wholeDiskNodeAndContainerResolverNeverTruncateDiskNames() async throws {
+        let appBundle = Bundle(for: AppController.self)
+        let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
+        let executor = CommandExecutionService()
+
+        // Source all functions from macdeploy.sh (excluding the bottom CLI dispatch block)
+        let probe = """
+        source <(sed '/^if \\[\\[ \\$# -eq 0 \\]\\]; then$/,$d' "\(scriptURL.path)")
+        echo "W1=$(whole_disk_node /dev/disk11)"
+        echo "W2=$(whole_disk_node /dev/disk11s2)"
+        echo "W3=$(whole_disk_node disk4s2)"
+        echo "S_BAD=$(resolve_synthesized_apfs_container /dev/di)"
+        """
+        let linesLock = OSAllocatedUnfairLock(initialState: [String]())
+        let rc = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-fc", probe]
+        ) { event in
+            if case .rawLine(let line) = event {
+                linesLock.withLock { $0.append(line) }
+            }
+        }
+        let lines = linesLock.withLock { $0 }
+        #expect(rc == 0)
+        #expect(lines.contains("W1=/dev/disk11"))
+        #expect(lines.contains("W2=/dev/disk11"))
+        #expect(lines.contains("W3=/dev/disk4"))
+        // Malformed /dev/di must NEVER match the Host Mac boot container!
+        #expect(lines.contains("S_BAD="))
     }
 }
