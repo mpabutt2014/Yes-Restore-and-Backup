@@ -938,7 +938,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.2.6\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.2.7\""))
         #expect(scriptSource.contains("whole_disk_node()"))
         #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
@@ -1011,7 +1011,7 @@ struct YesRestoreBackupTests {
         let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         #expect(recoverySource.hasPrefix("#!/bin/bash"))
-        #expect(recoverySource.contains("ENGINE_VERSION=\"2.2.6\""))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"2.2.7\""))
         #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
         #expect(!recoverySource.contains("exec /bin/zsh"))
         #expect(!recoverySource.contains("${0:A"))
@@ -1058,7 +1058,7 @@ struct YesRestoreBackupTests {
         #expect(launcherSyntax == 0)
     }
 
-    // MARK: - v2.2.6 Comprehensive Deep Audit & Regression Tests
+    // MARK: - v2.2.7 Comprehensive Deep Audit & Regression Tests
 
     @Test func catalogJSONAndTSVParityAndZeroAppleSilicon() throws {
         let appBundle = Bundle(for: AppController.self)
@@ -1314,7 +1314,7 @@ struct YesRestoreBackupTests {
         #expect(rc == 0)
         let lines = outLock.withLock { $0 }
         #expect(lines.contains(where: { $0.contains("44 models mapped") }))
-        #expect(lines.contains(where: { $0.contains("v2.2.6") }))
+        #expect(lines.contains(where: { $0.contains("v2.2.7") }))
     }
 
     @Test func imageLibrarySelfImportSafetyRenameTraversalAndSHA256() async throws {

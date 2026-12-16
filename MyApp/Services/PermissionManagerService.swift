@@ -9,7 +9,7 @@ import AppKit
 import Foundation
 import UserNotifications
 
-struct PermissionManagerService: Sendable {
+nonisolated struct PermissionManagerService: Sendable {
 
     nonisolated func evaluateAllPermissions(activeDrivePath: String) async -> [ManagedPermissionItem] {
         let notifStatus = await fetchNotificationAuthorizationStatus()

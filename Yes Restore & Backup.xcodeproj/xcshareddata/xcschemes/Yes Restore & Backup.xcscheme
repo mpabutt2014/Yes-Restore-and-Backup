@@ -18,7 +18,7 @@
                BlueprintIdentifier = "000000000000000100000000"
                BuildableName = "Yes Restore &amp; Backup.app"
                BlueprintName = "MyApp"
-               ReferencedContainer = "container:Untitled Project.xcodeproj">
+               ReferencedContainer = "container:Yes Restore &amp; Backup.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
          <BuildActionEntry
@@ -32,7 +32,7 @@
                BlueprintIdentifier = "E8E02C5730D0137D00EDA47A"
                BuildableName = "YesRestoreBackupTests.xctest"
                BlueprintName = "YesRestoreBackupTests"
-               ReferencedContainer = "container:Untitled Project.xcodeproj">
+               ReferencedContainer = "container:Yes Restore &amp; Backup.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
       </BuildActionEntries>
@@ -52,7 +52,7 @@
                BlueprintIdentifier = "E8E02C5730D0137D00EDA47A"
                BuildableName = "YesRestoreBackupTests.xctest"
                BlueprintName = "YesRestoreBackupTests"
-               ReferencedContainer = "container:Untitled Project.xcodeproj">
+               ReferencedContainer = "container:Yes Restore &amp; Backup.xcodeproj">
             </BuildableReference>
          </TestableReference>
       </Testables>
@@ -74,7 +74,7 @@
             BlueprintIdentifier = "000000000000000100000000"
             BuildableName = "Yes Restore &amp; Backup.app"
             BlueprintName = "MyApp"
-            ReferencedContainer = "container:Untitled Project.xcodeproj">
+            ReferencedContainer = "container:Yes Restore &amp; Backup.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </LaunchAction>
@@ -91,7 +91,7 @@
             BlueprintIdentifier = "000000000000000100000000"
             BuildableName = "Yes Restore &amp; Backup.app"
             BlueprintName = "MyApp"
-            ReferencedContainer = "container:Untitled Project.xcodeproj">
+            ReferencedContainer = "container:Yes Restore &amp; Backup.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </ProfileAction>
