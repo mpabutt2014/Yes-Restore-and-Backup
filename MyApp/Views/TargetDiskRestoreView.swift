@@ -35,7 +35,11 @@ struct TargetDiskRestoreView: View {
     @State private var didInitializeGuideState: Bool = false
 
     private var selectedDisks: [ConnectedDiskInfo] {
-        controller.connectedDisks.filter { selectedDiskIDs.contains($0.id) && $0.isTDMTargetAllowed }
+        controller.connectedDisks.filter {
+            selectedDiskIDs.contains($0.id)
+            && $0.isTDMTargetAllowed
+            && !controller.runningTargetDiskIDs.contains($0.id)
+        }
     }
 
     private var eligibleIdleDisks: [ConnectedDiskInfo] {
@@ -143,6 +147,25 @@ struct TargetDiskRestoreView: View {
                 isTDMGuideExpanded = controller.tdmCandidateDisks.isEmpty
             }
         }
+        .onChange(of: controller.connectedDisks) { _, newDisks in
+            let validIDs = Set(newDisks.filter { $0.isTDMTargetAllowed && !controller.runningTargetDiskIDs.contains($0.id) }.map(\.id))
+            selectedDiskIDs.formIntersection(validIDs)
+            perDiskModelIDs = perDiskModelIDs.filter { validIDs.contains($0.key) }
+            perDiskOverrideImageIDs = perDiskOverrideImageIDs.filter { validIDs.contains($0.key) }
+        }
+        .onChange(of: controller.images) { _, newImages in
+            let validImageIDs = Set(newImages.map(\.id))
+            if let manualID = manualImageID, !validImageIDs.contains(manualID) {
+                manualImageID = nil
+            }
+            perDiskOverrideImageIDs = perDiskOverrideImageIDs.filter { $0.value.isEmpty || validImageIDs.contains($0.value) }
+        }
+        .onChange(of: modelSearchText) { _, _ in
+            if !filteredModels.contains(where: { $0.modelIdentifier == selectedModelID }),
+               let first = filteredModels.first {
+                selectedModelID = first.modelIdentifier
+            }
+        }
         .toolbar {
             ToolbarItemGroup {
                 Button {
@@ -186,6 +209,10 @@ struct TargetDiskRestoreView: View {
                     notes: notesInput
                 )
                 selectedDiskIDs.removeAll()
+                perDiskModelIDs.removeAll()
+                perDiskOverrideImageIDs.removeAll()
+                serialInput = ""
+                notesInput = ""
                 Task {
                     await controller.runParallelTDMRestores(
                         assignments: assignments,
@@ -360,7 +387,7 @@ struct TargetDiskRestoreView: View {
                         icon: "lock.open.trianglebadge.exclamationmark.fill",
                         tint: .orange,
                         title: "Locked FileVault SSDs & Firmware Tips",
-                        detail: "If macOS prompts for a disk password on a FileVault-locked SSD, click Cancel — no password or Recovery Key is needed. Select the disk below and run Complete Security Erase & Restore. If a padlock asks for a Firmware Password, unlock it first (or plug in a wired USB keyboard if the built-in 'T' key is broken). Fallback: boot Recovery (Cmd + R) and run /Volumes/os/macdeploy."
+                        detail: "If macOS prompts for a disk password on a FileVault-locked SSD, click Cancel — no password or Recovery Key is needed. Select the disk below and run Complete Security Erase & Restore. If a padlock asks for a Firmware Password, unlock it first (or plug in a wired USB keyboard if the built-in 'T' key is broken). Fallback: boot Recovery (Cmd + R) and run \(controller.activeDrivePath)/macdeploy."
                     )
                 }
                 .padding(.top, 6)
@@ -711,6 +738,7 @@ struct TargetDiskRestoreView: View {
                     }
                 }
 
+                #if !arch(arm64)
                 if let fda = controller.managedPermissions.first(where: { $0.id == .fullDiskAccess }),
                    fda.state != .granted {
                     HStack(spacing: 8) {
@@ -729,6 +757,7 @@ struct TargetDiskRestoreView: View {
                     .background(Color.orange.opacity(0.08))
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
+                #endif
 
                 HStack(spacing: 24) {
                     Toggle("Auto-Eject Target Disk When Finished", isOn: $autoEjectWhenFinished)
@@ -843,10 +872,12 @@ struct TargetDiskRestoreView: View {
                             }
 
                             if job.isRunning {
-                                Button("Cancel", role: .destructive) {
+                                let isCancelling = controller.cancellingJobIDs.contains(job.id)
+                                Button(isCancelling ? "Cancelling…" : "Cancel", role: .destructive) {
                                     Task { await controller.cancelJob(id: job.id) }
                                 }
                                 .controlSize(.small)
+                                .disabled(isCancelling)
                             }
                         }
                         .padding(8)

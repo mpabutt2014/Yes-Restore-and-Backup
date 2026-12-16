@@ -9,6 +9,46 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+private enum BackupSheet: Identifiable {
+    case inspectManifest(OSImageItem)
+    case renameImage(OSImageItem)
+    case bootableUSB(OfficialInstallerItem)
+    case installOS(OfficialInstallerItem)
+    case exportMasterFeed
+
+    var id: String {
+        switch self {
+        case .inspectManifest(let img): return "inspect-\(img.id)"
+        case .renameImage(let img): return "rename-\(img.id)"
+        case .bootableUSB(let inst): return "usb-\(inst.id)"
+        case .installOS(let inst): return "install-\(inst.id)"
+        case .exportMasterFeed: return "export-feed"
+        }
+    }
+}
+
+private enum BackupAlert: Identifiable {
+    case deleteImage(OSImageItem)
+    case resetOOBE(MountedVolumeInfo)
+    case overwriteBackups(targets: [MountedVolumeInfo], customName: String?, conflicts: [String])
+
+    var id: String {
+        switch self {
+        case .deleteImage(let img): return "delete-\(img.id)"
+        case .resetOOBE(let vol): return "oobe-\(vol.id)"
+        case .overwriteBackups(_, _, let conflicts): return "overwrite-\(conflicts.joined(separator: ","))"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .deleteImage: return "Delete Disk Image Permanently?"
+        case .resetOOBE: return "Reset Volume to Clean 'Hello' Screen (OOBE)?"
+        case .overwriteBackups: return "Overwrite Existing Disk Image(s)?"
+        }
+    }
+}
+
 struct BackupAndImagesView: View {
     @Bindable var controller: AppController
 
@@ -18,35 +58,19 @@ struct BackupAndImagesView: View {
     @State private var cleanOOBEInImage: Bool = true
     @State private var isDropTargeted: Bool = false
 
-    // Overwrite protection state for Backup Capture
-    @State private var pendingBackupTargets: [MountedVolumeInfo] = []
-    @State private var pendingBackupCustomName: String?
-    @State private var conflictingBackupNames: [String] = []
-    @State private var showingOverwriteAlert: Bool = false
-
     // Master Downloader state ("Hello"-Screen Golden Master DMGs)
     @State private var selectedMasterFeedIDs: Set<String> = []
     @State private var directMasterURL: String = ""
     @State private var directMasterFileName: String = ""
     @State private var directMasterSHA: String = ""
-    @State private var showingExportMasterFeedSheet: Bool = false
 
     // Local Installers & USB Builder state
     @State private var isInstallerDropTargeted: Bool = false
     @State private var showMasterWorkflowGuide: Bool = false
 
-    // Image management state
-    @State private var inspectingImage: OSImageItem?
-    @State private var renamingImage: OSImageItem?
-    @State private var renameDraft: String = ""
-    @State private var deletingImage: OSImageItem?
-
-    // OOBE reset confirmation state
-    @State private var oobeResetVolume: MountedVolumeInfo?
-
-    // Bootable USB & Direct Install sheet state
-    @State private var usbFlashInstaller: OfficialInstallerItem?
-    @State private var installOSInstaller: OfficialInstallerItem?
+    // Consolidated modal & alert state
+    @State private var activeSheet: BackupSheet?
+    @State private var activeAlert: BackupAlert?
 
     private var eligibleIdleIntelVolumes: [MountedVolumeInfo] {
         controller.mountedIntelSourceVolumes.filter {
@@ -75,6 +99,40 @@ struct BackupAndImagesView: View {
 
     private var downloadQueueJobs: [ParallelJobState] {
         controller.jobs.filter { $0.category == .download }.reversed()
+    }
+
+    private var installerQueueJobs: [ParallelJobState] {
+        controller.jobs.filter { job in
+            if job.category == .download { return true }
+            if job.category == .tdmRestore {
+                return job.title.hasPrefix("Bootable ")
+                    || job.title.hasPrefix("Install macOS ")
+                    || job.title.hasPrefix("Prepare External Drive")
+            }
+            return false
+        }.reversed()
+    }
+
+    private var isCustomBackupFilenameValid: Bool {
+        let trimmed = backupFileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return !trimmed.contains("/") && !trimmed.contains(":") && !trimmed.contains("..") && !trimmed.hasPrefix(".")
+    }
+
+    private var directMasterDerivedID: String {
+        let cleanedName = directMasterFileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedURL = directMasterURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawDerived: String
+        if !cleanedName.isEmpty {
+            rawDerived = cleanedName
+        } else {
+            let noQuery = trimmedURL.components(separatedBy: "?").first ?? trimmedURL
+            let last = (noQuery as NSString).lastPathComponent
+            rawDerived = last.isEmpty ? "Master_Restore.dmg" : last
+        }
+        let safeBase = AppController.sanitizeFileName(rawDerived, fallback: "Master_Restore")
+        let derivedName = safeBase.lowercased().hasSuffix(".dmg") ? safeBase : "\(safeBase).dmg"
+        return "direct-\(derivedName)"
     }
 
     var body: some View {
@@ -147,92 +205,77 @@ struct BackupAndImagesView: View {
                 await controller.refreshMasterFeed()
             }
         }
-        .sheet(item: $inspectingImage) { img in
-            ImageManifestSheet(image: img)
+        .onChange(of: controller.mountedIntelSourceVolumes.map(\.id)) { _, validIDs in
+            selectedSourceVolumeIDs.formIntersection(Set(validIDs))
         }
-        .sheet(item: $renamingImage) { img in
-            RenameImageSheet(image: img, initialName: renameDraft) { newName in
-                Task { await controller.renameImage(img, to: newName) }
-            }
+        .onChange(of: controller.masterFeedItems.map(\.id)) { _, validIDs in
+            selectedMasterFeedIDs.formIntersection(Set(validIDs))
         }
-        .sheet(item: $usbFlashInstaller) { installer in
-            BootableUSBSheet(controller: controller, installer: installer)
-        }
-        .sheet(item: $installOSInstaller) { installer in
-            InstallOSToDiskSheet(
-                controller: controller,
-                installer: installer
-            )
-        }
-        .sheet(isPresented: $showingExportMasterFeedSheet) {
-            ExportMasterFeedSheet(imageCount: controller.images.count) { baseURL in
-                controller.exportMasterFeedJSON(baseURL: baseURL)
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .inspectManifest(let img):
+                ImageManifestSheet(image: img)
+            case .renameImage(let img):
+                RenameImageSheet(image: img, initialName: img.fileName) { newName in
+                    Task { await controller.renameImage(img, to: newName) }
+                }
+            case .bootableUSB(let installer):
+                BootableUSBSheet(controller: controller, installer: installer)
+            case .installOS(let installer):
+                InstallOSToDiskSheet(controller: controller, installer: installer)
+            case .exportMasterFeed:
+                ExportMasterFeedSheet(imageCount: controller.images.count) { baseURL in
+                    controller.exportMasterFeedJSON(baseURL: baseURL)
+                }
             }
         }
         .alert(
-            "Delete Disk Image Permanently?",
+            activeAlert?.title ?? "",
             isPresented: Binding(
-                get: { deletingImage != nil },
-                set: { if !$0 { deletingImage = nil } }
-            )
-        ) {
-            Button("Cancel", role: .cancel) { deletingImage = nil }
-            Button("Delete Image", role: .destructive) {
-                if let img = deletingImage {
-                    deletingImage = nil
+                get: { activeAlert != nil },
+                set: { if !$0 { activeAlert = nil } }
+            ),
+            presenting: activeAlert
+        ) { alert in
+            switch alert {
+            case .deleteImage(let img):
+                Button("Cancel", role: .cancel) { activeAlert = nil }
+                Button("Delete Image", role: .destructive) {
+                    activeAlert = nil
                     Task { await controller.deleteImage(img) }
                 }
-            }
-        } message: {
-            if let img = deletingImage {
-                Text("This will permanently remove '\(img.fileName)' (and its .json manifest) from \(controller.activeDrivePath)/imgs, reclaiming \(img.formattedSize).")
-            }
-        }
-        .alert(
-            "Reset Volume to Clean 'Hello' Screen (OOBE)?",
-            isPresented: Binding(
-                get: { oobeResetVolume != nil },
-                set: { if !$0 { oobeResetVolume = nil } }
-            )
-        ) {
-            Button("Cancel", role: .cancel) { oobeResetVolume = nil }
-            Button(controller.dryRunMode ? "Simulate OOBE Reset" : "Reset OOBE Now", role: .destructive) {
-                if let vol = oobeResetVolume {
-                    oobeResetVolume = nil
+            case .resetOOBE(let vol):
+                Button("Cancel", role: .cancel) { activeAlert = nil }
+                Button(controller.dryRunMode ? "Simulate OOBE Reset" : "Reset OOBE Now", role: .destructive) {
+                    activeAlert = nil
                     Task { await controller.resetVolumeOOBE(volume: vol) }
                 }
-            }
-        } message: {
-            if let vol = oobeResetVolume {
-                Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")Removes .AppleSetupDone from '\(vol.volumeName)' (\(vol.mountPoint)) so restored Intel Macs boot straight to the clean macOS 'Hello' Setup Assistant.")
-            }
-        }
-        .alert("Overwrite Existing Disk Image(s)?", isPresented: $showingOverwriteAlert) {
-            Button("Cancel", role: .cancel) {
-                pendingBackupTargets.removeAll()
-                pendingBackupCustomName = nil
-                conflictingBackupNames.removeAll()
-            }
-            Button("Overwrite & Capture", role: .destructive) {
-                let targets = pendingBackupTargets
-                let customName = pendingBackupCustomName
-                let fmt = controller.defaultFormat
-                let cleanOOBE = cleanOOBEInImage
-                pendingBackupTargets.removeAll()
-                pendingBackupCustomName = nil
-                conflictingBackupNames.removeAll()
-                selectedSourceVolumeIDs.removeAll()
-                Task {
-                    await controller.runParallelBackupCaptures(
-                        volumes: targets,
-                        format: fmt,
-                        singleCustomFileName: customName,
-                        cleanOOBEInImage: cleanOOBE
-                    )
+            case .overwriteBackups(let targets, let customName, _):
+                Button("Cancel", role: .cancel) { activeAlert = nil }
+                Button("Overwrite & Capture", role: .destructive) {
+                    let fmt = controller.defaultFormat
+                    let cleanOOBE = cleanOOBEInImage
+                    activeAlert = nil
+                    selectedSourceVolumeIDs.removeAll()
+                    Task {
+                        await controller.runParallelBackupCaptures(
+                            volumes: targets,
+                            format: fmt,
+                            singleCustomFileName: customName,
+                            cleanOOBEInImage: cleanOOBE
+                        )
+                    }
                 }
             }
-        } message: {
-            Text("The following image(s) already exist in \(controller.activeDrivePath)/imgs and will be replaced:\n\n\(conflictingBackupNames.joined(separator: "\n"))")
+        } message: { alert in
+            switch alert {
+            case .deleteImage(let img):
+                Text("This will permanently remove '\(img.fileName)' (and its .json manifest) from \(controller.activeDrivePath)/imgs, reclaiming \(img.formattedSize).")
+            case .resetOOBE(let vol):
+                Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")Removes .AppleSetupDone from '\(vol.volumeName)' (\(vol.mountPoint)) so restored Intel Macs boot straight to the clean macOS 'Hello' Setup Assistant.")
+            case .overwriteBackups(_, _, let conflicts):
+                Text("The following image(s) already exist in \(controller.activeDrivePath)/imgs and will be replaced:\n\n\(conflicts.joined(separator: "\n"))")
+            }
         }
     }
 
@@ -262,9 +305,12 @@ struct BackupAndImagesView: View {
                 Button {
                     Task { await controller.generateMissingManifests() }
                 } label: {
-                    Label("Generate Missing Manifests", systemImage: "doc.badge.plus")
+                    Label(
+                        controller.runningMaintenanceKeys.contains("verify-all") ? "Generating…" : "Generate Missing Manifests",
+                        systemImage: "doc.badge.plus"
+                    )
                 }
-                .disabled(controller.images.isEmpty)
+                .disabled(controller.images.isEmpty || controller.runningMaintenanceKeys.contains("verify-all"))
             }
 
             if let breakdown = controller.storageBreakdown, breakdown.hasStaleStagingFiles {
@@ -282,11 +328,15 @@ struct BackupAndImagesView: View {
                     Button {
                         Task { await controller.cleanStaleStagingFiles() }
                     } label: {
-                        Label("Clean Stale Temp (\(breakdown.formattedStaleStaging))", systemImage: "trash.slash")
+                        Label(
+                            controller.isCleaningStaging ? "Cleaning…" : "Clean Stale Temp (\(breakdown.formattedStaleStaging))",
+                            systemImage: "trash.slash"
+                        )
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.orange)
                     .controlSize(.small)
+                    .disabled(controller.hasRunningJob || controller.isCleaningStaging)
                 }
                 .padding(10)
                 .background(Color.orange.opacity(0.12))
@@ -309,9 +359,12 @@ struct BackupAndImagesView: View {
             }
 
             if let verifyMsg = controller.verificationResultText {
+                let isVerifyFailure = verifyMsg.localizedCaseInsensitiveContains("mismatch")
+                    || verifyMsg.localizedCaseInsensitiveContains("failed")
+                    || verifyMsg.localizedCaseInsensitiveContains("error")
                 HStack {
-                    Image(systemName: verifyMsg.contains("MISMATCH") ? "xmark.octagon.fill" : "checkmark.seal.fill")
-                        .foregroundStyle(verifyMsg.contains("MISMATCH") ? .red : .green)
+                    Image(systemName: isVerifyFailure ? "xmark.octagon.fill" : "checkmark.seal.fill")
+                        .foregroundStyle(isVerifyFailure ? .red : .green)
                     Text(verifyMsg)
                         .font(.callout)
                         .textSelection(.enabled)
@@ -368,8 +421,10 @@ struct BackupAndImagesView: View {
                                 .disabled(controller.verifyingImageID != nil || controller.isVerifyingAllImages)
                             }
 
+                            let isImageBusy = controller.runningMaintenanceKeys.contains(img.id) || controller.verifyingImageID == img.id
+
                             Button("Inspect") {
-                                inspectingImage = img
+                                activeSheet = .inspectManifest(img)
                             }
                             .controlSize(.small)
 
@@ -381,7 +436,7 @@ struct BackupAndImagesView: View {
                                 }
 
                                 Button {
-                                    inspectingImage = img
+                                    activeSheet = .inspectManifest(img)
                                 } label: {
                                     Label("Inspect Manifest & SHA-256", systemImage: "doc.text.magnifyingglass")
                                 }
@@ -393,27 +448,30 @@ struct BackupAndImagesView: View {
                                 } label: {
                                     Label("Re-compress to ULFO (Fast LZFSE)", systemImage: "arrow.triangle.2.circlepath")
                                 }
+                                .disabled(isImageBusy)
 
                                 Button {
                                     Task { await controller.recompressImage(img, to: .udzo) }
                                 } label: {
                                     Label("Re-compress to UDZO (Legacy zlib)", systemImage: "archivebox")
                                 }
+                                .disabled(isImageBusy)
 
                                 Divider()
 
                                 Button {
-                                    renameDraft = img.fileName
-                                    renamingImage = img
+                                    activeSheet = .renameImage(img)
                                 } label: {
                                     Label("Rename Image…", systemImage: "pencil")
                                 }
+                                .disabled(isImageBusy)
 
                                 Button(role: .destructive) {
-                                    deletingImage = img
+                                    activeAlert = .deleteImage(img)
                                 } label: {
                                     Label("Delete Image…", systemImage: "trash")
                                 }
+                                .disabled(isImageBusy)
                             } label: {
                                 Image(systemName: "ellipsis.circle")
                             }
@@ -435,16 +493,9 @@ struct BackupAndImagesView: View {
                     )
             )
             .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                for provider in providers {
-                    provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                        if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                            Task { @MainActor in
-                                await controller.importDroppedDMGs([url])
-                            }
-                        }
-                    }
+                handleFileURLDrop(providers: providers) { urls in
+                    await controller.importDroppedDMGs(urls)
                 }
-                return true
             }
         }
     }
@@ -552,10 +603,12 @@ struct BackupAndImagesView: View {
                                 .disabled(!canSelect)
 
                                 if vol.isIntelSystemVolume && !vol.isOOBEReady && vol.mountPoint != "/" && !isBusy {
-                                    Button("Reset OOBE") {
-                                        oobeResetVolume = vol
+                                    let isOOBEBusy = controller.runningMaintenanceKeys.contains(vol.id)
+                                    Button(isOOBEBusy ? "Resetting…" : "Reset OOBE") {
+                                        activeAlert = .resetOOBE(vol)
                                     }
                                     .controlSize(.small)
+                                    .disabled(isOOBEBusy)
                                     .help("Removes .AppleSetupDone directly on the source volume so it boots to the macOS 'Hello' screen.")
                                 }
                             }
@@ -576,6 +629,12 @@ struct BackupAndImagesView: View {
                                 .frame(width: 90, alignment: .trailing)
                             TextField("e.g. Sequoia_15.3.dmg", text: $backupFileName)
                                 .textFieldStyle(.roundedBorder)
+                        }
+                        if !backupFileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isCustomBackupFilenameValid {
+                            Text("Filename cannot contain '/', ':', '..', or start with a dot.")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .padding(.leading, 98)
                         }
                     } else {
                         HStack {
@@ -643,7 +702,7 @@ struct BackupAndImagesView: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(
                     selectedSourceVolumes.isEmpty
-                    || (selectedSourceVolumes.count == 1 && backupFileName.trimmingCharacters(in: .whitespaces).isEmpty)
+                    || (selectedSourceVolumes.count == 1 && !isCustomBackupFilenameValid)
                     || (!controller.dryRunMode && !spaceReport.hasEnoughSpace)
                 )
             }
@@ -659,21 +718,35 @@ struct BackupAndImagesView: View {
         guard !targets.isEmpty else { return }
         let customName = targets.count == 1 ? backupFileName.trimmingCharacters(in: .whitespacesAndNewlines) : nil
 
-        let plannedNames: [String] = targets.map { vol in
+        var plannedNames: [String] = []
+        var usedLower: Set<String> = []
+        for vol in targets {
             let raw = (targets.count == 1 && !(customName ?? "").isEmpty)
                 ? (customName ?? "")
                 : AppController.defaultBackupFileName(for: vol)
-            return raw.lowercased().hasSuffix(".dmg") ? raw : "\(raw).dmg"
+            let safeBase = AppController.sanitizeFileName(raw, fallback: "Intel_Backup_\(vol.deviceIdentifier)")
+            var sanitized = safeBase.lowercased().hasSuffix(".dmg") ? safeBase : "\(safeBase).dmg"
+            if targets.count > 1 || usedLower.contains(sanitized.lowercased()) {
+                let stem = String(sanitized.dropLast(4))
+                let devSuffix = AppController.sanitizeFileName(vol.deviceIdentifier, fallback: "vol")
+                if !stem.lowercased().hasSuffix("_\(devSuffix.lowercased())") {
+                    sanitized = "\(stem)_\(devSuffix).dmg"
+                }
+            }
+            var idx = 2
+            while usedLower.contains(sanitized.lowercased()) {
+                sanitized = "\(String(sanitized.dropLast(4)))_\(idx).dmg"
+                idx += 1
+            }
+            usedLower.insert(sanitized.lowercased())
+            plannedNames.append(sanitized)
         }
 
         let existingLower = Set(controller.images.map { $0.fileName.lowercased() })
         let conflicts = plannedNames.filter { existingLower.contains($0.lowercased()) }
 
         if !conflicts.isEmpty && !controller.dryRunMode {
-            pendingBackupTargets = targets
-            pendingBackupCustomName = customName
-            conflictingBackupNames = conflicts
-            showingOverwriteAlert = true
+            activeAlert = .overwriteBackups(targets: targets, customName: customName, conflicts: conflicts)
             return
         }
 
@@ -752,7 +825,7 @@ struct BackupAndImagesView: View {
                         .disabled(controller.isRefreshingMasterFeed || controller.masterFeedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                         Button {
-                            showingExportMasterFeedSheet = true
+                            activeSheet = .exportMasterFeed
                         } label: {
                             Label("Export My Drive as images.json", systemImage: "square.and.arrow.up")
                         }
@@ -918,6 +991,7 @@ struct BackupAndImagesView: View {
 
                         Spacer()
 
+                        let isDirectBusy = controller.runningMasterDownloadIDs.contains(directMasterDerivedID)
                         Button {
                             let url = directMasterURL
                             let name = directMasterFileName
@@ -931,13 +1005,16 @@ struct BackupAndImagesView: View {
                             }
                         } label: {
                             Label(
-                                controller.dryRunMode ? "Simulate Direct Download" : "Download Master .dmg → Drive",
+                                isDirectBusy
+                                    ? "Downloading…"
+                                    : (controller.dryRunMode ? "Simulate Direct Download" : "Download Master .dmg → Drive"),
                                 systemImage: "arrow.down.to.line.circle.fill"
                             )
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(
-                            directMasterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            isDirectBusy
+                            || directMasterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             || (!controller.dryRunMode && !controller.downloadSpaceReport(count: 1).hasEnoughSpace)
                         )
                     }
@@ -1081,7 +1158,7 @@ struct BackupAndImagesView: View {
 
                             if item.isInstalledLocally {
                                 Button {
-                                    installOSInstaller = item
+                                    activeSheet = .installOS(item)
                                 } label: {
                                     Label("Install → External Drive", systemImage: "externaldrive.fill.badge.plus")
                                 }
@@ -1090,7 +1167,7 @@ struct BackupAndImagesView: View {
                                 .help("Install macOS onto an external USB/Thunderbolt hard drive, SSD, or single external partition (supports Prepare Drive + Apple Installer GUI, Bootable External Drive, and Direct CLI startosinstall on Apple Silicon & Intel).")
 
                                 Button {
-                                    usbFlashInstaller = item
+                                    activeSheet = .bootableUSB(item)
                                 } label: {
                                     Label("Flash → USB / Drive", systemImage: "externaldrive.badge.bolt")
                                 }
@@ -1136,22 +1213,50 @@ struct BackupAndImagesView: View {
                     )
             )
             .onDrop(of: [.fileURL], isTargeted: $isInstallerDropTargeted) { providers in
-                for provider in providers {
+                handleFileURLDrop(providers: providers) { urls in
+                    await controller.addLocalInstallerURLs(urls)
+                }
+            }
+
+            if !installerQueueJobs.isEmpty {
+                jobQueueCard(title: "Active & Recent Installer & External Drive Jobs (\(installerQueueJobs.count))", jobs: installerQueueJobs)
+            }
+        }
+    }
+
+    private func handleFileURLDrop(
+        providers: [NSItemProvider],
+        onURLs: @escaping @MainActor ([URL]) async -> Void
+    ) -> Bool {
+        let matching = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !matching.isEmpty else { return false }
+
+        Task {
+            var collected: [URL] = []
+            for provider in matching {
+                let url: URL? = await withCheckedContinuation { continuation in
                     provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                        if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                            Task { @MainActor in
-                                await controller.addLocalInstallerURLs([url])
-                            }
+                        if let u = item as? URL {
+                            continuation.resume(returning: u)
+                        } else if let data = item as? Data,
+                                  let u = URL(dataRepresentation: data, relativeTo: nil) {
+                            continuation.resume(returning: u)
+                        } else if let str = item as? String, let u = URL(string: str), u.isFileURL {
+                            continuation.resume(returning: u)
+                        } else {
+                            continuation.resume(returning: nil)
                         }
                     }
                 }
-                return true
+                if let url {
+                    collected.append(url)
+                }
             }
-
-            if !downloadQueueJobs.isEmpty {
-                jobQueueCard(title: "Active & Recent Installer Downloads (\(downloadQueueJobs.count))", jobs: downloadQueueJobs)
+            if !collected.isEmpty {
+                await onURLs(collected)
             }
         }
+        return true
     }
 
     private func iconForInstaller(_ item: OfficialInstallerItem) -> String {
@@ -1216,10 +1321,12 @@ struct BackupAndImagesView: View {
                             }
 
                             if job.isRunning {
-                                Button("Cancel", role: .destructive) {
+                                let isCancelling = controller.cancellingJobIDs.contains(job.id)
+                                Button(isCancelling ? "Cancelling…" : "Cancel", role: .destructive) {
                                     Task { await controller.cancelJob(id: job.id) }
                                 }
                                 .controlSize(.small)
+                                .disabled(isCancelling)
                             }
                         }
                         .padding(8)
@@ -1379,6 +1486,27 @@ private struct RenameImageSheet: View {
         self._newName = State(initialValue: initialName)
     }
 
+    private var normalizedName: String {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        return trimmed.lowercased().hasSuffix(".dmg") ? trimmed : "\(trimmed).dmg"
+    }
+
+    private var validationError: String? {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.contains("/") || trimmed.contains(":") || trimmed.contains("..") || trimmed.hasPrefix(".") {
+            return "Filename cannot contain '/', ':', '..', or start with a dot."
+        }
+        return nil
+    }
+
+    private var canRename: Bool {
+        validationError == nil
+            && !normalizedName.isEmpty
+            && normalizedName.caseInsensitiveCompare(image.fileName) != .orderedSame
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Rename Disk Image")
@@ -1388,15 +1516,20 @@ private struct RenameImageSheet: View {
                 .foregroundStyle(.secondary)
             TextField("New filename (.dmg)", text: $newName)
                 .textFieldStyle(.roundedBorder)
+            if let err = validationError {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Rename") {
-                    onConfirm(newName)
+                    onConfirm(normalizedName)
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newName == image.fileName)
+                .disabled(!canRename)
             }
         }
         .padding(18)
@@ -1412,6 +1545,11 @@ private enum ExternalTargetScope: String, CaseIterable, Identifiable {
 }
 
 private struct BootableUSBSheet: View {
+    private enum PendingTarget {
+        case wholeDisk(ConnectedDiskInfo, String)
+        case singlePartition(MountedVolumeInfo)
+    }
+
     @Bindable var controller: AppController
     let installer: OfficialInstallerItem
     @Environment(\.dismiss) private var dismiss
@@ -1420,7 +1558,7 @@ private struct BootableUSBSheet: View {
     @State private var selectedDiskID: String?
     @State private var selectedVolumeID: String?
     @State private var volumeName: String
-    @State private var showingConfirm = false
+    @State private var pendingConfirm: PendingTarget?
 
     init(controller: AppController, installer: OfficialInstallerItem) {
         self.controller = controller
@@ -1428,12 +1566,26 @@ private struct BootableUSBSheet: View {
         self._volumeName = State(initialValue: "Install macOS \(installer.osName)")
     }
 
+    private var availableDisks: [ConnectedDiskInfo] {
+        controller.tdmCandidateDisks.filter { !controller.runningTargetDiskIDs.contains($0.id) }
+    }
+
+    private var availablePartitionVolumes: [MountedVolumeInfo] {
+        let busyVolumeIDs = Set(
+            controller.connectedDisks
+                .filter { controller.runningTargetDiskIDs.contains($0.id) }
+                .flatMap(\.volumes)
+                .map(\.id)
+        )
+        return controller.externalPartitionVolumes.filter { !busyVolumeIDs.contains($0.id) }
+    }
+
     private var selectedDisk: ConnectedDiskInfo? {
-        controller.tdmCandidateDisks.first { $0.id == selectedDiskID }
+        availableDisks.first { $0.id == selectedDiskID }
     }
 
     private var selectedVolume: MountedVolumeInfo? {
-        controller.externalPartitionVolumes.first { $0.id == selectedVolumeID }
+        availablePartitionVolumes.first { $0.id == selectedVolumeID }
     }
 
     private var canProceed: Bool {
@@ -1464,18 +1616,18 @@ private struct BootableUSBSheet: View {
             .pickerStyle(.segmented)
 
             if targetScope == .wholeDisk {
-                if controller.tdmCandidateDisks.isEmpty {
+                if availableDisks.isEmpty {
                     ContentUnavailableView(
-                        "No Eligible External USB / Hard Drives Found",
+                        "No Eligible Idle External Drives Found",
                         systemImage: "externaldrive.badge.xmark",
-                        description: Text("Connect an external USB flash drive, SSD, or hard drive (16 GB+ recommended). Host internal disks and your active imaging drive are automatically excluded.")
+                        description: Text("Connect an external USB flash drive, SSD, or hard drive (16 GB+ recommended). Host internal disks, busy disks, and your active imaging drive are automatically excluded.")
                     )
                     .frame(minHeight: 150)
                 } else {
                     Text("Select External Drive (whole disk will be ERASED to Mac OS Extended + GPT):")
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
-                    List(controller.tdmCandidateDisks, selection: $selectedDiskID) { disk in
+                    List(availableDisks, selection: $selectedDiskID) { disk in
                         HStack {
                             Image(systemName: disk.isThunderbolt ? "bolt.horizontal.circle.fill" : "externaldrive.fill")
                                 .foregroundStyle(disk.isThunderbolt ? .orange : .blue)
@@ -1501,18 +1653,18 @@ private struct BootableUSBSheet: View {
                     }
                 }
             } else {
-                if controller.externalPartitionVolumes.isEmpty {
+                if availablePartitionVolumes.isEmpty {
                     ContentUnavailableView(
-                        "No Eligible External Partitions Found",
+                        "No Eligible Idle External Partitions Found",
                         systemImage: "externaldrive.badge.xmark",
-                        description: Text("Mount an external hard drive partition (16 GB+ recommended). Host internal volumes and your active imaging volume (\(controller.activeDrivePath)) are automatically protected.")
+                        description: Text("Mount an external hard drive partition (16 GB+ recommended). Host internal volumes, busy disks, and your active imaging volume (\(controller.activeDrivePath)) are automatically protected.")
                     )
                     .frame(minHeight: 150)
                 } else {
                     Text("Select External Partition (ONLY this partition will be erased; other partitions stay untouched):")
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
-                    List(controller.externalPartitionVolumes, selection: $selectedVolumeID) { vol in
+                    List(availablePartitionVolumes, selection: $selectedVolumeID) { vol in
                         HStack {
                             Image(systemName: "externaldrive.fill.badge.checkmark")
                                 .foregroundStyle(.teal)
@@ -1543,7 +1695,11 @@ private struct BootableUSBSheet: View {
                         ? "Simulate Flash (Dry-Run)"
                         : (targetScope == .wholeDisk ? "Erase Drive & Create Bootable Installer" : "Erase Partition & Write Installer")
                 ) {
-                    showingConfirm = true
+                    if targetScope == .wholeDisk, let disk = selectedDisk {
+                        pendingConfirm = .wholeDisk(disk, volumeName)
+                    } else if targetScope == .singlePartition, let vol = selectedVolume {
+                        pendingConfirm = .singlePartition(vol)
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(controller.dryRunMode ? .orange : .red)
@@ -1552,12 +1708,20 @@ private struct BootableUSBSheet: View {
         }
         .padding(18)
         .frame(minWidth: 560, minHeight: 390)
-        .alert("Confirm Erase & Create Bootable Installer", isPresented: $showingConfirm) {
-            Button("Cancel", role: .cancel) {}
+        .alert(
+            "Confirm Erase & Create Bootable Installer",
+            isPresented: Binding(
+                get: { pendingConfirm != nil },
+                set: { if !$0 { pendingConfirm = nil } }
+            ),
+            presenting: pendingConfirm
+        ) { target in
+            Button("Cancel", role: .cancel) { pendingConfirm = nil }
             Button(controller.dryRunMode ? "Simulate Flash" : "Erase & Write Installer", role: .destructive) {
-                if targetScope == .wholeDisk, let disk = selectedDisk {
-                    let chosenName = volumeName
-                    dismiss()
+                pendingConfirm = nil
+                dismiss()
+                switch target {
+                case .wholeDisk(let disk, let chosenName):
                     Task {
                         await controller.flashInstallerToUSB(
                             installer: installer,
@@ -1565,8 +1729,7 @@ private struct BootableUSBSheet: View {
                             volumeName: chosenName
                         )
                     }
-                } else if targetScope == .singlePartition, let vol = selectedVolume {
-                    dismiss()
+                case .singlePartition(let vol):
                     Task {
                         await controller.flashInstallerToExternalVolume(
                             installer: installer,
@@ -1575,10 +1738,11 @@ private struct BootableUSBSheet: View {
                     }
                 }
             }
-        } message: {
-            if targetScope == .wholeDisk, let disk = selectedDisk {
+        } message: { target in
+            switch target {
+            case .wholeDisk(let disk, _):
                 Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")This will ERASE ALL DATA on \(disk.deviceNode) (\(disk.mediaName) — \(disk.formattedSize)) and write a bootable \(installer.title) installer.")
-            } else if let vol = selectedVolume {
+            case .singlePartition(let vol):
                 Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")This will ERASE ONLY the partition '\(vol.volumeName)' (\(vol.mountPoint) • \(vol.formattedSize)) and write a bootable \(installer.title) installer. Other partitions on the same external hard drive will remain untouched.")
             }
         }
@@ -1586,6 +1750,14 @@ private struct BootableUSBSheet: View {
 }
 
 private struct InstallOSToDiskSheet: View {
+    private struct PendingOperation {
+        let mode: ExternalInstallMode
+        let disk: ConnectedDiskInfo?
+        let volume: MountedVolumeInfo?
+        let volumeName: String
+        let ownerUser: String?
+    }
+
     @Bindable var controller: AppController
     let installer: OfficialInstallerItem
     @Environment(\.dismiss) private var dismiss
@@ -1596,7 +1768,7 @@ private struct InstallOSToDiskSheet: View {
     @State private var selectedVolumeID: String?
     @State private var volumeName: String
     @State private var ownerUser: String = NSUserName()
-    @State private var showingConfirm = false
+    @State private var pendingOperation: PendingOperation?
 
     init(controller: AppController, installer: OfficialInstallerItem) {
         self.controller = controller
@@ -1611,12 +1783,30 @@ private struct InstallOSToDiskSheet: View {
         installer.osMajor > 0 && installer.osMajor < controller.hostOSMajor
     }
 
+    private var isGUIModeBlockedByHostOS: Bool {
+        selectedMode == .prepareAndLaunchGUI && isInstallerOlderThanHost && !controller.dryRunMode
+    }
+
+    private var availableDisks: [ConnectedDiskInfo] {
+        controller.tdmCandidateDisks.filter { !controller.runningTargetDiskIDs.contains($0.id) }
+    }
+
+    private var availablePartitionVolumes: [MountedVolumeInfo] {
+        let busyVolumeIDs = Set(
+            controller.connectedDisks
+                .filter { controller.runningTargetDiskIDs.contains($0.id) }
+                .flatMap(\.volumes)
+                .map(\.id)
+        )
+        return controller.externalPartitionVolumes.filter { !busyVolumeIDs.contains($0.id) }
+    }
+
     private var selectedDisk: ConnectedDiskInfo? {
-        controller.tdmCandidateDisks.first { $0.id == selectedDiskID }
+        availableDisks.first { $0.id == selectedDiskID }
     }
 
     private var selectedVolume: MountedVolumeInfo? {
-        controller.externalPartitionVolumes.first { $0.id == selectedVolumeID }
+        availablePartitionVolumes.first { $0.id == selectedVolumeID }
     }
 
     private var usesSinglePartition: Bool {
@@ -1624,7 +1814,8 @@ private struct InstallOSToDiskSheet: View {
     }
 
     private var canProceed: Bool {
-        usesSinglePartition ? (selectedVolume != nil) : (selectedDisk != nil)
+        guard !isGUIModeBlockedByHostOS else { return false }
+        return usesSinglePartition ? (selectedVolume != nil) : (selectedDisk != nil)
     }
 
     private var primaryButtonTitle: String {
@@ -1644,7 +1835,7 @@ private struct InstallOSToDiskSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Install macOS to External Hard Drive / SSD")
@@ -1659,165 +1850,171 @@ private struct InstallOSToDiskSheet: View {
 
             Divider()
 
-            // Install Mode Selector (3 working modes across Apple Silicon & Intel Host Macs)
-            VStack(alignment: .leading, spacing: 6) {
-                Text("External Hard Drive Install Method:")
-                    .font(.caption.bold())
-                    .foregroundStyle(.secondary)
-                Picker("Install Mode", selection: $selectedMode) {
-                    ForEach(ExternalInstallMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: selectedMode) { _, newMode in
-                    if newMode == .bootableExternalDrive {
-                        if volumeName == "Macintosh HD" || volumeName.isEmpty {
-                            volumeName = "Install macOS \(installer.osName)"
-                        }
-                    } else {
-                        targetScope = .wholeDisk
-                        if volumeName.hasPrefix("Install macOS") || volumeName.isEmpty {
-                            volumeName = "Macintosh HD"
-                        }
-                    }
-                }
-
-                Text(selectedMode.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            // Informative (Non-Blocking) Host Environment & Compatibility Guidance
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Image(systemName: "info.circle.fill")
-                        .foregroundStyle(isInstallerOlderThanHost ? .orange : .blue)
-                    Text("Host: \(controller.isHostIntel ? "Intel (x86_64)" : "Apple Silicon (arm64)") • macOS \(controller.hostOSVersionString) • SIP \(controller.isSIPEnabled ? "Enabled" : "Disabled")")
-                        .font(.caption.bold())
-                    Spacer()
-                }
-
-                if isInstallerOlderThanHost {
-                    Text("Apple prevents running an older macOS \(installer.osMajor) installer GUI from inside newer macOS \(controller.hostOSVersionString). 'Bootable External Drive' is pre-selected and works immediately for ANY macOS version — or restore a Golden Master .dmg directly onto your external SSD in 3–5 minutes.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button {
-                        dismiss()
-                        controller.selectedSection = .tdmRestore
-                    } label: {
-                        Label("Or Restore Master .dmg to External Hard Drive (3–5 min) →", systemImage: "bolt.horizontal.circle.fill")
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
-                } else if selectedMode == .directStartOSInstall && controller.isSIPEnabled {
-                    Text("SIP is currently Enabled — Apple's startosinstall typically hides --volume in normal macOS boot (the engine checks before erasing your drive). Use 'Prepare Drive + Open Installer' for SIP-safe installation onto an external hard drive.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background((isInstallerOlderThanHost ? Color.orange : Color.blue).opacity(0.09))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-
-            // Whole Drive vs Single Partition toggle (for Bootable External Drive mode)
-            if selectedMode == .bootableExternalDrive {
-                Picker("Target Scope", selection: $targetScope) {
-                    ForEach(ExternalTargetScope.allCases) { scope in
-                        Text(scope.rawValue).tag(scope)
-                    }
-                }
-                .pickerStyle(.segmented)
-            }
-
-            // Target External Drive or External Partition Picker
-            if usesSinglePartition {
-                if controller.externalPartitionVolumes.isEmpty {
-                    ContentUnavailableView(
-                        "No Eligible External Partitions Found",
-                        systemImage: "externaldrive.badge.xmark",
-                        description: Text("Connect an external hard drive with a mounted partition (16 GB+ recommended). Host internal volumes and \(controller.activeDrivePath) are automatically protected.")
-                    )
-                    .frame(minHeight: 130)
-                } else {
-                    Text("Select External Partition (ONLY this partition will be erased; other partitions stay safe):")
-                        .font(.caption.bold())
-                        .foregroundStyle(.secondary)
-                    List(controller.externalPartitionVolumes, selection: $selectedVolumeID) { vol in
-                        HStack {
-                            Image(systemName: "externaldrive.fill.badge.checkmark")
-                                .foregroundStyle(.teal)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(vol.volumeName)  (\(vol.mountPoint))")
-                                    .font(.subheadline.bold())
-                                Text("\(vol.formattedSize) • \(vol.formattedFree) free • \(vol.deviceIdentifier)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                        }
-                        .tag(vol.id)
-                    }
-                    .frame(minHeight: 130)
-                }
-            } else {
-                if controller.tdmCandidateDisks.isEmpty {
-                    ContentUnavailableView(
-                        "No Eligible External Hard Drives / SSDs Found",
-                        systemImage: "externaldrive.badge.xmark",
-                        description: Text("Connect an external USB or Thunderbolt hard drive / SSD, or an Intel Mac in Target Disk Mode (T). Host internal disks and your active imaging drive are automatically protected.")
-                    )
-                    .frame(minHeight: 130)
-                } else {
-                    Text(
-                        selectedMode == .bootableExternalDrive
-                            ? "Select External Hard Drive / SSD (will be ERASED to Mac OS Extended + GPT):"
-                            : "Select External Hard Drive / SSD (will be ERASED to APFS '\(volumeName.isEmpty ? "Macintosh HD" : volumeName)'):"
-                    )
-                    .font(.caption.bold())
-                    .foregroundStyle(.secondary)
-
-                    List(controller.tdmCandidateDisks, selection: $selectedDiskID) { disk in
-                        HStack {
-                            Image(systemName: disk.isThunderbolt ? "bolt.horizontal.circle.fill" : "externaldrive.fill")
-                                .foregroundStyle(disk.isThunderbolt ? .orange : .blue)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(disk.deviceNode) — \(disk.mediaName)")
-                                    .font(.subheadline.bold())
-                                Text("\(disk.formattedSize) • Bus: \(disk.busProtocol)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                        }
-                        .tag(disk.id)
-                    }
-                    .frame(minHeight: 130)
-                }
-
-                // Volume Name & Optional Apple Silicon Owner Username
-                HStack(spacing: 12) {
-                    HStack(spacing: 6) {
-                        Text("Volume Name:")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    // Install Mode Selector (3 working modes across Apple Silicon & Intel Host Macs)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("External Hard Drive Install Method:")
                             .font(.caption.bold())
                             .foregroundStyle(.secondary)
-                        TextField("Macintosh HD", text: $volumeName)
-                            .textFieldStyle(.roundedBorder)
+                        Picker("Install Mode", selection: $selectedMode) {
+                            ForEach(ExternalInstallMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .onChange(of: selectedMode) { _, newMode in
+                            if newMode == .bootableExternalDrive {
+                                if volumeName == "Macintosh HD" || volumeName.isEmpty {
+                                    volumeName = "Install macOS \(installer.osName)"
+                                }
+                            } else {
+                                targetScope = .wholeDisk
+                                if volumeName.hasPrefix("Install macOS") || volumeName.isEmpty {
+                                    volumeName = "Macintosh HD"
+                                }
+                            }
+                        }
+
+                        Text(selectedMode.subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
 
-                    if selectedMode == .directStartOSInstall && !controller.isHostIntel {
-                        HStack(spacing: 6) {
-                            Text("Admin User:")
+                    // Informative Host Environment & Compatibility Guidance
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Image(systemName: isGUIModeBlockedByHostOS ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                                .foregroundStyle(isInstallerOlderThanHost ? .orange : .blue)
+                            Text("Host: \(controller.isHostIntel ? "Intel (x86_64)" : "Apple Silicon (arm64)") • macOS \(controller.hostOSVersionString) • SIP \(controller.isSIPEnabled ? "Enabled" : "Disabled")")
+                                .font(.caption.bold())
+                            Spacer()
+                        }
+
+                        if isInstallerOlderThanHost {
+                            Text("Apple prevents running an older macOS \(installer.osMajor) installer GUI from inside newer macOS \(controller.hostOSVersionString). Use 'Bootable External Drive' (works immediately for ANY macOS version) — or restore a Golden Master .dmg directly onto your external SSD in 3–5 minutes.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Button {
+                                dismiss()
+                                controller.selectedSection = .tdmRestore
+                            } label: {
+                                Label("Or Restore Master .dmg to External Hard Drive (3–5 min) →", systemImage: "bolt.horizontal.circle.fill")
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.bordered)
+                        } else if selectedMode == .directStartOSInstall && controller.isSIPEnabled {
+                            Text("SIP is currently Enabled — Apple's startosinstall typically hides --volume in normal macOS boot (the engine checks before erasing your drive). Use 'Prepare Drive + Open Installer' for SIP-safe installation onto an external hard drive.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background((isInstallerOlderThanHost ? Color.orange : Color.blue).opacity(0.09))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                    // Whole Drive vs Single Partition toggle (for Bootable External Drive mode)
+                    if selectedMode == .bootableExternalDrive {
+                        Picker("Target Scope", selection: $targetScope) {
+                            ForEach(ExternalTargetScope.allCases) { scope in
+                                Text(scope.rawValue).tag(scope)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
+                    // Target External Drive or External Partition Picker
+                    if usesSinglePartition {
+                        if availablePartitionVolumes.isEmpty {
+                            ContentUnavailableView(
+                                "No Eligible Idle External Partitions Found",
+                                systemImage: "externaldrive.badge.xmark",
+                                description: Text("Connect an external hard drive with a mounted partition (16 GB+ recommended). Host internal volumes, busy disks, and \(controller.activeDrivePath) are automatically protected.")
+                            )
+                            .frame(minHeight: 130)
+                        } else {
+                            Text("Select External Partition (ONLY this partition will be erased; other partitions stay safe):")
                                 .font(.caption.bold())
                                 .foregroundStyle(.secondary)
-                            TextField("Volume Owner", text: $ownerUser)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 140)
+                            List(availablePartitionVolumes, selection: $selectedVolumeID) { vol in
+                                HStack {
+                                    Image(systemName: "externaldrive.fill.badge.checkmark")
+                                        .foregroundStyle(.teal)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("\(vol.volumeName)  (\(vol.mountPoint))")
+                                            .font(.subheadline.bold())
+                                        Text("\(vol.formattedSize) • \(vol.formattedFree) free • \(vol.deviceIdentifier)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                }
+                                .tag(vol.id)
+                            }
+                            .frame(minHeight: 130)
+                        }
+                    } else {
+                        if availableDisks.isEmpty {
+                            ContentUnavailableView(
+                                "No Eligible Idle External Hard Drives / SSDs Found",
+                                systemImage: "externaldrive.badge.xmark",
+                                description: Text("Connect an external USB or Thunderbolt hard drive / SSD, or an Intel Mac in Target Disk Mode (T). Host internal disks, busy disks, and your active imaging drive are automatically protected.")
+                            )
+                            .frame(minHeight: 130)
+                        } else {
+                            Text(
+                                selectedMode == .bootableExternalDrive
+                                    ? "Select External Hard Drive / SSD (will be ERASED to Mac OS Extended + GPT):"
+                                    : "Select External Hard Drive / SSD (will be ERASED to APFS '\(volumeName.isEmpty ? "Macintosh HD" : volumeName)'):"
+                            )
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+
+                            List(availableDisks, selection: $selectedDiskID) { disk in
+                                HStack {
+                                    Image(systemName: disk.isThunderbolt ? "bolt.horizontal.circle.fill" : "externaldrive.fill")
+                                        .foregroundStyle(disk.isThunderbolt ? .orange : .blue)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("\(disk.deviceNode) — \(disk.mediaName)")
+                                            .font(.subheadline.bold())
+                                        Text("\(disk.formattedSize) • Bus: \(disk.busProtocol)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                }
+                                .tag(disk.id)
+                            }
+                            .frame(minHeight: 130)
+                        }
+
+                        // Volume Name & Optional Apple Silicon Owner Username
+                        HStack(spacing: 12) {
+                            HStack(spacing: 6) {
+                                Text("Volume Name:")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.secondary)
+                                TextField("Macintosh HD", text: $volumeName)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+
+                            if selectedMode == .directStartOSInstall && !controller.isHostIntel {
+                                HStack(spacing: 6) {
+                                    Text("Admin User:")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.secondary)
+                                    TextField("Volume Owner", text: $ownerUser)
+                                        .textFieldStyle(.roundedBorder)
+                                        .frame(width: 140)
+                                }
+                            }
                         }
                     }
                 }
             }
+
+            Divider()
 
             HStack {
                 Button {
@@ -1827,7 +2024,14 @@ private struct InstallOSToDiskSheet: View {
                 }
                 Spacer()
                 Button(primaryButtonTitle) {
-                    showingConfirm = true
+                    let user = (selectedMode == .directStartOSInstall && !controller.isHostIntel) ? ownerUser : nil
+                    pendingOperation = PendingOperation(
+                        mode: selectedMode,
+                        disk: usesSinglePartition ? nil : selectedDisk,
+                        volume: usesSinglePartition ? selectedVolume : nil,
+                        volumeName: volumeName,
+                        ownerUser: user
+                    )
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(controller.dryRunMode ? .orange : (selectedMode == .prepareAndLaunchGUI ? .blue : .red))
@@ -1836,32 +2040,35 @@ private struct InstallOSToDiskSheet: View {
         }
         .padding(18)
         .frame(minWidth: 620, minHeight: 500)
-        .alert("Confirm External Drive Operation", isPresented: $showingConfirm) {
-            Button("Cancel", role: .cancel) {}
+        .alert(
+            "Confirm External Drive Operation",
+            isPresented: Binding(
+                get: { pendingOperation != nil },
+                set: { if !$0 { pendingOperation = nil } }
+            ),
+            presenting: pendingOperation
+        ) { op in
+            Button("Cancel", role: .cancel) { pendingOperation = nil }
             Button(controller.dryRunMode ? "Run Simulation" : "Erase & Continue", role: .destructive) {
-                let mode = selectedMode
-                let disk = selectedDisk
-                let vol = usesSinglePartition ? selectedVolume : nil
-                let chosenName = volumeName
-                let user = (mode == .directStartOSInstall && !controller.isHostIntel) ? ownerUser : nil
+                pendingOperation = nil
                 dismiss()
                 Task {
                     await controller.installMacOSToTargetDisk(
                         installer: installer,
-                        targetDisk: disk,
-                        targetVolume: vol,
-                        mode: mode,
-                        volumeName: chosenName,
-                        ownerUser: user
+                        targetDisk: op.disk,
+                        targetVolume: op.volume,
+                        mode: op.mode,
+                        volumeName: op.volumeName,
+                        ownerUser: op.ownerUser
                     )
                 }
             }
-        } message: {
-            if usesSinglePartition, let vol = selectedVolume {
+        } message: { op in
+            if let vol = op.volume {
                 Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")This will ERASE ONLY partition '\(vol.volumeName)' (\(vol.mountPoint) — \(vol.formattedSize)) and write a bootable \(installer.title) installer. Other partitions on the same external drive remain untouched.")
-            } else if let disk = selectedDisk {
-                let effectiveName = volumeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Macintosh HD" : volumeName
-                switch selectedMode {
+            } else if let disk = op.disk {
+                let effectiveName = op.volumeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Macintosh HD" : op.volumeName
+                switch op.mode {
                 case .prepareAndLaunchGUI:
                     Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")This will ERASE \(disk.deviceNode) (\(disk.mediaName) — \(disk.formattedSize)) to APFS '\(effectiveName)' and launch Apple's '\(installer.title)' GUI installer so you can select '\(effectiveName)' via 'Show All Disks…'.")
                 case .bootableExternalDrive:

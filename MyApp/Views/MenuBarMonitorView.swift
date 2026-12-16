@@ -55,11 +55,17 @@ struct MenuBarMonitorView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text(controller.permissionsActionRequiredCount == 0
-                     ? "All Ready"
-                     : "\(controller.permissionsActionRequiredCount) Attention")
-                    .font(.caption.bold())
-                    .foregroundStyle(controller.permissionsActionRequiredCount == 0 ? .green : .orange)
+                if controller.managedPermissions.isEmpty {
+                    Text("Checking…")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(controller.permissionsActionRequiredCount == 0
+                         ? "All Ready"
+                         : "\(controller.permissionsActionRequiredCount) Attention")
+                        .font(.caption.bold())
+                        .foregroundStyle(controller.permissionsActionRequiredCount == 0 ? .green : .orange)
+                }
             }
 
             if controller.isPreventingSleep {
@@ -89,35 +95,14 @@ struct MenuBarMonitorView: View {
 
             if !controller.runningJobs.isEmpty {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(controller.runningJobs) { job in
-                            let state = job.asActiveJobState()
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    Text(job.title)
-                                        .font(.caption.bold())
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text("\(Int(job.progress * 100))%")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                                ProgressView(value: job.progress)
-                                HStack {
-                                    Text(job.currentStep)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text(state.formattedElapsed(now: context.date))
-                                        .monospacedDigit()
-                                }
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(controller.runningJobs) { job in
+                                runningJobRow(job: job, now: context.date)
                             }
-                            .padding(6)
-                            .background(Color.accentColor.opacity(0.08))
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
                         }
                     }
+                    .frame(maxHeight: 165)
                 }
             }
 
@@ -140,18 +125,59 @@ struct MenuBarMonitorView: View {
                 openWindow(id: "main")
                 Task { await controller.checkForUpdates(userInitiated: true) }
             }
+            .disabled(controller.isUpdating)
 
             Button("Rescan Disks & Images") {
                 Task { await controller.refreshAll() }
             }
+            .disabled(controller.isRefreshingDisks)
 
             Divider()
 
-            Button("Quit") {
+            Button(controller.hasRunningJob ? "Quit (Jobs Running)…" : "Quit") {
                 NSApp.terminate(nil)
             }
         }
         .padding(12)
         .frame(width: 275)
+    }
+
+    @ViewBuilder
+    private func runningJobRow(job: ParallelJobState, now: Date) -> some View {
+        let state = job.asActiveJobState()
+        let isCancelling = controller.cancellingJobIDs.contains(job.id)
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Text(job.title)
+                    .font(.caption.bold())
+                    .lineLimit(1)
+                Spacer()
+                Text("\(Int(job.progress * 100))%")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Button {
+                    Task { await controller.cancelJob(id: job.id) }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(isCancelling ? Color.secondary : Color.red)
+                }
+                .buttonStyle(.plain)
+                .disabled(isCancelling)
+                .help(isCancelling ? "Cancelling…" : "Cancel this job")
+            }
+            ProgressView(value: job.progress)
+            HStack {
+                Text(job.currentStep)
+                    .lineLimit(1)
+                Spacer()
+                Text(state.formattedElapsed(now: now))
+                    .monospacedDigit()
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        }
+        .padding(6)
+        .background(Color.accentColor.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 }

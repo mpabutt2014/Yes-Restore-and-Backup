@@ -46,10 +46,12 @@ struct LiveConsoleView: View {
                 Spacer()
 
                 if controller.activeJob.isRunning {
-                    Button("Cancel", role: .destructive) {
+                    let isCancelling = controller.selectedJobID.map { controller.cancellingJobIDs.contains($0) } ?? false
+                    Button(isCancelling ? "Cancelling…" : "Cancel", role: .destructive) {
                         Task { await controller.cancelActiveJob() }
                     }
                     .controlSize(.small)
+                    .disabled(isCancelling)
                 }
 
                 Button {
@@ -61,7 +63,7 @@ struct LiveConsoleView: View {
                 .controlSize(.small)
 
                 Button {
-                    let fullText = controller.consoleLines.joined(separator: "\n")
+                    let fullText = controller.consoleLines.map(\.text).joined(separator: "\n")
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(fullText, forType: .string)
                 } label: {
@@ -149,13 +151,13 @@ struct LiveConsoleView: View {
                                 .foregroundStyle(.secondary)
                                 .padding(8)
                         } else {
-                            ForEach(Array(controller.consoleLines.enumerated()), id: \.offset) { idx, line in
-                                Text(line)
+                            ForEach(controller.consoleLines) { line in
+                                Text(line.text)
                                     .font(.system(.caption, design: .monospaced))
-                                    .foregroundStyle(lineColor(for: line))
+                                    .foregroundStyle(lineColor(for: line.text))
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .id(idx)
+                                    .id(line.id)
                             }
                         }
                     }
@@ -168,9 +170,9 @@ struct LiveConsoleView: View {
                     RoundedRectangle(cornerRadius: 8)
                         .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
                 )
-                .onChange(of: controller.consoleLines.count) { _, newCount in
-                    if newCount > 0 {
-                        proxy.scrollTo(newCount - 1, anchor: .bottom)
+                .onChange(of: controller.consoleLines.last?.id) { _, lastID in
+                    if let lastID {
+                        proxy.scrollTo(lastID, anchor: .bottom)
                     }
                 }
             }
@@ -268,6 +270,7 @@ private struct SavedJobLogsSheet: View {
                                 NSPasteboard.general.setString(logContent, forType: .string)
                             }
                             .controlSize(.small)
+                            .disabled(selectedLog == nil)
                         }
                         ScrollView {
                             Text(logContent)
@@ -285,15 +288,22 @@ private struct SavedJobLogsSheet: View {
         }
         .padding(18)
         .frame(minWidth: 740, minHeight: 460)
-        .onChange(of: selectedLogID) { _, newID in
-            guard let log = controller.savedJobLogs.first(where: { $0.id == newID }) else { return }
-            Task {
-                logContent = await controller.readSavedJobLog(log)
-            }
-        }
         .task {
+            await controller.refreshSavedJobLogs()
             if selectedLogID == nil, let first = controller.savedJobLogs.first {
                 selectedLogID = first.id
+            }
+        }
+        .task(id: selectedLogID) {
+            guard let id = selectedLogID,
+                  let log = controller.savedJobLogs.first(where: { $0.id == id }) else {
+                logContent = "Select a saved job log from the list to inspect its full output."
+                return
+            }
+            logContent = "Loading log…"
+            let loaded = await controller.readSavedJobLog(log)
+            if !Task.isCancelled {
+                logContent = loaded
             }
         }
     }

@@ -60,27 +60,6 @@ struct AuditHistoryView: View {
                 }
                 .labelsHidden()
                 .frame(width: 118)
-
-                Button {
-                    controller.exportAuditCSV(entries: filteredEntries)
-                } label: {
-                    Label("Export CSV (\(filteredEntries.count))", systemImage: "square.and.arrow.up")
-                }
-                .disabled(filteredEntries.isEmpty)
-
-                Button {
-                    controller.exportBatchQCPDFs(entries: filteredEntries)
-                } label: {
-                    Label("Batch PDFs (\(filteredEntries.count))", systemImage: "doc.on.doc")
-                }
-                .disabled(filteredEntries.isEmpty)
-                .help("Export individual printable 1-page PDF QC Certificates for all matching records into a folder.")
-
-                Button {
-                    Task { await controller.refreshAuditLogs() }
-                } label: {
-                    Label("Reload", systemImage: "arrow.clockwise")
-                }
             }
             .padding(.horizontal, 20)
 
@@ -94,6 +73,7 @@ struct AuditHistoryView: View {
                             : "Try clearing the search text or mode/status/date filters."
                     )
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(filteredEntries) { entry in
                     VStack(alignment: .leading, spacing: 5) {
@@ -144,6 +124,30 @@ struct AuditHistoryView: View {
             }
         }
         .navigationTitle("Audit & QC History")
+        .toolbar {
+            ToolbarItemGroup {
+                Button {
+                    controller.exportAuditCSV(entries: filteredEntries)
+                } label: {
+                    Label("Export CSV (\(filteredEntries.count))", systemImage: "square.and.arrow.up")
+                }
+                .disabled(filteredEntries.isEmpty)
+
+                Button {
+                    controller.exportBatchQCPDFs(entries: filteredEntries)
+                } label: {
+                    Label("Batch PDFs (\(filteredEntries.count))", systemImage: "doc.on.doc")
+                }
+                .disabled(filteredEntries.isEmpty)
+                .help("Export individual printable 1-page PDF QC Certificates for all matching records into a folder.")
+
+                Button {
+                    Task { await controller.refreshAuditLogs() }
+                } label: {
+                    Label("Reload", systemImage: "arrow.clockwise")
+                }
+            }
+        }
     }
 
     private func modeTint(for mode: String) -> Color {

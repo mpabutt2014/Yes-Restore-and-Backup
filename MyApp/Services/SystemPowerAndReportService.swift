@@ -14,8 +14,15 @@ import IOKit.pwr_mgt
 /// Keeps the host Mac awake during long ASR restores, backups, downloads, or USB flashes.
 @MainActor
 final class SleepPreventionManager {
-    private var assertionID: IOPMAssertionID = 0
+    nonisolated(unsafe) private var assertionID: IOPMAssertionID = 0
     private var activeCount: Int = 0
+
+    deinit {
+        if assertionID != 0 {
+            IOPMAssertionRelease(assertionID)
+            assertionID = 0
+        }
+    }
 
     var isPreventingSleep: Bool {
         activeCount > 0 && assertionID != 0
@@ -92,7 +99,8 @@ nonisolated enum DriveSpaceGuard {
 }
 
 /// Generates a clean, zero-dependency, printable 1-page PDF QC Certificate using native CoreGraphics.
-nonisolated enum QCPDFReportGenerator {
+@MainActor
+enum QCPDFReportGenerator {
     static func generatePDFData(for entry: AuditLogEntry) -> Data? {
         let pageWidth: CGFloat = 612
         let pageHeight: CGFloat = 792
@@ -283,9 +291,12 @@ nonisolated enum QCPDFReportGenerator {
     }
 
     private static func drawText(_ text: String, in rect: CGRect, font: NSFont, color: NSColor) {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
-            .foregroundColor: color
+            .foregroundColor: color,
+            .paragraphStyle: style
         ]
         (text as NSString).draw(in: rect, withAttributes: attrs)
     }

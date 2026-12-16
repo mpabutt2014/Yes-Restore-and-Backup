@@ -289,6 +289,7 @@ struct YesRestoreBackupTests {
 
     // MARK: - PDF QC, Space Guard, Audit Filters, Model Hints, ETA, Job Logs, Image Ops & CLI Tests
 
+    @MainActor
     @Test func qcPDFGeneratorProducesValidPDFDocument() throws {
         let entry = AuditLogEntry(
             id: UUID(),
@@ -937,7 +938,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.2.5\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.2.6\""))
         #expect(scriptSource.contains("whole_disk_node()"))
         #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
@@ -1010,7 +1011,7 @@ struct YesRestoreBackupTests {
         let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         #expect(recoverySource.hasPrefix("#!/bin/bash"))
-        #expect(recoverySource.contains("ENGINE_VERSION=\"2.2.5\""))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"2.2.6\""))
         #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
         #expect(!recoverySource.contains("exec /bin/zsh"))
         #expect(!recoverySource.contains("${0:A"))
@@ -1055,5 +1056,519 @@ struct YesRestoreBackupTests {
             arguments: ["--noprofile", "--norc", "-n", launcherURL.path]
         ) { _ in }
         #expect(launcherSyntax == 0)
+    }
+
+    // MARK: - v2.2.6 Comprehensive Deep Audit & Regression Tests
+
+    @Test func catalogJSONAndTSVParityAndZeroAppleSilicon() throws {
+        let appBundle = Bundle(for: AppController.self)
+        let service = ModelCatalogService()
+        let jsonModels = service.loadCatalog(from: appBundle)
+        #expect(jsonModels.count == 44)
+
+        let tsvURL = try #require(appBundle.url(forResource: "intel_models", withExtension: "tsv"))
+        let tsvText = try String(contentsOf: tsvURL, encoding: .utf8)
+        let tsvRows = tsvText
+            .split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+        #expect(tsvRows.count == jsonModels.count)
+
+        let jsonByID = Dictionary(uniqueKeysWithValues: jsonModels.map { ($0.modelIdentifier, $0) })
+        for row in tsvRows {
+            let cols = row.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            #expect(cols.count >= 5)
+            let mid = cols[0]
+            let model = try #require(jsonByID[mid], "TSV model \(mid) missing from JSON catalog")
+            #expect(Int(cols[3]) == model.latestOSMajor)
+            #expect((cols[4] == "1") == model.hasT2)
+            #expect(DiskDiscoveryService.isAppleSiliconModelIdentifier(mid) == false)
+        }
+    }
+
+    @Test func modelCatalogNumericTieBreakBigSurAnd2026DateGuard() {
+        let service = ModelCatalogService()
+
+        // Date-stamped filenames with "2026" must NOT be misclassified as Tahoe 26
+        let datedMonterey = ModelCatalogService.inferOS(fromFileName: "Monterey_20260410_Hello.dmg")
+        #expect(datedMonterey.name == "Monterey")
+        #expect(datedMonterey.major == 12)
+
+        let bigSur = ModelCatalogService.inferOS(fromFileName: "macOS-Big-Sur-11.7.10.dmg")
+        #expect(bigSur.name == "Big Sur")
+        #expect(bigSur.major == 11)
+
+        let sequoiaDate = ModelCatalogService.inferOS(fromFileName: "Sequoia_15.4_2026.dmg")
+        #expect(sequoiaDate.name == "Sequoia")
+        #expect(sequoiaDate.major == 15)
+
+        // Numeric tie-break: 15.10 beats 15.2 (lexicographic comparison would get this wrong!)
+        let mbp2018 = IntelMacModel(
+            modelIdentifier: "MacBookPro15,1",
+            marketingName: "MacBook Pro (15-inch, 2018)",
+            family: "MacBook Pro",
+            year: 2018,
+            latestOSName: "Sequoia",
+            latestOSMajor: 15,
+            hasT2: true,
+            legacyImageHints: ["Sequoia.dmg"]
+        )
+        let m15_2 = OSImageManifest(
+            app: AppMetadata.appName, author: AppMetadata.author, imageName: "Sequoia_15.2.dmg",
+            architecture: "x86_64", osName: "Sequoia", osVersion: "15.2", osMajor: 15, osBuild: "24C101",
+            sealedSnapshotUUID: "", compressionFormat: "ULFO", sourceType: "asr", asrScanned: true,
+            sizeBytes: 15_000_000_000, sha256: "a", createdAt: "2026-01-01T00:00:00Z"
+        )
+        let m15_10 = OSImageManifest(
+            app: AppMetadata.appName, author: AppMetadata.author, imageName: "Sequoia_15.10.dmg",
+            architecture: "x86_64", osName: "Sequoia", osVersion: "15.10", osMajor: 15, osBuild: "24K10",
+            sealedSnapshotUUID: "", compressionFormat: "ULFO", sourceType: "asr", asrScanned: true,
+            sizeBytes: 15_000_000_000, sha256: "b", createdAt: "2026-06-01T00:00:00Z"
+        )
+        let armOnly = OSImageManifest(
+            app: AppMetadata.appName, author: AppMetadata.author, imageName: "Sequoia.dmg",
+            architecture: "arm64", osName: "Sequoia", osVersion: "15.99", osMajor: 15, osBuild: "24Z99",
+            sealedSnapshotUUID: "", compressionFormat: "ULFO", sourceType: "asr", asrScanned: true,
+            sizeBytes: 15_000_000_000, sha256: "c", createdAt: "2026-07-01T00:00:00Z"
+        )
+        let images = [
+            OSImageItem(id: "1", fileURL: URL(fileURLWithPath: "/imgs/Sequoia_15.2.dmg"), fileName: "Sequoia_15.2.dmg", sizeBytes: 15_000_000_000, modifiedDate: nil, manifest: m15_2, inferredOSName: "Sequoia", inferredOSMajor: 15, isUnusedByCatalog: false),
+            OSImageItem(id: "2", fileURL: URL(fileURLWithPath: "/imgs/Sequoia_15.10.dmg"), fileName: "Sequoia_15.10.dmg", sizeBytes: 15_000_000_000, modifiedDate: nil, manifest: m15_10, inferredOSName: "Sequoia", inferredOSMajor: 15, isUnusedByCatalog: false),
+            OSImageItem(id: "3", fileURL: URL(fileURLWithPath: "/imgs/Sequoia.dmg"), fileName: "Sequoia.dmg", sizeBytes: 15_000_000_000, modifiedDate: nil, manifest: armOnly, inferredOSName: "Sequoia", inferredOSMajor: 15, isUnusedByCatalog: false)
+        ]
+        let resolved = service.resolveBestImage(for: mbp2018, in: images)
+        #expect(resolved?.fileName == "Sequoia_15.10.dmg")
+
+        // arm64-only image must NOT match even via legacyImageHints
+        let onlyArm = [images[2]]
+        #expect(service.resolveBestImage(for: mbp2018, in: onlyArm) == nil)
+    }
+
+    @Test func diskDiscoveryBaseIdentifierMachOParserAndAppleSiliconExclusion() throws {
+        // APFS snapshot & raw device identifier normalization
+        #expect(DiskDiscoveryService.baseDiskIdentifier(from: "/dev/disk3s1s1") == "disk3")
+        #expect(DiskDiscoveryService.baseDiskIdentifier(from: "/dev/rdisk11s2") == "disk11")
+        #expect(DiskDiscoveryService.baseDiskIdentifier(from: "disk4") == "disk4")
+        #expect(DiskDiscoveryService.baseDiskIdentifier(from: "/dev/disk12") == "disk12")
+
+        // Apple Silicon exclusion
+        #expect(DiskDiscoveryService.isAppleSiliconModelIdentifier("MacBookAir10,1") == true)
+        #expect(DiskDiscoveryService.isAppleSiliconModelIdentifier("MacBookPro17,1") == true)
+        #expect(DiskDiscoveryService.isAppleSiliconModelIdentifier("MacBookPro18,3") == true)
+        #expect(DiskDiscoveryService.isAppleSiliconModelIdentifier("Mac14,2") == true)
+        #expect(DiskDiscoveryService.isAppleSiliconModelIdentifier("iMac21,1") == true)
+        #expect(DiskDiscoveryService.isAppleSiliconModelIdentifier("MacBookPro16,1") == false)
+        #expect(DiskDiscoveryService.extractIntelModelIdentifier(from: "Model: MacBookAir10,1") == nil)
+        #expect(DiskDiscoveryService.extractIntelModelIdentifier(from: "Model: MacBookPro18,1") == nil)
+
+        // Pure-Swift Mach-O / Fat32 / Fat64 x86_64 slice parser
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("MachOTest-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        func appendU32LE(_ data: inout Data, _ val: UInt32) {
+            var v = val.littleEndian
+            withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+        }
+        func appendU32BE(_ data: inout Data, _ val: UInt32) {
+            var v = val.bigEndian
+            withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+        }
+
+        // 1. Thin 64-bit x86_64 Mach-O (MH_MAGIC_64 = 0xfeedfacf, CPU_TYPE_X86_64 = 0x01000007)
+        var thinX86 = Data()
+        appendU32LE(&thinX86, 0xfeedfacf)
+        appendU32LE(&thinX86, 0x01000007)
+        let thinX86URL = tmp.appendingPathComponent("thin_x86_64")
+        try thinX86.write(to: thinX86URL)
+        #expect(DiskDiscoveryService.binaryContainsX86_64Slice(atPath: thinX86URL.path) == true)
+
+        // 2. Thin 64-bit arm64 Mach-O (CPU_TYPE_ARM64 = 0x0100000c)
+        var thinArm = Data()
+        appendU32LE(&thinArm, 0xfeedfacf)
+        appendU32LE(&thinArm, 0x0100000c)
+        let thinArmURL = tmp.appendingPathComponent("thin_arm64")
+        try thinArm.write(to: thinArmURL)
+        #expect(DiskDiscoveryService.binaryContainsX86_64Slice(atPath: thinArmURL.path) == false)
+
+        // 3. Universal Fat32 (FAT_MAGIC = 0xcafebabe, big-endian) with arm64 + x86_64 slices
+        var fat32 = Data()
+        appendU32BE(&fat32, 0xcafebabe)
+        appendU32BE(&fat32, 2)
+        // arch 0: arm64 (20 bytes)
+        appendU32BE(&fat32, 0x0100000c); appendU32BE(&fat32, 0); appendU32BE(&fat32, 0); appendU32BE(&fat32, 0); appendU32BE(&fat32, 0)
+        // arch 1: x86_64 (20 bytes)
+        appendU32BE(&fat32, 0x01000007); appendU32BE(&fat32, 3); appendU32BE(&fat32, 0); appendU32BE(&fat32, 0); appendU32BE(&fat32, 0)
+        let fat32URL = tmp.appendingPathComponent("fat32_universal")
+        try fat32.write(to: fat32URL)
+        #expect(DiskDiscoveryService.binaryContainsX86_64Slice(atPath: fat32URL.path) == true)
+
+        // 4. Plain text file -> false
+        let txtURL = tmp.appendingPathComponent("not_macho.txt")
+        try Data("hello world".utf8).write(to: txtURL)
+        #expect(DiskDiscoveryService.binaryContainsX86_64Slice(atPath: txtURL.path) == false)
+    }
+
+    @Test func sysprepDryRunSyntaxAndUnsafeTempUserRejection() async throws {
+        let appBundle = Bundle(for: AppController.self)
+        let sysprepURL = try #require(appBundle.url(forResource: "sysprep", withExtension: "sh"))
+        let executor = CommandExecutionService()
+
+        // Syntax check
+        let syntaxCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", "-n", sysprepURL.path]
+        ) { _ in }
+        #expect(syntaxCode == 0)
+
+        // Safe dry-run succeeds
+        let dryRunCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", sysprepURL.path, "--dry-run", "--yes", "--no-power"]
+        ) { _ in }
+        #expect(dryRunCode == 0)
+
+        // Unsafe --remove-temp-user values must be rejected with non-zero exit code
+        for unsafeUser in ["root", "../etc", "_spotlight", "bad user"] {
+            let rc = await executor.runUnprivileged(
+                executable: "/bin/zsh",
+                arguments: ["-f", sysprepURL.path, "--remove-temp-user", unsafeUser, "--dry-run", "--yes", "--no-power"]
+            ) { _ in }
+            #expect(rc != 0, "sysprep.sh must reject unsafe temp user '\(unsafeUser)'")
+        }
+    }
+
+    @Test func macdeployV226SafetyLocksSymlinkOOBEAndVerifySubcommand() async throws {
+        let appBundle = Bundle(for: AppController.self)
+        let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
+        let executor = CommandExecutionService()
+        let fm = FileManager.default
+
+        let tempDrive = fm.temporaryDirectory.appendingPathComponent("YesRestoreV226-\(UUID().uuidString)", isDirectory: true)
+        let imgsDir = tempDrive.appendingPathComponent("imgs", isDirectory: true)
+        try fm.createDirectory(at: imgsDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDrive) }
+
+        // 1. reset-oobe MUST refuse a symlink pointing to Host root (/)
+        let rootSymlink = tempDrive.appendingPathComponent("root_link")
+        try fm.createSymbolicLink(atPath: rootSymlink.path, withDestinationPath: "/")
+        let symlinkBlockCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "reset-oobe", "--volume", rootSymlink.path, "--dry-run"]
+        ) { _ in }
+        #expect(symlinkBlockCode != 0)
+
+        // 2. verify --all --generate-manifests creates a valid .json manifest & verifies cleanly
+        let sampleDMG = imgsDir.appendingPathComponent("Sequoia_15.4_Test.dmg")
+        try Data("sample-dmg-content-for-sha256".utf8).write(to: sampleDMG)
+        let verifyGenCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "verify", "--drive", tempDrive.path, "--all", "--generate-manifests"]
+        ) { _ in }
+        #expect(verifyGenCode == 0)
+
+        let manifestURL = imgsDir.appendingPathComponent("Sequoia_15.4_Test.json")
+        #expect(fm.fileExists(atPath: manifestURL.path))
+        let manifestData = try Data(contentsOf: manifestURL)
+        let decoded = try JSONDecoder().decode(OSImageManifest.self, from: manifestData)
+        #expect(decoded.osName == "Sequoia")
+        #expect(decoded.osMajor == 15)
+        #expect(decoded.sha256.count == 64)
+
+        // 3. Re-running verify against the generated manifest passes
+        let verifyCheckCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "verify", "--drive", tempDrive.path, "--all"]
+        ) { _ in }
+        #expect(verifyCheckCode == 0)
+
+        // 4. logs subcommand succeeds gracefully even when no history CSV exists yet
+        let logsCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "logs", "--drive", tempDrive.path]
+        ) { _ in }
+        #expect(logsCode == 0)
+    }
+
+    @Test func recoveryRestoreV226SafetyAndCSVHeaderParity() async throws {
+        let appBundle = Bundle(for: AppController.self)
+        let recoveryURL = try #require(appBundle.url(forResource: "recovery_restore", withExtension: "sh"))
+        let source = try String(contentsOf: recoveryURL, encoding: .utf8)
+
+        // Verify APFS backing-disk safety helpers & 15-column CSV header alignment
+        #expect(source.contains("get_backing_whole_disks()"))
+        #expect(source.contains("disk_matches_any()"))
+        #expect(source.contains("is_dmg_intel_compatible()"))
+        #expect(source.contains("Timestamp,Mode,Serial,ModelID,ModelName,CPU,RAM_GB,SSD,SMART,BatteryCycles,Image,OSLabel,DurationSeconds,Status,Notes"))
+
+        // Verify pure /bin/bash info reports all 44 Intel models
+        let executor = CommandExecutionService()
+        let outLock = OSAllocatedUnfairLock(initialState: [String]())
+        let rc = await executor.runUnprivileged(
+            executable: "/bin/bash",
+            arguments: ["--noprofile", "--norc", recoveryURL.path, "info"]
+        ) { event in
+            if case .rawLine(let line) = event { outLock.withLock { $0.append(line) } }
+        }
+        #expect(rc == 0)
+        let lines = outLock.withLock { $0 }
+        #expect(lines.contains(where: { $0.contains("44 models mapped") }))
+        #expect(lines.contains(where: { $0.contains("v2.2.6") }))
+    }
+
+    @Test func imageLibrarySelfImportSafetyRenameTraversalAndSHA256() async throws {
+        let fm = FileManager.default
+        let tempDrive = fm.temporaryDirectory.appendingPathComponent("YesRestoreLibV226-\(UUID().uuidString)", isDirectory: true)
+        let imgsDir = tempDrive.appendingPathComponent("imgs", isDirectory: true)
+        try fm.createDirectory(at: imgsDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDrive) }
+
+        let service = ImageLibraryAndDownloaderService()
+        let dmgURL = imgsDir.appendingPathComponent("Monterey_12.dmg")
+        let payload = Data("hello-yes-restore".utf8)
+        try payload.write(to: dmgURL)
+
+        let manifestJSON = """
+        {
+          "app": "Yes Restore & Backup",
+          "author": "Muhammad Muzammal Ashraf",
+          "imageName": "Monterey_12.dmg",
+          "architecture": "x86_64",
+          "osName": "Monterey",
+          "osVersion": "12.7.6",
+          "osMajor": 12,
+          "osBuild": "21H1320",
+          "sealedSnapshotUUID": "",
+          "compressionFormat": "ULFO",
+          "sourceType": "asr",
+          "asrScanned": true,
+          "sizeBytes": 17,
+          "sha256": "abc",
+          "createdAt": "2026-01-01T00:00:00Z"
+        }
+        """
+        try manifestJSON.write(to: imgsDir.appendingPathComponent("Monterey_12.json"), atomically: true, encoding: .utf8)
+
+        // 1. Self-import must be a safe no-op and preserve the file intact
+        let imported = try await service.importDMG(from: dmgURL, intoDrive: tempDrive.path)
+        #expect(imported.standardizedFileURL == dmgURL.standardizedFileURL)
+        #expect(try Data(contentsOf: dmgURL) == payload)
+
+        // 2. computeSHA256 returns valid 64-char hex digest matching expected value
+        let hash = try await service.computeSHA256(for: dmgURL) { _ in }
+        #expect(hash.count == 64)
+
+        // 3. renameImage rejects path traversal & hidden filenames
+        let item = OSImageItem(
+            id: dmgURL.path, fileURL: dmgURL, fileName: "Monterey_12.dmg",
+            sizeBytes: Int64(payload.count), modifiedDate: nil, manifest: nil,
+            inferredOSName: "Monterey", inferredOSMajor: 12, isUnusedByCatalog: false
+        )
+        for badName in ["../escape.dmg", "sub/dir.dmg", ".hidden.dmg", "bad:name.dmg"] {
+            await #expect(throws: Error.self) {
+                _ = try await service.renameImage(item, to: badName)
+            }
+        }
+
+        // 4. Valid rename also updates imageName inside the sidecar .json manifest
+        let renamedURL = try await service.renameImage(item, to: "Monterey_Clean")
+        #expect(renamedURL.lastPathComponent == "Monterey_Clean.dmg")
+        let updatedManifestURL = imgsDir.appendingPathComponent("Monterey_Clean.json")
+        let updatedManifest = try JSONDecoder().decode(OSImageManifest.self, from: Data(contentsOf: updatedManifestURL))
+        #expect(updatedManifest.imageName == "Monterey_Clean.dmg")
+    }
+
+    @Test func softwareUpdateSizeUnitsAndLocalInstallerInfoPlist() throws {
+        // 1. KiB, MiB, GiB size units all parse accurately
+        let output = """
+        * Title: macOS Sequoia, Version: 15.4.1, Size: 14.5GiB, Build: 24E263, Deferred: NO
+        * Title: macOS Sonoma, Version: 14.7.5, Size: 13500MiB, Build: 23H527, Deferred: NO
+        * Title: macOS Monterey, Version: 12.7.6, Size: 12123456KiB, Build: 21H1320, Deferred: NO
+        """
+        let parsed = ImageLibraryAndDownloaderService.parseSoftwareUpdateFullInstallers(output: output)
+        #expect(parsed.count == 3)
+        #expect(parsed[0].sizeBytes > 14_000_000_000)
+        #expect(parsed[1].sizeBytes > 13_000_000_000)
+        #expect(parsed[2].sizeBytes > 12_000_000_000)
+
+        // 2. inspectLocalInstaller reads real macOS version from InstallInfo.plist (ignoring framework 20.4.00)
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("YesRestorePlist-\(UUID().uuidString)", isDirectory: true)
+        let appURL = tmp.appendingPathComponent("Install macOS Sequoia.app", isDirectory: true)
+        let resDir = appURL.appendingPathComponent("Contents/Resources", isDirectory: true)
+        let sharedDir = appURL.appendingPathComponent("Contents/SharedSupport", isDirectory: true)
+        try fm.createDirectory(at: resDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: sharedDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        try Data("#!/bin/sh\n".utf8).write(to: resDir.appendingPathComponent("createinstallmedia"))
+        let frameworkPlist: NSDictionary = ["CFBundleShortVersionString": "20.4.00"]
+        frameworkPlist.write(to: appURL.appendingPathComponent("Contents/Info.plist"), atomically: true)
+
+        let installInfo: NSDictionary = [
+            "System Image Info": [
+                "version": "15.4.1",
+                "build": "24E263"
+            ]
+        ]
+        installInfo.write(to: sharedDir.appendingPathComponent("InstallInfo.plist"), atomically: true)
+
+        let inspected = try #require(ImageLibraryAndDownloaderService.inspectLocalInstaller(at: appURL, isUserAdded: true))
+        #expect(inspected.osMajor == 15)
+        #expect(inspected.osName == "Sequoia")
+        #expect(inspected.version == "15.4.1")
+        #expect(inspected.build == "24E263")
+    }
+
+    @Test func auditCSVMultilineNotesAndParsedDateFractionalISO() throws {
+        // Multiline quoted notes + escaped quotes must parse as a single 15-column record
+        let csv = """
+        Timestamp,Mode,Serial,ModelID,ModelName,CPU,RAM_GB,SSD,SMART,BatteryCycles,Image,OSLabel,DurationSeconds,Status,Notes
+        "2026-12-16T10:20:30.456Z","TDM","C02MULTI01","MacBookPro16,1","MacBook Pro (16-inch, 2019)","Intel i9","16","1 TB","Verified","95","Tahoe.dmg","Tahoe","240","SUCCESS","Line 1 ""Grade A""
+        Line 2 clean screen"
+        "2026-12-16 09:00:00","Recovery","C02LEGACY02","MacBookAir8,1","MacBook Air (2018)","Intel i5","8","256 GB","Verified","210","Sonoma.dmg","Sonoma","180","SUCCESS","OK"
+        """
+        let entries = AuditAndSyncService.parseAuditCSV(csv)
+        #expect(entries.count == 2)
+        // parseAuditCSV returns entries newest-first (reversed from append order)
+        #expect(entries[0].serial == "C02LEGACY02")
+        #expect(entries[0].parsedDate != nil)
+        #expect(entries[1].serial == "C02MULTI01")
+        #expect(entries[1].notes.contains("Line 1 \"Grade A\""))
+        #expect(entries[1].notes.contains("Line 2 clean screen"))
+        #expect(entries[1].parsedDate != nil)
+    }
+
+    @Test func appUpdateServicePrefersZipOverDMGAndOfflineFallback() async throws {
+        // 1. GitHub Releases API JSON with DMG listed BEFORE ZIP still prefers .zip for auto-update
+        let ghJSON = """
+        {
+          "tag_name": "v2.4.0",
+          "body": "Release 2.4.0",
+          "published_at": "2026-12-20T00:00:00Z",
+          "assets": [
+            { "name": "Yes-Restore-and-Backup-v2.4.0-macOS-Universal.dmg", "browser_download_url": "https://example.com/app.dmg" },
+            { "name": "Yes-Restore-and-Backup-v2.4.0-macOS-Universal.zip", "browser_download_url": "https://example.com/app.zip" }
+          ]
+        }
+        """.data(using: .utf8)!
+        let release = try AppUpdateService.parseUpdateManifestData(ghJSON)
+        #expect(release.downloadURL.lastPathComponent == "app.zip")
+
+        // 2. Offline drive .app fallback succeeds even when remote feed URL fails
+        let fm = FileManager.default
+        let tempDrive = fm.temporaryDirectory.appendingPathComponent("YesRestoreOfflineUpd-\(UUID().uuidString)", isDirectory: true)
+        let fakeApp = tempDrive.appendingPathComponent("Yes Restore & Backup.app/Contents", isDirectory: true)
+        try fm.createDirectory(at: fakeApp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDrive) }
+
+        let plist: NSDictionary = [
+            "CFBundleShortVersionString": "9.9.9",
+            "CFBundleVersion": "999"
+        ]
+        plist.write(to: fakeApp.appendingPathComponent("Info.plist"), atomically: true)
+
+        let service = AppUpdateService()
+        let fallbackRelease = try await service.checkForUpdates(
+            feedURLString: "https://127.0.0.1:1/unreachable/update.json",
+            activeDrivePath: tempDrive.path
+        )
+        let found = try #require(fallbackRelease)
+        #expect(found.version == "9.9.9")
+        #expect(found.isLocalBundle == true)
+    }
+
+    @Test func permissionManagerRepairsAllBundledAndDeployedCLIScripts() async throws {
+        let fm = FileManager.default
+        let tempDrive = fm.temporaryDirectory.appendingPathComponent("YesRestorePermTest-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDrive, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDrive) }
+
+        let names = ["macdeploy", "macdeploy.sh", "recovery_restore.sh", "sysprep.sh"]
+        for name in names {
+            let url = tempDrive.appendingPathComponent(name)
+            try Data("#!/bin/sh\n".utf8).write(to: url)
+            try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+            #expect(fm.isExecutableFile(atPath: url.path) == false)
+        }
+
+        let service = PermissionManagerService()
+        let msg = await service.repairCLIExecutablePermissions(activeDrivePath: tempDrive.path)
+        #expect(msg.contains("Repaired executable permissions"))
+        for name in names {
+            #expect(fm.isExecutableFile(atPath: tempDrive.appendingPathComponent(name).path) == true)
+        }
+    }
+
+    @Test func commandExecutionQuotingBatchAndCancellationWork() async throws {
+        // 1. Shell quoting protects spaces, quotes & metacharacters
+        let quoted = CommandExecutionService.shellQuote("/Volumes/My Drive/it's $HOME")
+        #expect(quoted == "'/Volumes/My Drive/it'\\''s $HOME'")
+
+        // 2. Parallel batch runs 2 unprivileged engine commands concurrently
+        let executor = CommandExecutionService()
+        let job1 = UUID()
+        let job2 = UUID()
+        let results = OSAllocatedUnfairLock(initialState: [UUID: Int32]())
+
+        await executor.runBundledEngineBatch(
+            specs: [
+                EngineBatchJobSpec(jobID: job1, arguments: ["info"]),
+                EngineBatchJobSpec(jobID: job2, arguments: ["--help"])
+            ],
+            requiresAdmin: false,
+            onEvent: { _, _ in },
+            onJobFinished: { id, code in
+                results.withLock { $0[id] = code }
+            }
+        )
+        let finalMap = results.withLock { $0 }
+        #expect(finalMap[job1] == 0)
+        #expect(finalMap[job2] == 0)
+
+        // 3. Cancellation terminates an active unprivileged subprocess promptly
+        let cancelJobID = UUID()
+        let start = Date()
+        let runTask = Task {
+            await executor.runUnprivileged(
+                jobID: cancelJobID,
+                executable: "/bin/sleep",
+                arguments: ["15"]
+            ) { _ in }
+        }
+        try? await Task.sleep(for: .milliseconds(150))
+        await executor.cancelJob(id: cancelJobID)
+        let exitCode = await runTask.value
+        let elapsed = Date().timeIntervalSince(start)
+        #expect(exitCode != 0)
+        #expect(elapsed < 5.0)
+    }
+
+    @MainActor
+    @Test func appControllerSanitizationConsoleLineAndSleepManagerWork() {
+        // Filename sanitization strips traversal, slashes, colons & leading dots
+        #expect(AppController.sanitizeFileName("../evil/path:name.dmg", fallback: "def") == "_evil_path_name.dmg")
+        #expect(AppController.sanitizeFileName("foo..bar.dmg", fallback: "def") == "foo_bar.dmg")
+        #expect(AppController.sanitizeFileName("...hidden", fallback: "def") == "hidden")
+        #expect(AppController.sanitizeFileName("...", fallback: "Fallback") == "Fallback")
+        #expect(AppController.sanitizeFileName("   ", fallback: "Fallback") == "Fallback")
+
+        // ConsoleLine unique IDs distinguish identical line text
+        let l1 = ConsoleLine(id: 1, text: "Progress: 50%")
+        let l2 = ConsoleLine(id: 2, text: "Progress: 50%")
+        #expect(l1.id != l2.id)
+        #expect(l1 != l2)
+
+        // SleepPreventionManager refcount lifecycle
+        let sleepMgr = SleepPreventionManager()
+        #expect(sleepMgr.isPreventingSleep == false)
+        sleepMgr.beginActivity(reason: "Unit Test 1")
+        #expect(sleepMgr.isPreventingSleep == true)
+        sleepMgr.beginActivity(reason: "Unit Test 2")
+        sleepMgr.endActivity()
+        #expect(sleepMgr.isPreventingSleep == true)
+        sleepMgr.endActivity()
+        #expect(sleepMgr.isPreventingSleep == false)
     }
 }

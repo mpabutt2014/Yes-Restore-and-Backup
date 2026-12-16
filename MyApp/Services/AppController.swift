@@ -53,6 +53,8 @@ final class AppController {
     var managedPermissions: [ManagedPermissionItem] = []
     var permissionStatusMessage: String?
     var isTestingAdminAuth = false
+    var isRequestingNotifications = false
+    var isRepairingCLI = false
 
     // Auto App Updater state
     var updateFeedURL: String = "" {
@@ -64,10 +66,13 @@ final class AppController {
     var updateStatus: UpdateStatus = .idle
     var lastUpdateCheckDate: Date?
     var skippedUpdateVersion: String?
+    var isUpdating = false
 
     // Loading & Active Job State (Multi-Mac Parallel Queue across Restore, Backup & Download)
     var isRefreshingDisks = false
     var isRefreshingInstallers = false
+    var isDeploying = false
+    var isCleaningStaging = false
     var verifyingImageID: String?
     var isVerifyingAllImages = false
     var verifyAllProgressText: String?
@@ -77,13 +82,17 @@ final class AppController {
     var jobs: [ParallelJobState] = []
     var selectedJobID: UUID?
     var activeJob = ActiveJobState()
-    var consoleLines: [String] = []
+    var consoleLines: [ConsoleLine] = []
+    var cancellingJobIDs: Set<UUID> = []
     var isPreventingSleep: Bool = false
     var statusBanner: String?
 
-    // Coalescing state (non-UI)
+    // Coalescing & internal sequencing state (non-UI)
     @ObservationIgnored private var pendingDiskRefresh = false
     @ObservationIgnored private var hotPlugTask: Task<Void, Never>?
+    @ObservationIgnored private var nextConsoleLineID = 1
+    @ObservationIgnored private var pendingAuditTasks: [Task<Void, Never>] = []
+    @ObservationIgnored private var pendingFinalizeTasks: [UUID: Task<Void, Never>] = [:]
 
     // Services
     private let catalogService = ModelCatalogService()
@@ -120,6 +129,8 @@ final class AppController {
 
         self.intelModels = catalogService.loadCatalog()
         self.modelOverrides = catalogService.loadOverrides()
+        self.masterFeedURL = libraryService.loadMasterFeedURL()
+        self.savedLocalInstallerPaths = libraryService.loadSavedLocalInstallerPaths()
         self.updateFeedURL = updateService.loadFeedURL()
         self.updateFrequency = updateService.loadFrequency()
         self.lastUpdateCheckDate = updateService.loadLastCheckedDate()
@@ -183,6 +194,10 @@ final class AppController {
         runningDownloadInstallerIDs
     }
 
+    var runningMaintenanceKeys: Set<String> {
+        Set(runningJobs.filter { $0.category == .maintenance }.compactMap(\.resourceKey))
+    }
+
     var isHostIntel: Bool {
         #if arch(x86_64)
         return true
@@ -213,7 +228,11 @@ final class AppController {
             .flatMap(\.volumes)
             .filter { vol in
                 let mnt = URL(fileURLWithPath: vol.mountPoint).standardizedFileURL.path
-                return !mnt.isEmpty && mnt != "/" && mnt != normalizedDrive
+                guard !mnt.isEmpty, mnt != "/", !mnt.hasPrefix("/System") else { return false }
+                if normalizedDrive == mnt || normalizedDrive.hasPrefix(mnt + "/") {
+                    return false
+                }
+                return true
             }
             .sorted { $0.volumeName.localizedCaseInsensitiveCompare($1.volumeName) == .orderedAscending }
     }
@@ -311,6 +330,9 @@ final class AppController {
     }
 
     func requestNotificationPermission() async {
+        guard !isRequestingNotifications else { return }
+        isRequestingNotifications = true
+        defer { isRequestingNotifications = false }
         let granted = await permissionService.requestNotifications()
         permissionStatusMessage = granted
             ? "macOS completion notifications enabled."
@@ -319,14 +341,18 @@ final class AppController {
     }
 
     func testAdministratorElevation() async {
+        guard !isTestingAdminAuth else { return }
         isTestingAdminAuth = true
+        defer { isTestingAdminAuth = false }
         let result = await permissionService.testAdministratorElevation()
         permissionStatusMessage = result.message
-        isTestingAdminAuth = false
         await refreshPermissions()
     }
 
     func repairCLIExecutablePermissions() async {
+        guard !isRepairingCLI else { return }
+        isRepairingCLI = true
+        defer { isRepairingCLI = false }
         permissionStatusMessage = await permissionService.repairCLIExecutablePermissions(activeDrivePath: activeDrivePath)
         await refreshPermissions()
         await refreshPreflight()
@@ -354,6 +380,8 @@ final class AppController {
     }
 
     func checkForUpdates(userInitiated: Bool) async {
+        guard !isUpdating else { return }
+        if case .checking = updateStatus { return }
         if case .downloading = updateStatus { return }
         if case .installing = updateStatus { return }
 
@@ -390,6 +418,15 @@ final class AppController {
     }
 
     func installUpdate(_ release: AppUpdateRelease) async {
+        guard !isUpdating else { return }
+        guard !hasRunningJob else {
+            let msg = "Wait for active imaging/backup jobs to finish before installing an update."
+            statusBanner = msg
+            updateStatus = .failed(msg)
+            return
+        }
+        isUpdating = true
+        defer { isUpdating = false }
         do {
             try await updateService.downloadAndInstall(
                 release: release,
@@ -420,6 +457,11 @@ final class AppController {
     }
 
     func installOfflineUpdatePackage() {
+        guard !isUpdating else { return }
+        guard !hasRunningJob else {
+            statusBanner = "Wait for active imaging/backup jobs to finish before installing an offline update."
+            return
+        }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -447,8 +489,12 @@ final class AppController {
         panel.allowedContentTypes = [.json]
         guard panel.runModal() == .OK, let dest = panel.url else { return }
         let json = AppUpdateService.generateSampleManifestJSON()
-        try? json.write(to: dest, atomically: true, encoding: .utf8)
-        statusBanner = "Exported sample update.json to \(dest.lastPathComponent)."
+        do {
+            try json.write(to: dest, atomically: true, encoding: .utf8)
+            statusBanner = "Exported sample update.json to \(dest.lastPathComponent)."
+        } catch {
+            statusBanner = "Failed to export update.json: \(error.localizedDescription)"
+        }
     }
 
     func refreshDisks() async {
@@ -478,6 +524,13 @@ final class AppController {
     }
 
     func cleanStaleStagingFiles() async {
+        guard !isCleaningStaging else { return }
+        guard !hasRunningJob else {
+            statusBanner = "Wait for active jobs to finish before cleaning staging files."
+            return
+        }
+        isCleaningStaging = true
+        defer { isCleaningStaging = false }
         do {
             let result = try await libraryService.cleanStaleStagingFiles(inDrive: activeDrivePath)
             if result.removedCount > 0 {
@@ -620,14 +673,16 @@ final class AppController {
         }
 
         let cleanedName = fileName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let derivedName: String
+        let rawDerived: String
         if !cleanedName.isEmpty {
-            derivedName = cleanedName.lowercased().hasSuffix(".dmg") ? cleanedName : "\(cleanedName).dmg"
+            rawDerived = cleanedName
         } else {
             let noQuery = trimmedURL.components(separatedBy: "?").first ?? trimmedURL
             let last = (noQuery as NSString).lastPathComponent
-            derivedName = last.isEmpty ? "Master_Restore.dmg" : (last.lowercased().hasSuffix(".dmg") ? last : "\(last).dmg")
+            rawDerived = last.isEmpty ? "Master_Restore.dmg" : last
         }
+        let safeBase = Self.sanitizeFileName(rawDerived, fallback: "Master_Restore")
+        let derivedName = safeBase.lowercased().hasSuffix(".dmg") ? safeBase : "\(safeBase).dmg"
 
         let inferred = ModelCatalogService.inferOS(fromFileName: osName?.isEmpty == false ? (osName ?? derivedName) : derivedName)
         let item = MasterImageFeedItem(
@@ -835,9 +890,23 @@ final class AppController {
 
     func flashInstallerToExternalVolume(installer: OfficialInstallerItem, targetVolume: MountedVolumeInfo) async {
         let normalizedDrive = URL(fileURLWithPath: activeDrivePath).standardizedFileURL.path
-        let normalizedVol = URL(fileURLWithPath: targetVolume.mountPoint).standardizedFileURL.path
-        guard normalizedVol != "/" && normalizedVol != normalizedDrive else {
+        let normalizedVol = URL(fileURLWithPath: targetVolume.mountPoint).resolvingSymlinksInPath().standardizedFileURL.path
+        guard normalizedVol != "/",
+              !normalizedVol.hasPrefix("/System"),
+              normalizedVol != normalizedDrive,
+              !normalizedDrive.hasPrefix(normalizedVol + "/") else {
             statusBanner = "Refusing to erase protected volume '\(targetVolume.volumeName)'."
+            return
+        }
+        guard let parentDisk = connectedDisks.first(where: { disk in
+            !disk.isBootDisk && !disk.isInternal && !disk.isDiskImage &&
+            disk.volumes.contains(where: { $0.id == targetVolume.id })
+        }) else {
+            statusBanner = "Refusing to erase protected, internal, or disconnected volume '\(targetVolume.volumeName)'."
+            return
+        }
+        guard !runningTargetDiskIDs.contains(parentDisk.id) else {
+            statusBanner = "Disk \(parentDisk.deviceIdentifier) already has an active job."
             return
         }
         guard let localPath = installer.localAppPath, installer.isInstalledLocally else {
@@ -862,7 +931,7 @@ final class AppController {
             requiresAdmin: !dryRunMode,
             category: .tdmRestore,
             resourceKey: targetVolume.id,
-            targetDiskID: nil,
+            targetDiskID: parentDisk.id,
             allowConcurrent: true
         )
         await refreshDisks()
@@ -891,8 +960,20 @@ final class AppController {
     }
 
     func deleteImage(_ image: OSImageItem) async {
+        guard !runningMaintenanceKeys.contains(image.id) else {
+            statusBanner = "Cannot delete \(image.fileName) while a maintenance job is running on it."
+            return
+        }
         do {
             try await libraryService.deleteImage(image)
+            var overridesChanged = false
+            for (modelID, assigned) in modelOverrides where assigned == image.fileName {
+                modelOverrides.removeValue(forKey: modelID)
+                overridesChanged = true
+            }
+            if overridesChanged {
+                catalogService.saveOverrides(modelOverrides)
+            }
             statusBanner = "Deleted \(image.fileName) (\(image.formattedSize) reclaimed)."
             await refreshImages()
             await refreshPreflight()
@@ -902,8 +983,20 @@ final class AppController {
     }
 
     func renameImage(_ image: OSImageItem, to newName: String) async {
+        guard !runningMaintenanceKeys.contains(image.id) else {
+            statusBanner = "Cannot rename \(image.fileName) while a maintenance job is running on it."
+            return
+        }
         do {
             let dest = try await libraryService.renameImage(image, to: newName)
+            var overridesChanged = false
+            for (modelID, assigned) in modelOverrides where assigned == image.fileName {
+                modelOverrides[modelID] = dest.lastPathComponent
+                overridesChanged = true
+            }
+            if overridesChanged {
+                catalogService.saveOverrides(modelOverrides)
+            }
             statusBanner = "Renamed \(image.fileName) -> \(dest.lastPathComponent)."
             await refreshImages()
         } catch {
@@ -912,6 +1005,10 @@ final class AppController {
     }
 
     func recompressImage(_ image: OSImageItem, to format: DMGCompressionFormat) async {
+        guard !runningMaintenanceKeys.contains(image.id) else {
+            statusBanner = "Re-compression is already running on \(image.fileName)."
+            return
+        }
         var args = ["recompress", "--image", image.fileURL.path, "--format", format.rawValue]
         if dryRunMode {
             args.append("--dry-run")
@@ -1059,6 +1156,7 @@ final class AppController {
         guard !eligible.isEmpty else { return }
 
         var batchItems: [BatchJobRequest] = []
+        var usedFileNames: Set<String> = []
         for vol in eligible {
             let rawName: String
             if eligible.count == 1,
@@ -1068,9 +1166,26 @@ final class AppController {
             } else {
                 rawName = Self.defaultBackupFileName(for: vol)
             }
-            let sanitized = rawName.lowercased().hasSuffix(".dmg") ? rawName : "\(rawName).dmg"
+            let safeBase = Self.sanitizeFileName(rawName, fallback: "Intel_Backup_\(vol.deviceIdentifier)")
+            var sanitized = safeBase.lowercased().hasSuffix(".dmg") ? safeBase : "\(safeBase).dmg"
+            if eligible.count > 1 || usedFileNames.contains(sanitized.lowercased()) {
+                let stem = String(sanitized.dropLast(4))
+                let devSuffix = Self.sanitizeFileName(vol.deviceIdentifier, fallback: "vol")
+                if !stem.lowercased().hasSuffix("_\(devSuffix.lowercased())") {
+                    sanitized = "\(stem)_\(devSuffix).dmg"
+                }
+            }
+            var dedupIndex = 2
+            while usedFileNames.contains(sanitized.lowercased()) {
+                let stem = String(sanitized.dropLast(4))
+                sanitized = "\(stem)_\(dedupIndex).dmg"
+                dedupIndex += 1
+            }
+            usedFileNames.insert(sanitized.lowercased())
+
             let outPath = URL(fileURLWithPath: activeDrivePath)
-                .appendingPathComponent("imgs/\(sanitized)").path
+                .appendingPathComponent("imgs", isDirectory: true)
+                .appendingPathComponent(sanitized).path
 
             var args = [
                 "backup",
@@ -1114,9 +1229,34 @@ final class AppController {
         return "Intel_macOS_\(major)_\(ver)_\(cleanVol.isEmpty ? vol.deviceIdentifier : cleanVol).dmg"
     }
 
+    static func sanitizeFileName(_ raw: String, fallback: String) -> String {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        cleaned = cleaned
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "\0", with: "")
+        while cleaned.hasPrefix(".") {
+            cleaned.removeFirst()
+        }
+        while cleaned.contains("..") {
+            cleaned = cleaned.replacingOccurrences(of: "..", with: "_")
+        }
+        while cleaned.hasPrefix(".") {
+            cleaned.removeFirst()
+        }
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? fallback : cleaned
+    }
+
     func resetVolumeOOBE(volume: MountedVolumeInfo) async {
-        guard volume.mountPoint != "/" else {
+        let resolvedMount = URL(fileURLWithPath: volume.mountPoint).resolvingSymlinksInPath().standardizedFileURL.path
+        guard resolvedMount != "/", !resolvedMount.hasPrefix("/System") else {
             statusBanner = "Refusing to reset OOBE on Host Mac root volume (/)."
+            return
+        }
+        guard !runningMaintenanceKeys.contains(volume.id) else {
+            statusBanner = "An OOBE reset is already running on '\(volume.volumeName)'."
             return
         }
         var args = ["reset-oobe", "--volume", volume.mountPoint, "--yes"]
@@ -1228,6 +1368,10 @@ final class AppController {
     }
 
     func generateMissingManifests() async {
+        guard !runningMaintenanceKeys.contains("verify-all") else {
+            statusBanner = "Manifest generation is already running."
+            return
+        }
         await executeEngineJob(
             title: "Generate Legacy Image Manifests",
             arguments: ["verify", "--drive", activeDrivePath, "--all", "--generate-manifests"],
@@ -1335,6 +1479,13 @@ final class AppController {
     }
 
     func deployEngineToDrive() async {
+        guard !isDeploying else { return }
+        guard !hasRunningJob else {
+            statusBanner = "Wait for active jobs to finish before deploying to \(activeDrivePath)."
+            return
+        }
+        isDeploying = true
+        defer { isDeploying = false }
         do {
             let message = try await auditSyncService.deployToDrive(targetDrivePath: activeDrivePath)
             statusBanner = message
@@ -1373,16 +1524,13 @@ final class AppController {
     }
 
     func cancelJob(id: UUID) async {
-        await executor.cancelJob(id: id)
-        if let idx = jobs.firstIndex(where: { $0.id == id }) {
-            jobs[idx].isRunning = false
-            jobs[idx].completedAt = Date()
-            jobs[idx].currentStep = "Cancelled"
-            jobs[idx].lastResultMessage = "\(jobs[idx].title) cancelled by user."
-            jobs[idx].didFail = true
-            jobs[idx].consoleLines.append("[CANCELLED] Job terminated by user.")
-        }
+        guard let idx = jobs.firstIndex(where: { $0.id == id }), jobs[idx].isRunning else { return }
+        guard !cancellingJobIDs.contains(id) else { return }
+        cancellingJobIDs.insert(id)
+        jobs[idx].currentStep = "Cancelling..."
+        appendConsoleLine("[CANCELLING] Stopping process...", toJobIndex: idx)
         syncSelectedJobMirror()
+        await executor.cancelJob(id: id)
     }
 
     func cancelActiveJob() async {
@@ -1394,19 +1542,17 @@ final class AppController {
     }
 
     func cancelAllJobs() async {
-        await executor.cancelAllProcesses()
-        let now = Date()
-        for idx in jobs.indices where jobs[idx].isRunning {
-            jobs[idx].isRunning = false
-            jobs[idx].completedAt = now
-            jobs[idx].currentStep = "Cancelled"
-            jobs[idx].lastResultMessage = "\(jobs[idx].title) cancelled by user."
-            jobs[idx].didFail = true
-            jobs[idx].consoleLines.append("[CANCELLED] Job terminated by user.")
+        let runningIDs = jobs.filter(\.isRunning).map(\.id)
+        guard !runningIDs.isEmpty else { return }
+        for id in runningIDs {
+            cancellingJobIDs.insert(id)
+            if let idx = jobs.firstIndex(where: { $0.id == id }) {
+                jobs[idx].currentStep = "Cancelling..."
+                appendConsoleLine("[CANCELLING] Stopping process...", toJobIndex: idx)
+            }
         }
-        sleepManager.releaseAll()
-        isPreventingSleep = false
         syncSelectedJobMirror()
+        await executor.cancelAllProcesses()
     }
 
     func pickDriveFolder() {
@@ -1449,8 +1595,8 @@ final class AppController {
             statusBanner = "Unable to generate PDF QC Certificate."
             return
         }
-        let safeSerial = entry.serial.replacingOccurrences(of: "/", with: "-")
-        let safeModel = entry.modelID.replacingOccurrences(of: ",", with: "_")
+        let safeSerial = Self.sanitizeFileName(entry.serial, fallback: "UNKNOWN")
+        let safeModel = Self.sanitizeFileName(entry.modelID.replacingOccurrences(of: ",", with: "_"), fallback: "Mac")
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "QC_\(safeSerial)_\(safeModel).pdf"
         panel.allowedContentTypes = [.pdf]
@@ -1479,12 +1625,8 @@ final class AppController {
         var exported = 0
         for (idx, entry) in entries.enumerated() {
             guard let pdfData = QCPDFReportGenerator.generatePDFData(for: entry) else { continue }
-            let safeSerial = entry.serial
-                .replacingOccurrences(of: "/", with: "-")
-                .replacingOccurrences(of: ":", with: "-")
-            let safeModel = entry.modelID
-                .replacingOccurrences(of: ",", with: "_")
-                .replacingOccurrences(of: "/", with: "-")
+            let safeSerial = Self.sanitizeFileName(entry.serial, fallback: "UNKNOWN")
+            let safeModel = Self.sanitizeFileName(entry.modelID.replacingOccurrences(of: ",", with: "_"), fallback: "Mac")
             let fileName = String(format: "QC_%03d_%@_%@.pdf", idx + 1, safeSerial, safeModel)
             let destFile = destDir.appendingPathComponent(fileName)
             if (try? pdfData.write(to: destFile, options: .atomic)) != nil {
@@ -1529,7 +1671,7 @@ final class AppController {
         let now = Date()
         for item in items {
             let jobID = UUID()
-            let startHeader = "=== \(item.title)\(dryRunMode ? " [DRY-RUN]" : "") ==="
+            let startHeader = makeConsoleLine("=== \(item.title)\(dryRunMode ? " [DRY-RUN]" : "") ===")
             let job = ParallelJobState(
                 id: jobID,
                 category: item.category,
@@ -1576,10 +1718,24 @@ final class AppController {
             onJobFinished: { [weak self] jobID, exitCode in
                 guard let self else { return }
                 Task { @MainActor in
-                    await self.finalizeJob(jobID: jobID, exitCode: exitCode)
+                    let task = Task { @MainActor in
+                        await self.finalizeJob(jobID: jobID, exitCode: exitCode)
+                    }
+                    self.pendingFinalizeTasks[jobID] = task
                 }
             }
         )
+
+        // Drain any queued MainActor event / finalize tasks before returning to caller.
+        await Task.yield()
+        for spec in specs {
+            if let task = pendingFinalizeTasks.removeValue(forKey: spec.jobID) {
+                await task.value
+            } else if let idx = jobs.firstIndex(where: { $0.id == spec.jobID }), jobs[idx].isRunning {
+                await finalizeJob(jobID: spec.jobID, exitCode: 1)
+            }
+        }
+        await drainPendingAuditTasks()
         await refreshSavedJobLogs()
     }
 
@@ -1595,7 +1751,7 @@ final class AppController {
         if !allowConcurrent && hasRunningJob { return }
 
         let jobID = UUID()
-        let startHeader = "=== \(title)\(dryRunMode ? " [DRY-RUN]" : "") ==="
+        let startHeader = makeConsoleLine("=== \(title)\(dryRunMode ? " [DRY-RUN]" : "") ===")
         let job = ParallelJobState(
             id: jobID,
             category: category,
@@ -1636,35 +1792,53 @@ final class AppController {
             }
         }
 
+        await Task.yield()
         await finalizeJob(jobID: jobID, exitCode: exitCode)
     }
 
+    private func drainPendingAuditTasks() async {
+        while !pendingAuditTasks.isEmpty {
+            let batch = pendingAuditTasks
+            pendingAuditTasks.removeAll()
+            for task in batch {
+                await task.value
+            }
+        }
+    }
+
     private func finalizeJob(jobID: UUID, exitCode: Int32) async {
+        await Task.yield()
+        await drainPendingAuditTasks()
+
         var finalLines: [String] = []
         var jobTitle = "Job"
+        let wasCancelledByUser = cancellingJobIDs.remove(jobID) != nil
+
         if let idx = jobs.firstIndex(where: { $0.id == jobID }) {
             guard jobs[idx].isRunning else { return }
             jobTitle = jobs[idx].title
-            let wasAlreadyCancelled = jobs[idx].currentStep == "Cancelled"
             jobs[idx].isRunning = false
             jobs[idx].completedAt = Date()
-            if !wasAlreadyCancelled {
-                if exitCode == 0 {
-                    jobs[idx].progress = 1.0
-                    jobs[idx].didFail = false
-                    if jobs[idx].lastResultMessage == nil {
-                        jobs[idx].lastResultMessage = "\(jobTitle) completed successfully."
-                    }
-                    auditSyncService.postNotification(title: AppMetadata.appName, body: "\(jobTitle) completed successfully.")
-                } else {
-                    jobs[idx].didFail = true
-                    if jobs[idx].lastResultMessage == nil {
-                        jobs[idx].lastResultMessage = "\(jobTitle) failed (exit code \(exitCode))."
-                    }
-                    auditSyncService.postNotification(title: AppMetadata.appName, body: "\(jobTitle) failed (exit code \(exitCode)).")
+            if wasCancelledByUser {
+                jobs[idx].currentStep = "Cancelled"
+                jobs[idx].didFail = true
+                jobs[idx].lastResultMessage = "\(jobTitle) cancelled by user."
+                appendConsoleLine("[CANCELLED] Job terminated by user.", toJobIndex: idx)
+            } else if exitCode == 0 {
+                jobs[idx].progress = 1.0
+                jobs[idx].didFail = false
+                if jobs[idx].lastResultMessage == nil {
+                    jobs[idx].lastResultMessage = "\(jobTitle) completed successfully."
                 }
+                auditSyncService.postNotification(title: AppMetadata.appName, body: "\(jobTitle) completed successfully.")
+            } else {
+                jobs[idx].didFail = true
+                if jobs[idx].lastResultMessage == nil {
+                    jobs[idx].lastResultMessage = "\(jobTitle) failed (exit code \(exitCode))."
+                }
+                auditSyncService.postNotification(title: AppMetadata.appName, body: "\(jobTitle) failed (exit code \(exitCode)).")
             }
-            finalLines = jobs[idx].consoleLines
+            finalLines = jobs[idx].consoleLines.map(\.text)
         }
         syncSelectedJobMirror()
 
@@ -1704,12 +1878,13 @@ final class AppController {
             appendConsoleLine("[DONE] \(msg)", toJobIndex: idx)
         case .auditCSVRow(let csvRow):
             let drive = activeDrivePath
-            Task { @MainActor in
+            let auditTask = Task { @MainActor in
                 let saved = await self.auditSyncService.appendRawAuditCSVRow(csvRow, toDrive: drive)
                 if saved {
                     await self.refreshAuditLogs()
                 }
             }
+            pendingAuditTasks.append(auditTask)
         case .rawLine(let line):
             appendConsoleLine(line, toJobIndex: idx)
         }
@@ -1718,8 +1893,14 @@ final class AppController {
         }
     }
 
+    private func makeConsoleLine(_ text: String) -> ConsoleLine {
+        let id = nextConsoleLineID
+        nextConsoleLineID += 1
+        return ConsoleLine(id: id, text: text)
+    }
+
     private func appendConsoleLine(_ line: String, toJobIndex idx: Int) {
-        jobs[idx].consoleLines.append(line)
+        jobs[idx].consoleLines.append(makeConsoleLine(line))
         if jobs[idx].consoleLines.count > 1000 {
             jobs[idx].consoleLines.removeFirst(jobs[idx].consoleLines.count - 1000)
         }
@@ -1730,7 +1911,7 @@ final class AppController {
             appendConsoleLine(line, toJobIndex: idx)
             syncSelectedJobMirror()
         } else {
-            consoleLines.append(line)
+            consoleLines.append(makeConsoleLine(line))
             if consoleLines.count > 1000 {
                 consoleLines.removeFirst(consoleLines.count - 1000)
             }

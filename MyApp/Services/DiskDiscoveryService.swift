@@ -104,9 +104,25 @@ nonisolated struct DiskDiscoveryService: Sendable {
         }
 
         let rootBootWhole = Self.diskInfo(for: "/")?["ParentWholeDisk"] as? String
-        let imagingWhole: String? = FileManager.default.fileExists(atPath: activeImagingDrivePath)
-            ? (Self.diskInfo(for: activeImagingDrivePath)?["ParentWholeDisk"] as? String)
-            : nil
+        let normalizedDrivePath = URL(fileURLWithPath: activeImagingDrivePath).standardizedFileURL.path
+        let resolvedDriveVolumePath: String? = {
+            guard FileManager.default.fileExists(atPath: normalizedDrivePath) else { return nil }
+            let url = URL(fileURLWithPath: normalizedDrivePath)
+            if let volURL = (try? url.resourceValues(forKeys: [.volumeURLKey]))?.allValues[.volumeURLKey] as? URL {
+                return volURL.standardizedFileURL.path
+            }
+            return normalizedDrivePath
+        }()
+        let imagingWhole: String? = {
+            if let volPath = resolvedDriveVolumePath,
+               let whole = Self.diskInfo(for: volPath)?["ParentWholeDisk"] as? String {
+                return whole
+            }
+            if FileManager.default.fileExists(atPath: normalizedDrivePath) {
+                return Self.diskInfo(for: normalizedDrivePath)?["ParentWholeDisk"] as? String
+            }
+            return nil
+        }()
 
         var partitionMap: [String: [[String: Any]]] = [:]
         for entry in allDisksAndPartitions {
@@ -152,18 +168,41 @@ nonisolated struct DiskDiscoveryService: Sendable {
             let sizeBytes = (info["TotalSize"] as? Int64)
                 ?? Int64((info["TotalSize"] as? NSNumber)?.int64Value ?? 0)
             let busProtocol = (info["BusProtocol"] as? String) ?? "Unknown"
-            let isInternal = (info["Internal"] as? Bool) ?? false
+            let isInternal: Bool
+            if let internalFlag = info["Internal"] as? Bool {
+                isInternal = internalFlag
+            } else if let devLoc = (info["DeviceLocation"] as? String)?.lowercased() {
+                isInternal = !devLoc.contains("external")
+            } else {
+                // Fail closed if macOS omits Internal & DeviceLocation metadata
+                isInternal = true
+            }
             let isRemovable = (info["RemovableMediaOrExternalDevice"] as? Bool) ?? !isInternal
             let smartStatus = (info["SMARTStatus"] as? String) ?? "Not Supported"
 
             let synthIDs = physicalToSynthesized[wholeID] ?? []
-            let isBootDisk = (wholeID == rootBootWhole) || synthIDs.contains(where: { $0 == rootBootWhole })
-            let isImagingDrive = (wholeID == imagingWhole) || synthIDs.contains(where: { $0 == imagingWhole })
+            var isBootDisk = (wholeID == rootBootWhole) || synthIDs.contains(where: { $0 == rootBootWhole })
+            var isImagingDrive = (wholeID == imagingWhole) || synthIDs.contains(where: { $0 == imagingWhole })
 
             var candidateChildren: [[String: Any]] = []
             candidateChildren.append(contentsOf: partitionMap[wholeID] ?? [])
             for synthID in synthIDs {
                 candidateChildren.append(contentsOf: partitionMap[synthID] ?? [])
+            }
+
+            // Secondary mount-point safety checks so boot disk & subdirectory imaging paths never fail open
+            for child in candidateChildren {
+                guard let mp = child["MountPoint"] as? String, !mp.isEmpty else { continue }
+                if mp == "/" || mp == "/System/Volumes/Data" {
+                    isBootDisk = true
+                }
+                let normMP = URL(fileURLWithPath: mp).standardizedFileURL.path
+                if normMP != "/" && (normalizedDrivePath == normMP || normalizedDrivePath.hasPrefix(normMP + "/")) {
+                    isImagingDrive = true
+                }
+                if let volPath = resolvedDriveVolumePath, normMP != "/", volPath == normMP {
+                    isImagingDrive = true
+                }
             }
 
             var isFileVaultLocked = false
@@ -181,10 +220,11 @@ nonisolated struct DiskDiscoveryService: Sendable {
                     if directLock.isEncrypted { encryptedVolumeCount += 1 }
                     if directLock.isLocked { isFileVaultLocked = true }
 
-                    // Unmounted APFS volumes on external TDM drives often hide FileVault lock in diskutil info
+                    // Unmounted APFS volumes (including nameless FileVault-locked volumes) often hide lock state in diskutil info
+                    let volName = child["VolumeName"] as? String
+                    let isSystemAux = volName.map { ["Preboot", "Recovery", "VM", "Update"].contains($0) } ?? false
                     if mountPoint.isEmpty,
-                       let volName = child["VolumeName"] as? String,
-                       !["Preboot", "Recovery", "VM", "Update"].contains(volName),
+                       !isSystemAux,
                        let volInfo = Self.diskInfo(for: volID) {
                         let detailed = Self.detectFileVaultLock(inVolumeInfo: volInfo)
                         if detailed.isEncrypted && !directLock.isEncrypted {
@@ -259,7 +299,7 @@ nonisolated struct DiskDiscoveryService: Sendable {
             if lhs.isThunderbolt != rhs.isThunderbolt {
                 return lhs.isThunderbolt && !rhs.isThunderbolt
             }
-            return lhs.deviceIdentifier < rhs.deviceIdentifier
+            return lhs.deviceIdentifier.compare(rhs.deviceIdentifier, options: .numeric) == .orderedAscending
         }
     }
 
@@ -295,26 +335,116 @@ nonisolated struct DiskDiscoveryService: Sendable {
     }
 
     nonisolated static func baseDiskIdentifier(from identifier: String) -> String {
-        let stripped = identifier.replacingOccurrences(of: "/dev/", with: "")
-        if let sRange = stripped.range(of: "s", options: .backwards),
-           stripped.hasPrefix("disk") {
-            let prefix = String(stripped[..<sRange.lowerBound])
-            if prefix.count > 4 {
-                return prefix
-            }
+        var stripped = identifier.replacingOccurrences(of: "/dev/", with: "")
+        if stripped.hasPrefix("rdisk") {
+            stripped = "disk" + stripped.dropFirst(5)
+        }
+        if let range = stripped.range(of: #"^disk\d+"#, options: .regularExpression) {
+            return String(stripped[range])
         }
         return stripped
     }
 
-    /// Extracts an Intel Mac model identifier (e.g., `MacBookPro16,1`) from any text/plist string.
+    /// Returns `true` if a model identifier belongs to an Apple Silicon Mac (excluded from Intel catalog).
+    nonisolated static func isAppleSiliconModelIdentifier(_ identifier: String) -> Bool {
+        if identifier.hasPrefix("MacStudio") { return true }
+        if identifier == "MacBookAir10,1" || identifier == "MacBookPro17,1" || identifier == "Macmini9,1" {
+            return true
+        }
+        if identifier.hasPrefix("MacBookPro18,") || identifier.hasPrefix("iMac21,") {
+            return true
+        }
+        if let range = identifier.range(of: #"^Mac(\d+),"#, options: .regularExpression) {
+            let digits = identifier[range].dropFirst(3).dropLast(1)
+            if let major = Int(digits), major >= 13 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Extracts an Intel Mac model identifier (e.g., `MacBookPro16,1`) from any text/plist string,
+    /// explicitly excluding Apple Silicon identifiers (`MacBookAir10,1`, `MacBookPro17,1`, `Mac13,*`+, etc.).
     nonisolated static func extractIntelModelIdentifier(from text: String) -> String? {
         let pattern = #"\b(MacBookPro|MacBookAir|MacBook|iMacPro|iMac|Macmini|MacPro)\d+,\d+\b"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let range = Range(match.range, in: text) else {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
             return nil
         }
-        return String(text[range])
+        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        for match in matches {
+            guard let range = Range(match.range, in: text) else { continue }
+            let candidate = String(text[range])
+            if !isAppleSiliconModelIdentifier(candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    /// Inspects a Mach-O or Fat/Universal binary header directly in pure Swift (zero external tools,
+    /// never triggers macOS Xcode Command Line Tools `/usr/bin/lipo` install popups) to check for an `x86_64` slice.
+    nonisolated static func binaryContainsX86_64Slice(atPath path: String) -> Bool {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return false }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 4096), header.count >= 8 else { return false }
+
+        let cpuTypeX86_64: UInt32 = 0x01000007 // CPU_TYPE_X86 | CPU_ARCH_ABI64
+
+        func readUInt32BE(at offset: Int) -> UInt32 {
+            (UInt32(header[offset]) << 24)
+                | (UInt32(header[offset + 1]) << 16)
+                | (UInt32(header[offset + 2]) << 8)
+                | UInt32(header[offset + 3])
+        }
+
+        func readUInt32LE(at offset: Int) -> UInt32 {
+            UInt32(header[offset])
+                | (UInt32(header[offset + 1]) << 8)
+                | (UInt32(header[offset + 2]) << 16)
+                | (UInt32(header[offset + 3]) << 24)
+        }
+
+        let magicBE = readUInt32BE(at: 0)
+        switch magicBE {
+        case 0xFEEDFACF: // MH_MAGIC_64 (big-endian)
+            return readUInt32BE(at: 4) == cpuTypeX86_64
+        case 0xCFFAEDFE: // MH_CIGAM_64 (little-endian)
+            return readUInt32LE(at: 4) == cpuTypeX86_64
+        case 0xCAFEBABE: // FAT_MAGIC (big-endian 32-bit fat_arch, 20 bytes each)
+            let nfat = Int(min(readUInt32BE(at: 4), 64))
+            for i in 0..<nfat {
+                let off = 8 + i * 20
+                guard off + 4 <= header.count else { break }
+                if readUInt32BE(at: off) == cpuTypeX86_64 { return true }
+            }
+            return false
+        case 0xBEBAFECA: // FAT_CIGAM (little-endian 32-bit fat_arch, 20 bytes each)
+            let nfat = Int(min(readUInt32LE(at: 4), 64))
+            for i in 0..<nfat {
+                let off = 8 + i * 20
+                guard off + 4 <= header.count else { break }
+                if readUInt32LE(at: off) == cpuTypeX86_64 { return true }
+            }
+            return false
+        case 0xCAFEBABF: // FAT_MAGIC_64 (big-endian 64-bit fat_arch_64, 32 bytes each)
+            let nfat = Int(min(readUInt32BE(at: 4), 64))
+            for i in 0..<nfat {
+                let off = 8 + i * 32
+                guard off + 4 <= header.count else { break }
+                if readUInt32BE(at: off) == cpuTypeX86_64 { return true }
+            }
+            return false
+        case 0xBFBAFECA: // FAT_CIGAM_64 (little-endian 64-bit fat_arch_64, 32 bytes each)
+            let nfat = Int(min(readUInt32LE(at: 4), 64))
+            for i in 0..<nfat {
+                let off = 8 + i * 32
+                guard off + 4 <= header.count else { break }
+                if readUInt32LE(at: off) == cpuTypeX86_64 { return true }
+            }
+            return false
+        default:
+            return false
+        }
     }
 
     private nonisolated static func diskInfo(for target: String) -> [String: Any]? {
@@ -405,12 +535,7 @@ nonisolated struct DiskDiscoveryService: Sendable {
         let build = dict["ProductBuildVersion"] as? String
 
         let launchdPath = mountURL.appendingPathComponent("sbin/launchd").path
-        var isIntel = false
-        if fm.fileExists(atPath: launchdPath),
-           let outData = runSync("/usr/bin/lipo", arguments: ["-archs", launchdPath]),
-           let archs = String(data: outData, encoding: .utf8) {
-            isIntel = archs.contains("x86_64")
-        }
+        let isIntel = fm.fileExists(atPath: launchdPath) && Self.binaryContainsX86_64Slice(atPath: launchdPath)
 
         return VolumeInspectionResult(
             osVersion: version,

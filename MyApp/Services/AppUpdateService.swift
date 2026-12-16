@@ -27,7 +27,7 @@ nonisolated struct AppUpdateService: Sendable {
         if let bundleVer, !bundleVer.isEmpty, compareVersions(bundleVer, AppMetadata.baseVersion) != .orderedAscending {
             return bundleVer
         }
-        return AppMetadata.version
+        return AppMetadata.baseVersion
     }
 
     nonisolated static var currentAppBuild: String {
@@ -119,14 +119,17 @@ nonisolated struct AppUpdateService: Sendable {
             )
         }
 
-        // 2. Fallback: parse standard GitHub Releases API JSON
+        // 2. Fallback: parse standard GitHub Releases API JSON (prefer .zip over .dmg)
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let tagName = json["tag_name"] as? String,
            let assets = json["assets"] as? [[String: Any]] {
-            let preferredAsset = assets.first { asset in
-                guard let name = (asset["name"] as? String)?.lowercased() else { return false }
-                return name.hasSuffix(".zip") || name.hasSuffix(".dmg")
+            let zipAsset = assets.first { asset in
+                ((asset["name"] as? String)?.lowercased() ?? "").hasSuffix(".zip")
             }
+            let dmgAsset = assets.first { asset in
+                ((asset["name"] as? String)?.lowercased() ?? "").hasSuffix(".dmg")
+            }
+            let preferredAsset = zipAsset ?? dmgAsset
             if let downloadStr = preferredAsset?["browser_download_url"] as? String,
                let url = URL(string: downloadStr) {
                 let notes = (json["body"] as? String) ?? "GitHub Release \(tagName)"
@@ -149,30 +152,118 @@ nonisolated struct AppUpdateService: Sendable {
         ])
     }
 
+    /// Extracts companion checksum/manifest asset URLs (`update.json` or `SHA256SUMS.txt`) from a GitHub Release response.
+    private nonisolated static func extractGitHubCompanionSHA256URL(
+        from data: Data,
+        assetFileName: String
+    ) -> (updateJSONURL: URL?, shaSumsURL: URL?) {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let assets = json["assets"] as? [[String: Any]] else {
+            return (nil, nil)
+        }
+        var updateJSON: URL?
+        var shaSums: URL?
+        for asset in assets {
+            guard let name = (asset["name"] as? String)?.lowercased(),
+                  let urlStr = asset["browser_download_url"] as? String,
+                  let url = URL(string: urlStr) else { continue }
+            if name == "update.json" {
+                updateJSON = url
+            } else if name.contains("sha256") && name.hasSuffix(".txt") {
+                shaSums = url
+            }
+        }
+        _ = assetFileName
+        return (updateJSON, shaSums)
+    }
+
+    private nonisolated static func parseSHA256FromSums(_ text: String, matchingFileName fileName: String) -> String? {
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let parts = line.split(whereSeparator: { $0.isWhitespace })
+            guard parts.count >= 2 else { continue }
+            let hash = String(parts[0])
+            let target = String(parts.last ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "*"))
+            if hash.count == 64,
+               target.caseInsensitiveCompare(fileName) == .orderedSame || target.hasSuffix("/" + fileName) {
+                return hash
+            }
+        }
+        return nil
+    }
+
     // MARK: - Check for Updates (Remote Feed + Imaging Drive Offline Check)
 
     nonisolated func checkForUpdates(feedURLString: String, activeDrivePath: String) async throws -> AppUpdateRelease? {
         let currentVersion = Self.currentAppVersion
         saveLastCheckedDate(Date())
 
-        // 1. Check remote feed if configured
+        var remoteError: Error?
+
+        // 1. Check remote feed if configured (failures fall through to offline check before rethrowing)
         let trimmedURL = feedURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedURL.isEmpty, let feedURL = URL(string: trimmedURL) {
-            var request = URLRequest(url: feedURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-            request.setValue("YesRestoreBackup/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-            let (data, response) = try await URLSession.shared.data(for: request)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                throw NSError(domain: "YesRestoreBackup.Updater", code: http.statusCode, userInfo: [
-                    NSLocalizedDescriptionKey: "Update server returned HTTP \(http.statusCode)."
-                ])
-            }
-            let release = try Self.parseUpdateManifestData(data, sourceLabel: feedURL.host ?? "Remote Feed")
-            if Self.compareVersions(release.version, currentVersion) == .orderedDescending {
-                return release
+            do {
+                var request = URLRequest(url: feedURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+                request.setValue("YesRestoreBackup/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+                let (data, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    throw NSError(domain: "YesRestoreBackup.Updater", code: http.statusCode, userInfo: [
+                        NSLocalizedDescriptionKey: "Update server returned HTTP \(http.statusCode)."
+                    ])
+                }
+                var release = try Self.parseUpdateManifestData(data, sourceLabel: feedURL.host ?? "Remote Feed")
+
+                // If GitHub Releases JSON omitted expectedSHA256, fetch companion update.json / SHA256SUMS.txt
+                if release.expectedSHA256 == nil || release.expectedSHA256?.isEmpty == true {
+                    let companions = Self.extractGitHubCompanionSHA256URL(
+                        from: data,
+                        assetFileName: release.downloadURL.lastPathComponent
+                    )
+                    var resolvedSHA: String?
+                    if let manifestURL = companions.updateJSONURL {
+                        var mReq = URLRequest(url: manifestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+                        mReq.setValue("YesRestoreBackup/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+                        if let (mData, mResp) = try? await URLSession.shared.data(for: mReq),
+                           (mResp as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) ?? true,
+                           let manifest = try? JSONDecoder().decode(AppUpdateManifest.self, from: mData),
+                           let sha = manifest.sha256, !sha.isEmpty {
+                            resolvedSHA = sha
+                        }
+                    }
+                    if resolvedSHA == nil, let sumsURL = companions.shaSumsURL {
+                        var sReq = URLRequest(url: sumsURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+                        sReq.setValue("YesRestoreBackup/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+                        if let (sData, sResp) = try? await URLSession.shared.data(for: sReq),
+                           (sResp as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) ?? true,
+                           let sText = String(data: sData, encoding: .utf8) {
+                            resolvedSHA = Self.parseSHA256FromSums(sText, matchingFileName: release.downloadURL.lastPathComponent)
+                        }
+                    }
+                    if let resolvedSHA {
+                        release = AppUpdateRelease(
+                            version: release.version,
+                            build: release.build,
+                            releaseNotes: release.releaseNotes,
+                            downloadURL: release.downloadURL,
+                            expectedSHA256: resolvedSHA,
+                            publishedAt: release.publishedAt,
+                            sourceLabel: release.sourceLabel,
+                            isLocalBundle: release.isLocalBundle
+                        )
+                    }
+                }
+
+                if Self.compareVersions(release.version, currentVersion) == .orderedDescending {
+                    return release
+                }
+            } catch {
+                remoteError = error
             }
         }
 
-        // 2. Offline check: inspect imaging drive for a newer standalone bundle or update.json
+        // 2. Offline check: inspect imaging drive for a newer standalone bundle or local update.json
         let driveURL = URL(fileURLWithPath: activeDrivePath, isDirectory: true)
         let driveAppURL = driveURL.appendingPathComponent("Yes Restore & Backup.app", isDirectory: true)
         if driveAppURL.standardizedFileURL != Bundle.main.bundleURL.standardizedFileURL,
@@ -190,6 +281,17 @@ nonisolated struct AppUpdateService: Sendable {
             )
         }
 
+        let driveManifestURL = driveURL.appendingPathComponent("update.json")
+        if let manifestData = try? Data(contentsOf: driveManifestURL),
+           let offlineRelease = try? Self.parseUpdateManifestData(manifestData, sourceLabel: "Imaging Drive (\(driveURL.lastPathComponent))"),
+           Self.compareVersions(offlineRelease.version, currentVersion) == .orderedDescending {
+            return offlineRelease
+        }
+
+        if let remoteError {
+            throw remoteError
+        }
+
         return nil
     }
 
@@ -204,58 +306,67 @@ nonisolated struct AppUpdateService: Sendable {
             .appendingPathComponent("YesRestoreUpdate-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
 
-        let extractedAppURL: URL
+        do {
+            let extractedAppURL: URL
 
-        if release.isLocalBundle || release.downloadURL.isFileURL {
-            let localURL = release.downloadURL
-            if localURL.pathExtension.lowercased() == "app" {
-                onStageChange(.installing(version: release.version))
-                extractedAppURL = localURL
+            if release.isLocalBundle || release.downloadURL.isFileURL {
+                let localURL = release.downloadURL
+                if localURL.pathExtension.lowercased() == "app" {
+                    onStageChange(.installing(version: release.version))
+                    extractedAppURL = localURL
+                } else {
+                    onStageChange(.verifying(version: release.version))
+                    if let expected = release.expectedSHA256, !expected.isEmpty {
+                        let actual = try await Self.computeSHA256(for: localURL)
+                        guard actual.caseInsensitiveCompare(expected) == .orderedSame else {
+                            throw NSError(domain: "YesRestoreBackup.Updater", code: 1002, userInfo: [
+                                NSLocalizedDescriptionKey: "SHA-256 checksum mismatch! Expected \(expected.prefix(16))…, got \(actual.prefix(16))…"
+                            ])
+                        }
+                    }
+                    onStageChange(.installing(version: release.version))
+                    extractedAppURL = try await Task.detached(priority: .userInitiated) {
+                        try Self.extractAppBundle(fromArchive: localURL, into: stagingDir)
+                    }.value
+                }
             } else {
+                // Stream remote download with real progress
+                onStageChange(.downloading(progress: 0, version: release.version))
+                let downloadDest = stagingDir.appendingPathComponent(release.downloadURL.lastPathComponent)
+                try await Self.downloadFile(from: release.downloadURL, to: downloadDest, onProgress: onProgress)
+
+                // Verify SHA-256 if provided by manifest
                 onStageChange(.verifying(version: release.version))
                 if let expected = release.expectedSHA256, !expected.isEmpty {
-                    let actual = try await Self.computeSHA256(for: localURL)
+                    let actual = try await Self.computeSHA256(for: downloadDest)
                     guard actual.caseInsensitiveCompare(expected) == .orderedSame else {
                         throw NSError(domain: "YesRestoreBackup.Updater", code: 1002, userInfo: [
-                            NSLocalizedDescriptionKey: "SHA-256 checksum mismatch! Expected \(expected.prefix(16))…, got \(actual.prefix(16))…"
+                            NSLocalizedDescriptionKey: "SHA-256 verification failed! Update aborted for safety."
                         ])
                     }
                 }
+
                 onStageChange(.installing(version: release.version))
-                extractedAppURL = try Self.extractAppBundle(fromArchive: localURL, into: stagingDir)
-            }
-        } else {
-            // Stream remote download with real progress
-            onStageChange(.downloading(progress: 0, version: release.version))
-            let downloadDest = stagingDir.appendingPathComponent(release.downloadURL.lastPathComponent)
-            try await Self.downloadFile(from: release.downloadURL, to: downloadDest, onProgress: onProgress)
-
-            // Verify SHA-256 if provided by manifest
-            onStageChange(.verifying(version: release.version))
-            if let expected = release.expectedSHA256, !expected.isEmpty {
-                let actual = try await Self.computeSHA256(for: downloadDest)
-                guard actual.caseInsensitiveCompare(expected) == .orderedSame else {
-                    throw NSError(domain: "YesRestoreBackup.Updater", code: 1002, userInfo: [
-                        NSLocalizedDescriptionKey: "SHA-256 verification failed! Update aborted for safety."
-                    ])
-                }
+                extractedAppURL = try await Task.detached(priority: .userInitiated) {
+                    try Self.extractAppBundle(fromArchive: downloadDest, into: stagingDir)
+                }.value
             }
 
-            onStageChange(.installing(version: release.version))
-            extractedAppURL = try Self.extractAppBundle(fromArchive: downloadDest, into: stagingDir)
+            // Launch detached atomic replacement & relaunch helper script
+            try Self.scheduleAtomicReplaceAndRelaunch(newAppURL: extractedAppURL, stagingDir: stagingDir)
+            onStageChange(.readyToRelaunch(version: release.version))
+        } catch {
+            try? FileManager.default.removeItem(at: stagingDir)
+            throw error
         }
-
-        // Launch detached atomic replacement & relaunch helper script
-        try Self.scheduleAtomicReplaceAndRelaunch(newAppURL: extractedAppURL, stagingDir: stagingDir)
-        onStageChange(.readyToRelaunch(version: release.version))
     }
 
     nonisolated static func generateSampleManifestJSON() -> String {
         let sample = AppUpdateManifest(
-            version: "2.1.0",
-            build: "2",
+            version: "2.3.0",
+            build: "20",
             releaseNotes: "• Updated Intel Mac model catalog\n• Improved Target Disk Mode & ASR backup verification\n• Developed by Muhammad Muzammal Ashraf",
-            downloadURL: "https://your-server-or-github.com/releases/YesRestoreBackup-2.1.0.zip",
+            downloadURL: "https://your-server-or-github.com/releases/YesRestoreBackup-2.3.0.zip",
             sha256: "REPLACE_WITH_SHASUM_A_256_HEX_OF_ZIP_FILE",
             publishedAt: ISO8601DateFormatter().string(from: Date()),
             minimumMacOS: "14.0"
@@ -287,7 +398,9 @@ nonisolated struct AppUpdateService: Sendable {
         to destination: URL,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws {
-        let (bytes, response) = try await URLSession.shared.bytes(from: url)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
+        request.setValue("YesRestoreBackup/\(Self.currentAppVersion)", forHTTPHeaderField: "User-Agent")
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw NSError(domain: "YesRestoreBackup.Updater", code: http.statusCode, userInfo: [
                 NSLocalizedDescriptionKey: "Download failed with HTTP \(http.statusCode)."
@@ -344,6 +457,9 @@ nonisolated struct AppUpdateService: Sendable {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
             proc.arguments = ["-xk", archiveURL.path, extractDir.path]
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
             try proc.run()
             proc.waitUntilExit()
             guard proc.terminationStatus == 0 else {
@@ -357,7 +473,10 @@ nonisolated struct AppUpdateService: Sendable {
 
             let attach = Process()
             attach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-            attach.arguments = ["attach", archiveURL.path, "-nobrowse", "-noverify", "-mountpoint", mountDir.path]
+            attach.arguments = ["attach", archiveURL.path, "-nobrowse", "-noverify", "-readonly", "-mountpoint", mountDir.path]
+            attach.standardInput = FileHandle.nullDevice
+            attach.standardOutput = FileHandle.nullDevice
+            attach.standardError = FileHandle.nullDevice
             try attach.run()
             attach.waitUntilExit()
             guard attach.terminationStatus == 0 else {
@@ -369,6 +488,9 @@ nonisolated struct AppUpdateService: Sendable {
                 let detach = Process()
                 detach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
                 detach.arguments = ["detach", mountDir.path, "-force"]
+                detach.standardInput = FileHandle.nullDevice
+                detach.standardOutput = FileHandle.nullDevice
+                detach.standardError = FileHandle.nullDevice
                 try? detach.run()
                 detach.waitUntilExit()
             }
@@ -392,12 +514,13 @@ nonisolated struct AppUpdateService: Sendable {
         return appURL
     }
 
-    private nonisolated static func findAppBundle(inside directory: URL) -> URL? {
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else {
+    private nonisolated static func findAppBundle(inside directory: URL, maxDepth: Int = 2) -> URL? {
+        guard maxDepth >= 1,
+              let entries = try? FileManager.default.contentsOfDirectory(
+                  at: directory,
+                  includingPropertiesForKeys: [.isDirectoryKey],
+                  options: [.skipsHiddenFiles]
+              ) else {
             return nil
         }
         for url in entries where url.pathExtension.lowercased() == "app" {
@@ -406,53 +529,76 @@ nonisolated struct AppUpdateService: Sendable {
                 return url
             }
         }
+        guard maxDepth > 1 else { return nil }
+        for url in entries where url.pathExtension.lowercased() != "app" {
+            if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+               let nested = findAppBundle(inside: url, maxDepth: maxDepth - 1) {
+                return nested
+            }
+        }
         return nil
     }
 
     private nonisolated static func scheduleAtomicReplaceAndRelaunch(newAppURL: URL, stagingDir: URL) throws {
-        let currentAppURL = Bundle.main.bundleURL
+        let currentAppURL = Bundle.main.bundleURL.standardizedFileURL
+        guard newAppURL.standardizedFileURL != currentAppURL else {
+            throw NSError(domain: "YesRestoreBackup.Updater", code: 1007, userInfo: [
+                NSLocalizedDescriptionKey: "Selected update bundle is the currently running application."
+            ])
+        }
+
         let parentDir = currentAppURL.deletingLastPathComponent()
         let needsAdmin = !FileManager.default.isWritableFile(atPath: parentDir.path)
         let currentPID = ProcessInfo.processInfo.processIdentifier
 
+        let swapScriptURL = stagingDir.appendingPathComponent("swap_bundle.sh")
         let updaterScriptURL = stagingDir.appendingPathComponent("apply_update.sh")
         let qCurrent = CommandExecutionService.shellQuote(currentAppURL.path)
         let qNew = CommandExecutionService.shellQuote(newAppURL.path)
         let qBackup = CommandExecutionService.shellQuote(currentAppURL.path + ".bak")
         let qStaging = CommandExecutionService.shellQuote(stagingDir.path)
+        let qMacdeploy = CommandExecutionService.shellQuote(currentAppURL.path + "/Contents/Resources/macdeploy.sh")
+        let qRecovery = CommandExecutionService.shellQuote(currentAppURL.path + "/Contents/Resources/recovery_restore.sh")
+        let qSysprep = CommandExecutionService.shellQuote(currentAppURL.path + "/Contents/Resources/sysprep.sh")
 
-        let swapBlock = """
+        let swapScriptBody = """
+        #!/bin/zsh -f
+        set -e
         /bin/rm -rf \(qBackup)
         /bin/mv \(qCurrent) \(qBackup)
         if /usr/bin/ditto \(qNew) \(qCurrent); then
-            /bin/chmod +x \(CommandExecutionService.shellQuote(currentAppURL.path + "/Contents/Resources/macdeploy.sh")) 2>/dev/null || true
-            /bin/chmod +x \(CommandExecutionService.shellQuote(currentAppURL.path + "/Contents/Resources/sysprep.sh")) 2>/dev/null || true
+            /usr/bin/xattr -dr com.apple.quarantine \(qCurrent) 2>/dev/null || true
+            /bin/chmod +x \(qMacdeploy) \(qRecovery) \(qSysprep) 2>/dev/null || true
             /bin/rm -rf \(qBackup)
         else
             /bin/mv \(qBackup) \(qCurrent)
             exit 1
         fi
         """
+        try swapScriptBody.write(to: swapScriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: swapScriptURL.path)
 
+        let qSwapScript = CommandExecutionService.shellQuote(swapScriptURL.path)
         let scriptBody: String
         if needsAdmin {
-            let escapedSwap = swapBlock
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
+            let appleScriptCmd = "do shell script \(CommandExecutionService.appleScriptStringLiteral(swapScriptURL.path)) with administrator privileges"
+            let qAppleScript = CommandExecutionService.shellQuote(appleScriptCmd)
             scriptBody = """
-            #!/bin/zsh
+            #!/bin/zsh -f
+            cleanup() { /bin/rm -rf \(qStaging) >/dev/null 2>&1 || true; }
+            trap cleanup EXIT
             while /bin/kill -0 \(currentPID) 2>/dev/null; do /bin/sleep 0.25; done
-            /usr/bin/osascript -e "do shell script \\"\(escapedSwap)\\" with administrator privileges"
+            /usr/bin/osascript -e \(qAppleScript) || true
             /usr/bin/open \(qCurrent)
-            /bin/rm -rf \(qStaging)
             """
         } else {
             scriptBody = """
-            #!/bin/zsh
+            #!/bin/zsh -f
+            cleanup() { /bin/rm -rf \(qStaging) >/dev/null 2>&1 || true; }
+            trap cleanup EXIT
             while /bin/kill -0 \(currentPID) 2>/dev/null; do /bin/sleep 0.25; done
-            \(swapBlock)
+            \(qSwapScript) || true
             /usr/bin/open \(qCurrent)
-            /bin/rm -rf \(qStaging)
             """
         }
 
@@ -461,7 +607,10 @@ nonisolated struct AppUpdateService: Sendable {
 
         let launcher = Process()
         launcher.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        launcher.arguments = ["-c", "/usr/bin/nohup \(CommandExecutionService.shellQuote(updaterScriptURL.path)) >/dev/null 2>&1 &"]
+        launcher.arguments = ["-f", "-c", "/usr/bin/nohup \(CommandExecutionService.shellQuote(updaterScriptURL.path)) >/dev/null 2>&1 &"]
+        launcher.standardInput = FileHandle.nullDevice
+        launcher.standardOutput = FileHandle.nullDevice
+        launcher.standardError = FileHandle.nullDevice
         try launcher.run()
     }
 }

@@ -13,7 +13,7 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.2.5"
+ENGINE_VERSION="2.2.6"
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
 
 detect_default_drive() {
@@ -46,6 +46,16 @@ banner() {
 emit_info()  { echo "[INFO] $1"; }
 emit_warn()  { echo "[WARN] $1"; }
 emit_error() { echo "[ERROR] $1" >&2; }
+
+whole_disk_node() {
+    local d="$1"
+    local short="${d#/dev/}"
+    local base
+    base="$(echo "$short" | /usr/bin/sed -E 's/^(disk[0-9]+)s[0-9]+.*$/\1/')"
+    if [ -n "$base" ]; then
+        echo "/dev/$base"
+    fi
+}
 
 get_host_arch() { /usr/bin/uname -m 2>/dev/null || echo "unknown"; }
 get_hw_model()  { /usr/sbin/sysctl -n hw.model 2>/dev/null || echo "Unknown"; }
@@ -92,12 +102,54 @@ get_internal_physical_disk() {
     echo "$disk"
 }
 
-get_drive_backing_disk() {
+# Returns space-separated whole-disk nodes (/dev/diskN) covering BOTH synthesized APFS container
+# and underlying physical store disk(s) for a path (safe on both APFS and HFS+ drives).
+get_backing_whole_disks() {
     local path="$1"
-    local whole
+    local whole phys_store phys_base result=""
     whole="$(/usr/sbin/diskutil info "$path" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Part of Whole:/{print $2; f=1}')"
     if [ -n "$whole" ]; then
-        echo "/dev/$whole"
+        result="/dev/$whole"
+        phys_store="$(/usr/sbin/diskutil info "/dev/$whole" 2>/dev/null | /usr/bin/awk -F': *' '/APFS Physical Store:/{print $2}')"
+        if [ -z "$phys_store" ]; then
+            phys_store="$(/usr/sbin/diskutil list "/dev/$whole" 2>/dev/null | /usr/bin/awk '/Physical Store/{print $NF}')"
+        fi
+        local ps
+        for ps in $phys_store; do
+            phys_base="$(whole_disk_node "$ps")"
+            if [ -n "$phys_base" ]; then
+                case " $result " in
+                    *" $phys_base "*) ;;
+                    *) result="$result $phys_base" ;;
+                esac
+            fi
+        done
+    fi
+    echo "$result"
+}
+
+disk_matches_any() {
+    local needle
+    needle="$(whole_disk_node "$1")"
+    shift
+    local item
+    for item in $@; do
+        if [ -n "$needle" ] && [ "$needle" = "$(whole_disk_node "$item")" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+get_disk_total_bytes() {
+    local disk="$1"
+    local bytes
+    bytes="$(/usr/sbin/diskutil info "$disk" 2>/dev/null \
+        | /usr/bin/awk -F'\\(' '!f && /Disk Size:/{gsub(/[^0-9]/, "", $2); print $2; f=1}')"
+    if [ -n "$bytes" ]; then
+        echo "$bytes"
+    else
+        echo "0"
     fi
 }
 
@@ -132,14 +184,33 @@ read_manifest_field() {
         return 0
     fi
     /usr/bin/awk -v k="\"$key\"" '
+        { gsub(/\r$/, "") }
         index($0, k) {
-            sub(".*" k "[ \t]*:[ \t]*", "")
-            sub(",[ \t]*$", "")
-            gsub(/^"|"$/, "")
-            print
-            exit
+            pos = index($0, k)
+            rest = substr($0, pos + length(k))
+            if (rest ~ /^[ \t]*:/) {
+                sub(/^[ \t]*:[ \t]*/, "", rest)
+                sub(/,[ \t]*$/, "", rest)
+                sub(/[ \t]+$/, "", rest)
+                gsub(/^"|"$/, "", rest)
+                print rest
+                exit
+            }
         }
     ' "$manifest" 2>/dev/null
+}
+
+is_dmg_intel_compatible() {
+    local dmg="$1"
+    local manifest="${dmg%.dmg}.json"
+    if [ -f "$manifest" ]; then
+        local m_arch
+        m_arch="$(read_manifest_field "$manifest" "architecture")"
+        if [ -n "$m_arch" ] && [ "$m_arch" != "x86_64" ]; then
+            return 1
+        fi
+    fi
+    return 0
 }
 
 resolve_image_for_model() {
@@ -181,25 +252,26 @@ resolve_image_for_model() {
         return 0
     fi
 
-    # Priority 2: Legacy filename hints from intel_models.tsv (e.g., Sonoma.dmg, Sequoia.dmg)
+    # Priority 2: Legacy filename hints from intel_models.tsv (enforce x86_64 manifest guard)
     local old_ifs="$IFS"
     IFS=','
     for hint in $hints; do
         IFS="$old_ifs"
-        if [ -f "$imgs_dir/$hint" ]; then
+        if [ -f "$imgs_dir/$hint" ] && is_dmg_intel_compatible "$imgs_dir/$hint"; then
             echo "$imgs_dir/$hint"
             return 0
         fi
     done
     IFS="$old_ifs"
 
-    # Priority 3: Case-insensitive OS name match
+    # Priority 3: Case-insensitive OS name match (normalized spaces/underscores/hyphens)
     local os_compact
-    os_compact="$(echo "$latest_os" | /usr/bin/tr -d ' ' | /usr/bin/tr '[:upper:]' '[:lower:]')"
+    os_compact="$(echo "$latest_os" | /usr/bin/tr -d ' _-' | /usr/bin/tr '[:upper:]' '[:lower:]')"
     for dmg in "$imgs_dir"/*.dmg; do
         [ -f "$dmg" ] || continue
+        is_dmg_intel_compatible "$dmg" || continue
         local base_lc
-        base_lc="$(/usr/bin/basename "$dmg" | /usr/bin/tr '[:upper:]' '[:lower:]')"
+        base_lc="$(/usr/bin/basename "$dmg" | /usr/bin/tr -d ' _-' | /usr/bin/tr '[:upper:]' '[:lower:]')"
         case "$base_lc" in
             *"$os_compact"*)
                 echo "$dmg"
@@ -211,7 +283,7 @@ resolve_image_for_model() {
     return 1
 }
 
-resolve_synthesized_apfs_container() {
+resolve_all_synthesized_apfs_containers() {
     local phys_disk="$1"
     local short="${phys_disk#/dev/}"
     /usr/sbin/diskutil list 2>/dev/null | /usr/bin/awk -v p="$short" '
@@ -224,10 +296,13 @@ resolve_synthesized_apfs_container() {
         cur != "" && /Physical Store/ {
             if ($0 ~ ("Physical Store " p "(s[0-9]+)?([^0-9]|$)")) {
                 print cur
-                exit
             }
         }
     '
+}
+
+resolve_synthesized_apfs_container() {
+    resolve_all_synthesized_apfs_containers "$1" | /usr/bin/head -n 1
 }
 
 rename_restored_system_volume() {
@@ -248,6 +323,7 @@ rename_restored_system_volume() {
 
 csv_escape() {
     local s="$1"
+    s="$(printf '%s' "$s" | /usr/bin/tr '\r\n' '  ')"
     s="${s//\"/\"\"}"
     printf '"%s"' "$s"
 }
@@ -277,10 +353,10 @@ append_audit_log() {
     fi
     /bin/mkdir -p "$logs_dir" >/dev/null 2>&1 || return 0
     if [ ! -f "$csv" ]; then
-        echo "timestamp,mode,serial,model_id,model_name,cpu,ram_gb,ssd,smart,battery_cycles,image,os_label,duration_sec,status,notes" > "$csv" 2>/dev/null || return 0
+        echo "Timestamp,Mode,Serial,ModelID,ModelName,CPU,RAM_GB,SSD,SMART,BatteryCycles,Image,OSLabel,DurationSeconds,Status,Notes" > "$csv" 2>/dev/null || return 0
     fi
     local ts
-    ts="$(/bin/date '+%Y-%m-%d %H:%M:%S')"
+    ts="$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')"
     printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
         "$(csv_escape "$ts")" \
         "$(csv_escape "$mode")" \
@@ -303,7 +379,9 @@ cmd_info() {
     local drive="$DRIVE_ROOT"
     while [ $# -gt 0 ]; do
         case "$1" in
-            --drive) drive="${2:-$DRIVE_ROOT}"; shift 2 ;;
+            --drive)
+                if [ $# -lt 2 ]; then emit_error "Missing value for --drive"; exit 1; fi
+                drive="$2"; shift 2 ;;
             *) shift ;;
         esac
     done
@@ -328,7 +406,7 @@ cmd_info() {
     matched_dmg="$(resolve_image_for_model "$model" "$drive/imgs" 2>/dev/null || true)"
     catalog_count=0
     if [ -f "$MODELS_TSV" ]; then
-        catalog_count="$(/usr/bin/awk 'NR>1 && NF>0 {c++} END{print c+0}' "$MODELS_TSV")"
+        catalog_count="$(/usr/bin/awk '!/^[[:space:]]*(#|$)/ {c++} END{print c+0}' "$MODELS_TSV")"
     fi
 
     banner
@@ -356,9 +434,15 @@ cmd_restore() {
 
     while [ $# -gt 0 ]; do
         case "$1" in
-            --drive) drive="${2:-$DRIVE_ROOT}"; shift 2 ;;
-            --image) override_image="${2:-}"; shift 2 ;;
-            --target|--disk) override_target="${2:-}"; shift 2 ;;
+            --drive)
+                if [ $# -lt 2 ]; then emit_error "Missing value for --drive"; exit 1; fi
+                drive="$2"; shift 2 ;;
+            --image)
+                if [ $# -lt 2 ]; then emit_error "Missing value for --image"; exit 1; fi
+                override_image="$2"; shift 2 ;;
+            --target|--disk)
+                if [ $# -lt 2 ]; then emit_error "Missing value for $1"; exit 1; fi
+                override_target="$2"; shift 2 ;;
             --yes|-y) AUTO_YES=1; shift ;;
             --dry-run) DRY_RUN=1; shift ;;
             *) emit_error "Unknown restore option: $1"; exit 1 ;;
@@ -397,10 +481,11 @@ cmd_restore() {
         /dev/*) ;;
         *) target_disk="/dev/$target_disk" ;;
     esac
+    target_disk="$(whole_disk_node "$target_disk")"
 
-    local drive_disk
-    drive_disk="$(get_drive_backing_disk "$drive")"
-    if [ -n "$drive_disk" ] && [ "$target_disk" = "$drive_disk" ]; then
+    local drive_disks
+    drive_disks="$(get_backing_whole_disks "$drive")"
+    if [ -n "$drive_disks" ] && disk_matches_any "$target_disk" $drive_disks; then
         emit_error "SAFETY BLOCK: Target disk $target_disk is the imaging drive ($drive)!"
         exit 1
     fi
@@ -424,6 +509,23 @@ cmd_restore() {
         fi
     fi
 
+    # Pre-Restore Capacity Guard
+    if [ -f "$dmg_path" ]; then
+        local dmg_bytes target_bytes
+        dmg_bytes="$(/usr/bin/stat -f%z "$dmg_path" 2>/dev/null || echo 0)"
+        target_bytes="$(get_disk_total_bytes "$target_disk")"
+        if [ "$dmg_bytes" -gt 0 ] 2>/dev/null && [ "$target_bytes" -gt 0 ] 2>/dev/null && [ "$dmg_bytes" -gt "$target_bytes" ]; then
+            emit_error "CAPACITY BLOCK: Image exceeds target disk $target_disk capacity. Aborting before erase."
+            exit 1
+        fi
+    fi
+
+    local manifest="${dmg_path%.dmg}.json"
+    local snap_uuid=""
+    if [ -f "$manifest" ]; then
+        snap_uuid="$(read_manifest_field "$manifest" "sealedSnapshotUUID")"
+    fi
+
     local ssd_name ssd_size smart dmg_name
     ssd_name="$(get_disk_field "$target_disk" "Device / Media Name:")"
     ssd_size="$(get_disk_field "$target_disk" "Disk Size:")"
@@ -434,6 +536,7 @@ cmd_restore() {
     emit_info "Serial     : ${serial:-Unknown} | CPU: $cpu | RAM: ${ram}GB"
     emit_info "Target SSD : $target_disk ($ssd_name — $ssd_size | SMART: $smart)"
     emit_info "Image      : $dmg_path (Latest Official OS: ${latest_os:-N/A})"
+    [ -n "$snap_uuid" ] && emit_info "SSV Snap   : $snap_uuid"
     emit_info "T2 Chip    : $([ "$has_t2" = "1" ] && echo "YES" || echo "NO")"
 
     if [ "$DRY_RUN" -eq 0 ] && [ "$(/usr/bin/id -u)" -ne 0 ]; then
@@ -451,7 +554,7 @@ cmd_restore() {
     fi
 
     local start_sec="$SECONDS"
-    local vol_label="Restore"
+    local vol_label="YesRestore_$$"
     local target_vol="/Volumes/$vol_label"
 
     echo ""
@@ -465,34 +568,55 @@ cmd_restore() {
 
     /usr/sbin/diskutil unmountDisk force "$target_disk" >/dev/null 2>&1 || true
     if ! /usr/sbin/diskutil eraseDisk APFS "$vol_label" GPT "$target_disk"; then
-        emit_warn "Initial APFS erase reported locked/busy container; deleting APFS container and retrying..."
+        emit_warn "Initial APFS erase reported locked/busy container; deleting all APFS containers and retrying..."
         local locked_synth
-        locked_synth="$(resolve_synthesized_apfs_container "$target_disk")"
-        if [ -n "$locked_synth" ]; then
+        for locked_synth in $(resolve_all_synthesized_apfs_containers "$target_disk"); do
             /usr/sbin/diskutil unmountDisk force "/dev/$locked_synth" >/dev/null 2>&1 || true
             /usr/sbin/diskutil apfs deleteContainer "/dev/$locked_synth" >/dev/null 2>&1 || true
-        fi
+        done
         /usr/sbin/diskutil unmountDisk force "$target_disk" >/dev/null 2>&1 || true
+        /usr/sbin/diskutil zeroDisk short "$target_disk" >/dev/null 2>&1 || true
         if ! /usr/sbin/diskutil eraseDisk APFS "$vol_label" GPT "$target_disk"; then
             emit_error "Failed to erase $target_disk to APFS."
             exit 1
         fi
     fi
 
+    # Resolve actual mount point (in case macOS appended a numeric suffix)
+    if [ ! -d "$target_vol" ]; then
+        local resolved_mnt
+        resolved_mnt="$(/usr/sbin/diskutil info "$vol_label" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}')"
+        [ -n "$resolved_mnt" ] && target_vol="$resolved_mnt"
+    fi
+
     echo ""
     echo "[2/3] Restoring $dmg_name via Apple Software Restore (asr)..."
     local restore_ok=0
-    if /usr/sbin/asr restore --source "$dmg_path" --target "$target_vol" --erase --noprompt --noverify; then
-        restore_ok=1
+    if [ -n "$snap_uuid" ]; then
+        if /usr/sbin/asr restore --source "$dmg_path" --target "$target_vol" --erase --noprompt --noverify --toSnapshot "$snap_uuid"; then
+            restore_ok=1
+        fi
     else
+        if /usr/sbin/asr restore --source "$dmg_path" --target "$target_vol" --erase --noprompt --noverify; then
+            restore_ok=1
+        fi
+    fi
+
+    if [ "$restore_ok" -ne 1 ]; then
         local target_synth
         target_synth="$(resolve_synthesized_apfs_container "$target_disk")"
         if [ -n "$target_synth" ]; then
             emit_warn "Retrying asr against unmounted APFS container /dev/$target_synth..."
             /usr/sbin/diskutil unmountDisk force "/dev/$target_synth" >/dev/null 2>&1 || true
             /bin/sleep 2
-            if /usr/sbin/asr restore --source "$dmg_path" --target "/dev/$target_synth" --erase --noprompt --noverify; then
-                restore_ok=1
+            if [ -n "$snap_uuid" ]; then
+                if /usr/sbin/asr restore --source "$dmg_path" --target "/dev/$target_synth" --erase --noprompt --noverify --toSnapshot "$snap_uuid"; then
+                    restore_ok=1
+                fi
+            else
+                if /usr/sbin/asr restore --source "$dmg_path" --target "/dev/$target_synth" --erase --noprompt --noverify; then
+                    restore_ok=1
+                fi
             fi
         fi
     fi
@@ -534,8 +658,12 @@ cmd_logs() {
     local limit=20
     while [ $# -gt 0 ]; do
         case "$1" in
-            --drive) drive="${2:-$DRIVE_ROOT}"; shift 2 ;;
-            --limit) limit="${2:-20}"; shift 2 ;;
+            --drive)
+                if [ $# -lt 2 ]; then emit_error "Missing value for --drive"; exit 1; fi
+                drive="$2"; shift 2 ;;
+            --limit)
+                if [ $# -lt 2 ]; then emit_error "Missing value for --limit"; exit 1; fi
+                limit="$2"; shift 2 ;;
             *) shift ;;
         esac
     done
@@ -643,7 +771,7 @@ main() {
         logs)    cmd_logs "$@" ;;
         help|--help|-h) usage ;;
         *)
-            emit_error "Command '$subcmd' requires full macOS (/bin/zsh) or run 'macdeploy restore' in Recovery."
+            emit_error "Command '$subcmd' requires full macOS or run 'macdeploy restore' in Recovery."
             usage
             exit 1
             ;;

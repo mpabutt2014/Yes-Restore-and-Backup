@@ -10,6 +10,16 @@ import SwiftUI
 struct AppUpdaterView: View {
     @Bindable var controller: AppController
 
+    private var isBusyUpdating: Bool {
+        if controller.isUpdating { return true }
+        switch controller.updateStatus {
+        case .checking, .downloading, .verifying, .installing, .readyToRelaunch:
+            return true
+        case .idle, .upToDate, .updateAvailable, .failed:
+            return false
+        }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -28,6 +38,7 @@ struct AppUpdaterView: View {
                 } label: {
                     Label("Check Now", systemImage: "arrow.triangle.2.circlepath")
                 }
+                .disabled(isBusyUpdating)
             }
         }
     }
@@ -60,6 +71,7 @@ struct AppUpdaterView: View {
                     Label("Check for Updates", systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(isBusyUpdating)
             }
             .padding(6)
         }
@@ -122,17 +134,28 @@ struct AppUpdaterView: View {
                         .background(Color(nsColor: .textBackgroundColor))
                         .clipShape(RoundedRectangle(cornerRadius: 6))
 
+                    if controller.hasRunningJob {
+                        Label("Wait for active jobs to finish before installing an update.", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+
                     HStack {
                         Button("Skip Version \(release.version)") {
                             controller.skipUpdateVersion(release.version)
                         }
+                        .disabled(isBusyUpdating)
                         Spacer()
                         Button {
                             Task { await controller.installUpdate(release) }
                         } label: {
-                            Label("Download, Verify & Relaunch", systemImage: "arrow.down.circle.fill")
+                            Label(
+                                release.isLocalBundle ? "Install & Relaunch" : "Download, Verify & Relaunch",
+                                systemImage: "arrow.down.circle.fill"
+                            )
                         }
                         .buttonStyle(.borderedProminent)
+                        .disabled(isBusyUpdating || controller.hasRunningJob)
                     }
                 }
                 .padding(6)
@@ -255,6 +278,7 @@ struct AppUpdaterView: View {
                 } label: {
                     Label("Choose Package…", systemImage: "folder.badge.plus")
                 }
+                .disabled(isBusyUpdating || controller.hasRunningJob)
             }
             .padding(8)
         }

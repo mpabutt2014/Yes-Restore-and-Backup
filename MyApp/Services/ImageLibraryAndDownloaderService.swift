@@ -134,7 +134,20 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
         )
     }
 
-    /// Locates leftover hidden staging bundles/DMGs/partial downloads in `<drive>/imgs/` from interrupted runs.
+    /// Checks if a staging filename embeds an active process ID (`_<pid>` before extension) that is still running.
+    private nonisolated static func stagingItemHasLiveOwnerProcess(_ fileName: String) -> Bool {
+        let base = (fileName as NSString).deletingPathExtension
+        guard let lastUnderscore = base.lastIndex(of: "_") else { return false }
+        let pidStr = String(base[base.index(after: lastUnderscore)...])
+        guard let pid = Int32(pidStr), pid > 1 else { return false }
+        if kill(pid, 0) == 0 {
+            return true
+        }
+        return errno == EPERM
+    }
+
+    /// Locates leftover hidden staging bundles/DMGs/partial downloads in `<drive>/imgs/` from interrupted runs,
+    /// skipping any staging file whose owning process PID is still alive.
     nonisolated static func findStaleStagingItems(inDrive drivePath: String) -> (urls: [URL], totalBytes: Int64) {
         let fm = FileManager.default
         let imgsURL = URL(fileURLWithPath: drivePath, isDirectory: true).appendingPathComponent("imgs", isDirectory: true)
@@ -157,6 +170,7 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
                 || name.hasPrefix(".yes_master_dl_")
                 || (name.hasPrefix(".") && name.contains("_recompress_") && name.hasSuffix(".dmg"))
             guard isStaleTemp else { continue }
+            if stagingItemHasLiveOwnerProcess(name) { continue }
             matched.append(url)
             totalSize += directoryOrFileSize(at: url)
         }
@@ -188,13 +202,16 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
             let stale = Self.findStaleStagingItems(inDrive: drivePath)
             let fm = FileManager.default
             var removed = 0
+            var reclaimed: Int64 = 0
             for url in stale.urls {
                 if fm.fileExists(atPath: url.path) {
+                    let itemSize = Self.directoryOrFileSize(at: url)
                     try fm.removeItem(at: url)
                     removed += 1
+                    reclaimed += itemSize
                 }
             }
-            return (removed, stale.totalBytes)
+            return (removed, reclaimed)
         }.value
     }
 
@@ -212,7 +229,7 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
         }.value
     }
 
-    /// Renames a `.dmg` image (and matching `.json` sidecar manifest if present).
+    /// Renames a `.dmg` image (and updates `imageName` inside matching `.json` sidecar manifest if present).
     nonisolated func renameImage(_ image: OSImageItem, to newName: String) async throws -> URL {
         try await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
@@ -222,8 +239,19 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
                     NSLocalizedDescriptionKey: "New image name cannot be empty."
                 ])
             }
+            guard !cleaned.contains("/"),
+                  !cleaned.contains(":"),
+                  !cleaned.contains(".."),
+                  !cleaned.hasPrefix(".") else {
+                throw NSError(domain: "YesRestoreBackup", code: 4, userInfo: [
+                    NSLocalizedDescriptionKey: "Image name cannot contain '/', ':', '..', or start with a dot."
+                ])
+            }
             let finalFileName = cleaned.lowercased().hasSuffix(".dmg") ? cleaned : "\(cleaned).dmg"
             let destURL = image.fileURL.deletingLastPathComponent().appendingPathComponent(finalFileName)
+            guard destURL.standardizedFileURL != image.fileURL.standardizedFileURL else {
+                return image.fileURL
+            }
             guard !fm.fileExists(atPath: destURL.path) else {
                 throw NSError(domain: "YesRestoreBackup", code: 3, userInfo: [
                     NSLocalizedDescriptionKey: "An image named '\(finalFileName)' already exists."
@@ -234,7 +262,18 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
             let oldManifest = image.fileURL.deletingPathExtension().appendingPathExtension("json")
             if fm.fileExists(atPath: oldManifest.path) {
                 let newManifest = destURL.deletingPathExtension().appendingPathExtension("json")
-                try? fm.moveItem(at: oldManifest, to: newManifest)
+                if let rawData = try? Data(contentsOf: oldManifest),
+                   var jsonObj = (try? JSONSerialization.jsonObject(with: rawData)) as? [String: Any] {
+                    jsonObj["imageName"] = finalFileName
+                    if let updatedData = try? JSONSerialization.data(withJSONObject: jsonObj, options: [.prettyPrinted, .sortedKeys]) {
+                        try? updatedData.write(to: newManifest, options: .atomic)
+                        try? fm.removeItem(at: oldManifest)
+                    } else {
+                        try? fm.moveItem(at: oldManifest, to: newManifest)
+                    }
+                } else {
+                    try? fm.moveItem(at: oldManifest, to: newManifest)
+                }
             }
             return destURL
         }.value
@@ -269,22 +308,49 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
         }.value
     }
 
-    /// Copies a dropped/selected `.dmg` (and optional `.json` manifest) into `<drive>/imgs/`.
+    /// Copies a dropped/selected `.dmg` (and optional `.json` manifest) into `<drive>/imgs/` atomically.
+    /// Safely no-ops if the source is already inside `<drive>/imgs/` at the exact destination path.
     nonisolated func importDMG(from sourceURL: URL, intoDrive drivePath: String) async throws -> URL {
         try await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
             let imgsURL = URL(fileURLWithPath: drivePath).appendingPathComponent("imgs", isDirectory: true)
-            try FileManager.default.createDirectory(at: imgsURL, withIntermediateDirectories: true)
+            try fm.createDirectory(at: imgsURL, withIntermediateDirectories: true)
             let destURL = imgsURL.appendingPathComponent(sourceURL.lastPathComponent)
-            if FileManager.default.fileExists(atPath: destURL.path) {
-                try FileManager.default.removeItem(at: destURL)
+
+            if sourceURL.standardizedFileURL == destURL.standardizedFileURL {
+                return destURL
             }
-            try FileManager.default.copyItem(at: sourceURL, to: destURL)
+
+            let tempDest = imgsURL.appendingPathComponent(".yes_import_\(UUID().uuidString).dmg")
+            defer {
+                if fm.fileExists(atPath: tempDest.path) {
+                    try? fm.removeItem(at: tempDest)
+                }
+            }
+            try fm.copyItem(at: sourceURL, to: tempDest)
+            if fm.fileExists(atPath: destURL.path) {
+                _ = try fm.replaceItemAt(destURL, withItemAt: tempDest)
+            } else {
+                try fm.moveItem(at: tempDest, to: destURL)
+            }
 
             let srcManifest = sourceURL.deletingPathExtension().appendingPathExtension("json")
-            if FileManager.default.fileExists(atPath: srcManifest.path) {
-                let dstManifest = destURL.deletingPathExtension().appendingPathExtension("json")
-                try? FileManager.default.removeItem(at: dstManifest)
-                try? FileManager.default.copyItem(at: srcManifest, to: dstManifest)
+            let dstManifest = destURL.deletingPathExtension().appendingPathExtension("json")
+            if fm.fileExists(atPath: srcManifest.path),
+               srcManifest.standardizedFileURL != dstManifest.standardizedFileURL {
+                let tempManifest = imgsURL.appendingPathComponent(".yes_import_\(UUID().uuidString).json")
+                defer {
+                    if fm.fileExists(atPath: tempManifest.path) {
+                        try? fm.removeItem(at: tempManifest)
+                    }
+                }
+                if (try? fm.copyItem(at: srcManifest, to: tempManifest)) != nil {
+                    if fm.fileExists(atPath: dstManifest.path) {
+                        _ = try? fm.replaceItemAt(dstManifest, withItemAt: tempManifest)
+                    } else {
+                        try? fm.moveItem(at: tempManifest, to: dstManifest)
+                    }
+                }
             }
             return destURL
         }.value
@@ -484,23 +550,43 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
                 return nil
             }
 
+            let installInfoURL = url.appendingPathComponent("Contents/SharedSupport/InstallInfo.plist")
             let infoPlistURL = url.appendingPathComponent("Contents/Info.plist")
             var version = ""
             var build = "Local .app"
+
+            // Prefer real macOS OS version from InstallInfo.plist over the Installer app's internal CFBundleShortVersionString (e.g. 20.4.00)
+            if let installDict = NSDictionary(contentsOf: installInfoURL) as? [String: Any],
+               let sysInfo = installDict["System Image Info"] as? [String: Any] {
+                if let sysVer = sysInfo["version"] as? String, !sysVer.isEmpty {
+                    version = sysVer
+                }
+                if let sysBuild = sysInfo["build"] as? String, !sysBuild.isEmpty {
+                    build = sysBuild
+                }
+            }
+
             if let dict = NSDictionary(contentsOf: infoPlistURL) as? [String: Any] {
-                if let shortVer = dict["CFBundleShortVersionString"] as? String, !shortVer.isEmpty {
+                if version.isEmpty,
+                   let shortVer = dict["CFBundleShortVersionString"] as? String,
+                   !shortVer.isEmpty {
                     version = shortVer
                 }
-                if let sdkBuild = dict["DTSDKBuild"] as? String, !sdkBuild.isEmpty {
-                    build = sdkBuild
-                } else if let bundleVer = dict["CFBundleVersion"] as? String, !bundleVer.isEmpty {
-                    build = bundleVer
+                if build == "Local .app" {
+                    if let sdkBuild = dict["DTSDKBuild"] as? String, !sdkBuild.isEmpty {
+                        build = sdkBuild
+                    } else if let bundleVer = dict["CFBundleVersion"] as? String, !bundleVer.isEmpty {
+                        build = bundleVer
+                    }
                 }
             }
 
             let inferred = ModelCatalogService.inferOS(fromFileName: "\(baseName) \(version)")
-            let major = inferred.major > 0 ? inferred.major : (Int(version.split(separator: ".").first ?? "") ?? 0)
-            let displayVersion = version.isEmpty ? (major > 0 ? "\(major).0" : "Local") : version
+            let verMajor = Int(version.split(separator: ".").first ?? "") ?? 0
+            let major = inferred.major > 0 ? inferred.major : verMajor
+            // If CFBundleShortVersionString came from Apple's installer framework (e.g. 20.4.00 for Sequoia 15), display real OS major
+            let versionMatchesOS = (major == 0 || verMajor == major)
+            let displayVersion = (!version.isEmpty && versionMatchesOS) ? version : (major > 0 ? "\(major).0" : "Local")
             let size = directoryOrFileSize(at: url)
             let kind: InstallerSourceKind = url.path.hasPrefix("/Applications/") ? .applicationsFolder : .localApp
 
@@ -690,11 +776,44 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
         }
     }
 
+    private nonisolated static func parseSizeToBytes(_ sizeStr: String) -> Int64 {
+        let trimmed = sizeStr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        let numberToken = trimmed
+            .components(separatedBy: CharacterSet(charactersIn: "0123456789.").inverted)
+            .first(where: { !$0.isEmpty }) ?? "0"
+        let value = Double(numberToken) ?? 0
+        if lower.contains("gib") || lower.contains("gb") {
+            return Int64(value * 1_073_741_824.0)
+        }
+        if lower.contains("mib") || lower.contains("mb") {
+            return Int64(value * 1_048_576.0)
+        }
+        if lower.contains("kib") || lower.contains("kb") || lower.contains("k") {
+            return Int64(value * 1024.0)
+        }
+        if lower.contains("bytes") || lower.hasSuffix("b") {
+            return Int64(value)
+        }
+        // Apple's `softwareupdate --list-full-installers` reports bare integers in KiB
+        return Int64(value * 1024.0)
+    }
+
     /// Parses output from `softwareupdate --list-full-installers` (exposed for unit tests).
     nonisolated static func parseSoftwareUpdateFullInstallers(
         output: String,
         localApps: [(name: String, path: String)] = []
     ) -> [OfficialInstallerItem] {
+        // Inspect local .app metadata once so point releases (e.g. 15.1 vs 15.4) match accurately
+        let inspectedLocals: [(name: String, path: String, version: String?, build: String?)] = localApps.map { app in
+            if let info = Self.inspectLocalInstaller(at: URL(fileURLWithPath: app.path)) {
+                let realVer = (info.version != "Local" && !info.version.hasSuffix(".0")) ? info.version : info.version
+                let realBuild = info.build == "Local .app" ? nil : info.build
+                return (app.name, app.path, realVer, realBuild)
+            }
+            return (app.name, app.path, nil, nil)
+        }
+
         var items: [OfficialInstallerItem] = []
 
         for rawLine in output.components(separatedBy: .newlines) {
@@ -705,15 +824,27 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
             let version = extractField("Version:", from: line) ?? "0.0"
             let build = extractField("Build:", from: line) ?? "Unknown"
             let sizeStr = extractField("Size:", from: line) ?? "0"
-            let sizeDigits = sizeStr.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
-            let sizeKB = Int64(sizeDigits) ?? 0
-            let sizeBytes = sizeKB * 1024
+            let sizeBytes = Self.parseSizeToBytes(sizeStr)
 
             let inferred = ModelCatalogService.inferOS(fromFileName: "\(title) \(version)")
             let majorFromVer = Int(version.split(separator: ".").first ?? "") ?? inferred.major
 
-            let matchedLocal = localApps.first { app in
-                app.name.localizedCaseInsensitiveContains(inferred.name)
+            let matchedLocal = inspectedLocals.first { app in
+                guard app.name.localizedCaseInsensitiveContains(inferred.name) else { return false }
+                // If we know the local app's exact build or full point version, require it to match
+                if let localBuild = app.build, !localBuild.isEmpty, build != "Unknown" {
+                    if localBuild.caseInsensitiveCompare(build) == .orderedSame {
+                        return true
+                    }
+                    if let localVer = app.version, localVer == version {
+                        return true
+                    }
+                    return false
+                }
+                if let localVer = app.version, !localVer.isEmpty, localVer != "\(majorFromVer).0" {
+                    return localVer == version
+                }
+                return true
             }
 
             items.append(

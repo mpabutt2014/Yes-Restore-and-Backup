@@ -5,12 +5,15 @@
 # ==============================================================================
 # Builds a standalone, zero-dependency Universal macOS .app bundle, .zip archive,
 # drag-to-Applications .dmg installer, SHA256SUMS.txt, and update.json manifest.
-# Works cleanly on GitHub Actions (macos-26 / Xcode 26+) and local Xcode 27+.
+# Works cleanly on GitHub Actions (macos-15/26 + Xcode 26+) and local Xcode 27+.
 # ==============================================================================
 
 set -euo pipefail
+setopt NULL_GLOB
 
-VERSION="2.0.0"
+ROOT_DIR="${0:A:h:h}"
+DEFAULT_VERSION="$(/usr/bin/grep -E 'static let baseVersion[[:space:]]*=' "$ROOT_DIR/MyApp/Models/AppModels.swift" | /usr/bin/sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/' | /usr/bin/head -n 1 || true)"
+VERSION="${DEFAULT_VERSION:-2.2.6}"
 BUILD_NUM="1"
 REPO_SLUG="mpabutt2014/Yes-Restore-and-Backup"
 OUTPUT_DIR="dist"
@@ -18,11 +21,21 @@ RELEASE_NOTES="Automated release build of Yes Restore & Backup."
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --version) VERSION="${2:-2.0.0}"; shift 2 ;;
-        --build) BUILD_NUM="${2:-1}"; shift 2 ;;
-        --repo) REPO_SLUG="${2:-$REPO_SLUG}"; shift 2 ;;
-        --out) OUTPUT_DIR="${2:-dist}"; shift 2 ;;
-        --notes) RELEASE_NOTES="${2:-$RELEASE_NOTES}"; shift 2 ;;
+        --version)
+            [[ $# -lt 2 ]] && { echo "ERROR: Missing value for --version" >&2; exit 1; }
+            VERSION="$2"; shift 2 ;;
+        --build)
+            [[ $# -lt 2 ]] && { echo "ERROR: Missing value for --build" >&2; exit 1; }
+            BUILD_NUM="$2"; shift 2 ;;
+        --repo)
+            [[ $# -lt 2 ]] && { echo "ERROR: Missing value for --repo" >&2; exit 1; }
+            REPO_SLUG="$2"; shift 2 ;;
+        --out)
+            [[ $# -lt 2 ]] && { echo "ERROR: Missing value for --out" >&2; exit 1; }
+            OUTPUT_DIR="$2"; shift 2 ;;
+        --notes)
+            [[ $# -lt 2 ]] && { echo "ERROR: Missing value for --notes" >&2; exit 1; }
+            RELEASE_NOTES="$2"; shift 2 ;;
         *) echo "Unknown argument: $1" >&2; exit 1 ;;
     esac
 done
@@ -33,13 +46,29 @@ BUNDLE_ID="com.muzammal.yes-restore-backup"
 MODULE_NAME="YesRestoreBackup"
 MIN_MACOS="14.0"
 
-ROOT_DIR="${0:A:h:h}"
-OUT_ABS="$ROOT_DIR/$OUTPUT_DIR"
+if [[ "$OUTPUT_DIR" == /* ]]; then
+    RAW_OUT="$OUTPUT_DIR"
+else
+    RAW_OUT="$ROOT_DIR/$OUTPUT_DIR"
+fi
+OUT_ABS="${RAW_OUT:A}"
+
+# Safety guard: refuse destructive rm -rf on /, $ROOT_DIR, or any ancestor of $ROOT_DIR
+if [[ -z "$OUT_ABS" || "$OUT_ABS" == "/" || "$OUT_ABS" == "$ROOT_DIR" || "$ROOT_DIR" == "$OUT_ABS"/* ]]; then
+    echo "ERROR: Refusing unsafe --out directory: '$OUTPUT_DIR' (resolved: '$OUT_ABS')" >&2
+    exit 1
+fi
+
 WORK_DIR="$OUT_ABS/.build_work"
 APP_BUNDLE="$OUT_ABS/${APP_NAME}.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
+
+cleanup_work() {
+    [[ -n "${WORK_DIR:-}" && -d "$WORK_DIR" ]] && /bin/rm -rf "$WORK_DIR" >/dev/null 2>&1 || true
+}
+trap cleanup_work EXIT
 
 echo "======================================================================"
 echo "  Building ${APP_NAME} v${VERSION} (Build ${BUILD_NUM})"
@@ -189,8 +218,9 @@ PLIST
 
 /usr/bin/plutil -lint "$CONTENTS_DIR/Info.plist"
 
-# 6. Ad-hoc sign and verify bundle integrity
+# 6. Strip Finder/quarantine xattrs, ad-hoc sign, and verify bundle integrity
 echo "[6/7] Signing and verifying app bundle..."
+/usr/bin/xattr -cr "$APP_BUNDLE" 2>/dev/null || true
 /usr/bin/codesign --force --deep --sign - "$APP_BUNDLE"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 

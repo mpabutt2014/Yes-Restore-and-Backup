@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version_override:
-        description: "Optional explicit version (e.g. 2.2.5). Leave empty to auto-increment patch."
+        description: "Optional explicit version (e.g. 2.2.6). Leave empty to auto-increment patch."
         required: false
         default: ""
 
@@ -16,7 +16,7 @@ permissions:
 
 concurrency:
   group: auto-release-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build-and-release:
@@ -30,7 +30,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Select latest Xcode 26+ toolchain
+      - name: Select latest Xcode 26+ toolchain & verify Swift 6.2+
         run: |
           set -euo pipefail
           LATEST_XCODE="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
@@ -41,7 +41,19 @@ jobs:
             echo "Using default Xcode toolchain..."
           fi
           xcodebuild -version
-          swift --version
+          SWIFT_VER_OUT="$(swift --version)"
+          echo "$SWIFT_VER_OUT"
+          SWIFT_NUM="$(echo "$SWIFT_VER_OUT" | sed -nE 's/.*Swift version ([0-9]+\.[0-9]+).*/\1/p' | head -n 1)"
+          if [[ -z "$SWIFT_NUM" ]]; then
+            echo "ERROR: Could not detect Swift version." >&2
+            exit 1
+          fi
+          SWIFT_MAJ="${SWIFT_NUM%%.*}"
+          SWIFT_MIN="${SWIFT_NUM#*.}"
+          if (( SWIFT_MAJ < 6 || (SWIFT_MAJ == 6 && SWIFT_MIN < 2) )); then
+            echo "ERROR: Swift 6.2+ is required (found Swift ${SWIFT_NUM})." >&2
+            exit 1
+          fi
 
       - name: Compute next semantic version
         id: version
@@ -51,17 +63,21 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Read base major.minor from AppModels.swift (e.g., baseVersion = "2.2.5" -> 2.2)
+          # Read base major.minor.patch from AppModels.swift (e.g., baseVersion = "2.2.6")
           BASE_FULL=$(grep -E 'static let baseVersion\s*=' MyApp/Models/AppModels.swift | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/' | head -n 1)
-          BASE_FULL="${BASE_FULL:-2.2.0}"
+          BASE_FULL="${BASE_FULL:-2.2.6}"
           BASE_MAJOR=$(echo "$BASE_FULL" | cut -d. -f1)
           BASE_MINOR=$(echo "$BASE_FULL" | cut -d. -f2)
           BASE_PATCH=$(echo "$BASE_FULL" | cut -d. -f3)
 
           if [[ -n "$VERSION_OVERRIDE" ]]; then
-            NEW_VERSION="${VERSION_OVERRIDE#v}"
+            CLEAN_OVERRIDE="${VERSION_OVERRIDE#v}"
+            if [[ ! "$CLEAN_OVERRIDE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "ERROR: version_override must be semantic X.Y.Z (got: '$VERSION_OVERRIDE')." >&2
+              exit 1
+            fi
+            NEW_VERSION="$CLEAN_OVERRIDE"
           else
-            # Inspect existing GitHub Releases BEFORE deleting them to find the highest patch for BASE_MAJOR.BASE_MINOR
             EXISTING_TAGS=$(gh release list --limit 100 --json tagName --jq '.[].tagName' || true)
             HIGHEST_PATCH=-1
             while IFS= read -r tag; do
@@ -78,9 +94,14 @@ jobs:
             done <<< "$EXISTING_TAGS"
 
             if [[ "$HIGHEST_PATCH" -ge 0 ]]; then
-              NEXT_PATCH=$((HIGHEST_PATCH + 1))
+              CANDIDATE=$((HIGHEST_PATCH + 1))
+              if (( BASE_PATCH > CANDIDATE )); then
+                NEXT_PATCH="$BASE_PATCH"
+              else
+                NEXT_PATCH="$CANDIDATE"
+              fi
             else
-              NEXT_PATCH=$((BASE_PATCH))
+              NEXT_PATCH="$BASE_PATCH"
             fi
             NEW_VERSION="${BASE_MAJOR}.${BASE_MINOR}.${NEXT_PATCH}"
           fi
@@ -93,6 +114,8 @@ jobs:
 
       - name: Generate release notes from recent commits
         id: notes
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           COMMIT_MSG=$(git log -1 --pretty=format:"%s")
@@ -100,7 +123,7 @@ jobs:
           RECENT_COMMITS=$(git log -n 8 --pretty=format:"- %s (\`%h\`)" )
 
           cat << EOF > release_notes.md
-          ## Yes Restore & Backup v${{ steps.version.outputs.version }}
+          ## Yes Restore & Backup v${RELEASE_VERSION}
 
           **Developed by Muhammad Muzammal Ashraf**
           Standalone Universal macOS App (\`arm64\` + \`x86_64\`) + Bundled Intel Recovery CLI Engine (Zsh + Pure Bash 3.2).
@@ -112,62 +135,98 @@ jobs:
           ${RECENT_COMMITS}
 
           ### Included Artifacts
-          - **\`Yes-Restore-and-Backup-v${{ steps.version.outputs.version }}-macOS-Universal.zip\`** — Standalone app archive (used automatically by the built-in **Auto App Updater**)
-          - **\`Yes-Restore-and-Backup-v${{ steps.version.outputs.version }}-macOS-Universal.dmg\`** — Drag-to-Applications installer + User Guide PDF
+          - **\`Yes-Restore-and-Backup-v${RELEASE_VERSION}-macOS-Universal.zip\`** — Standalone app archive (used automatically by the built-in **Auto App Updater**)
+          - **\`Yes-Restore-and-Backup-v${RELEASE_VERSION}-macOS-Universal.dmg\`** — Drag-to-Applications installer + User Guide PDF
           - **\`Yes_Restore_and_Backup_User_Guide.pdf\`** — Complete macOS App & Recovery Environment User Guide
           - **\`update.json\`** & **\`SHA256SUMS.txt\`** — Verified SHA-256 checksums & custom updater manifest
           EOF
 
       - name: Build Universal macOS App, ZIP & DMG
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_BUILD: ${{ steps.version.outputs.build }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           chmod +x scripts/build_release.sh
           COMMIT_SUMMARY=$(git log -1 --pretty=format:"%s")
           ./scripts/build_release.sh \
-            --version "${{ steps.version.outputs.version }}" \
-            --build "${{ steps.version.outputs.build }}" \
-            --repo "${{ github.repository }}" \
-            --notes "v${{ steps.version.outputs.version }}: ${COMMIT_SUMMARY}"
+            --version "${RELEASE_VERSION}" \
+            --build "${RELEASE_BUILD}" \
+            --repo "${GH_REPO}" \
+            --notes "v${RELEASE_VERSION}: ${COMMIT_SUMMARY}"
 
-      - name: Smoke-test bundled CLI & Bash Recovery engine inside built .app
+      - name: Verify Universal binary, checksums, catalog parity & bundled CLI engines
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          APP_CLI="dist/Yes Restore & Backup.app/Contents/Resources/macdeploy.sh"
-          APP_RECOVERY="dist/Yes Restore & Backup.app/Contents/Resources/recovery_restore.sh"
-          [[ -x "$APP_CLI" ]]
-          [[ -x "$APP_RECOVERY" ]]
+          APP_BUNDLE="dist/Yes Restore & Backup.app"
+          APP_BIN="${APP_BUNDLE}/Contents/MacOS/Yes Restore & Backup"
+          APP_CLI="${APP_BUNDLE}/Contents/Resources/macdeploy.sh"
+          APP_RECOVERY="${APP_BUNDLE}/Contents/Resources/recovery_restore.sh"
+          APP_SYSPREP="${APP_BUNDLE}/Contents/Resources/sysprep.sh"
+          ZIP_FILE="dist/Yes-Restore-and-Backup-v${RELEASE_VERSION}-macOS-Universal.zip"
+
+          # 1. Universal arm64 + x86_64 + valid code signature
+          ARCHS="$(lipo -archs "$APP_BIN")"
+          echo "Binary architectures: ${ARCHS}"
+          [[ "$ARCHS" == *"arm64"* && "$ARCHS" == *"x86_64"* ]]
+          codesign --verify --deep --strict "$APP_BUNDLE"
+
+          # 2. Bundled scripts executable + syntax + smoke tests
+          [[ -x "$APP_CLI" && -x "$APP_RECOVERY" && -x "$APP_SYSPREP" ]]
+          /bin/zsh -f -n "$APP_CLI"
+          /bin/zsh -f -n "$APP_SYSPREP"
+          /bin/bash --noprofile --norc -n "$APP_RECOVERY"
+
           "$APP_CLI" info --drive "$PWD"
           "$APP_CLI" --help >/dev/null
           /bin/bash --noprofile --norc "$APP_RECOVERY" info --drive "$PWD"
           /bin/bash --noprofile --norc "$APP_RECOVERY" --help >/dev/null
-          echo "Bundled CLI & Bash Recovery smoke tests passed."
+          "$APP_SYSPREP" --dry-run --yes --no-power >/dev/null
 
-      - name: Delete all old GitHub releases & tags (only after new build succeeds)
+          # 3. Verify update.json SHA-256 matches actual ZIP archive
+          ACTUAL_SHA="$(shasum -a 256 "$ZIP_FILE" | awk '{print $1}')"
+          MANIFEST_SHA="$(python3 -c 'import json; print(json.load(open("dist/update.json"))["sha256"])')"
+          [[ "$ACTUAL_SHA" == "$MANIFEST_SHA" ]]
+
+          # 4. Verify intel_models.json and intel_models.tsv exact parity & zero Apple Silicon IDs
+          python3 - <<'PY'
+          import json
+          with open("MyApp/Resources/intel_models.json") as f:
+              j = json.load(f)
+          models = j["models"] if isinstance(j, dict) else j
+          json_ids = [m["modelIdentifier"] for m in models]
+          tsv_ids = []
+          with open("MyApp/Resources/intel_models.tsv") as f:
+              for line in f:
+                  line = line.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  tsv_ids.append(line.split("\t")[0])
+          assert len(json_ids) == len(tsv_ids) >= 44, f"Mismatch: {len(json_ids)} vs {len(tsv_ids)}"
+          assert set(json_ids) == set(tsv_ids), "JSON and TSV model IDs diverge!"
+          for mid in json_ids:
+              assert not mid.startswith("Mac1"), f"Apple Silicon ID leaked: {mid}"
+          print(f"Catalog parity OK: {len(json_ids)} Intel models.")
+          PY
+
+          echo "All Universal binary, checksum, catalog parity & CLI smoke checks passed."
+
+      - name: Publish new GitHub Release (before pruning old releases)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
           set -euo pipefail
-          OLD_TAGS=$(gh release list --limit 100 --json tagName --jq '.[].tagName' || true)
-          if [[ -n "$OLD_TAGS" ]]; then
-            while IFS= read -r old_tag; do
-              [[ -z "$old_tag" ]] && continue
-              echo "Deleting previous release and tag: ${old_tag}"
-              gh release delete "$old_tag" --yes --cleanup-tag || true
-            done <<< "$OLD_TAGS"
-          else
-            echo "No previous GitHub releases found."
+
+          # If re-running the exact same tag, replace it cleanly
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete "$TAG" --yes --cleanup-tag || true
           fi
-
-          # Also ensure the target tag doesn't linger from a previous manual tag
-          NEW_TAG="${{ steps.version.outputs.tag }}"
-          git push origin ":refs/tags/${NEW_TAG}" 2>/dev/null || true
-
-      - name: Publish new GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          VERSION="${{ steps.version.outputs.version }}"
-          TAG="${{ steps.version.outputs.tag }}"
+          git push origin ":refs/tags/${TAG}" 2>/dev/null || true
 
           ASSETS=(
             "dist/Yes-Restore-and-Backup-v${VERSION}-macOS-Universal.zip"
@@ -184,3 +243,20 @@ jobs:
             --title "Yes Restore & Backup v${VERSION}" \
             --notes-file release_notes.md \
             --latest
+
+      - name: Prune older GitHub releases & tags (keeping new release live)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEW_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          OLD_TAGS=$(gh release list --limit 100 --json tagName --jq '.[].tagName' || true)
+          if [[ -n "$OLD_TAGS" ]]; then
+            while IFS= read -r old_tag; do
+              [[ -z "$old_tag" || "$old_tag" == "$NEW_TAG" ]] && continue
+              echo "Deleting previous release and tag: ${old_tag}"
+              gh release delete "$old_tag" --yes --cleanup-tag || true
+            done <<< "$OLD_TAGS"
+          else
+            echo "No previous GitHub releases to prune."
+          fi

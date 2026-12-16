@@ -15,6 +15,18 @@ struct SettingsAndCLIView: View {
         Bundle.main.url(forResource: "macdeploy", withExtension: "sh")?.path ?? "Not found"
     }
 
+    private func quoted(_ path: String) -> String {
+        CommandExecutionService.shellQuote(path)
+    }
+
+    private var driveCLI: String {
+        quoted("\(controller.activeDrivePath)/macdeploy")
+    }
+
+    private var driveQuoted: String {
+        quoted(controller.activeDrivePath)
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -27,6 +39,7 @@ struct SettingsAndCLIView: View {
                                 .font(.system(.body, design: .monospaced))
                             Spacer()
                             Button("Change…") { controller.pickDriveFolder() }
+                                .disabled(controller.hasRunningJob)
                         }
 
                         HStack {
@@ -65,20 +78,21 @@ struct SettingsAndCLIView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
-                        commandRow(label: "Interactive Recovery Menu", command: "\(controller.activeDrivePath)/macdeploy")
-                        commandRow(label: "Auto-Restore Latest OS", command: "\(controller.activeDrivePath)/macdeploy restore --yes")
-                        commandRow(label: "TDM Restore + Locked Erase & Strict Verify", command: "sudo \(controller.activeDrivePath)/macdeploy tdm --disk /dev/diskN --model MacBookPro16,1 --force-erase-locked --verify --yes")
-                        commandRow(label: "ASR Backup Capture (Clean OOBE in Image)", command: "sudo \(controller.activeDrivePath)/macdeploy backup --drive \(controller.activeDrivePath) --source \"/Volumes/Macintosh HD\" --out \(controller.activeDrivePath)/imgs/Sequoia_Master.dmg --format ULFO --clean-oobe --yes")
-                        commandRow(label: "Hardware & OS Diagnostics", command: "\(controller.activeDrivePath)/macdeploy info")
-                        commandRow(label: "Safe 'Hello' Screen Sysprep (On Target Mac)", command: "sudo \(controller.activeDrivePath)/macdeploy sysprep --shutdown")
-                        commandRow(label: "Remote OOBE Reset (Mounted Volume)", command: "sudo \(controller.activeDrivePath)/macdeploy reset-oobe --volume /Volumes/Macintosh\\ HD --yes")
-                        commandRow(label: "Re-compress DMG (ULFO / UDZO + ASR Scan)", command: "\(controller.activeDrivePath)/macdeploy recompress --image \(controller.activeDrivePath)/imgs/Sequoia.dmg --format ULFO")
-                        commandRow(label: "Download Verified Master Restore DMG (Resumable)", command: "\(controller.activeDrivePath)/macdeploy fetch-master --url https://your-host/Sequoia_Master.dmg --drive \(controller.activeDrivePath)")
-                        commandRow(label: "Download Official Apple Installer (.app Only)", command: "\(controller.activeDrivePath)/macdeploy fetch-installer --version 15.4")
-                        commandRow(label: "Prepare External Hard Drive & Open macOS Installer (SIP-Safe GUI)", command: "\(controller.activeDrivePath)/macdeploy install-os --installer \"/Applications/Install macOS Sequoia.app\" --disk /dev/diskN --mode gui --volume-name \"Macintosh HD\" --yes")
-                        commandRow(label: "Direct Headless CLI Install to External Hard Drive (startosinstall)", command: "sudo \(controller.activeDrivePath)/macdeploy install-os --installer \"/path/to/InstallAssistant.pkg\" --disk /dev/diskN --mode cli --volume-name \"Macintosh HD\" --yes")
-                        commandRow(label: "Bootable External Drive / USB (Whole Disk or Single Partition)", command: "sudo \(controller.activeDrivePath)/macdeploy create-usb --installer \"/Applications/Install macOS Monterey.app\" --disk /dev/diskN --yes  # or --volume \"/Volumes/MyPartition\"")
-                        commandRow(label: "Bundled CLI Inside .app", command: bundledCLIPath)
+                        commandRow(label: "Interactive Recovery Menu", command: driveCLI)
+                        commandRow(label: "Auto-Restore Latest OS", command: "\(driveCLI) restore --yes")
+                        commandRow(label: "TDM Restore + Locked Erase & Strict Verify", command: "sudo \(driveCLI) tdm --disk /dev/diskN --model MacBookPro16,1 --force-erase-locked --verify --yes")
+                        commandRow(label: "ASR Backup Capture (Clean OOBE in Image)", command: "sudo \(driveCLI) backup --drive \(driveQuoted) --source \"/Volumes/Macintosh HD\" --out \(quoted("\(controller.activeDrivePath)/imgs/Sequoia_Master.dmg")) --format ULFO --clean-oobe --yes")
+                        commandRow(label: "Hardware & OS Diagnostics", command: "\(driveCLI) info")
+                        commandRow(label: "Safe 'Hello' Screen Sysprep (On Target Mac)", command: "sudo \(driveCLI) sysprep --shutdown")
+                        commandRow(label: "Remote OOBE Reset (Mounted Volume)", command: "sudo \(driveCLI) reset-oobe --volume \"/Volumes/Macintosh HD\" --yes")
+                        commandRow(label: "Re-compress DMG (ULFO / UDZO + ASR Scan)", command: "\(driveCLI) recompress --image \(quoted("\(controller.activeDrivePath)/imgs/Sequoia.dmg")) --format ULFO")
+                        commandRow(label: "Download Verified Master Restore DMG (Resumable)", command: "\(driveCLI) fetch-master --url https://your-host/Sequoia_Master.dmg --drive \(driveQuoted)")
+                        commandRow(label: "Download Official Apple Installer (.app Only)", command: "\(driveCLI) fetch-installer --version 15.4")
+                        commandRow(label: "Prepare External Hard Drive & Open macOS Installer (SIP-Safe GUI)", command: "\(driveCLI) install-os --installer \"/Applications/Install macOS Sequoia.app\" --disk /dev/diskN --mode gui --volume-name \"Macintosh HD\" --yes")
+                        commandRow(label: "Direct Headless CLI Install to External Hard Drive (startosinstall)", command: "sudo \(driveCLI) install-os --installer \"/path/to/InstallAssistant.pkg\" --disk /dev/diskN --mode cli --volume-name \"Macintosh HD\" --yes")
+                        commandRow(label: "Bootable External Drive / USB (Whole Disk)", command: "sudo \(driveCLI) create-usb --installer \"/Applications/Install macOS Monterey.app\" --disk /dev/diskN --yes")
+                        commandRow(label: "Bootable Installer on Single External Partition", command: "sudo \(driveCLI) create-usb --installer \"/Applications/Install macOS Monterey.app\" --volume \"/Volumes/MyPartition\" --yes")
+                        commandRow(label: "Bundled CLI Inside .app", command: quoted(bundledCLIPath))
                     }
                     .padding(8)
                 }
@@ -94,7 +108,7 @@ struct SettingsAndCLIView: View {
                             .shadow(color: .black.opacity(0.15), radius: 3, y: 1)
 
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("\(AppMetadata.appName) — Version \(AppMetadata.version)")
+                            Text("\(AppMetadata.appName) — Version \(AppUpdateService.currentAppVersion)")
                                 .font(.headline)
                             Text("Developed by \(AppMetadata.author)")
                                 .font(.subheadline.weight(.semibold))

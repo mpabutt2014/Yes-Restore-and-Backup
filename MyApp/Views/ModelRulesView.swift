@@ -44,7 +44,8 @@ struct ModelRulesView: View {
 
             List(filteredModels) { model in
                 let matched = controller.bestImage(for: model)
-                let hasOverride = controller.modelOverrides[model.modelIdentifier] != nil
+                let overrideName = controller.modelOverrides[model.modelIdentifier]
+                let isUsingOverride = (overrideName != nil && matched?.fileName == overrideName)
 
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -72,9 +73,18 @@ struct ModelRulesView: View {
                         Text(model.latestOSLabel)
                             .font(.subheadline.weight(.medium))
                         if let matched {
-                            Text(hasOverride ? "Override: \(matched.fileName)" : "Auto: \(matched.fileName)")
+                            Text(isUsingOverride ? "Override: \(matched.fileName)" : "Auto: \(matched.fileName)")
                                 .font(.caption)
-                                .foregroundStyle(hasOverride ? .blue : .green)
+                                .foregroundStyle(isUsingOverride ? .blue : .green)
+                            if let overrideName, !isUsingOverride {
+                                Text("Override missing (\(overrideName)) — falling back to Auto")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            }
+                        } else if let overrideName {
+                            Text("Override missing in imgs/: \(overrideName)")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
                         } else {
                             Text("Missing image in imgs/")
                                 .font(.caption)
@@ -83,13 +93,27 @@ struct ModelRulesView: View {
                     }
 
                     Menu {
-                        Button("Auto-Match Latest Supported OS") {
+                        Button {
                             Task { await controller.setOverride(imageName: nil, forModelID: model.modelIdentifier) }
+                        } label: {
+                            if overrideName == nil {
+                                Label("Auto-Match Latest Supported OS", systemImage: "checkmark")
+                            } else {
+                                Text("Auto-Match Latest Supported OS")
+                            }
                         }
-                        Divider()
-                        ForEach(controller.images) { img in
-                            Button("\(img.fileName) (\(img.displayOS))") {
-                                Task { await controller.setOverride(imageName: img.fileName, forModelID: model.modelIdentifier) }
+                        if !controller.images.isEmpty {
+                            Divider()
+                            ForEach(controller.images) { img in
+                                Button {
+                                    Task { await controller.setOverride(imageName: img.fileName, forModelID: model.modelIdentifier) }
+                                } label: {
+                                    if overrideName == img.fileName {
+                                        Label("\(img.fileName) (\(img.displayOS))", systemImage: "checkmark")
+                                    } else {
+                                        Text("\(img.fileName) (\(img.displayOS))")
+                                    }
+                                }
                             }
                         }
                     } label: {

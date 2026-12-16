@@ -57,6 +57,7 @@ nonisolated struct EngineBatchJobSpec: Sendable {
 /// single jobs and single-prompt multi-Mac parallel batches with portable macOS admin elevation.
 actor CommandExecutionService {
     private var activeProcesses: [UUID: Process] = [:]
+    private var singleCancelFlags: [UUID: URL] = [:]
     private var batchCancelFlags: [UUID: URL] = [:]
     private var batchProcesses: [UUID: Process] = [:]
 
@@ -66,6 +67,19 @@ actor CommandExecutionService {
             batchCancelFlags.removeValue(forKey: id)
             return
         }
+        if let flagURL = singleCancelFlags[id] {
+            FileManager.default.createFile(atPath: flagURL.path, contents: Data("1".utf8))
+            singleCancelFlags.removeValue(forKey: id)
+            // Allow the privileged root runner a short grace window to SIGTERM/SIGKILL its child tree before terminating osascript
+            let proc = activeProcesses[id]
+            Task {
+                try? await Task.sleep(for: .milliseconds(1500))
+                if let proc, proc.isRunning {
+                    proc.terminate()
+                }
+            }
+            return
+        }
         if let proc = activeProcesses[id], proc.isRunning {
             proc.terminate()
         }
@@ -73,18 +87,40 @@ actor CommandExecutionService {
     }
 
     func cancelAllProcesses() {
+        let hadPrivilegedFlags = !batchCancelFlags.isEmpty || !singleCancelFlags.isEmpty
         for (_, flagURL) in batchCancelFlags {
             FileManager.default.createFile(atPath: flagURL.path, contents: Data("1".utf8))
         }
         batchCancelFlags.removeAll()
-        for (_, proc) in activeProcesses where proc.isRunning {
-            proc.terminate()
+        for (_, flagURL) in singleCancelFlags {
+            FileManager.default.createFile(atPath: flagURL.path, contents: Data("1".utf8))
         }
+        singleCancelFlags.removeAll()
+
+        let remainingActive = Array(activeProcesses.values)
         activeProcesses.removeAll()
-        for (_, proc) in batchProcesses where proc.isRunning {
-            proc.terminate()
-        }
+        let remainingBatch = Array(batchProcesses.values)
         batchProcesses.removeAll()
+
+        if hadPrivilegedFlags {
+            // Give root runners a brief window to recursively stop child asr/hdiutil trees before terminating osascript
+            Task {
+                try? await Task.sleep(for: .milliseconds(1200))
+                for proc in remainingActive where proc.isRunning {
+                    proc.terminate()
+                }
+                for proc in remainingBatch where proc.isRunning {
+                    proc.terminate()
+                }
+            }
+        } else {
+            for proc in remainingActive where proc.isRunning {
+                proc.terminate()
+            }
+            for proc in remainingBatch where proc.isRunning {
+                proc.terminate()
+            }
+        }
     }
 
     func cancelActiveProcess() {
@@ -178,9 +214,18 @@ actor CommandExecutionService {
             "export PATH=\"/usr/sbin:/usr/bin:/sbin:/bin\"",
             "typeset -A CHILD_PIDS",
             "typeset -A CANCEL_FLAGS",
+            "typeset -A CANCEL_TICKS",
+            "kill_tree() {",
+            "  local target_pid=\"$1\" sig=\"${2:-TERM}\"",
+            "  local child",
+            "  for child in $(/usr/bin/pgrep -P \"$target_pid\" 2>/dev/null || true); do",
+            "    kill_tree \"$child\" \"$sig\"",
+            "  done",
+            "  /bin/kill -\"$sig\" \"$target_pid\" 2>/dev/null || true",
+            "}",
             "cleanup_children() {",
             "  for k in ${(k)CHILD_PIDS}; do",
-            "    kill -TERM \"${CHILD_PIDS[$k]}\" 2>/dev/null || true",
+            "    kill_tree \"${CHILD_PIDS[$k]}\" TERM",
             "  done",
             "}",
             "trap cleanup_children INT TERM"
@@ -221,11 +266,16 @@ actor CommandExecutionService {
               alive=0
               for k in ${(k)CHILD_PIDS}; do
                 pid="${CHILD_PIDS[$k]}"
-                if kill -0 "$pid" 2>/dev/null; then
+                if /bin/kill -0 "$pid" 2>/dev/null; then
                   alive=1
                   if [[ -f "${CANCEL_FLAGS[$k]}" ]]; then
-                    pkill -TERM -P "$pid" 2>/dev/null || true
-                    kill -TERM "$pid" 2>/dev/null || true
+                    ticks="${CANCEL_TICKS[$k]:-0}"
+                    if (( ticks == 0 )); then
+                      kill_tree "$pid" TERM
+                    elif (( ticks >= 8 )); then
+                      kill_tree "$pid" KILL
+                    fi
+                    CANCEL_TICKS[$k]=$(( ticks + 1 ))
                   fi
                 fi
               done
@@ -400,6 +450,7 @@ actor CommandExecutionService {
             let readHandle = pipe.fileHandleForReading
             let writeHandle = pipe.fileHandleForWriting
             let buffer = OSAllocatedUnfairLock(initialState: Data())
+            let readLock = OSAllocatedUnfairLock(initialState: false)
             let resumed = OSAllocatedUnfairLock(initialState: false)
 
             let resumeOnce: @Sendable (Int32) -> Void = { code in
@@ -421,7 +472,9 @@ actor CommandExecutionService {
                     while let newlineRange = data.firstRange(of: Data([0x0A])) {
                         let lineData = data.subdata(in: 0..<newlineRange.lowerBound)
                         data.removeSubrange(0..<newlineRange.upperBound)
-                        if let text = String(data: lineData, encoding: .utf8), !text.isEmpty {
+                        let text = String(decoding: lineData, as: UTF8.self)
+                            .trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+                        if !text.isEmpty {
                             extracted.append(text)
                         }
                     }
@@ -433,7 +486,11 @@ actor CommandExecutionService {
             }
 
             readHandle.readabilityHandler = { handle in
-                let chunk = handle.availableData
+                let chunk: Data? = readLock.withLock { closed -> Data? in
+                    guard !closed else { return nil }
+                    return handle.availableData
+                }
+                guard let chunk else { return }
                 if chunk.isEmpty {
                     handle.readabilityHandler = nil
                     return
@@ -442,15 +499,22 @@ actor CommandExecutionService {
             }
 
             process.terminationHandler = { [weak self] proc in
-                readHandle.readabilityHandler = nil
-                if let remaining = try? readHandle.readToEnd(), !remaining.isEmpty {
+                let remaining: Data? = readLock.withLock { closed -> Data? in
+                    readHandle.readabilityHandler = nil
+                    guard !closed else { return nil }
+                    closed = true
+                    let rem = try? readHandle.readToEnd()
+                    try? readHandle.close()
+                    return rem
+                }
+                if let remaining, !remaining.isEmpty {
                     consumeChunk(remaining)
                 }
-                try? readHandle.close()
 
                 let trailing: String? = buffer.withLock { data in
                     guard !data.isEmpty else { return nil }
-                    let text = String(data: data, encoding: .utf8)
+                    let text = String(decoding: data, as: UTF8.self)
+                        .trimmingCharacters(in: .newlines)
                     data.removeAll()
                     return text
                 }
@@ -468,9 +532,12 @@ actor CommandExecutionService {
                 try process.run()
                 try? writeHandle.close()
             } catch {
-                readHandle.readabilityHandler = nil
-                try? writeHandle.close()
-                try? readHandle.close()
+                readLock.withLock { closed in
+                    readHandle.readabilityHandler = nil
+                    closed = true
+                    try? writeHandle.close()
+                    try? readHandle.close()
+                }
                 onEvent(.error("Failed to launch process: \(error.localizedDescription)"))
                 self.clearProcess(id: jobID)
                 resumeOnce(1)
@@ -479,7 +546,7 @@ actor CommandExecutionService {
     }
 
     /// Runs a command with native macOS admin authentication (`osascript`), streaming live
-    /// output from a private temporary log file (`0700`) without requiring permanent helper daemons.
+    /// output from a private temporary log file (`0700`) with clean cancel-flag process-tree termination.
     private func runPrivileged(
         jobID: UUID,
         scriptPath: String,
@@ -490,6 +557,7 @@ actor CommandExecutionService {
             .appendingPathComponent("YesRestoreBackup-\(jobID.uuidString)", isDirectory: true)
         let runnerURL = tempDir.appendingPathComponent("runner.sh")
         let logURL = tempDir.appendingPathComponent("stream.log")
+        let cancelURL = tempDir.appendingPathComponent("cancel.flag")
 
         do {
             try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -497,45 +565,98 @@ actor CommandExecutionService {
             FileManager.default.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
 
             let quotedArgs = ([scriptPath] + arguments).map { Self.shellQuote($0) }.joined(separator: " ")
+            let qCancel = Self.shellQuote(cancelURL.path)
             // Redirect strictly to stream.log (NOT tee) so osascript never captures and re-dumps the full log on non-zero exit
             let runnerBody = """
             #!/bin/zsh -f
             export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
             exec >> \(Self.shellQuote(logURL.path)) 2>&1
-            /bin/zsh -f \(quotedArgs)
+            kill_tree() {
+              local target_pid="$1" sig="${2:-TERM}"
+              local child
+              for child in $(/usr/bin/pgrep -P "$target_pid" 2>/dev/null || true); do
+                kill_tree "$child" "$sig"
+              done
+              /bin/kill -"$sig" "$target_pid" 2>/dev/null || true
+            }
+            /bin/zsh -f \(quotedArgs) &
+            child_pid=$!
+            trap 'kill_tree "$child_pid" TERM' INT TERM
+            cancel_ticks=0
+            while /bin/kill -0 "$child_pid" 2>/dev/null; do
+              if [[ -f \(qCancel) ]]; then
+                if (( cancel_ticks == 0 )); then
+                  kill_tree "$child_pid" TERM
+                elif (( cancel_ticks >= 8 )); then
+                  kill_tree "$child_pid" KILL
+                fi
+                cancel_ticks=$(( cancel_ticks + 1 ))
+              fi
+              /bin/sleep 0.30
+            done
+            wait "$child_pid"
+            exit $?
             """
             try runnerBody.write(to: runnerURL, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: runnerURL.path)
+            singleCancelFlags[jobID] = cancelURL
         } catch {
+            try? FileManager.default.removeItem(at: tempDir)
             onEvent(.error("Failed to prepare privileged runner: \(error.localizedDescription)"))
             return 1
         }
 
         defer {
+            singleCancelFlags.removeValue(forKey: jobID)
             try? FileManager.default.removeItem(at: tempDir)
         }
 
-        let offsetLock = OSAllocatedUnfairLock(initialState: UInt64(0))
-        let drainLog: @Sendable () -> Void = {
-            if let handle = try? FileHandle(forReadingFrom: logURL) {
-                let off = offsetLock.withLock { $0 }
-                try? handle.seek(toOffset: off)
-                let data = handle.readDataToEndOfFile()
-                try? handle.close()
-                if !data.isEmpty {
-                    offsetLock.withLock { $0 = off + UInt64(data.count) }
-                    if let chunk = String(data: data, encoding: .utf8) {
-                        for line in chunk.components(separatedBy: .newlines) where !line.isEmpty {
-                            onEvent(EngineStreamEvent.parse(line: line))
+        struct SingleDrainState {
+            var offset: UInt64 = 0
+            var pendingBuffer: Data = Data()
+        }
+        let drainLock = OSAllocatedUnfairLock(initialState: SingleDrainState())
+
+        let drainLog: @Sendable (Bool) -> Void = { flushRemaining in
+            let pendingEvents: [EngineStreamEvent] = drainLock.withLock { state in
+                var events: [EngineStreamEvent] = []
+                if let handle = try? FileHandle(forReadingFrom: logURL) {
+                    try? handle.seek(toOffset: state.offset)
+                    let data = handle.readDataToEndOfFile()
+                    try? handle.close()
+                    if !data.isEmpty {
+                        state.offset += UInt64(data.count)
+                        state.pendingBuffer.append(data)
+                        while let nlRange = state.pendingBuffer.firstRange(of: Data([0x0A])) {
+                            let lineData = state.pendingBuffer.subdata(in: 0..<nlRange.lowerBound)
+                            state.pendingBuffer.removeSubrange(0..<nlRange.upperBound)
+                            let text = String(decoding: lineData, as: UTF8.self)
+                                .trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+                            if !text.isEmpty {
+                                events.append(EngineStreamEvent.parse(line: text))
+                            }
                         }
                     }
                 }
+                if flushRemaining && !state.pendingBuffer.isEmpty {
+                    let rem = state.pendingBuffer
+                    state.pendingBuffer = Data()
+                    let text = String(decoding: rem, as: UTF8.self)
+                        .trimmingCharacters(in: .newlines)
+                    if !text.isEmpty {
+                        events.append(EngineStreamEvent.parse(line: text))
+                    }
+                }
+                return events
+            }
+            for event in pendingEvents {
+                onEvent(event)
             }
         }
 
         let tailTask = Task.detached {
             while !Task.isCancelled {
-                drainLog()
+                drainLog(false)
                 try? await Task.sleep(for: .milliseconds(250))
             }
         }
@@ -569,7 +690,7 @@ actor CommandExecutionService {
                 if proc.terminationStatus != 0,
                    let errStr = String(data: errData, encoding: .utf8) {
                     let fileSize = (try? FileManager.default.attributesOfItem(atPath: logURL.path)[.size] as? NSNumber)?.uint64Value ?? 0
-                    let hadOutput = fileSize > 0 || offsetLock.withLock { $0 > 0 }
+                    let hadOutput = fileSize > 0 || drainLock.withLock { $0.offset > 0 }
                     if let event = Self.formatPrivilegedStderr(errStr, hadStreamOutput: hadOutput) {
                         onEvent(event)
                     }
@@ -591,9 +712,9 @@ actor CommandExecutionService {
             }
         }
 
-        try? await Task.sleep(for: .milliseconds(250))
         tailTask.cancel()
-        drainLog()
+        await tailTask.value
+        drainLog(true)
         return exitCode
     }
 

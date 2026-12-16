@@ -6,9 +6,14 @@
 //
 
 import Foundation
+import os
 import UserNotifications
 
 nonisolated struct AuditAndSyncService: Sendable {
+    private static let csvAppendLock = OSAllocatedUnfairLock()
+    private static var supportsUserNotifications: Bool {
+        Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+    }
 
     // MARK: - Audit CSV Loading, Filtering, Formatting & Summary Stats
 
@@ -119,7 +124,7 @@ nonisolated struct AuditAndSyncService: Sendable {
             ].map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }
             lines.append(cols.joined(separator: ","))
         }
-        return lines.joined(separator: "\n")
+        return lines.joined(separator: "\n") + "\n"
     }
 
     /// Appends a single pre-formatted CSV row to `<drivePath>/logs/restore_history.csv`
@@ -129,36 +134,47 @@ nonisolated struct AuditAndSyncService: Sendable {
         let trimmed = csvRow.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         return await Task.detached(priority: .utility) {
-            let fm = FileManager.default
-            let logsDir = URL(fileURLWithPath: drivePath).appendingPathComponent("logs", isDirectory: true)
-            let csvURL = logsDir.appendingPathComponent("restore_history.csv")
-            do {
-                try fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
-                if !fm.fileExists(atPath: csvURL.path) {
-                    let initial = Self.auditCSVHeader + "\n" + trimmed + "\n"
-                    try initial.write(to: csvURL, atomically: true, encoding: .utf8)
-                } else {
-                    let handle = try FileHandle(forWritingTo: csvURL)
-                    defer { try? handle.close() }
-                    try handle.seekToEnd()
-                    if let data = (trimmed + "\n").data(using: .utf8) {
-                        try handle.write(contentsOf: data)
+            Self.csvAppendLock.withLock {
+                let fm = FileManager.default
+                let logsDir = URL(fileURLWithPath: drivePath).appendingPathComponent("logs", isDirectory: true)
+                let csvURL = logsDir.appendingPathComponent("restore_history.csv")
+                do {
+                    try fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+                    if !fm.fileExists(atPath: csvURL.path) {
+                        let initial = Self.auditCSVHeader + "\n" + trimmed + "\n"
+                        try initial.write(to: csvURL, atomically: true, encoding: .utf8)
+                    } else {
+                        let handle = try FileHandle(forUpdating: csvURL)
+                        defer { try? handle.close() }
+                        let endOffset = try handle.seekToEnd()
+                        var prefix = ""
+                        if endOffset > 0 {
+                            try handle.seek(toOffset: endOffset - 1)
+                            let lastByte = try handle.read(upToCount: 1)
+                            if lastByte?.first != 0x0A {
+                                prefix = "\n"
+                            }
+                            try handle.seekToEnd()
+                        }
+                        if let data = (prefix + trimmed + "\n").data(using: .utf8) {
+                            try handle.write(contentsOf: data)
+                        }
                     }
+                    return true
+                } catch {
+                    return false
                 }
-                return true
-            } catch {
-                return false
             }
         }.value
     }
 
+    /// Parses RFC-4180 CSV text including quoted fields containing embedded newlines or commas.
     nonisolated static func parseAuditCSV(_ text: String) -> [AuditLogEntry] {
-        let lines = text.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-        guard lines.count > 1 else { return [] }
+        let records = parseCSVRecords(text)
+        guard records.count > 1 else { return [] }
 
         var entries: [AuditLogEntry] = []
-        for line in lines.dropFirst() {
-            let cols = parseCSVRow(line)
+        for cols in records.dropFirst() {
             guard cols.count >= 14 else { continue }
             entries.append(
                 AuditLogEntry(
@@ -182,6 +198,65 @@ nonisolated struct AuditAndSyncService: Sendable {
             )
         }
         return entries.reversed()
+    }
+
+    nonisolated static func parseCSVRecords(_ text: String) -> [[String]] {
+        var records: [[String]] = []
+        var row: [String] = []
+        var field = ""
+        var inQuotes = false
+        let chars = Array(text)
+        var i = 0
+
+        while i < chars.count {
+            let c = chars[i]
+            if inQuotes {
+                if c == "\"" {
+                    if i + 1 < chars.count && chars[i + 1] == "\"" {
+                        field.append("\"")
+                        i += 1
+                    } else {
+                        inQuotes = false
+                    }
+                } else {
+                    field.append(c)
+                }
+            } else {
+                if c == "\"" {
+                    inQuotes = true
+                } else if c == "," {
+                    row.append(field)
+                    field = ""
+                } else if c == "\r" {
+                    if i + 1 < chars.count && chars[i + 1] == "\n" {
+                        i += 1
+                    }
+                    row.append(field)
+                    if !(row.count == 1 && row[0].trimmingCharacters(in: .whitespaces).isEmpty) {
+                        records.append(row)
+                    }
+                    row = []
+                    field = ""
+                } else if c == "\n" {
+                    row.append(field)
+                    if !(row.count == 1 && row[0].trimmingCharacters(in: .whitespaces).isEmpty) {
+                        records.append(row)
+                    }
+                    row = []
+                    field = ""
+                } else {
+                    field.append(c)
+                }
+            }
+            i += 1
+        }
+        if !field.isEmpty || !row.isEmpty {
+            row.append(field)
+            if !(row.count == 1 && row[0].trimmingCharacters(in: .whitespaces).isEmpty) {
+                records.append(row)
+            }
+        }
+        return records
     }
 
     nonisolated static func parseCSVRow(_ row: String) -> [String] {
@@ -241,7 +316,8 @@ nonisolated struct AuditAndSyncService: Sendable {
                     .filter { !$0.isEmpty }
                     .joined(separator: "_")
                     .prefix(40)
-                let fileURL = logsBase.appendingPathComponent("\(stamp)_\(slug.isEmpty ? "job" : String(slug)).log")
+                let uniqueSuffix = String(UUID().uuidString.prefix(6)).lowercased()
+                let fileURL = logsBase.appendingPathComponent("\(stamp)_\(slug.isEmpty ? "job" : String(slug))_\(uniqueSuffix).log")
                 let body = lines.joined(separator: "\n") + "\n"
                 try body.write(to: fileURL, atomically: true, encoding: .utf8)
                 return fileURL
@@ -416,10 +492,18 @@ nonisolated struct AuditAndSyncService: Sendable {
             let destAppURL = driveURL.appendingPathComponent("Yes Restore & Backup.app", isDirectory: true)
 
             if sourceBundle.standardizedFileURL != destAppURL.standardizedFileURL {
-                if fm.fileExists(atPath: destAppURL.path) {
-                    try fm.removeItem(at: destAppURL)
+                let stagedAppURL = driveURL.appendingPathComponent(".Yes Restore & Backup.app.staging-\(UUID().uuidString)", isDirectory: true)
+                defer {
+                    if fm.fileExists(atPath: stagedAppURL.path) {
+                        try? fm.removeItem(at: stagedAppURL)
+                    }
                 }
-                try fm.copyItem(at: sourceBundle, to: destAppURL)
+                try fm.copyItem(at: sourceBundle, to: stagedAppURL)
+                if fm.fileExists(atPath: destAppURL.path) {
+                    _ = try fm.replaceItemAt(destAppURL, withItemAt: stagedAppURL)
+                } else {
+                    try fm.moveItem(at: stagedAppURL, to: destAppURL)
+                }
             }
 
             let resourcesURL = destAppURL.appendingPathComponent("Contents/Resources", isDirectory: true)
@@ -456,10 +540,12 @@ nonisolated struct AuditAndSyncService: Sendable {
     // MARK: - Native Completion Notifications
 
     nonisolated func requestNotificationPermission() {
+        guard Self.supportsUserNotifications else { return }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
     nonisolated func postNotification(title: String, body: String) {
+        guard Self.supportsUserNotifications else { return }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body

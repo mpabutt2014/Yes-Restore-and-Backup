@@ -10,11 +10,12 @@ import Foundation
 nonisolated enum AppMetadata {
     static let appName = "Yes Restore & Backup"
     static let author = "Muhammad Muzammal Ashraf"
-    static let baseVersion = "2.2.5"
+    static let baseVersion = "2.2.6"
     static var version: String {
         if let bundleVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !bundleVer.isEmpty,
-           bundleVer.contains(".") {
+           bundleVer.contains("."),
+           bundleVer.compare(baseVersion, options: .numeric) == .orderedDescending {
             return bundleVer
         }
         return baseVersion
@@ -601,10 +602,17 @@ nonisolated struct AuditLogEntry: Identifiable, Hashable, Sendable {
     }
 
     var parsedDate: Date? {
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = isoFrac.date(from: timestamp) { return d }
+
         let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
         if let d = iso.date(from: timestamp) { return d }
+
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = TimeZone(secondsFromGMT: 0)
         df.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return df.date(from: timestamp)
     }
@@ -675,6 +683,11 @@ nonisolated struct ActiveJobState: Sendable {
     }
 }
 
+nonisolated struct ConsoleLine: Identifiable, Hashable, Sendable {
+    let id: Int
+    let text: String
+}
+
 nonisolated struct ParallelJobState: Identifiable, Sendable {
     let id: UUID
     let category: JobCategory
@@ -689,7 +702,7 @@ nonisolated struct ParallelJobState: Identifiable, Sendable {
     var lastResultMessage: String?
     var startedAt: Date
     var completedAt: Date?
-    var consoleLines: [String]
+    var consoleLines: [ConsoleLine]
     var savedLogURL: URL?
 
     nonisolated func asActiveJobState() -> ActiveJobState {

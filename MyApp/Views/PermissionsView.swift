@@ -68,6 +68,7 @@ struct PermissionsView: View {
 
     private var readinessHeaderCard: some View {
         let ratio = summary.total > 0 ? Double(summary.granted) / Double(summary.total) : 0
+        let allReady = summary.total > 0 && summary.granted == summary.total
         return GroupBox {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
@@ -79,13 +80,22 @@ struct PermissionsView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Text("\(summary.granted) / \(summary.total) Ready")
-                        .font(.title3.bold().monospacedDigit())
-                        .foregroundStyle(summary.granted == summary.total ? .green : .orange)
+                    if summary.total == 0 {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Checking…")
+                                .font(.title3.bold())
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text("\(summary.granted) / \(summary.total) Ready")
+                            .font(.title3.bold().monospacedDigit())
+                            .foregroundStyle(allReady ? .green : .orange)
+                    }
                 }
 
                 ProgressView(value: ratio)
-                    .tint(summary.granted == summary.total ? .green : .orange)
+                    .tint(summary.total == 0 ? .secondary : (allReady ? .green : .orange))
             }
             .padding(6)
         }
@@ -122,11 +132,12 @@ struct PermissionsView: View {
 
             VStack(alignment: .trailing, spacing: 6) {
                 if item.id == .notifications && item.canRequestDirectly {
-                    Button("Request") {
+                    Button(controller.isRequestingNotifications ? "Requesting…" : "Request") {
                         Task { await controller.requestNotificationPermission() }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .disabled(controller.isRequestingNotifications)
                 }
 
                 if item.id == .adminAutomation {
@@ -136,15 +147,24 @@ struct PermissionsView: View {
                         Text(controller.isTestingAdminAuth ? "Testing…" : "Test Admin Auth")
                     }
                     .controlSize(.small)
-                    .disabled(controller.isTestingAdminAuth)
+                    .disabled(controller.isTestingAdminAuth || item.state == .unavailable)
                 }
 
                 if item.id == .cliExecutables && item.canAutoFix {
-                    Button("Repair (+x)") {
+                    Button(controller.isRepairingCLI ? "Repairing…" : "Repair (+x)") {
                         Task { await controller.repairCLIExecutablePermissions() }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .disabled(controller.isRepairingCLI)
+                }
+
+                if item.id == .imagingDriveWritable && item.state != .granted {
+                    Button("Choose Drive…") {
+                        controller.pickDriveFolder()
+                    }
+                    .controlSize(.small)
+                    .disabled(controller.hasRunningJob)
                 }
 
                 if let settingsURL = item.systemSettingsURL {

@@ -123,35 +123,22 @@ struct DashboardView: View {
                     Button("Choose Drive…") {
                         controller.pickDriveFolder()
                     }
+                    .disabled(controller.hasRunningJob)
                     Button {
                         Task { await controller.deployEngineToDrive() }
                     } label: {
-                        Label("Deploy App & Recovery CLI to Drive", systemImage: "square.and.arrow.down.on.square")
+                        Label(
+                            controller.isDeploying ? "Deploying…" : "Deploy App & Recovery CLI to Drive",
+                            systemImage: "square.and.arrow.down.on.square"
+                        )
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(controller.hasRunningJob)
+                    .disabled(controller.hasRunningJob || controller.isDeploying)
                 }
 
                 if let breakdown = controller.storageBreakdown, breakdown.isMounted, breakdown.totalBytes > 0 {
                     Divider()
                     storageBreakdownBar(breakdown)
-                }
-
-                if let banner = controller.statusBanner {
-                    HStack(spacing: 8) {
-                        Image(systemName: "info.circle.fill")
-                            .foregroundStyle(.blue)
-                        Text(banner)
-                            .font(.callout)
-                            .textSelection(.enabled)
-                        Spacer()
-                        Button("Dismiss") { controller.statusBanner = nil }
-                            .buttonStyle(.borderless)
-                            .font(.caption)
-                    }
-                    .padding(10)
-                    .background(Color.blue.opacity(0.1))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
             }
             .padding(6)
@@ -219,10 +206,14 @@ struct DashboardView: View {
                     Button {
                         Task { await controller.cleanStaleStagingFiles() }
                     } label: {
-                        Label("Clean Stale Temp (\(breakdown.formattedStaleStaging))", systemImage: "trash.slash")
+                        Label(
+                            controller.isCleaningStaging ? "Cleaning…" : "Clean Stale Temp (\(breakdown.formattedStaleStaging))",
+                            systemImage: "trash.slash"
+                        )
                     }
                     .controlSize(.small)
                     .tint(.orange)
+                    .disabled(controller.hasRunningJob || controller.isCleaningStaging)
                 }
             }
         }

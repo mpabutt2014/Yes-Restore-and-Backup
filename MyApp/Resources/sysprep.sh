@@ -9,6 +9,7 @@
 # ==============================================================================
 
 set -euo pipefail
+setopt NULL_GLOB
 
 TEMP_USER="Admin"
 ACTION="reboot" # reboot | shutdown | none
@@ -35,7 +36,14 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --user) TEMP_USER="${2:-Admin}"; shift 2 ;;
+        --user)
+            if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                echo "ERROR: --user requires a username argument." >&2
+                exit 1
+            fi
+            TEMP_USER="$2"
+            shift 2
+            ;;
         --reboot) ACTION="reboot"; shift ;;
         --shutdown) ACTION="shutdown"; shift ;;
         --no-power) ACTION="none"; shift ;;
@@ -45,6 +53,21 @@ while [[ $# -gt 0 ]]; do
         *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
     esac
 done
+
+# Strictly validate TEMP_USER to prevent path traversal or deleting system accounts
+if [[ ! "$TEMP_USER" =~ ^[A-Za-z0-9._-]+$ ]] || \
+   [[ "$TEMP_USER" == "." || "$TEMP_USER" == ".." || "$TEMP_USER" == "root" || "$TEMP_USER" == "Shared" || "$TEMP_USER" == "Guest" || "$TEMP_USER" == _* ]]; then
+    echo "ERROR: Refusing unsafe or system username '$TEMP_USER'." >&2
+    exit 1
+fi
+
+if id -u "$TEMP_USER" >/dev/null 2>&1; then
+    USER_UID="$(id -u "$TEMP_USER" 2>/dev/null || echo 0)"
+    if [[ "$USER_UID" =~ ^[0-9]+$ && "$USER_UID" -lt 500 ]]; then
+        echo "ERROR: Refusing to delete system account '$TEMP_USER' (UID=$USER_UID < 500)." >&2
+        exit 1
+    fi
+fi
 
 run_cmd() {
     if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -80,15 +103,18 @@ fi
 # 1. Remove temporary technician user account safely
 echo "[1/5] Removing temporary account '$TEMP_USER' (if present)..."
 if id "$TEMP_USER" >/dev/null 2>&1; then
+    run_cmd /usr/sbin/dseditgroup -o edit -d "$TEMP_USER" -t user admin >/dev/null 2>&1 || true
     run_cmd /usr/bin/dscl . -delete "/Users/$TEMP_USER" || true
 fi
 if [[ -d "/Users/$TEMP_USER" ]]; then
-    run_cmd /bin/rm -rf "/Users/$TEMP_USER"
+    if ! run_cmd /bin/rm -rf "/Users/$TEMP_USER"; then
+        echo "WARN: Some TCC-protected files under /Users/$TEMP_USER could not be deleted; continuing to OOBE reset." >&2
+    fi
 fi
 
 # 2. Remove .AppleSetupDone so macOS boots to the "Hello" Setup Assistant
 echo "[2/5] Resetting Setup Assistant trigger (/var/db/.AppleSetupDone)..."
-run_cmd /bin/rm -f /var/db/.AppleSetupDone
+run_cmd /bin/rm -f /var/db/.AppleSetupDone /private/var/db/.AppleSetupDone
 
 # 3. Clear custom NVRAM boot-args (ignore errors on systems where NVRAM is locked)
 echo "[3/5] Clearing NVRAM boot-args..."
@@ -100,7 +126,7 @@ fi
 
 # 4. Purge local Time Machine snapshots so master images stay minimal
 echo "[4/5] Purging local Time Machine snapshots..."
-if command -v /usr/bin/tmutil >/dev/null 2>&1; then
+if [[ -x /usr/bin/tmutil ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
         echo "[DRY-RUN] /usr/bin/tmutil deletelocalsnapshots /"
     else
@@ -108,14 +134,14 @@ if command -v /usr/bin/tmutil >/dev/null 2>&1; then
     fi
 fi
 
-# 5. Empty Trash folders safely (without touching SIP-protected system directories)
+# 5. Empty Trash folders safely (including dotfiles, zero NOMATCH noise)
 echo "[5/5] Emptying Trash folders..."
 for trash_dir in /Users/*/.Trash /private/var/root/.Trash; do
     if [[ -d "$trash_dir" ]]; then
         if [[ "$DRY_RUN" -eq 1 ]]; then
-            echo "[DRY-RUN] rm -rf $trash_dir/*"
+            echo "[DRY-RUN] /usr/bin/find $trash_dir -mindepth 1 -delete"
         else
-            /bin/rm -rf "${trash_dir:?}"/* 2>/dev/null || true
+            /usr/bin/find "$trash_dir" -mindepth 1 -delete 2>/dev/null || true
         fi
     fi
 done

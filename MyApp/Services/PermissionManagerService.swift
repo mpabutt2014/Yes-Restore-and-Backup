@@ -35,20 +35,19 @@ struct PermissionManagerService: Sendable {
             )
 
             // 2. Removable & External Volumes Access
-            let volumesReadable = FileManager.default.isReadableFile(atPath: "/Volumes")
             let driveExists = FileManager.default.fileExists(atPath: activeDrivePath)
-            let driveReadable = driveExists && FileManager.default.isReadableFile(atPath: activeDrivePath)
+            let driveListable = driveExists && ((try? FileManager.default.contentsOfDirectory(atPath: activeDrivePath)) != nil)
             let removableState: PermissionGrantState
             let removableDetail: String
-            if driveReadable {
+            if driveListable {
                 removableState = .granted
-                removableDetail = "Granted — able to read /Volumes and active drive '\(activeDrivePath)'."
-            } else if volumesReadable && !driveExists {
-                removableState = .granted
-                removableDetail = "Allowed for /Volumes (connect '\(activeDrivePath)' to inspect it)."
+                removableDetail = "Granted — able to read /Volumes and inspect active drive '\(activeDrivePath)'."
+            } else if !driveExists {
+                removableState = .unavailable
+                removableDetail = "Drive '\(activeDrivePath)' is not mounted. Connect your imaging drive to verify removable volume access."
             } else {
                 removableState = .actionRequired
-                removableDetail = "Access to external/removable volumes is restricted in Privacy & Security → Files and Folders."
+                removableDetail = "Access to '\(activeDrivePath)' is restricted in Privacy & Security → Files and Folders."
             }
             items.append(
                 ManagedPermissionItem(
@@ -116,7 +115,7 @@ struct PermissionManagerService: Sendable {
                 ManagedPermissionItem(
                     id: .cliExecutables,
                     title: "Bundled CLI Executable Bits (+x)",
-                    subtitle: "Ensures bundled macdeploy.sh, sysprep.sh, and deployed /Volumes/.../macdeploy can execute directly.",
+                    subtitle: "Ensures bundled macdeploy.sh, recovery_restore.sh, sysprep.sh, and deployed /Volumes/.../macdeploy can execute directly.",
                     detail: cliStatus.detail,
                     state: cliStatus.allExecutable ? .granted : .actionRequired,
                     systemSettingsURL: nil,
@@ -144,8 +143,13 @@ struct PermissionManagerService: Sendable {
         }.value
     }
 
+    private nonisolated static var supportsUserNotifications: Bool {
+        Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+    }
+
     nonisolated func requestNotifications() async -> Bool {
-        await withCheckedContinuation { continuation in
+        guard Self.supportsUserNotifications else { return false }
+        return await withCheckedContinuation { continuation in
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
                 continuation.resume(returning: granted)
             }
@@ -190,16 +194,21 @@ struct PermissionManagerService: Sendable {
         }
     }
 
-    /// Sets `0o755` executable permissions on bundled `macdeploy.sh`, `sysprep.sh`, and any deployed root launcher.
+    /// Sets `0o755` executable permissions on bundled `macdeploy.sh`, `recovery_restore.sh`, `sysprep.sh`, and any deployed root launcher.
     nonisolated func repairCLIExecutablePermissions(activeDrivePath: String) async -> String {
         await Task.detached(priority: .userInitiated) {
             var fixed: [String] = []
             var failures: [String] = []
 
+            let driveURL = URL(fileURLWithPath: activeDrivePath)
             let targets: [URL?] = [
                 Bundle.main.url(forResource: "macdeploy", withExtension: "sh"),
+                Bundle.main.url(forResource: "recovery_restore", withExtension: "sh"),
                 Bundle.main.url(forResource: "sysprep", withExtension: "sh"),
-                URL(fileURLWithPath: activeDrivePath).appendingPathComponent("macdeploy")
+                driveURL.appendingPathComponent("macdeploy"),
+                driveURL.appendingPathComponent("macdeploy.sh"),
+                driveURL.appendingPathComponent("recovery_restore.sh"),
+                driveURL.appendingPathComponent("sysprep.sh")
             ]
 
             for case let url? in targets where FileManager.default.fileExists(atPath: url.path) {
@@ -212,9 +221,12 @@ struct PermissionManagerService: Sendable {
             }
 
             if failures.isEmpty {
+                if fixed.isEmpty {
+                    return "No bundled or deployed CLI scripts were found to repair."
+                }
                 return "Repaired executable permissions (+x) on: \(fixed.joined(separator: ", "))."
             }
-            return "Fixed: \(fixed.joined(separator: ", ")). Failed: \(failures.joined(separator: "; "))."
+            return "Fixed: \(fixed.isEmpty ? "none" : fixed.joined(separator: ", ")). Failed: \(failures.joined(separator: "; "))."
         }.value
     }
 
@@ -226,7 +238,8 @@ struct PermissionManagerService: Sendable {
     // MARK: - Private Probes
 
     private nonisolated func fetchNotificationAuthorizationStatus() async -> UNAuthorizationStatus {
-        await withCheckedContinuation { continuation in
+        guard Self.supportsUserNotifications else { return .notDetermined }
+        return await withCheckedContinuation { continuation in
             UNUserNotificationCenter.current().getNotificationSettings { settings in
                 continuation.resume(returning: settings.authorizationStatus)
             }
@@ -251,7 +264,7 @@ struct PermissionManagerService: Sendable {
         let fm = FileManager.default
         var missingExec: [String] = []
 
-        for (name, ext) in [("macdeploy", "sh"), ("sysprep", "sh")] {
+        for (name, ext) in [("macdeploy", "sh"), ("recovery_restore", "sh"), ("sysprep", "sh")] {
             if let url = Bundle.main.url(forResource: name, withExtension: ext) {
                 if !fm.isExecutableFile(atPath: url.path) {
                     missingExec.append(url.lastPathComponent)
@@ -261,9 +274,12 @@ struct PermissionManagerService: Sendable {
             }
         }
 
-        let deployedLauncher = URL(fileURLWithPath: activeDrivePath).appendingPathComponent("macdeploy")
-        if fm.fileExists(atPath: deployedLauncher.path) && !fm.isExecutableFile(atPath: deployedLauncher.path) {
-            missingExec.append("deployed macdeploy launcher")
+        let driveURL = URL(fileURLWithPath: activeDrivePath)
+        for deployedName in ["macdeploy", "macdeploy.sh", "recovery_restore.sh", "sysprep.sh"] {
+            let deployedURL = driveURL.appendingPathComponent(deployedName)
+            if fm.fileExists(atPath: deployedURL.path) && !fm.isExecutableFile(atPath: deployedURL.path) {
+                missingExec.append("deployed \(deployedName)")
+            }
         }
 
         if missingExec.isEmpty {

@@ -55,23 +55,48 @@ struct ContentView: View {
                 .padding(10)
             }
         } detail: {
-            switch controller.selectedSection {
-            case .dashboard:
-                DashboardView(controller: controller)
-            case .tdmRestore:
-                TargetDiskRestoreView(controller: controller)
-            case .backupAndImages:
-                BackupAndImagesView(controller: controller)
-            case .modelRules:
-                ModelRulesView(controller: controller)
-            case .auditHistory:
-                AuditHistoryView(controller: controller)
-            case .permissions:
-                PermissionsView(controller: controller)
-            case .updates:
-                AppUpdaterView(controller: controller)
-            case .settings:
-                SettingsAndCLIView(controller: controller)
+            Group {
+                switch controller.selectedSection {
+                case .dashboard:
+                    DashboardView(controller: controller)
+                case .tdmRestore:
+                    TargetDiskRestoreView(controller: controller)
+                case .backupAndImages:
+                    BackupAndImagesView(controller: controller)
+                case .modelRules:
+                    ModelRulesView(controller: controller)
+                case .auditHistory:
+                    AuditHistoryView(controller: controller)
+                case .permissions:
+                    PermissionsView(controller: controller)
+                case .updates:
+                    AppUpdaterView(controller: controller)
+                case .settings:
+                    SettingsAndCLIView(controller: controller)
+                }
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let banner = controller.statusBanner {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(.blue)
+                        Text(banner)
+                            .font(.callout)
+                            .textSelection(.enabled)
+                        Spacer()
+                        Button("Dismiss") {
+                            controller.statusBanner = nil
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial)
+                    .overlay(alignment: .bottom) {
+                        Divider()
+                    }
+                }
             }
         }
         .frame(minWidth: 960, minHeight: 640)
