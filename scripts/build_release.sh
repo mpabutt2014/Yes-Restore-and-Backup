@@ -53,6 +53,7 @@ echo "======================================================================"
 # 1. Verify bundled CLI scripts syntax first
 echo "[1/7] Validating bundled CLI scripts..."
 /bin/zsh -n "$ROOT_DIR/MyApp/Resources/macdeploy.sh"
+/bin/bash --noprofile --norc -n "$ROOT_DIR/MyApp/Resources/recovery_restore.sh"
 /bin/zsh -n "$ROOT_DIR/MyApp/Resources/sysprep.sh"
 
 # 2. Collect all Swift source files
@@ -134,7 +135,8 @@ fi
 echo "[4/7] Bundling standalone CLI engine & Intel model catalog..."
 /bin/cp -R "$ROOT_DIR/MyApp/Resources/"* "$RESOURCES_DIR/"
 /usr/bin/sed -i "" "s/^ENGINE_VERSION=.*/ENGINE_VERSION=\"${VERSION}\"/" "$RESOURCES_DIR/macdeploy.sh"
-/bin/chmod 755 "$RESOURCES_DIR/macdeploy.sh" "$RESOURCES_DIR/sysprep.sh"
+/usr/bin/sed -i "" "s/^ENGINE_VERSION=.*/ENGINE_VERSION=\"${VERSION}\"/" "$RESOURCES_DIR/recovery_restore.sh"
+/bin/chmod 755 "$RESOURCES_DIR/macdeploy.sh" "$RESOURCES_DIR/recovery_restore.sh" "$RESOURCES_DIR/sysprep.sh"
 
 # 5. Write Info.plist & PkgInfo
 echo "[5/7] Generating & validating Info.plist (v${VERSION} build ${BUILD_NUM})..."

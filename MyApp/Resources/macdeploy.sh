@@ -15,7 +15,7 @@ SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.2.4"
+ENGINE_VERSION="2.2.5"
 
 # Resolve bundled data & helper paths
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
@@ -606,6 +606,40 @@ prepare_target_for_asr() {
     fi
 }
 
+ensure_fresh_apfs_target() {
+    local target_disk="$1"
+    local vol_label="$2"
+    local want_mounted="${3:-1}"
+
+    /usr/sbin/diskutil unmountDisk force "$target_disk" >/dev/null 2>&1 || true
+    if ! /usr/sbin/diskutil eraseDisk APFS "$vol_label" GPT "$target_disk" >/dev/null 2>&1; then
+        destroy_locked_apfs_containers "$target_disk" >/dev/null 2>&1 || true
+        /usr/sbin/diskutil unmountDisk force "$target_disk" >/dev/null 2>&1 || true
+        /usr/sbin/diskutil eraseDisk APFS "$vol_label" GPT "$target_disk" >/dev/null 2>&1 || return 1
+    fi
+
+    local resolved_vol="/Volumes/$vol_label"
+    if [[ ! -d "$resolved_vol" ]]; then
+        local mnt
+        mnt="$(/usr/sbin/diskutil info "$vol_label" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        [[ -n "$mnt" ]] && resolved_vol="$mnt"
+    fi
+
+    local resolved_synth
+    resolved_synth="$(resolve_synthesized_apfs_container "$target_disk" || true)"
+
+    if [[ -d "$resolved_vol" ]]; then
+        prepare_target_for_asr "$resolved_vol"
+    fi
+
+    if [[ "$want_mounted" -eq 0 && -n "$resolved_synth" ]]; then
+        /usr/sbin/diskutil unmountDisk force "/dev/$resolved_synth" >/dev/null 2>&1 || true
+        /bin/sleep 1
+    fi
+
+    echo "${resolved_vol}|${resolved_synth}"
+}
+
 perform_asr_restore() {
     local target_disk="$1"
     local dmg_path="$2"
@@ -690,8 +724,17 @@ perform_asr_restore() {
     emit_step "2/4" "Restoring ${dmg_path:t} via Apple Software Restore (asr)..."
     emit_progress "20" "Starting asr restore..."
 
+    local host_arch
+    host_arch="$(get_host_arch)"
+    local -a cross_arch_asr_flags
+    cross_arch_asr_flags=()
+    if [[ "$host_arch" == "arm64" ]]; then
+        emit_info "Apple Silicon (arm64) Host detected: passing --no-personalization for cross-architecture Intel (x86_64) restore."
+        cross_arch_asr_flags+=(--no-personalization)
+    fi
+
     local -a asr_args
-    asr_args=(restore --source "$dmg_path" --target "$target_vol" --erase --noprompt)
+    asr_args=(restore --source "$dmg_path" --target "$target_vol" --erase --noprompt "${cross_arch_asr_flags[@]}")
     if [[ "$effective_verify" -eq 1 ]]; then
         emit_info "Post-restore checksum verification enabled (strict QA mode)."
     else
@@ -711,17 +754,23 @@ perform_asr_restore() {
         if [[ "$direct_readable" -eq 1 ]]; then
             if run_asr_with_progress 20 85 "Restoring ${dmg_path:t}" "${asr_args[@]}"; then
                 restore_ok=1
-            elif [[ -n "$target_synth" ]]; then
-                emit_warn "Direct asr against mounted volume failed (possible Spotlight/Resource busy); unmounting /dev/$target_synth and retrying direct DMG restore..."
-                emit_progress "25" "Retrying direct asr on unmounted container..."
-                /usr/sbin/diskutil unmountDisk force "/dev/$target_synth" >/dev/null 2>&1 || true
-                /bin/sleep 2
-                local -a direct_retry_args
-                direct_retry_args=(restore --source "$dmg_path" --target "/dev/$target_synth" --erase --noprompt)
-                [[ "$effective_verify" -ne 1 ]] && direct_retry_args+=(--noverify)
-                [[ -n "$snap_uuid" ]] && direct_retry_args+=(--toSnapshot "$snap_uuid")
-                if run_asr_with_progress 25 85 "Restoring ${dmg_path:t} (container target)" "${direct_retry_args[@]}"; then
-                    restore_ok=1
+            else
+                emit_warn "Direct asr against mounted volume failed (possible Spotlight/Resource busy); refreshing clean APFS container and retrying direct DMG restore..."
+                emit_progress "25" "Retrying direct asr on unmounted APFS container..."
+                local refreshed_pair
+                refreshed_pair="$(ensure_fresh_apfs_target "$target_disk" "$vol_label" 0 || true)"
+                if [[ -n "$refreshed_pair" ]]; then
+                    target_vol="${refreshed_pair%%|*}"
+                    target_synth="${refreshed_pair#*|}"
+                fi
+                if [[ -n "$target_synth" ]]; then
+                    local -a direct_retry_args
+                    direct_retry_args=(restore --source "$dmg_path" --target "/dev/$target_synth" --erase --noprompt "${cross_arch_asr_flags[@]}")
+                    [[ "$effective_verify" -ne 1 ]] && direct_retry_args+=(--noverify)
+                    [[ -n "$snap_uuid" ]] && direct_retry_args+=(--toSnapshot "$snap_uuid")
+                    if run_asr_with_progress 25 85 "Restoring ${dmg_path:t} (APFS container target)" "${direct_retry_args[@]}"; then
+                        restore_ok=1
+                    fi
                 fi
             fi
         fi
@@ -768,77 +817,60 @@ perform_asr_restore() {
                 fallback_src="${fallback_src:-$attached_dev}"
                 emit_info "Fallback ASR source device: $fallback_src (attached disk: $base_dev)"
 
-                # Ensure attached source volumes are unmounted for Attempt 1 (container block copy)
-                if [[ -n "$synth_dev" ]]; then
-                    /usr/sbin/diskutil unmountDisk force "/dev/$synth_dev" >/dev/null 2>&1 || true
-                fi
-
-                # Attempt 1: Target mounted APFS volume ($target_vol) — matches Apple Volume Restore & avoids DeleteAPFSVolume
-                local fb_target="$target_vol"
-                if [[ ! -d "$fb_target" && -n "$target_synth" ]]; then
-                    /usr/sbin/diskutil mountDisk "/dev/$target_synth" >/dev/null 2>&1 || true
-                    /bin/sleep 1
-                    prepare_target_for_asr "$fb_target"
-                fi
-                if [[ ! -d "$fb_target" && -n "$target_synth" ]]; then
-                    fb_target="/dev/$target_synth"
-                fi
-
-                local -a fb_args
-                fb_args=(restore --source "$fallback_src" --target "$fb_target" --erase --noprompt --noverify)
-                if [[ -n "$snap_uuid" ]]; then
-                    fb_args+=(--toSnapshot "$snap_uuid")
-                fi
-
-                if run_asr_with_progress 35 85 "Restoring (container fallback)" "${fb_args[@]}"; then
-                    restore_ok=1
-                fi
-
-                # Attempt 2: Mount source APFS System (+ Data) read-only and replicate ROSV volume group to $target_vol
+                # Attempt 1 (ROSV Read-Only System Volume FIRST): mount source System + Data read-only
+                # and replicate onto a verified mounted APFS target volume (stays 100% APFS).
                 local src_sys_vol="" src_data_vol="" src_sys_mnt=""
-                if [[ "$restore_ok" -ne 1 && -n "$synth_dev" ]]; then
+                if [[ -n "$synth_dev" ]]; then
                     src_sys_vol="$(find_apfs_system_volume_in_container "$synth_dev" || true)"
                     src_data_vol="$(find_apfs_data_volume_in_container "$synth_dev" || true)"
                     if [[ -n "$src_sys_vol" ]]; then
-                        emit_warn "Container restore failed; retrying with read-only APFS System volume (/dev/$src_sys_vol)..."
-                        emit_progress "40" "Mounting source volume read-only..."
+                        emit_info "Mounting source APFS System volume (/dev/$src_sys_vol) read-only for volume-to-volume APFS restore..."
+                        emit_progress "35" "Mounting source volume read-only..."
                         /usr/sbin/diskutil mount readOnly "/dev/$src_sys_vol" >/dev/null 2>&1 || true
                         if [[ -n "$src_data_vol" ]]; then
                             /usr/sbin/diskutil mount readOnly "/dev/$src_data_vol" >/dev/null 2>&1 || true
                         fi
                         /bin/sleep 1
                         src_sys_mnt="$(/usr/sbin/diskutil info "/dev/$src_sys_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
-                        if [[ -n "$src_sys_mnt" && -d "$src_sys_mnt" ]]; then
-                            local -a rosv_args
-                            rosv_args=(restore --source "$src_sys_mnt" --target "$fb_target" --erase --noprompt --noverify)
-                            if [[ -n "$snap_uuid" ]]; then
-                                rosv_args+=(--toSnapshot "$snap_uuid")
-                            fi
-                            if run_asr_with_progress 40 85 "Restoring (ROSV read-only fallback)" "${rosv_args[@]}"; then
-                                restore_ok=1
-                            fi
+                    fi
+                fi
+
+                if [[ -n "$src_sys_mnt" && -d "$src_sys_mnt" ]]; then
+                    if [[ ! -d "$target_vol" ]]; then
+                        local fb1_pair
+                        fb1_pair="$(ensure_fresh_apfs_target "$target_disk" "$vol_label" 1 || true)"
+                        if [[ -n "$fb1_pair" ]]; then
+                            target_vol="${fb1_pair%%|*}"
+                            target_synth="${fb1_pair#*|}"
+                        fi
+                    fi
+                    if [[ -d "$target_vol" ]]; then
+                        local -a rosv_args
+                        rosv_args=(restore --source "$src_sys_mnt" --target "$target_vol" --erase --noprompt --noverify "${cross_arch_asr_flags[@]}")
+                        [[ -n "$snap_uuid" ]] && rosv_args+=(--toSnapshot "$snap_uuid")
+                        if run_asr_with_progress 38 85 "Restoring (ROSV APFS volume)" "${rosv_args[@]}"; then
+                            restore_ok=1
                         fi
                     fi
                 fi
 
-                # Attempt 3 (Zero-Busy JHFS+ Partition Fallback): Re-format target as JHFS+ and unmount so asr
-                # never calls DeleteAPFSVolume or AddAPFSVolumeToContainer on a busy APFS container!
+                # Attempt 2: Re-prepare a spotless APFS container (NEVER HFS+/JHFS+), unmount target
+                # container, and restore directly to /dev/$target_synth.
                 if [[ "$restore_ok" -ne 1 ]]; then
-                    emit_warn "APFS target container reported busy; re-formatting $target_disk as clean JHFS+ partition so asr creates APFS fresh..."
-                    emit_progress "45" "Re-preparing target as clean partition..."
-                    destroy_locked_apfs_containers "$target_disk"
-                    /usr/sbin/diskutil unmountDisk force "$target_disk" >/dev/null 2>&1 || true
-                    if /usr/sbin/diskutil eraseDisk JHFS+ "$vol_label" GPT "$target_disk"; then
-                        prepare_target_for_asr "/Volumes/$vol_label"
-                        /usr/sbin/diskutil unmountDisk force "$target_disk" >/dev/null 2>&1 || true
-                        /bin/sleep 2
-                        local part_target="${target_disk}s2"
-
-                        local -a part_args
+                    emit_warn "Mounted-volume APFS restore failed; preparing fresh unmounted APFS container on $target_disk..."
+                    emit_progress "42" "Preparing clean APFS container..."
+                    local fb2_pair
+                    fb2_pair="$(ensure_fresh_apfs_target "$target_disk" "$vol_label" 0 || true)"
+                    if [[ -n "$fb2_pair" ]]; then
+                        target_vol="${fb2_pair%%|*}"
+                        target_synth="${fb2_pair#*|}"
+                    fi
+                    if [[ -n "$target_synth" ]]; then
                         if [[ -n "$src_sys_mnt" && -d "$src_sys_mnt" ]]; then
-                            part_args=(restore --source "$src_sys_mnt" --target "$part_target" --erase --noprompt --noverify)
-                            [[ -n "$snap_uuid" ]] && part_args+=(--toSnapshot "$snap_uuid")
-                            if run_asr_with_progress 45 85 "Restoring (clean partition ROSV)" "${part_args[@]}"; then
+                            local -a rosv_synth_args
+                            rosv_synth_args=(restore --source "$src_sys_mnt" --target "/dev/$target_synth" --erase --noprompt --noverify "${cross_arch_asr_flags[@]}")
+                            [[ -n "$snap_uuid" ]] && rosv_synth_args+=(--toSnapshot "$snap_uuid")
+                            if run_asr_with_progress 45 85 "Restoring (ROSV -> APFS container)" "${rosv_synth_args[@]}"; then
                                 restore_ok=1
                             fi
                         fi
@@ -846,11 +878,34 @@ perform_asr_restore() {
                             if [[ -n "$synth_dev" ]]; then
                                 /usr/sbin/diskutil unmountDisk force "/dev/$synth_dev" >/dev/null 2>&1 || true
                             fi
-                            part_args=(restore --source "$fallback_src" --target "$part_target" --erase --noprompt --noverify)
-                            [[ -n "$snap_uuid" ]] && part_args+=(--toSnapshot "$snap_uuid")
-                            if run_asr_with_progress 45 85 "Restoring (clean partition container)" "${part_args[@]}"; then
+                            local -a fb_synth_args
+                            fb_synth_args=(restore --source "$fallback_src" --target "/dev/$target_synth" --erase --noprompt --noverify "${cross_arch_asr_flags[@]}")
+                            [[ -n "$snap_uuid" ]] && fb_synth_args+=(--toSnapshot "$snap_uuid")
+                            if run_asr_with_progress 48 85 "Restoring (container -> APFS container)" "${fb_synth_args[@]}"; then
                                 restore_ok=1
                             fi
+                        fi
+                    fi
+                fi
+
+                # Attempt 3: Fresh mounted APFS volume with unmounted container source
+                if [[ "$restore_ok" -ne 1 ]]; then
+                    emit_warn "Retrying container-to-APFS-volume restore on freshly mounted APFS volume..."
+                    if [[ -n "$synth_dev" ]]; then
+                        /usr/sbin/diskutil unmountDisk force "/dev/$synth_dev" >/dev/null 2>&1 || true
+                    fi
+                    local fb3_pair
+                    fb3_pair="$(ensure_fresh_apfs_target "$target_disk" "$vol_label" 1 || true)"
+                    if [[ -n "$fb3_pair" ]]; then
+                        target_vol="${fb3_pair%%|*}"
+                        target_synth="${fb3_pair#*|}"
+                    fi
+                    if [[ -d "$target_vol" ]]; then
+                        local -a fb_vol_args
+                        fb_vol_args=(restore --source "$fallback_src" --target "$target_vol" --erase --noprompt --noverify "${cross_arch_asr_flags[@]}")
+                        [[ -n "$snap_uuid" ]] && fb_vol_args+=(--toSnapshot "$snap_uuid")
+                        if run_asr_with_progress 52 85 "Restoring (container -> APFS volume)" "${fb_vol_args[@]}"; then
+                            restore_ok=1
                         fi
                     fi
                 fi
@@ -864,6 +919,9 @@ perform_asr_restore() {
 
     if [[ "$restore_ok" -ne 1 ]]; then
         emit_error "asr restore failed for ${dmg_path:t} onto $target_disk."
+        if [[ "$direct_readable" -eq 0 ]]; then
+            emit_warn "TIP: Enable Full Disk Access for Yes Restore & Backup (remove '-' and re-add '+' after updating) so asr streams the DMG directly, OR boot the Intel Mac into Recovery and run: /Volumes/os/macdeploy restore --image ${dmg_path:t} --yes"
+        fi
         return 1
     fi
 
@@ -881,8 +939,12 @@ perform_asr_restore() {
             local preboot_mnt
             preboot_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_dev" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}')"
             if [[ -n "$preboot_mnt" && ! -d "$preboot_mnt/Cryptexes" && -d "/System/Volumes/Preboot/Cryptexes" ]]; then
-                emit_warn "Target Preboot missing Cryptexes folder; copying from active Preboot..."
-                /bin/cp -a "/System/Volumes/Preboot/Cryptexes" "$preboot_mnt/" 2>/dev/null || true
+                if [[ "$host_arch" == "x86_64" ]]; then
+                    emit_warn "Target Preboot missing Cryptexes folder; copying from active Intel (x86_64) Preboot..."
+                    /bin/cp -a "/System/Volumes/Preboot/Cryptexes" "$preboot_mnt/" 2>/dev/null || true
+                else
+                    emit_info "Skipping Host Preboot Cryptexes copy on Apple Silicon ($host_arch) host to prevent cross-architecture Preboot contamination on Intel target."
+                fi
             fi
             /usr/sbin/diskutil unmount "/dev/$preboot_dev" >/dev/null 2>&1 || true
         fi
@@ -1454,17 +1516,44 @@ cmd_backup() {
 
     # Verify Cryptexes & optionally strip .AppleSetupDone inside staged copy ONLY (non-destructive to source)
     if [[ "$DRY_RUN" -eq 0 ]]; then
-        local base_stage
+        local base_stage stage_synth st_preboot=""
         base_stage="$(whole_disk_node "$stage_dev")"
-        local st_preboot
-        st_preboot="$(/usr/sbin/diskutil list "$base_stage" 2>/dev/null | /usr/bin/awk '!f && /Preboot/{print $NF; f=1}')"
+        stage_synth="$(resolve_synthesized_apfs_container "$base_stage" || true)"
+        if [[ -n "$stage_synth" ]]; then
+            st_preboot="$(/usr/sbin/diskutil list "/dev/$stage_synth" 2>/dev/null | /usr/bin/awk '!f && /Preboot/{print $NF; f=1}' || true)"
+        fi
+        if [[ -z "$st_preboot" ]]; then
+            st_preboot="$(/usr/sbin/diskutil list "$base_stage" 2>/dev/null | /usr/bin/awk '!f && /Preboot/{print $NF; f=1}' || true)"
+        fi
         if [[ -n "$st_preboot" ]]; then
             /usr/sbin/diskutil mount "/dev/$st_preboot" >/dev/null 2>&1 || true
             local st_mnt
-            st_mnt="$(/usr/sbin/diskutil info "/dev/$st_preboot" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}')"
-            if [[ -n "$st_mnt" && ! -d "$st_mnt/Cryptexes" && -d "/System/Volumes/Preboot/Cryptexes" ]]; then
-                emit_info "Copying Cryptexes into staged Preboot volume..."
-                /bin/cp -a "/System/Volumes/Preboot/Cryptexes" "$st_mnt/" 2>/dev/null || true
+            st_mnt="$(/usr/sbin/diskutil info "/dev/$st_preboot" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+            if [[ -n "$st_mnt" && ! -d "$st_mnt/Cryptexes" ]]; then
+                local src_whole src_synth src_preboot="" copied_cryptex=0
+                src_whole="$(whole_disk_node "${src_dev:-$source_path}")"
+                src_synth="$(resolve_synthesized_apfs_container "$src_whole" || true)"
+                if [[ -n "$src_synth" ]]; then
+                    src_preboot="$(/usr/sbin/diskutil list "/dev/$src_synth" 2>/dev/null | /usr/bin/awk '!f && /Preboot/{print $NF; f=1}' || true)"
+                fi
+                if [[ -n "$src_preboot" ]]; then
+                    /usr/sbin/diskutil mount readOnly "/dev/$src_preboot" >/dev/null 2>&1 || true
+                    local src_pb_mnt
+                    src_pb_mnt="$(/usr/sbin/diskutil info "/dev/$src_preboot" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+                    if [[ -n "$src_pb_mnt" && -d "$src_pb_mnt/Cryptexes" ]]; then
+                        emit_info "Copying Intel source Cryptexes into staged Preboot volume..."
+                        /bin/cp -a "$src_pb_mnt/Cryptexes" "$st_mnt/" 2>/dev/null && copied_cryptex=1 || true
+                    fi
+                    /usr/sbin/diskutil unmount "/dev/$src_preboot" >/dev/null 2>&1 || true
+                fi
+                if [[ "$copied_cryptex" -eq 0 && -d "/System/Volumes/Preboot/Cryptexes" ]]; then
+                    if [[ "$(get_host_arch)" == "x86_64" ]]; then
+                        emit_info "Copying active Intel (x86_64) Preboot Cryptexes into staged Preboot volume..."
+                        /bin/cp -a "/System/Volumes/Preboot/Cryptexes" "$st_mnt/" 2>/dev/null || true
+                    else
+                        emit_info "Skipping Host Preboot Cryptexes copy on Apple Silicon ($(get_host_arch)) host during Intel backup capture."
+                    fi
+                fi
             fi
             /usr/sbin/diskutil unmount "/dev/$st_preboot" >/dev/null 2>&1 || true
         fi

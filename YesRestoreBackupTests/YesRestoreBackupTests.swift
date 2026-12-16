@@ -937,16 +937,26 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.2.4\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.2.5\""))
         #expect(scriptSource.contains("whole_disk_node()"))
+        #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
         #expect(scriptSource.contains("resolve_synthesized_apfs_container()"))
         #expect(scriptSource.contains("inspect_dmg_asr_checksum_support()"))
         #expect(scriptSource.contains("prepare_target_for_asr()"))
         #expect(scriptSource.contains("echo \"@@AUDIT|$csv_row\""))
         #expect(scriptSource.contains("--snapshot-uuid)"))
-        // Regression guard: never use broken `${var%s*}` which truncates `/dev/disk11` to `/dev/di`
+        #expect(scriptSource.contains("--no-personalization"))
+        #expect(scriptSource.contains("Skipping Host Preboot Cryptexes copy on Apple Silicon"))
+        // Regression guards: never use broken `${var%s*}` and never erase TDM targets as HFS+/JHFS+
         #expect(!scriptSource.contains("%s*}"))
+        if let startRange = scriptSource.range(of: "perform_asr_restore() {"),
+           let endRange = scriptSource.range(of: "cmd_info() {", range: startRange.upperBound..<scriptSource.endIndex) {
+            let restoreFuncBody = String(scriptSource[startRange.lowerBound..<endRange.lowerBound])
+            #expect(!restoreFuncBody.contains("eraseDisk JHFS+"))
+        } else {
+            Issue.record("Could not locate perform_asr_restore() body in macdeploy.sh")
+        }
 
         let executor = CommandExecutionService()
         let syntaxCode = await executor.runUnprivileged(
@@ -992,5 +1002,58 @@ struct YesRestoreBackupTests {
         #expect(lines.contains("W3=/dev/disk4"))
         // Malformed /dev/di must NEVER match the Host Mac boot container!
         #expect(lines.contains("S_BAD="))
+    }
+
+    @Test func bashRecoveryEngineAndDeployedLauncherWorkWithoutZsh() async throws {
+        let appBundle = Bundle(for: AppController.self)
+        let recoveryURL = try #require(appBundle.url(forResource: "recovery_restore", withExtension: "sh"))
+        let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
+
+        #expect(recoverySource.hasPrefix("#!/bin/bash"))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"2.2.5\""))
+        #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
+        #expect(!recoverySource.contains("exec /bin/zsh"))
+        #expect(!recoverySource.contains("${0:A"))
+
+        let executor = CommandExecutionService()
+        // Syntax check under pure /bin/bash
+        let syntaxCode = await executor.runUnprivileged(
+            executable: "/bin/bash",
+            arguments: ["--noprofile", "--norc", "-n", recoveryURL.path]
+        ) { _ in }
+        #expect(syntaxCode == 0)
+
+        // Run `info` subcommand under pure /bin/bash
+        let infoLines = OSAllocatedUnfairLock(initialState: [String]())
+        let infoCode = await executor.runUnprivileged(
+            executable: "/bin/bash",
+            arguments: ["--noprofile", "--norc", recoveryURL.path, "info"]
+        ) { event in
+            if case .rawLine(let line) = event {
+                infoLines.withLock { $0.append(line) }
+            }
+        }
+        #expect(infoCode == 0)
+        #expect(infoLines.withLock { $0 }.contains(where: { $0.contains("Intel Recovery Engine (Bash)") }))
+
+        // Verify deployed launcher uses #!/bin/bash and falls back to recovery_restore.sh
+        let fm = FileManager.default
+        let tempDrive = fm.temporaryDirectory.appendingPathComponent("YesRestoreDeployBash-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDrive, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDrive) }
+
+        let auditService = AuditAndSyncService()
+        _ = try await auditService.deployToDrive(targetDrivePath: tempDrive.path)
+        let launcherURL = tempDrive.appendingPathComponent("macdeploy")
+        let launcherSource = try String(contentsOf: launcherURL, encoding: .utf8)
+        #expect(launcherSource.hasPrefix("#!/bin/bash"))
+        #expect(launcherSource.contains("recovery_restore.sh"))
+        #expect(!launcherSource.contains("${0:A:h}"))
+
+        let launcherSyntax = await executor.runUnprivileged(
+            executable: "/bin/bash",
+            arguments: ["--noprofile", "--norc", "-n", launcherURL.path]
+        ) { _ in }
+        #expect(launcherSyntax == 0)
     }
 }

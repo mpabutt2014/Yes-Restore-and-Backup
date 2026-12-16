@@ -323,6 +323,7 @@ nonisolated struct AuditAndSyncService: Sendable {
 
             let bundledNames = [
                 ("macdeploy", "sh"),
+                ("recovery_restore", "sh"),
                 ("sysprep", "sh"),
                 ("intel_models", "json"),
                 ("intel_models", "tsv")
@@ -333,7 +334,7 @@ nonisolated struct AuditAndSyncService: Sendable {
             if missingResources.isEmpty {
                 checks.append(PreflightCheckItem(
                     title: "Bundled Standalone CLI & Intel Catalog",
-                    detail: "Self-contained macdeploy.sh, sysprep.sh, and Intel model database bundled inside .app.",
+                    detail: "Self-contained macdeploy.sh, Bash 3.2 recovery_restore.sh, sysprep.sh, and Intel model database bundled inside .app.",
                     severity: .ok
                 ))
             } else {
@@ -422,7 +423,7 @@ nonisolated struct AuditAndSyncService: Sendable {
             }
 
             let resourcesURL = destAppURL.appendingPathComponent("Contents/Resources", isDirectory: true)
-            for scriptName in ["macdeploy.sh", "sysprep.sh"] {
+            for scriptName in ["macdeploy.sh", "recovery_restore.sh", "sysprep.sh"] {
                 let scriptURL = resourcesURL.appendingPathComponent(scriptName)
                 if fm.fileExists(atPath: scriptURL.path) {
                     try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
@@ -431,11 +432,19 @@ nonisolated struct AuditAndSyncService: Sendable {
 
             let launcherURL = driveURL.appendingPathComponent("macdeploy")
             let launcherContent = """
-            #!/bin/zsh
+            #!/bin/bash
             # Yes Restore & Backup — Recovery & macOS CLI Launcher
             # Developed by Muhammad Muzammal Ashraf
-            SCRIPT_DIR="${0:A:h}"
-            exec /bin/zsh -f "$SCRIPT_DIR/Yes Restore & Backup.app/Contents/Resources/macdeploy.sh" "$@"
+            SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+            RES_DIR="$SCRIPT_DIR/Yes Restore & Backup.app/Contents/Resources"
+            if [ -x /bin/zsh ] && [ -f "$RES_DIR/macdeploy.sh" ]; then
+                exec /bin/zsh -f "$RES_DIR/macdeploy.sh" "$@"
+            elif [ -f "$RES_DIR/recovery_restore.sh" ]; then
+                exec /bin/bash "$RES_DIR/recovery_restore.sh" "$@"
+            else
+                echo "ERROR: Engine scripts not found in $RES_DIR" >&2
+                exit 1
+            fi
             """
             try launcherContent.write(to: launcherURL, atomically: true, encoding: .utf8)
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcherURL.path)

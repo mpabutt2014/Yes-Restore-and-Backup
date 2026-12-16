@@ -121,6 +121,9 @@ struct TargetDiskRestoreView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 instructionsBanner
+                #if arch(arm64)
+                appleSiliconHostBanner
+                #endif
                 tdmQuickGuideSection
                 diskSelectionSection
                 modelAndImageSection
@@ -267,6 +270,51 @@ struct TargetDiskRestoreView: View {
         .background(Color.blue.opacity(0.08))
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
+
+    #if arch(arm64)
+    private var appleSiliconHostBanner: some View {
+        let fdaGranted = controller.managedPermissions.first(where: { $0.id == .fullDiskAccess })?.state == .granted
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: "cpu.fill")
+                    .font(.title3)
+                    .foregroundStyle(fdaGranted ? .green : .orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Apple Silicon Host (M-Series) — Cross-Arch Intel Mode Active")
+                        .font(.subheadline.weight(.semibold))
+                    Text("APFS-only restore with --no-personalization enabled and arm64 Host Preboot Cryptexes copy blocked to protect Intel (x86_64) targets.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                badge(fdaGranted ? "Full Disk Access: ON" : "Full Disk Access: Needed", color: fdaGranted ? .green : .orange)
+            }
+
+            HStack(spacing: 10) {
+                Image(systemName: fdaGranted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(fdaGranted ? .green : .orange)
+                Text(
+                    fdaGranted
+                        ? "Direct DMG streaming ready. Keep Thunderbolt accessories allowed and your Mac unlocked during restore. Native fallback: boot Intel Mac into Recovery (Cmd+R) and run \(controller.activeDrivePath)/macdeploy."
+                        : "Enable Full Disk Access for direct DMG streaming (if enabled from an older build, remove '-' and re-add '+' Yes Restore & Backup in System Settings). Native fallback: boot Intel Mac into Recovery (Cmd+R) and run \(controller.activeDrivePath)/macdeploy."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                Spacer()
+                if !fdaGranted {
+                    Button("Open Full Disk Access") {
+                        controller.openFullDiskAccessSettings()
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background((fdaGranted ? Color.green : Color.orange).opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+    #endif
 
     // MARK: - Collapsible Target Disk Mode Quick Guide
 
