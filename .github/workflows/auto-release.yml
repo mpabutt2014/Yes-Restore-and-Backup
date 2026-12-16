@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version_override:
-        description: "Optional explicit version (e.g. 2.1.0). Leave empty to auto-increment patch."
+        description: "Optional explicit version (e.g. 2.2.5). Leave empty to auto-increment patch."
         required: false
         default: ""
 
@@ -21,13 +21,27 @@ concurrency:
 jobs:
   build-and-release:
     name: Build Universal macOS App & Publish Latest Release
-    runs-on: macos-26
+    runs-on: macos-15
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Select latest Xcode 26+ toolchain
+        run: |
+          set -euo pipefail
+          LATEST_XCODE="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "$LATEST_XCODE" && -d "$LATEST_XCODE/Contents/Developer" ]]; then
+            echo "Selecting $LATEST_XCODE..."
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          else
+            echo "Using default Xcode toolchain..."
+          fi
+          xcodebuild -version
+          swift --version
 
       - name: Compute next semantic version
         id: version
@@ -37,9 +51,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Read base major.minor from AppModels.swift (e.g., baseVersion = "2.1.0" -> 2.1)
+          # Read base major.minor from AppModels.swift (e.g., baseVersion = "2.2.5" -> 2.2)
           BASE_FULL=$(grep -E 'static let baseVersion\s*=' MyApp/Models/AppModels.swift | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/' | head -n 1)
-          BASE_FULL="${BASE_FULL:-2.1.0}"
+          BASE_FULL="${BASE_FULL:-2.2.0}"
           BASE_MAJOR=$(echo "$BASE_FULL" | cut -d. -f1)
           BASE_MINOR=$(echo "$BASE_FULL" | cut -d. -f2)
           BASE_PATCH=$(echo "$BASE_FULL" | cut -d. -f3)
@@ -89,7 +103,7 @@ jobs:
           ## Yes Restore & Backup v${{ steps.version.outputs.version }}
 
           **Developed by Muhammad Muzammal Ashraf**
-          Standalone Universal macOS App (\`arm64\` + \`x86_64\`) + Bundled Intel Recovery CLI Engine.
+          Standalone Universal macOS App (\`arm64\` + \`x86_64\`) + Bundled Intel Recovery CLI Engine (Zsh + Pure Bash 3.2).
 
           ### Latest Change
           - ${COMMIT_MSG} (\`${COMMIT_SHA}\`)
@@ -114,14 +128,18 @@ jobs:
             --repo "${{ github.repository }}" \
             --notes "v${{ steps.version.outputs.version }}: ${COMMIT_SUMMARY}"
 
-      - name: Smoke-test bundled CLI inside built .app
+      - name: Smoke-test bundled CLI & Bash Recovery engine inside built .app
         run: |
           set -euo pipefail
           APP_CLI="dist/Yes Restore & Backup.app/Contents/Resources/macdeploy.sh"
+          APP_RECOVERY="dist/Yes Restore & Backup.app/Contents/Resources/recovery_restore.sh"
           [[ -x "$APP_CLI" ]]
+          [[ -x "$APP_RECOVERY" ]]
           "$APP_CLI" info --drive "$PWD"
           "$APP_CLI" --help >/dev/null
-          echo "Bundled CLI smoke test passed."
+          /bin/bash --noprofile --norc "$APP_RECOVERY" info --drive "$PWD"
+          /bin/bash --noprofile --norc "$APP_RECOVERY" --help >/dev/null
+          echo "Bundled CLI & Bash Recovery smoke tests passed."
 
       - name: Delete all old GitHub releases & tags (only after new build succeeds)
         env:
