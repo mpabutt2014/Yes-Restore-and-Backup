@@ -2,7 +2,7 @@
 
 **Standalone Intel Mac (`x86_64`) macOS Restore, Mixed-Model Parallel Target Disk Mode, APFS SSV Backup, External Drive / Bootable USB Installer & Recovery CLI Workbench**
 
-> **Version:** `2.2.9`  
+> **Version:** `2.2.10`  
 > **Author:** Muhammad Muzammal Ashraf  
 > **Target Hardware:** Intel Mac Series (`x86_64`) exclusively (44 Intel models, 2013–2020, macOS 11 Big Sur through macOS 26 Tahoe). Apple Silicon M-series target Macs are excluded by design; **both Apple Silicon (`arm64`) and Intel (`x86_64`) Macs can run the Host Desktop App**.  
 > **Requirements:** macOS 14.0+ (SwiftUI Desktop App) · macOS Recovery (Zsh + Pure Bash 3.2 fallback) · **Zero third-party dependencies** (no Homebrew, Python, `jq`, or `mist-cli`).  
@@ -48,8 +48,8 @@ When you click **Deploy App & CLI to Drive** in the app (e.g., to `/Volumes/os`)
 /Volumes/os/
 ├── Yes Restore & Backup.app/          # Standalone Universal macOS app + bundled CLI & 44-model Intel catalog
 │   └── Contents/Resources/
-│       ├── macdeploy.sh               # Full Zsh CLI engine (v2.2.9)
-│       ├── recovery_restore.sh        # Pure Bash 3.2 Recovery fallback engine (v2.2.9)
+│       ├── macdeploy.sh               # Full Zsh CLI engine (v2.2.10)
+│       ├── recovery_restore.sh        # Pure Bash 3.2 Recovery fallback engine (v2.2.10)
 │       ├── sysprep.sh                 # Safe OOBE "Hello"-screen sysprep script
 │       ├── intel_models.json          # 44 Intel Mac models (SwiftUI app)
 │       └── intel_models.tsv           # 44 Intel Mac models (zero-dependency CLI/Recovery)
@@ -529,8 +529,8 @@ MyApp/
 ├── Resources/
 │   ├── intel_models.json              # 44 Intel Mac models (JSON)
 │   ├── intel_models.tsv               # 44 Intel Mac models (Recovery-safe TSV)
-│   ├── macdeploy.sh                   # Full Zsh CLI engine (v2.2.9)
-│   ├── recovery_restore.sh            # Pure Bash 3.2 Recovery fallback engine (v2.2.9)
+│   ├── macdeploy.sh                   # Full Zsh CLI engine (v2.2.10)
+│   ├── recovery_restore.sh            # Pure Bash 3.2 Recovery fallback engine (v2.2.10)
 │   └── sysprep.sh                     # Safe OOBE "Hello"-screen sysprep script
 ├── Services/
 │   ├── AppController.swift
@@ -570,12 +570,12 @@ YesRestoreBackupTests/
 
 ### Building a Universal (`arm64` + `x86_64`) Release Package
 ```zsh
-./scripts/build_release.sh --version 2.2.9 --build 1
+./scripts/build_release.sh --version 2.2.10 --build 1
 ```
 Produces in `dist/`:
 - `Yes Restore & Backup.app` (ad-hoc signed Universal binary)
-- `Yes-Restore-and-Backup-v2.2.9-macOS-Universal.zip`
-- `Yes-Restore-and-Backup-v2.2.9-macOS-Universal.dmg`
+- `Yes-Restore-and-Backup-v2.2.10-macOS-Universal.zip`
+- `Yes-Restore-and-Backup-v2.2.10-macOS-Universal.dmg`
 - `SHA256SUMS.txt` & `update.json`
 
 ---

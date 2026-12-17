@@ -29,6 +29,7 @@ struct TargetDiskRestoreView: View {
     @State private var autoEjectWhenFinished: Bool = true
     @State private var renameToMacintoshHD: Bool = true
     @State private var showingEraseConfirmation: Bool = false
+    @State private var showingSysprepConfirmation: Bool = false
 
     // Collapsible TDM Quick Guide
     @State private var isTDMGuideExpanded: Bool = true
@@ -223,6 +224,32 @@ struct TargetDiskRestoreView: View {
         } message: {
             Text(confirmationAlertMessage)
         }
+        .alert(
+            "Clean User Data & Sysprep to 'Hello' Screen",
+            isPresented: $showingSysprepConfirmation
+        ) {
+            Button("Cancel", role: .cancel) {}
+            Button(
+                controller.dryRunMode
+                    ? "Simulate Clean Sysprep (\(selectedDisks.count))"
+                    : "Clean User Data & Sysprep (\(selectedDisks.count == 1 ? "Now" : "\(selectedDisks.count) Macs"))",
+                role: .destructive
+            ) {
+                let targets = selectedDisks
+                let ejectAfter = autoEjectWhenFinished
+                selectedDiskIDs.removeAll()
+                perDiskModelIDs.removeAll()
+                perDiskOverrideImageIDs.removeAll()
+                Task {
+                    await controller.runTargetDiskSysprep(
+                        disks: targets,
+                        autoEject: ejectAfter
+                    )
+                }
+            }
+        } message: {
+            Text(sysprepConfirmationMessage)
+        }
     }
 
     private func buildTargetAssignments() -> [TDMTargetAssignment] {
@@ -277,6 +304,18 @@ struct TargetDiskRestoreView: View {
 
         let extra = notices.isEmpty ? "" : "\n\n" + notices.joined(separator: "\n\n")
         return "\(prefix)This will ERASE and restore:\n\(targetLines)\(extra)"
+    }
+
+    private var sysprepConfirmationMessage: String {
+        let prefix = controller.dryRunMode ? "[DRY-RUN SIMULATION] " : ""
+        let targetLines = selectedDisks.map { disk in
+            "• \(disk.deviceNode) (\(disk.mediaName) — \(disk.formattedSize))"
+        }.joined(separator: "\n")
+        return """
+        \(prefix)This will keep macOS installed, delete all existing user accounts and user home data, clear auto-login, and reset Setup Assistant so the Mac boots directly to the clean 'Hello' screen to create a fresh user account:
+
+        \(targetLines)
+        """
     }
 
     private var instructionsBanner: some View {
@@ -807,6 +846,20 @@ struct TargetDiskRestoreView: View {
                     .foregroundStyle(.orange)
             }
             Spacer()
+            Button {
+                showingSysprepConfirmation = true
+            } label: {
+                let count = selectedDisks.count
+                let sysprepLabel = controller.dryRunMode
+                    ? (count > 1 ? "Simulate Sysprep (\(count))" : "Simulate Sysprep (Dry-Run)")
+                    : (count > 1 ? "Clean User Data & Sysprep (\(count))" : "Clean User Data & Sysprep (Hello Screen)")
+                Label(sysprepLabel, systemImage: "sparkles")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.purple)
+            .disabled(selectedDisks.isEmpty)
+            .help("Deletes all existing user accounts & user home data on the selected restored Mac(s) and resets Setup Assistant to the fresh 'Hello' screen without erasing macOS.")
+
             Button {
                 showingEraseConfirmation = true
             } label: {

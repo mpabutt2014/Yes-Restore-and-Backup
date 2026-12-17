@@ -938,7 +938,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.2.9\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.2.10\""))
         #expect(scriptSource.contains("whole_disk_node()"))
         #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
@@ -1011,7 +1011,7 @@ struct YesRestoreBackupTests {
         let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         #expect(recoverySource.hasPrefix("#!/bin/bash"))
-        #expect(recoverySource.contains("ENGINE_VERSION=\"2.2.9\""))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"2.2.10\""))
         #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
         #expect(!recoverySource.contains("exec /bin/zsh"))
         #expect(!recoverySource.contains("${0:A"))
@@ -1314,7 +1314,7 @@ struct YesRestoreBackupTests {
         #expect(rc == 0)
         let lines = outLock.withLock { $0 }
         #expect(lines.contains(where: { $0.contains("44 models mapped") }))
-        #expect(lines.contains(where: { $0.contains("v2.2.9") }))
+        #expect(lines.contains(where: { $0.contains("v2.2.10") }))
     }
 
     @Test func imageLibrarySelfImportSafetyRenameTraversalAndSHA256() async throws {
@@ -1589,7 +1589,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.2.9\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.2.10\""))
         #expect(macdeploySrc.contains("block_clone_apfs_gpt_fallback()"))
         #expect(macdeploySrc.contains("find_apfs_system_volume_in_container()"))
         #expect(macdeploySrc.contains("find_apfs_data_volume_in_container()"))
@@ -1598,7 +1598,7 @@ struct YesRestoreBackupTests {
         #expect(macdeploySrc.contains("dmg_is_udrw"))
         #expect(!macdeploySrc.contains("${synth_dev:+/dev/$synth_dev}${synth_dev:-none}"))
 
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.2.9\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.2.10\""))
         #expect(recoverySrc.contains("/bin/dd if=\"/dev/r${phys_id}\" of=\"/dev/r${target_id}\" bs=4m"))
         #expect(recoverySrc.contains("diskutil apfs resizeContainer"))
         #expect(recoverySrc.contains("GUID_partition_scheme"))
@@ -1621,8 +1621,8 @@ struct YesRestoreBackupTests {
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         // 1. Both scripts are bumped to 2.2.9 and prefer non-destructive -shadow attach before -readonly
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.2.9\""))
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.2.9\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.2.10\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.2.10\""))
         let shadowIdx = try #require(macdeploySrc.range(of: "-shadow \"$shadow_file\" -nomount")?.lowerBound)
         let readonlyIdx = try #require(macdeploySrc.range(of: "-readonly -nomount", range: shadowIdx..<macdeploySrc.endIndex)?.lowerBound)
         #expect(shadowIdx < readonlyIdx)
@@ -1659,6 +1659,83 @@ struct YesRestoreBackupTests {
         [[ "$pct" == "42" ]]
         """#
         let executor = CommandExecutionService()
+        let rc = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", "-c", harness, "--", macdeployURL.path]
+        ) { _ in }
+        #expect(rc == 0)
+    }
+
+    // MARK: - v2.2.10 Separate Target Disk Clean User Data & Sysprep ("Hello" Screen) Tests
+
+    @Test func v2210SysprepTargetDeletesUsersPreservesSystemAndResetsOOBE() async throws {
+        let appBundle = Bundle(for: AppController.self)
+        let macdeployURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
+        let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
+
+        // 1. Verify subcommand & version exist
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.2.10\""))
+        #expect(macdeploySrc.contains("cmd_sysprep_target()"))
+        #expect(macdeploySrc.contains("sysprep-target) cmd_sysprep_target"))
+
+        let executor = CommandExecutionService()
+
+        // 2. Safety guard: must refuse root volume (/)
+        let rootRC = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", macdeployURL.path, "sysprep-target", "--volume", "/", "--yes", "--dry-run"]
+        ) { _ in }
+        #expect(rootRC != 0)
+
+        // 3. Real functional end-to-end test on an isolated temp mock macOS Data volume:
+        //    verifies UID>=500 user removal, home deletion, Shared/root/_mbsetupuser preservation,
+        //    admin.plist cleanup, autoLoginUser/kcpassword cleanup, and .AppleSetupDone removal.
+        let harness = #"""
+        set -euo pipefail
+        MOCK_VOL="$(/usr/bin/mktemp -d /tmp/yes_sysprep_mock_XXXXXX)"
+        trap '/bin/rm -rf "$MOCK_VOL"' EXIT
+
+        /bin/mkdir -p             "$MOCK_VOL/private/var/db/dslocal/nodes/Default/users"             "$MOCK_VOL/private/var/db/dslocal/nodes/Default/groups"             "$MOCK_VOL/private/etc"             "$MOCK_VOL/Library/Preferences"             "$MOCK_VOL/Users/techadmin/Desktop"             "$MOCK_VOL/Users/orphanuser/Documents"             "$MOCK_VOL/Users/Shared"
+
+        # Create realistic DSLocal user plists (UID 501 user + UID 0 root + UID 248 _mbsetupuser)
+        /usr/libexec/PlistBuddy -c "Add :name array" -c "Add :name:0 string techadmin"             -c "Add :uid array" -c "Add :uid:0 string 501"             -c "Add :generateduid array" -c "Add :generateduid:0 string 11111111-2222-3333-4444-555555555555"             -c "Add :home array" -c "Add :home:0 string /Users/techadmin"             "$MOCK_VOL/private/var/db/dslocal/nodes/Default/users/techadmin.plist" >/dev/null
+
+        /usr/libexec/PlistBuddy -c "Add :name array" -c "Add :name:0 string root"             -c "Add :uid array" -c "Add :uid:0 string 0"             "$MOCK_VOL/private/var/db/dslocal/nodes/Default/users/root.plist" >/dev/null
+
+        /usr/libexec/PlistBuddy -c "Add :name array" -c "Add :name:0 string _mbsetupuser"             -c "Add :uid array" -c "Add :uid:0 string 248"             "$MOCK_VOL/private/var/db/dslocal/nodes/Default/users/_mbsetupuser.plist" >/dev/null
+
+        # Create admin.plist containing root + techadmin
+        /usr/libexec/PlistBuddy -c "Add :users array" -c "Add :users:0 string root" -c "Add :users:1 string techadmin"             -c "Add :groupmembers array" -c "Add :groupmembers:0 string FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000"             -c "Add :groupmembers:1 string 11111111-2222-3333-4444-555555555555"             "$MOCK_VOL/private/var/db/dslocal/nodes/Default/groups/admin.plist" >/dev/null
+
+        # Create OOBE markers + auto-login state
+        /usr/bin/touch             "$MOCK_VOL/private/var/db/.AppleSetupDone"             "$MOCK_VOL/private/var/db/.AppleLanguageSetupDone"             "$MOCK_VOL/private/etc/kcpassword"             "$MOCK_VOL/Users/Shared/keep.txt"             "$MOCK_VOL/Users/techadmin/Desktop/secret.txt"
+
+        /usr/libexec/PlistBuddy -c "Add :autoLoginUser string techadmin"             -c "Add :lastUserName string techadmin"             -c "Add :GuestEnabled bool false"             "$MOCK_VOL/Library/Preferences/com.apple.loginwindow.plist" >/dev/null
+
+        # Source macdeploy.sh functions and override id() solely for this isolated /tmp mock directory
+        source <(/usr/bin/awk '/^if \[\[ \$# -eq 0 \]\]; then/{exit} {print}' "$1")
+        id() { echo 0; }
+        cmd_sysprep_target --volume "$MOCK_VOL" --yes --no-eject
+
+        # Verify ALL non-system user data, accounts, auto-login, and OOBE markers were cleanly removed
+        [[ ! -e "$MOCK_VOL/private/var/db/dslocal/nodes/Default/users/techadmin.plist" ]]
+        [[ ! -e "$MOCK_VOL/Users/techadmin" ]]
+        [[ ! -e "$MOCK_VOL/Users/orphanuser" ]]
+        [[ ! -e "$MOCK_VOL/private/var/db/.AppleSetupDone" ]]
+        [[ ! -e "$MOCK_VOL/private/var/db/.AppleLanguageSetupDone" ]]
+        [[ ! -e "$MOCK_VOL/private/etc/kcpassword" ]]
+        ! /usr/libexec/PlistBuddy -c "Print :autoLoginUser" "$MOCK_VOL/Library/Preferences/com.apple.loginwindow.plist" >/dev/null 2>&1
+        ! /usr/libexec/PlistBuddy -c "Print :lastUserName" "$MOCK_VOL/Library/Preferences/com.apple.loginwindow.plist" >/dev/null 2>&1
+
+        # Verify ALL system accounts, Shared folder, root admin membership, and unrelated prefs remain intact
+        [[ -f "$MOCK_VOL/private/var/db/dslocal/nodes/Default/users/root.plist" ]]
+        [[ -f "$MOCK_VOL/private/var/db/dslocal/nodes/Default/users/_mbsetupuser.plist" ]]
+        [[ -f "$MOCK_VOL/Users/Shared/keep.txt" ]]
+        [[ "$(/usr/libexec/PlistBuddy -c 'Print :users:0' "$MOCK_VOL/private/var/db/dslocal/nodes/Default/groups/admin.plist")" == "root" ]]
+        ! /usr/libexec/PlistBuddy -c "Print :users:1" "$MOCK_VOL/private/var/db/dslocal/nodes/Default/groups/admin.plist" >/dev/null 2>&1
+        [[ "$(/usr/libexec/PlistBuddy -c 'Print :GuestEnabled' "$MOCK_VOL/Library/Preferences/com.apple.loginwindow.plist")" == "false" ]]
+        """#
+
         let rc = await executor.runUnprivileged(
             executable: "/bin/zsh",
             arguments: ["-f", "-c", harness, "--", macdeployURL.path]

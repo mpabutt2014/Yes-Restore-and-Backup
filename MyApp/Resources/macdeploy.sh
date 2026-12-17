@@ -15,7 +15,7 @@ SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.2.9"
+ENGINE_VERSION="2.2.10"
 
 # Resolve bundled data & helper paths
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
@@ -3272,6 +3272,347 @@ cmd_reset_oobe() {
 }
 
 # ------------------------------------------------------------------------------
+# Subcommand: sysprep-target (Clean User Data + Offline Sysprep -> "Hello" Screen)
+# ------------------------------------------------------------------------------
+# Removes all non-system user accounts (UID >= 500), user home folders, auto-login
+# state, cached Preboot user records, and .AppleSetupDone on an offline/TDM restored
+# Intel macOS disk so the Mac boots directly to the fresh "Hello" Setup Assistant
+# where the end user creates their own brand-new account.
+
+plist_remove_array_entry() {
+    local plist_file="$1"
+    local array_key="$2"
+    local target_val="$3"
+    [[ -f "$plist_file" && -n "$target_val" ]] || return 0
+    local idx=0 val=""
+    while val="$(/usr/libexec/PlistBuddy -c "Print :${array_key}:${idx}" "$plist_file" 2>/dev/null)"; do
+        if [[ "$val" == "$target_val" ]]; then
+            run_cmd /usr/libexec/PlistBuddy -c "Delete :${array_key}:${idx}" "$plist_file" >/dev/null 2>&1 || true
+            [[ "$DRY_RUN" -eq 1 ]] && idx=$(( idx + 1 ))
+        else
+            idx=$(( idx + 1 ))
+        fi
+    done
+}
+
+cmd_sysprep_target() {
+    local target_disk=""
+    local target_volume=""
+    local drive="$DRIVE_ROOT"
+    local auto_eject=1
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --disk|--target) require_opt_arg "$1" "$#"; target_disk="$2"; shift 2 ;;
+            --volume) require_opt_arg "$1" "$#"; target_volume="$2"; shift 2 ;;
+            --drive) require_opt_arg "$1" "$#"; drive="$2"; shift 2 ;;
+            --no-eject) auto_eject=0; shift ;;
+            --yes|-y) AUTO_YES=1; shift ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            *) emit_error "Unknown sysprep-target option: $1"; exit 1 ;;
+        esac
+    done
+
+    banner
+    if [[ -z "$target_disk" && -z "$target_volume" ]]; then
+        emit_error "sysprep-target requires --disk </dev/diskN> or --volume </Volumes/Target>."
+        exit 1
+    fi
+
+    if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+        emit_error "Target Sysprep requires root privileges (use sudo)."
+        exit 1
+    fi
+
+    local data_vol="" data_mnt="" data_uuid=""
+    local preboot_vol="" preboot_mnt=""
+    local mounted_data_here=0 mounted_preboot_here=0
+
+    emit_step "1/5" "Locating target macOS Data volume & enforcing safety guards..."
+    emit_progress "10" "Validating target disk safety..."
+
+    if [[ -n "$target_disk" ]]; then
+        [[ "$target_disk" != /dev/* ]] && target_disk="/dev/$target_disk"
+        target_disk="$(whole_disk_node "$target_disk")"
+        if [[ ! "$target_disk" =~ ^/dev/disk[0-9]+$ ]]; then
+            emit_error "Invalid target disk identifier: $target_disk"
+            exit 1
+        fi
+
+        # HARD SAFETY GUARD: never touch Host Mac boot disk or Imaging Drive
+        local host_boot_disks drive_disks
+        host_boot_disks="$(get_root_boot_disks || true)"
+        drive_disks="$(get_backing_whole_disks "$drive" || true)"
+        if disk_matches_any "$target_disk" "$host_boot_disks"; then
+            emit_error "SAFETY BLOCK: Refusing to sysprep the live Host Mac boot disk ($target_disk)."
+            exit 1
+        fi
+        if [[ -n "$drive_disks" ]] && disk_matches_any "$target_disk" "$drive_disks"; then
+            emit_error "SAFETY BLOCK: Refusing to sysprep the imaging drive ($target_disk -> $drive)."
+            exit 1
+        fi
+
+        local synth_dev
+        synth_dev="$(resolve_synthesized_apfs_container "$target_disk" || true)"
+        if [[ -n "$synth_dev" ]]; then
+            data_vol="$(find_apfs_data_volume_in_container "$synth_dev" || true)"
+            if [[ -z "$data_vol" ]]; then
+                # Pre-Catalina single-volume APFS (High Sierra / Mojave)
+                data_vol="$(find_apfs_system_volume_in_container "$synth_dev" || true)"
+            fi
+            preboot_vol="$(/usr/sbin/diskutil apfs list "$synth_dev" 2>/dev/null \
+                | /usr/bin/awk '/APFS Volume Disk \(Role\):/ && /\(Preboot\)/ {
+                    for (i=1; i<=NF; i++) { if ($i ~ /^disk[0-9]+s[0-9]+$/) { print $i; exit } }
+                }' || true)"
+        else
+            # Legacy HFS+ single-volume macOS fallback
+            data_vol="$(/usr/sbin/diskutil list "$target_disk" 2>/dev/null \
+                | /usr/bin/awk '/Apple_HFS/{print $NF; exit}' || true)"
+        fi
+
+        if [[ -z "$data_vol" ]]; then
+            emit_error "No macOS Data/System volume found on $target_disk. Restore macOS first before running Sysprep."
+            exit 1
+        fi
+
+        data_uuid="$(/usr/sbin/diskutil info "/dev/$data_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Volume UUID:/{print $2; f=1}' || true)"
+        data_mnt="$(/usr/sbin/diskutil info "/dev/$data_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+
+        if [[ -z "$data_mnt" ]]; then
+            if [[ "$DRY_RUN" -eq 1 ]]; then
+                emit_info "[DRY-RUN] Would mount /dev/$data_vol read-write, delete all user accounts (UID >= 500) & home directories, clear auto-login, remove .AppleSetupDone, and clean Preboot user cache."
+                emit_progress "100" "Simulated Clean Sysprep complete"
+                emit_done "[DRY-RUN] Clean Sysprep simulation finished for $target_disk (/dev/$data_vol)."
+                return 0
+            fi
+            emit_info "Mounting target macOS Data volume /dev/$data_vol..."
+            if ! /usr/sbin/diskutil mount "/dev/$data_vol" >/dev/null 2>&1; then
+                emit_error "Failed to mount target Data volume /dev/$data_vol (check if FileVault locked)."
+                exit 1
+            fi
+            mounted_data_here=1
+            /bin/sleep 1
+            data_mnt="$(/usr/sbin/diskutil info "/dev/$data_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        else
+            # Ensure target Data volume is mounted read-write (not read-only)
+            local is_ro
+            is_ro="$(/usr/sbin/diskutil info "/dev/$data_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Volume Read-Only:/{print $2; f=1}' || true)"
+            if [[ "${is_ro:l}" == yes* && "$DRY_RUN" -eq 0 ]]; then
+                emit_info "Remounting /dev/$data_vol read-write for clean sysprep..."
+                /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+                /usr/sbin/diskutil mount "/dev/$data_vol" >/dev/null 2>&1 || true
+                mounted_data_here=1
+                /bin/sleep 1
+                data_mnt="$(/usr/sbin/diskutil info "/dev/$data_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+            fi
+        fi
+    else
+        data_mnt="$target_volume"
+    fi
+
+    data_mnt="${data_mnt%/}"
+    [[ -z "$data_mnt" ]] && data_mnt="/"
+    local canon_mnt="${data_mnt:A}"
+    local canon_drive="${drive:A}"
+
+    if [[ ! -d "$data_mnt" ]]; then
+        emit_error "Target macOS Data volume is not mounted: $data_mnt"
+        exit 1
+    fi
+    if [[ "$data_mnt" == "/" || "$canon_mnt" == "/" || "$canon_mnt" == /System* || ( -n "$canon_drive" && "$canon_mnt" == "$canon_drive" ) ]]; then
+        emit_error "SAFETY BLOCK: Refusing to run target Sysprep on protected mount point ($data_mnt)."
+        exit 1
+    fi
+    if [[ ! -d "$data_mnt/private/var/db" && ! -d "$data_mnt/Users" ]]; then
+        emit_error "Target volume '$data_mnt' does not contain a macOS Data layout (missing /private/var/db and /Users)."
+        [[ "$mounted_data_here" -eq 1 && -n "$data_vol" ]] && /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+        exit 1
+    fi
+
+    emit_info "Target Data Volume : $data_mnt (${data_vol:-volume-mode}${data_uuid:+, UUID=$data_uuid})"
+    emit_progress "25" "Removing existing user accounts & user data..."
+
+    # Step 2: Delete all non-system user accounts (UID >= 500) from DSLocal and delete all user home folders
+    emit_step "2/5" "Deleting existing user accounts (UID >= 500) & user home data..."
+    local dslocal_dir="$data_mnt/private/var/db/dslocal/nodes/Default"
+    local users_db="$dslocal_dir/users"
+    local admin_plist="$dslocal_dir/groups/admin.plist"
+    local staff_plist="$dslocal_dir/groups/staff.plist"
+    local -a removed_users=()
+    local -a removed_guids=()
+    local -a removed_homes=()
+
+    if [[ -d "$users_db" ]]; then
+        local uplist base_plist uid uname uguid uhome
+        for uplist in "$users_db"/*.plist; do
+            [[ -f "$uplist" ]] || continue
+            base_plist="${uplist:t}"
+            # Never touch system/daemon accounts
+            if [[ "$base_plist" == _* || "$base_plist" == "root.plist" || "$base_plist" == "daemon.plist" || "$base_plist" == "nobody.plist" || "$base_plist" == "Guest.plist" ]]; then
+                continue
+            fi
+            uid="$(/usr/libexec/PlistBuddy -c "Print :uid:0" "$uplist" 2>/dev/null || true)"
+            if [[ ! "$uid" =~ ^[0-9]+$ || "$uid" -lt 500 ]]; then
+                continue
+            fi
+            uname="$(/usr/libexec/PlistBuddy -c "Print :name:0" "$uplist" 2>/dev/null || true)"
+            [[ -z "$uname" ]] && uname="${base_plist%.plist}"
+            uguid="$(/usr/libexec/PlistBuddy -c "Print :generateduid:0" "$uplist" 2>/dev/null || true)"
+            uhome="$(/usr/libexec/PlistBuddy -c "Print :home:0" "$uplist" 2>/dev/null || true)"
+
+            emit_info "Removing user account '$uname' (UID=$uid) from DSLocal..."
+            run_cmd /bin/rm -f "$uplist"
+            removed_users+=("$uname")
+            [[ -n "$uguid" ]] && removed_guids+=("$uguid")
+
+            plist_remove_array_entry "$admin_plist" "users" "$uname"
+            plist_remove_array_entry "$staff_plist" "users" "$uname"
+            if [[ -n "$uguid" ]]; then
+                plist_remove_array_entry "$admin_plist" "groupmembers" "$uguid"
+                plist_remove_array_entry "$staff_plist" "groupmembers" "$uguid"
+            fi
+
+            if [[ -n "$uhome" && "$uhome" == /Users/* ]]; then
+                local rel_home="${uhome#/Users/}"
+                if [[ -n "$rel_home" && "$rel_home" != */* && "$rel_home" != "Shared" && "$rel_home" != "Guest" && "$rel_home" != "." && "$rel_home" != ".." ]]; then
+                    local full_home="$data_mnt/Users/$rel_home"
+                    if [[ -e "$full_home" ]]; then
+                        emit_info "Deleting user home directory: $full_home"
+                        [[ "$DRY_RUN" -eq 0 ]] && /usr/bin/chflags -R nouchg "$full_home" >/dev/null 2>&1 || true
+                        run_cmd /bin/rm -rf "$full_home"
+                        removed_homes+=("$rel_home")
+                    fi
+                fi
+            fi
+        done
+    fi
+
+    # Sweep any remaining non-system user folders under /Users (preserving Shared, Guest, .localized)
+    if [[ -d "$data_mnt/Users" ]]; then
+        local entry bname
+        for entry in "$data_mnt/Users"/*; do
+            [[ -e "$entry" || -L "$entry" ]] || continue
+            bname="${entry:t}"
+            if [[ "$bname" == "Shared" || "$bname" == "Guest" || "$bname" == ".localized" || "$bname" == ".DS_Store" || "$bname" == "." || "$bname" == ".." ]]; then
+                continue
+            fi
+            emit_info "Deleting remaining user folder: $entry"
+            [[ "$DRY_RUN" -eq 0 ]] && /usr/bin/chflags -R nouchg "$entry" >/dev/null 2>&1 || true
+            run_cmd /bin/rm -rf "$entry"
+            removed_homes+=("$bname")
+        done
+    fi
+
+    # Empty root Trash on target volume
+    if [[ -d "$data_mnt/private/var/root/.Trash" ]]; then
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            emit_info "[DRY-RUN] /usr/bin/find $data_mnt/private/var/root/.Trash -mindepth 1 -delete"
+        else
+            /usr/bin/find "$data_mnt/private/var/root/.Trash" -mindepth 1 -delete 2>/dev/null || true
+        fi
+    fi
+
+    emit_progress "55" "Resetting Setup Assistant ('Hello' screen) & login state..."
+
+    # Step 3: Remove .AppleSetupDone, Setup Assistant state, and auto-login credentials
+    emit_step "3/5" "Resetting Setup Assistant ('Hello' screen) & clearing auto-login..."
+    local -a oobe_files=(
+        "$data_mnt/private/var/db/.AppleSetupDone"
+        "$data_mnt/var/db/.AppleSetupDone"
+        "$data_mnt/private/var/db/.AppleLanguageSetupDone"
+        "$data_mnt/private/var/db/.AppleDiagnosticsSetupDone"
+        "$data_mnt/private/var/db/.AppleBuddySetupDone"
+        "$data_mnt/private/etc/kcpassword"
+        "$data_mnt/private/var/setup/Library/Preferences/com.apple.SetupAssistant.plist"
+    )
+    local oobe_file oobe_removed=0
+    for oobe_file in "${oobe_files[@]}"; do
+        if [[ -e "$oobe_file" ]]; then
+            emit_info "Removing $oobe_file"
+            run_cmd /bin/rm -f "$oobe_file"
+            oobe_removed=$(( oobe_removed + 1 ))
+        fi
+    done
+
+    local loginwindow_plist="$data_mnt/Library/Preferences/com.apple.loginwindow.plist"
+    if [[ -f "$loginwindow_plist" ]]; then
+        if /usr/libexec/PlistBuddy -c "Print :autoLoginUser" "$loginwindow_plist" >/dev/null 2>&1; then
+            emit_info "Clearing autoLoginUser from $loginwindow_plist"
+            run_cmd /usr/libexec/PlistBuddy -c "Delete :autoLoginUser" "$loginwindow_plist" >/dev/null 2>&1 || true
+        fi
+        if /usr/libexec/PlistBuddy -c "Print :lastUserName" "$loginwindow_plist" >/dev/null 2>&1; then
+            emit_info "Clearing lastUserName from $loginwindow_plist"
+            run_cmd /usr/libexec/PlistBuddy -c "Delete :lastUserName" "$loginwindow_plist" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    emit_progress "75" "Cleaning Preboot OpenDirectory user cache..."
+
+    # Step 4: Clean matching deleted user records from APFS Preboot (architecture-safe: never touches boot.efi or cryptex1)
+    emit_step "4/5" "Syncing APFS Preboot OpenDirectory user cache..."
+    if [[ -n "$preboot_vol" && -n "$data_uuid" && "$DRY_RUN" -eq 0 ]]; then
+        preboot_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        if [[ -z "$preboot_mnt" ]]; then
+            if /usr/sbin/diskutil mount "/dev/$preboot_vol" >/dev/null 2>&1; then
+                mounted_preboot_here=1
+                /bin/sleep 1
+                preboot_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+            fi
+        fi
+        if [[ -n "$preboot_mnt" && -d "$preboot_mnt/$data_uuid" ]]; then
+            local pb_dslocal="$preboot_mnt/$data_uuid/var/db/dslocal/nodes/Default"
+            local pb_admin="$pb_dslocal/groups/admin.plist"
+            local pb_uplist pb_base pb_uid pb_uname pb_uguid
+            if [[ -d "$pb_dslocal/users" ]]; then
+                for pb_uplist in "$pb_dslocal/users"/*.plist; do
+                    [[ -f "$pb_uplist" ]] || continue
+                    pb_base="${pb_uplist:t}"
+                    if [[ "$pb_base" == _* || "$pb_base" == "root.plist" || "$pb_base" == "daemon.plist" || "$pb_base" == "nobody.plist" || "$pb_base" == "Guest.plist" ]]; then
+                        continue
+                    fi
+                    pb_uid="$(/usr/libexec/PlistBuddy -c "Print :uid:0" "$pb_uplist" 2>/dev/null || true)"
+                    if [[ "$pb_uid" =~ ^[0-9]+$ && "$pb_uid" -ge 500 ]]; then
+                        pb_uname="$(/usr/libexec/PlistBuddy -c "Print :name:0" "$pb_uplist" 2>/dev/null || true)"
+                        [[ -z "$pb_uname" ]] && pb_uname="${pb_base%.plist}"
+                        pb_uguid="$(/usr/libexec/PlistBuddy -c "Print :generateduid:0" "$pb_uplist" 2>/dev/null || true)"
+                        emit_info "Removing cached Preboot user record '$pb_uname' (UID=$pb_uid)..."
+                        /bin/rm -f "$pb_uplist" || true
+                        plist_remove_array_entry "$pb_admin" "users" "$pb_uname"
+                        [[ -n "$pb_uguid" ]] && plist_remove_array_entry "$pb_admin" "groupmembers" "$pb_uguid"
+                    fi
+                done
+            fi
+            if [[ -f "$preboot_mnt/$data_uuid/var/db/AdminUserRecoveryInfo.plist" ]]; then
+                emit_info "Removing stale Preboot AdminUserRecoveryInfo.plist..."
+                /bin/rm -f "$preboot_mnt/$data_uuid/var/db/AdminUserRecoveryInfo.plist" || true
+            fi
+        fi
+        if [[ "$mounted_preboot_here" -eq 1 ]]; then
+            /usr/sbin/diskutil unmount "/dev/$preboot_vol" >/dev/null 2>&1 || true
+        fi
+    else
+        emit_info "No separate APFS Preboot volume to update (or dry-run mode)."
+    fi
+
+    # Step 5: Flush metadata and cleanly unmount/eject target disk
+    emit_step "5/5" "Flushing disk metadata & finalizing 'Hello' screen readiness..."
+    emit_progress "92" "Syncing APFS metadata..."
+    [[ "$DRY_RUN" -eq 0 ]] && /bin/sync
+
+    if [[ -n "$target_disk" && "$DRY_RUN" -eq 0 ]]; then
+        if [[ "$auto_eject" -eq 1 ]]; then
+            emit_info "Ejecting $target_disk cleanly..."
+            /usr/sbin/diskutil eject "$target_disk" >/dev/null 2>&1 || /usr/sbin/diskutil unmountDisk "$target_disk" >/dev/null 2>&1 || true
+        elif [[ "$mounted_data_here" -eq 1 && -n "$data_vol" ]]; then
+            /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    emit_progress "100" "Clean Sysprep complete — Ready for 'Hello' screen!"
+    emit_done "Clean Sysprep complete: removed ${#removed_users[@]} user account(s), ${#removed_homes[@]} home folder(s), and reset ${oobe_removed} Setup Assistant trigger(s). Power on the Intel Mac to boot straight to the 'Hello' screen and create a fresh user account."
+}
+
+# ------------------------------------------------------------------------------
 # Interactive Menu (Ideal for macOS Recovery Terminal)
 # ------------------------------------------------------------------------------
 
@@ -3335,6 +3676,7 @@ Usage:
   macdeploy recompress --image <file.dmg> --format ULFO|UDZO [--keep-original] [--dry-run]
   macdeploy reset-oobe --volume </Volumes/Target> [--yes] [--dry-run]
   macdeploy sysprep [--user <Admin>] [--reboot | --shutdown] [--yes] [--dry-run]
+  macdeploy sysprep-target (--disk </dev/diskN> | --volume </Volumes/Target>) [--drive <path>] [--no-eject] [--yes] [--dry-run]
   macdeploy verify [--drive <path>] [--all | --image <file.dmg>] [--generate-manifests]
   macdeploy logs [--drive <path>] [--limit <N>]
 EOF
@@ -3361,6 +3703,7 @@ case "$SUBCMD" in
     recompress) cmd_recompress "$@" ;;
     reset-oobe) cmd_reset_oobe "$@" ;;
     sysprep) cmd_sysprep "$@" ;;
+    sysprep-target) cmd_sysprep_target "$@" ;;
     verify) cmd_verify "$@" ;;
     logs) cmd_logs "$@" ;;
     -h|--help|help) usage ;;

@@ -1275,6 +1275,45 @@ final class AppController {
         await refreshDisks()
     }
 
+    func runTargetDiskSysprep(
+        disks: [ConnectedDiskInfo],
+        autoEject: Bool = true
+    ) async {
+        let eligible = disks.filter { $0.isTDMTargetAllowed && !runningTargetDiskIDs.contains($0.id) }
+        guard !eligible.isEmpty else {
+            statusBanner = "Select at least one eligible restored target disk before running Clean Sysprep."
+            return
+        }
+
+        var batchItems: [BatchJobRequest] = []
+        for disk in eligible {
+            var args = [
+                "sysprep-target",
+                "--disk", disk.deviceNode,
+                "--drive", activeDrivePath,
+                "--yes"
+            ]
+            if !autoEject {
+                args.append("--no-eject")
+            }
+            if dryRunMode {
+                args.append("--dry-run")
+            }
+            batchItems.append(
+                BatchJobRequest(
+                    title: "Clean Sysprep (Hello Screen) -> \(disk.deviceIdentifier)",
+                    arguments: args,
+                    category: .tdmRestore,
+                    resourceKey: disk.id,
+                    targetDiskID: disk.id
+                )
+            )
+        }
+
+        await executeEngineBatch(items: batchItems, requiresAdmin: !dryRunMode)
+        await refreshDisks()
+    }
+
     // MARK: - Multi-Version Parallel Official Apple macOS Downloader (Single Admin Prompt)
 
     func downloadAndBuildOfficialDMG(installer: OfficialInstallerItem, format: DMGCompressionFormat) async {
