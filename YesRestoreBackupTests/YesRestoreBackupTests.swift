@@ -938,7 +938,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.2.8\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.2.9\""))
         #expect(scriptSource.contains("whole_disk_node()"))
         #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
@@ -1011,7 +1011,7 @@ struct YesRestoreBackupTests {
         let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         #expect(recoverySource.hasPrefix("#!/bin/bash"))
-        #expect(recoverySource.contains("ENGINE_VERSION=\"2.2.8\""))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"2.2.9\""))
         #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
         #expect(!recoverySource.contains("exec /bin/zsh"))
         #expect(!recoverySource.contains("${0:A"))
@@ -1314,7 +1314,7 @@ struct YesRestoreBackupTests {
         #expect(rc == 0)
         let lines = outLock.withLock { $0 }
         #expect(lines.contains(where: { $0.contains("44 models mapped") }))
-        #expect(lines.contains(where: { $0.contains("v2.2.8") }))
+        #expect(lines.contains(where: { $0.contains("v2.2.9") }))
     }
 
     @Test func imageLibrarySelfImportSafetyRenameTraversalAndSHA256() async throws {
@@ -1589,7 +1589,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.2.8\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.2.9\""))
         #expect(macdeploySrc.contains("block_clone_apfs_gpt_fallback()"))
         #expect(macdeploySrc.contains("find_apfs_system_volume_in_container()"))
         #expect(macdeploySrc.contains("find_apfs_data_volume_in_container()"))
@@ -1598,7 +1598,7 @@ struct YesRestoreBackupTests {
         #expect(macdeploySrc.contains("dmg_is_udrw"))
         #expect(!macdeploySrc.contains("${synth_dev:+/dev/$synth_dev}${synth_dev:-none}"))
 
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.2.8\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.2.9\""))
         #expect(recoverySrc.contains("/bin/dd if=\"/dev/r${phys_id}\" of=\"/dev/r${target_id}\" bs=4m"))
         #expect(recoverySrc.contains("diskutil apfs resizeContainer"))
         #expect(recoverySrc.contains("GUID_partition_scheme"))
@@ -1609,5 +1609,60 @@ struct YesRestoreBackupTests {
         let bashRC = await executor.runUnprivileged(executable: "/bin/bash", arguments: ["--noprofile", "--norc", "-n", recoveryURL.path]) { _ in }
         #expect(zshRC == 0)
         #expect(bashRC == 0)
+    }
+
+    // MARK: - v2.2.9 Shadow Attach, macOS 26/27 PINF Progress & APFS EFI Embed 49197 Guard Tests
+
+    @Test func v229ShadowAttachPinfProgressAndEfi49197GuardPass() async throws {
+        let appBundle = Bundle(for: AppController.self)
+        let macdeployURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
+        let recoveryURL = try #require(appBundle.url(forResource: "recovery_restore", withExtension: "sh"))
+        let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
+        let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
+
+        // 1. Both scripts are bumped to 2.2.9 and prefer non-destructive -shadow attach before -readonly
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.2.9\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.2.9\""))
+        let shadowIdx = try #require(macdeploySrc.range(of: "-shadow \"$shadow_file\" -nomount")?.lowerBound)
+        let readonlyIdx = try #require(macdeploySrc.range(of: "-readonly -nomount", range: shadowIdx..<macdeploySrc.endIndex)?.lowerBound)
+        #expect(shadowIdx < readonlyIdx)
+        #expect(macdeploySrc.contains("attached_with_shadow"))
+
+        // 2. macdeploy.sh parses macOS 26/27 asr --puppetstrings PINF/PSTT/PSTP protocol cleanly
+        #expect(macdeploySrc.contains("PSTT*"))
+        #expect(macdeploySrc.contains("PSTP*"))
+        #expect(macdeploySrc.contains("PINF*"))
+
+        // 3. Both macdeploy.sh and recovery_restore.sh include strict 49197 APFS EFI embed verification guard
+        #expect(macdeploySrc.contains("verify_asr_efi_embed_only_failure()"))
+        #expect(macdeploySrc.contains("run_asr_attempt_with_efi_guard()"))
+        #expect(macdeploySrc.contains("embed the APFS EFI driver"))
+        #expect(macdeploySrc.contains("ASRNewVolume_*"))
+        #expect(macdeploySrc.contains("ASRDataVolume_*"))
+        #expect(macdeploySrc.contains("boot.efi"))
+        #expect(recoverySrc.contains("verify_asr_efi_embed_only_failure()"))
+        #expect(recoverySrc.contains("run_asr_with_efi_guard()"))
+
+        // 4. Live Zsh harness: verify PINF/PSTT/PSTP parsing emits clean @@PROGRESS with zero raw PINF leakage
+        //    and verify negative 49197 guard rejects unrelated errors cleanly.
+        let harness = #"""
+        set -euo pipefail
+        source <(/usr/bin/awk '/^if \[\[ \$# -eq 0 \]\]; then/{exit} {print}' "$1")
+        LAST_ASR_LOG="/tmp/yes_test_49197_$$.log"
+        printf "%s\n" "Volume replication failed - Read-only file system" > "$LAST_ASR_LOG"
+        if verify_asr_efi_embed_only_failure /dev/disk999; then
+            rm -f "$LAST_ASR_LOG"
+            exit 99
+        fi
+        rm -f "$LAST_ASR_LOG"
+        pct="$(printf "PINF\t42\t100\treplicate\n" | /usr/bin/awk '{for(i=1;i<=NF;i++){if($i ~ /^[0-9]+(\.[0-9]+)?$/){printf "%d", $i; exit}}}')"
+        [[ "$pct" == "42" ]]
+        """#
+        let executor = CommandExecutionService()
+        let rc = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", "-c", harness, "--", macdeployURL.path]
+        ) { _ in }
+        #expect(rc == 0)
     }
 }

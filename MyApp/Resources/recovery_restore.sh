@@ -13,7 +13,7 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.2.8"
+ENGINE_VERSION="2.2.9"
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
 
 detect_default_drive() {
@@ -375,6 +375,120 @@ append_audit_log() {
         "$(csv_escape "$notes")" >> "$csv" 2>/dev/null || true
 }
 
+# Pure Bash 3.2 guard for macOS 26/27 Apple Silicon hosts where APFSContainerEFIEmbed returns
+# error 49197 (ENOTSUP) AFTER 100% of APFS volumes (System, Data, Preboot, Recovery) completed.
+verify_asr_efi_embed_only_failure() {
+    local target_disk="$1"
+    local log_file="$2"
+    [ -f "$log_file" ] || return 1
+    if ! /usr/bin/grep -qiE "embed the APFS EFI driver|APFS EFI driver.*49197|error 49197" "$log_file" 2>/dev/null; then
+        return 1
+    fi
+    local post_synth
+    post_synth="$(resolve_synthesized_apfs_container "$target_disk")"
+    [ -n "$post_synth" ] || return 1
+
+    local apfs_info
+    apfs_info="$(/usr/sbin/diskutil apfs list "/dev/$post_synth" 2>/dev/null || true)"
+    [ -n "$apfs_info" ] || return 1
+
+    local summary
+    summary="$(echo "$apfs_info" | /usr/bin/awk '
+        /APFS Volume Disk \(Role\):/ {
+            vol=""; role=""; name=""; bytes=0
+            for (i=1; i<=NF; i++) {
+                if ($i ~ /^disk[0-9]+s[0-9]+$/) vol=$i
+            }
+            if ($0 ~ /\(System\)/) role="System"
+            else if ($0 ~ /\(Data\)/) role="Data"
+            else if ($0 ~ /\(Preboot\)/) role="Preboot"
+            else if ($0 ~ /\(Recovery\)/) role="Recovery"
+            else role="Other"
+            next
+        }
+        vol != "" && /^[[:space:]]*\|?[[:space:]]*Name:/ {
+            line=$0
+            sub(/^.*Name:[[:space:]]*/, "", line)
+            sub(/[[:space:]]*\(Case-.*$/, "", line)
+            name=line
+            next
+        }
+        vol != "" && /Capacity Consumed:/ {
+            line=$0
+            sub(/^.*Capacity Consumed:[[:space:]]*/, "", line)
+            sub(/[[:space:]].*$/, "", line)
+            gsub(/[^0-9]/, "", line)
+            bytes=(line + 0)
+            printf "%s|%s|%s|%s\n", role, vol, name, bytes
+            vol=""
+        }
+    ')"
+    [ -n "$summary" ] || return 1
+
+    local sys_vol="" sys_name="" sys_bytes=0
+    local data_vol="" data_name="" data_bytes=0
+    local preboot_vol="" preboot_bytes=0
+    local old_ifs="$IFS"
+    IFS='
+'
+    local entry role vol name bytes
+    for entry in $summary; do
+        role="$(echo "$entry" | /usr/bin/awk -F'|' '{print $1}')"
+        vol="$(echo "$entry" | /usr/bin/awk -F'|' '{print $2}')"
+        name="$(echo "$entry" | /usr/bin/awk -F'|' '{print $3}')"
+        bytes="$(echo "$entry" | /usr/bin/awk -F'|' '{print $4}')"
+        case "$role" in
+            System)   sys_vol="$vol"; sys_name="$name"; sys_bytes="${bytes:-0}" ;;
+            Data)     data_vol="$vol"; data_name="$name"; data_bytes="${bytes:-0}" ;;
+            Preboot)  preboot_vol="$vol"; preboot_bytes="${bytes:-0}" ;;
+            Other)
+                if [ -z "$sys_vol" ] && [ "${bytes:-0}" -ge 500000000 ] 2>/dev/null; then
+                    sys_vol="$vol"; sys_name="$name"; sys_bytes="${bytes:-0}"
+                fi ;;
+        esac
+    done
+    IFS="$old_ifs"
+
+    [ -n "$sys_vol" ] || return 1
+    [ "$sys_bytes" -ge 500000000 ] 2>/dev/null || return 1
+    case "$sys_name" in
+        ASRNewVolume_*) return 1 ;;
+    esac
+    if [ -n "$data_vol" ]; then
+        [ "$data_bytes" -ge 10000000 ] 2>/dev/null || return 1
+        case "$data_name" in
+            ASRDataVolume_*) return 1 ;;
+        esac
+    fi
+    if [ -n "$preboot_vol" ]; then
+        [ "$preboot_bytes" -ge 1000000 ] 2>/dev/null || return 1
+    fi
+
+    emit_warn "Apple asr completed APFS volume replication before host returned error 49197 (ENOTSUP) on legacy apfs.efi embed; verified complete APFS volumes on /dev/$post_synth."
+    return 0
+}
+
+run_asr_with_efi_guard() {
+    local target_disk="$1"
+    shift
+    local log_file="/tmp/yes_restore_rec_asr_$$.log"
+    : > "$log_file"
+    if /usr/sbin/asr "$@" 2>&1 | /usr/bin/tee "$log_file"; then
+        :
+    fi
+    local asr_rc="${PIPESTATUS[0]}"
+    if [ "$asr_rc" -eq 0 ]; then
+        /bin/rm -f "$log_file" >/dev/null 2>&1 || true
+        return 0
+    fi
+    if verify_asr_efi_embed_only_failure "$target_disk" "$log_file"; then
+        /bin/rm -f "$log_file" >/dev/null 2>&1 || true
+        return 0
+    fi
+    /bin/rm -f "$log_file" >/dev/null 2>&1 || true
+    return 1
+}
+
 cmd_info() {
     local drive="$DRIVE_ROOT"
     while [ $# -gt 0 ]; do
@@ -593,11 +707,11 @@ cmd_restore() {
     echo "[2/3] Restoring $dmg_name via Apple Software Restore (asr)..."
     local restore_ok=0
     if [ -n "$snap_uuid" ]; then
-        if /usr/sbin/asr restore --source "$dmg_path" --target "$target_vol" --erase --noprompt --noverify --toSnapshot "$snap_uuid"; then
+        if run_asr_with_efi_guard "$target_disk" restore --source "$dmg_path" --target "$target_vol" --erase --noprompt --noverify --toSnapshot "$snap_uuid"; then
             restore_ok=1
         fi
     else
-        if /usr/sbin/asr restore --source "$dmg_path" --target "$target_vol" --erase --noprompt --noverify; then
+        if run_asr_with_efi_guard "$target_disk" restore --source "$dmg_path" --target "$target_vol" --erase --noprompt --noverify; then
             restore_ok=1
         fi
     fi
@@ -610,22 +724,26 @@ cmd_restore() {
             /usr/sbin/diskutil unmountDisk force "/dev/$target_synth" >/dev/null 2>&1 || true
             /bin/sleep 2
             if [ -n "$snap_uuid" ]; then
-                if /usr/sbin/asr restore --source "$dmg_path" --target "/dev/$target_synth" --erase --noprompt --noverify --toSnapshot "$snap_uuid"; then
+                if run_asr_with_efi_guard "$target_disk" restore --source "$dmg_path" --target "/dev/$target_synth" --erase --noprompt --noverify --toSnapshot "$snap_uuid"; then
                     restore_ok=1
                 fi
             else
-                if /usr/sbin/asr restore --source "$dmg_path" --target "/dev/$target_synth" --erase --noprompt --noverify; then
+                if run_asr_with_efi_guard "$target_disk" restore --source "$dmg_path" --target "/dev/$target_synth" --erase --noprompt --noverify; then
                     restore_ok=1
                 fi
             fi
         fi
     fi
 
-    # Fallback for raw UDRW / CRawDiskImage / busy APFS containers: attach read-only and block-clone GPT+APFS + expand
+    # Fallback for raw UDRW / CRawDiskImage / busy APFS containers: attach with non-destructive -shadow (or -readonly) and block-clone GPT+APFS + expand
     if [ "$restore_ok" -ne 1 ]; then
         emit_warn "Direct asr failed (possible UDRW raw disk image or APFS Resource busy); attaching $dmg_name for fallback restore..."
+        local shadow_file="/tmp/yes_restore_rec_shadow_$$.shadow"
         local attach_out phys_dev synth_dev phys_apfs_slice
-        attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -noverify -nobrowse -readonly -nomount 2>&1 || true)"
+        attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -noverify -nobrowse -shadow "$shadow_file" -nomount 2>&1 || true)"
+        if ! echo "$attach_out" | /usr/bin/grep -q "^/dev/disk[0-9]"; then
+            attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -noverify -nobrowse -readonly -nomount 2>&1 || true)"
+        fi
         phys_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+[[:space:]]+(GUID_partition_scheme|FDisk_partition_scheme|Apple_partition_scheme)/{print $1; f=1}')"
         phys_apfs_slice="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+s[0-9]+[[:space:]]+Apple_APFS/{print $1; f=1}')"
         if [ -z "$phys_dev" ] && [ -n "$phys_apfs_slice" ]; then
@@ -684,6 +802,7 @@ cmd_restore() {
         elif [ -n "$phys_dev" ]; then
             /usr/bin/hdiutil detach "$phys_dev" -force >/dev/null 2>&1 || true
         fi
+        /bin/rm -f "$shadow_file" >/dev/null 2>&1 || true
     fi
 
     local elapsed=$(( SECONDS - start_sec ))

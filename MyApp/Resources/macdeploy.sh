@@ -15,7 +15,7 @@ SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.2.8"
+ENGINE_VERSION="2.2.9"
 
 # Resolve bundled data & helper paths
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
@@ -503,7 +503,11 @@ append_audit_log() {
 # Live Percentage Progress Streamers (asr --puppetstrings & hdiutil -puppetstrings)
 # ------------------------------------------------------------------------------
 
+# Tracks diagnostic output from the most recent `asr` invocation for post-failure inspection
+LAST_ASR_LOG=""
+
 # Streams `/usr/sbin/asr ... --puppetstrings` and maps 0..100 into [start_pct..end_pct]
+# Supports both classic (`PSTA`, `XSTA`, tab-indented) and macOS 26/27 (`PSTT`, `PINF`, `PSTP`) formats.
 run_asr_with_progress() {
     local start_pct="$1"
     local end_pct="$2"
@@ -515,21 +519,37 @@ run_asr_with_progress() {
         return 0
     fi
 
+    if [[ -z "$LAST_ASR_LOG" ]]; then
+        LAST_ASR_LOG="/tmp/yes_restore_asr_last_$$.log"
+        CLEANUP_PATHS+=("$LAST_ASR_LOG")
+    fi
+    : > "$LAST_ASR_LOG"
+
     local span=$(( end_pct - start_pct ))
     local last_emitted=-1
-    local line raw_pct mapped
+    local phase_count=0
+    local line raw_pct mapped phase_label
 
     set +e
     /usr/sbin/asr "$@" --puppetstrings 2>&1 | while IFS= read -r line; do
-        # Match classic puppetstrings lines (e.g. `PSTA\t45\t...` or `XSTA\t...` or `\t45\t...`)
-        if [[ "$line" == PSTA* || "$line" == $'\t'* ]]; then
+        # macOS 26/27 puppetstrings protocol: PSTT (start), PINF (progress), PSTP (stop)
+        if [[ "$line" == PSTT* ]]; then
+            phase_count=$(( phase_count + 1 ))
+            continue
+        elif [[ "$line" == PSTP* || "$line" == XSTA* ]]; then
+            continue
+        elif [[ "$line" == PINF* || "$line" == PSTA* || "$line" == $'\t'* ]]; then
             raw_pct="$(echo "$line" | /usr/bin/awk '{for(i=1;i<=NF;i++){if($i ~ /^[0-9]+(\.[0-9]+)?$/){printf "%d", $i; exit}}}')"
             if [[ "$raw_pct" =~ ^[0-9]+$ ]]; then
                 (( raw_pct > 100 )) && raw_pct=100
                 mapped=$(( start_pct + (raw_pct * span) / 100 ))
-                if (( mapped > last_emitted )); then
+                phase_label="$label"
+                if (( phase_count > 1 )); then
+                    phase_label="${label} [Pass ${phase_count}]"
+                fi
+                if (( mapped != last_emitted )); then
                     last_emitted=$mapped
-                    emit_progress "$mapped" "$label (${raw_pct}%)"
+                    emit_progress "$mapped" "${phase_label} (${raw_pct}%)"
                 fi
                 continue
             fi
@@ -543,14 +563,176 @@ run_asr_with_progress() {
                 fi
                 continue
             fi
-        elif [[ "$line" == XSTA* ]]; then
-            continue
         fi
-        [[ -n "$line" ]] && echo "$line"
+        if [[ -n "$line" ]]; then
+            echo "$line"
+            printf '%s\n' "$line" >> "$LAST_ASR_LOG"
+        fi
     done
     local pipe_rc=${pipestatus[1]}
     set -e
     return "$pipe_rc"
+}
+
+# On macOS 26/27 Apple Silicon hosts, Apple removed Intel `apfs.efi` Jumpstart embedding
+# (`APFSContainerEFIEmbed` returns error 49197 / ENOTSUP). `asr` hits this ONLY AFTER
+# 100% of APFS volumes (System, Data, Preboot, Recovery) and Volume Groups have already
+# been completely replicated and named. Strictly verify that every restored APFS volume
+# is intact and populated before treating error 49197 as non-fatal so we never wipe a
+# completed restore or accept a partial/broken container.
+verify_asr_efi_embed_only_failure() {
+    local target_disk="$1"
+    [[ -n "$LAST_ASR_LOG" && -f "$LAST_ASR_LOG" ]] || return 1
+
+    # Must specifically match Apple asr's APFS EFI driver embed error (49197 / ENOTSUP)
+    if ! /usr/bin/grep -qiE "embed the APFS EFI driver|APFS EFI driver.*49197|error 49197" "$LAST_ASR_LOG" 2>/dev/null; then
+        return 1
+    fi
+
+    local post_synth
+    post_synth="$(resolve_synthesized_apfs_container "$target_disk" || true)"
+    [[ -n "$post_synth" ]] || return 1
+
+    local apfs_info
+    apfs_info="$(/usr/sbin/diskutil apfs list "/dev/$post_synth" 2>/dev/null || true)"
+    [[ -n "$apfs_info" ]] || return 1
+
+    # Extract role, device, name, and byte size for every volume in the restored APFS container
+    local summary
+    summary="$(echo "$apfs_info" | /usr/bin/awk '
+        /APFS Volume Disk \(Role\):/ {
+            vol=""; role=""; name=""; bytes=0
+            for (i=1; i<=NF; i++) {
+                if ($i ~ /^disk[0-9]+s[0-9]+$/) vol=$i
+            }
+            if ($0 ~ /\(System\)/) role="System"
+            else if ($0 ~ /\(Data\)/) role="Data"
+            else if ($0 ~ /\(Preboot\)/) role="Preboot"
+            else if ($0 ~ /\(Recovery\)/) role="Recovery"
+            else role="Other"
+            next
+        }
+        vol != "" && /^[[:space:]]*\|?[[:space:]]*Name:/ {
+            line=$0
+            sub(/^.*Name:[[:space:]]*/, "", line)
+            sub(/[[:space:]]*\(Case-.*$/, "", line)
+            name=line
+            next
+        }
+        vol != "" && /Capacity Consumed:/ {
+            line=$0
+            sub(/^.*Capacity Consumed:[[:space:]]*/, "", line)
+            sub(/[[:space:]].*$/, "", line)
+            gsub(/[^0-9]/, "", line)
+            bytes=(line + 0)
+            printf "%s|%s|%s|%s\n", role, vol, name, bytes
+            vol=""
+        }
+    ')"
+    [[ -n "$summary" ]] || return 1
+
+    local sys_vol="" sys_name="" sys_bytes=0
+    local data_vol="" data_name="" data_bytes=0
+    local preboot_vol="" preboot_bytes=0
+    local recovery_vol="" recovery_bytes=0
+    local role vol name bytes
+    while IFS='|' read -r role vol name bytes; do
+        case "$role" in
+            System)
+                sys_vol="$vol"; sys_name="$name"; sys_bytes="${bytes:-0}" ;;
+            Data)
+                data_vol="$vol"; data_name="$name"; data_bytes="${bytes:-0}" ;;
+            Preboot)
+                preboot_vol="$vol"; preboot_bytes="${bytes:-0}" ;;
+            Recovery)
+                recovery_vol="$vol"; recovery_bytes="${bytes:-0}" ;;
+            Other)
+                # Legacy single-volume APFS (High Sierra / Mojave) without explicit System role
+                if [[ -z "$sys_vol" && "${bytes:-0}" -ge 500000000 ]]; then
+                    sys_vol="$vol"; sys_name="$name"; sys_bytes="${bytes:-0}"
+                fi ;;
+        esac
+    done <<< "$summary"
+
+    # Strict validation: System must be >= 500 MB and NOT an unfinished ASRNewVolume placeholder
+    if [[ -z "$sys_vol" || "$sys_bytes" -lt 500000000 || "$sys_name" == ASRNewVolume_* ]]; then
+        return 1
+    fi
+    # If Data volume exists, it must be populated (>= 10 MB) and NOT an unfinished ASRDataVolume placeholder
+    if [[ -n "$data_vol" ]]; then
+        if [[ "$data_bytes" -lt 10000000 || "$data_name" == ASRDataVolume_* ]]; then
+            return 1
+        fi
+    fi
+    # If Preboot exists, it must have real boot payload (>= 1 MB), not a 20.5 KB empty stub
+    if [[ -n "$preboot_vol" && "$preboot_bytes" -lt 1000000 ]]; then
+        return 1
+    fi
+
+    # Verify real macOS boot payload exists on Preboot or System (read-only mount check)
+    local boot_verified=0
+    if [[ -n "$preboot_vol" ]]; then
+        local pb_was_mounted=1 pb_mnt=""
+        pb_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        if [[ -z "$pb_mnt" ]]; then
+            pb_was_mounted=0
+            /usr/sbin/diskutil mount readOnly "/dev/$preboot_vol" >/dev/null 2>&1 || true
+            pb_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        fi
+        if [[ -n "$pb_mnt" && -d "$pb_mnt" ]]; then
+            if /usr/bin/find "$pb_mnt" -maxdepth 5 -name "boot.efi" 2>/dev/null | /usr/bin/grep -q "boot.efi"; then
+                boot_verified=1
+            fi
+        fi
+        if [[ "$pb_was_mounted" -eq 0 ]]; then
+            /usr/sbin/diskutil unmount "/dev/$preboot_vol" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    if [[ "$boot_verified" -eq 0 ]]; then
+        local sys_was_mounted=1 sys_mnt=""
+        sys_mnt="$(/usr/sbin/diskutil info "/dev/$sys_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        if [[ -z "$sys_mnt" ]]; then
+            sys_was_mounted=0
+            /usr/sbin/diskutil mount readOnly "/dev/$sys_vol" >/dev/null 2>&1 || true
+            sys_mnt="$(/usr/sbin/diskutil info "/dev/$sys_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        fi
+        if [[ -n "$sys_mnt" && ( -f "$sys_mnt/System/Library/CoreServices/boot.efi" || -f "$sys_mnt/System/Library/CoreServices/SystemVersion.plist" ) ]]; then
+            boot_verified=1
+        fi
+        if [[ "$sys_was_mounted" -eq 0 ]]; then
+            /usr/sbin/diskutil unmount "/dev/$sys_vol" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    [[ "$boot_verified" -eq 1 ]] || return 1
+
+    local sys_gb data_gb pb_gb rec_gb
+    sys_gb="$(/usr/bin/awk -v b="$sys_bytes" 'BEGIN{printf "%.1f GB", b/1000000000}')"
+    data_gb="$(/usr/bin/awk -v b="$data_bytes" 'BEGIN{printf "%.1f GB", b/1000000000}')"
+    pb_gb="$(/usr/bin/awk -v b="$preboot_bytes" 'BEGIN{printf "%.1f GB", b/1000000000}')"
+    rec_gb="$(/usr/bin/awk -v b="$recovery_bytes" 'BEGIN{printf "%.1f GB", b/1000000000}')"
+
+    emit_warn "Apple asr completed 100% of APFS volume replication before macOS host returned error 49197 (ENOTSUP) on legacy Intel apfs.efi Jumpstart embed."
+    emit_info "Verified complete bootable APFS restore on /dev/$post_synth -> System: $sys_name ($sys_gb) | Data: ${data_name:-N/A} ($data_gb) | Preboot: $pb_gb (boot.efi verified) | Recovery: $rec_gb"
+    emit_info "Modern Intel Macs (2015-2020 with High Sierra+ BootROM / T2 firmware) already have native APFS firmware and boot directly without embedded apfs.efi."
+    emit_progress "86" "Verified complete APFS restore (boot.efi intact)."
+    return 0
+}
+
+run_asr_attempt_with_efi_guard() {
+    local target_disk="$1"
+    local start_pct="$2"
+    local end_pct="$3"
+    local label="$4"
+    shift 4
+    if run_asr_with_progress "$start_pct" "$end_pct" "$label" "$@"; then
+        return 0
+    fi
+    if verify_asr_efi_embed_only_failure "$target_disk"; then
+        return 0
+    fi
+    return 1
 }
 
 # Streams `/usr/bin/hdiutil convert ... -puppetstrings` and maps PERCENT:xx.x into [start_pct..end_pct]
@@ -1102,7 +1284,7 @@ perform_asr_restore() {
         restore_ok=1
     else
         if [[ "$direct_readable" -eq 1 && "$dmg_is_udrw" -eq 0 ]]; then
-            if run_asr_with_progress 20 85 "Restoring ${dmg_path:t}" "${asr_args[@]}"; then
+            if run_asr_attempt_with_efi_guard "$target_disk" 20 85 "Restoring ${dmg_path:t}" "${asr_args[@]}"; then
                 restore_ok=1
             else
                 emit_warn "Direct asr against mounted volume failed (possible Spotlight/Resource busy); refreshing clean APFS container and retrying direct DMG restore..."
@@ -1118,7 +1300,7 @@ perform_asr_restore() {
                     direct_retry_args=(restore --source "$dmg_path" --target "/dev/$target_synth" --erase --noprompt "${cross_arch_asr_flags[@]}")
                     [[ "$effective_verify" -ne 1 ]] && direct_retry_args+=(--noverify)
                     [[ -n "$snap_uuid" ]] && direct_retry_args+=(--toSnapshot "$snap_uuid")
-                    if run_asr_with_progress 25 85 "Restoring ${dmg_path:t} (APFS container target)" "${direct_retry_args[@]}"; then
+                    if run_asr_attempt_with_efi_guard "$target_disk" 25 85 "Restoring ${dmg_path:t} (APFS container target)" "${direct_retry_args[@]}"; then
                         restore_ok=1
                     fi
                 fi
@@ -1134,11 +1316,16 @@ perform_asr_restore() {
             # Detach any stale prior attachment of this DMG before re-attaching cleanly
             detach_existing_dmg_attachments "$dmg_path"
 
-            local attach_out first_dev phys_dev phys_apfs_slice synth_dev
-            attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -noverify -nobrowse -readonly -nomount 2>&1 || true)"
+            # Prefer -shadow overlay first: source .dmg stays 100% untouched on the imaging drive while
+            # Apple asr can create ephemeral APFS replication snapshots in /tmp without hitting EROFS
+            # ("Read-only file system"). Fall back to -readonly only if shadow attachment fails.
+            local attach_out first_dev phys_dev phys_apfs_slice synth_dev attached_with_shadow=0
+            attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -noverify -nobrowse -shadow "$shadow_file" -nomount 2>&1 || true)"
             first_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+/{print $1; f=1}')"
-            if [[ -z "$first_dev" ]]; then
-                attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -noverify -nobrowse -shadow "$shadow_file" -nomount 2>&1 || true)"
+            if [[ -n "$first_dev" ]]; then
+                attached_with_shadow=1
+            else
+                attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -noverify -nobrowse -readonly -nomount 2>&1 || true)"
                 first_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+/{print $1; f=1}')"
             fi
 
@@ -1180,18 +1367,27 @@ perform_asr_restore() {
                 [[ -n "$synth_dev" ]] && synth_display="/dev/$synth_dev"
                 emit_info "Attached DMG resolved -> APFS Container: $synth_display | Physical Image Disk: $phys_dev"
 
-                # Attempt 1 (ROSV Read-Only System Volume FIRST): mount source System + Data read-only
-                # and replicate onto a verified mounted APFS target volume (stays 100% APFS).
+                # Attempt 1 (ROSV Volume-to-Volume FIRST): mount source System + Data (backed by non-destructive
+                # /tmp -shadow overlay so asr can take its temporary APFS snapshot without EROFS) and replicate.
                 local src_sys_vol="" src_data_vol="" src_sys_mnt=""
                 if [[ -n "$synth_dev" ]]; then
                     src_sys_vol="$(find_apfs_system_volume_in_container "$synth_dev" || true)"
                     src_data_vol="$(find_apfs_data_volume_in_container "$synth_dev" || true)"
                     if [[ -n "$src_sys_vol" ]]; then
-                        emit_info "Mounting source APFS System volume (/dev/$src_sys_vol) read-only for volume-to-volume APFS restore..."
-                        emit_progress "35" "Mounting source volume read-only..."
-                        /usr/sbin/diskutil mount readOnly "/dev/$src_sys_vol" >/dev/null 2>&1 || true
-                        if [[ -n "$src_data_vol" ]]; then
-                            /usr/sbin/diskutil mount readOnly "/dev/$src_data_vol" >/dev/null 2>&1 || true
+                        if [[ "$attached_with_shadow" -eq 1 ]]; then
+                            emit_info "Mounting source APFS System volume (/dev/$src_sys_vol) via non-destructive shadow overlay for APFS restore..."
+                            emit_progress "35" "Mounting source volume (shadow overlay)..."
+                            /usr/sbin/diskutil mount "/dev/$src_sys_vol" >/dev/null 2>&1 || /usr/sbin/diskutil mount readOnly "/dev/$src_sys_vol" >/dev/null 2>&1 || true
+                            if [[ -n "$src_data_vol" ]]; then
+                                /usr/sbin/diskutil mount "/dev/$src_data_vol" >/dev/null 2>&1 || /usr/sbin/diskutil mount readOnly "/dev/$src_data_vol" >/dev/null 2>&1 || true
+                            fi
+                        else
+                            emit_info "Mounting source APFS System volume (/dev/$src_sys_vol) read-only for volume-to-volume APFS restore..."
+                            emit_progress "35" "Mounting source volume read-only..."
+                            /usr/sbin/diskutil mount readOnly "/dev/$src_sys_vol" >/dev/null 2>&1 || true
+                            if [[ -n "$src_data_vol" ]]; then
+                                /usr/sbin/diskutil mount readOnly "/dev/$src_data_vol" >/dev/null 2>&1 || true
+                            fi
                         fi
                         /bin/sleep 1
                         src_sys_mnt="$(/usr/sbin/diskutil info "/dev/$src_sys_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
@@ -1211,7 +1407,7 @@ perform_asr_restore() {
                         local -a rosv_args
                         rosv_args=(restore --source "$src_sys_mnt" --target "$target_vol" --erase --noprompt --noverify "${cross_arch_asr_flags[@]}")
                         [[ -n "$snap_uuid" ]] && rosv_args+=(--toSnapshot "$snap_uuid")
-                        if run_asr_with_progress 38 85 "Restoring (ROSV APFS volume)" "${rosv_args[@]}"; then
+                        if run_asr_attempt_with_efi_guard "$target_disk" 38 85 "Restoring (ROSV APFS volume)" "${rosv_args[@]}"; then
                             restore_ok=1
                         fi
                     fi
@@ -1232,7 +1428,7 @@ perform_asr_restore() {
                             local -a rosv_synth_args
                             rosv_synth_args=(restore --source "$src_sys_mnt" --target "/dev/$target_synth" --erase --noprompt --noverify "${cross_arch_asr_flags[@]}")
                             [[ -n "$snap_uuid" ]] && rosv_synth_args+=(--toSnapshot "$snap_uuid")
-                            if run_asr_with_progress 45 85 "Restoring (ROSV -> APFS container)" "${rosv_synth_args[@]}"; then
+                            if run_asr_attempt_with_efi_guard "$target_disk" 45 85 "Restoring (ROSV -> APFS container)" "${rosv_synth_args[@]}"; then
                                 restore_ok=1
                             fi
                         fi
@@ -1243,7 +1439,7 @@ perform_asr_restore() {
                             local -a fb_synth_args
                             fb_synth_args=(restore --source "$fallback_src" --target "/dev/$target_synth" --erase --noprompt --noverify "${cross_arch_asr_flags[@]}")
                             [[ -n "$snap_uuid" ]] && fb_synth_args+=(--toSnapshot "$snap_uuid")
-                            if run_asr_with_progress 48 85 "Restoring (container -> APFS container)" "${fb_synth_args[@]}"; then
+                            if run_asr_attempt_with_efi_guard "$target_disk" 48 85 "Restoring (container -> APFS container)" "${fb_synth_args[@]}"; then
                                 restore_ok=1
                             fi
                         fi
@@ -1266,7 +1462,7 @@ perform_asr_restore() {
                         local -a fb_vol_args
                         fb_vol_args=(restore --source "$fallback_src" --target "$target_vol" --erase --noprompt --noverify "${cross_arch_asr_flags[@]}")
                         [[ -n "$snap_uuid" ]] && fb_vol_args+=(--toSnapshot "$snap_uuid")
-                        if run_asr_with_progress 52 85 "Restoring (container -> APFS volume)" "${fb_vol_args[@]}"; then
+                        if run_asr_attempt_with_efi_guard "$target_disk" 52 85 "Restoring (container -> APFS volume)" "${fb_vol_args[@]}"; then
                             restore_ok=1
                         fi
                     fi
