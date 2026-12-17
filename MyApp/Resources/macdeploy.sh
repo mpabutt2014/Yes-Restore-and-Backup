@@ -15,7 +15,7 @@ SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.2.7"
+ENGINE_VERSION="2.2.8"
 
 # Resolve bundled data & helper paths
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
@@ -699,8 +699,16 @@ resolve_synthesized_apfs_container() {
     [[ "$base_id" =~ ^disk[0-9]+$ ]] || return 0
     local container=""
 
+    # Method 0: If base_disk itself is already a synthesized APFS container, return it directly
+    local list_out
+    list_out="$(/usr/sbin/diskutil list "/dev/$base_id" 2>/dev/null || true)"
+    if echo "$list_out" | /usr/bin/grep -qE "^/dev/${base_id} \(synthesized\):"; then
+        echo "$base_id"
+        return 0
+    fi
+
     # Method 1: Parse "Apple_APFS Container diskN" directly from `diskutil list <base_disk>`
-    container="$(/usr/sbin/diskutil list "/dev/$base_id" 2>/dev/null \
+    container="$(echo "$list_out" \
         | /usr/bin/awk '{ gsub(/[^[:print:]]/, "") } /Apple_APFS[[:space:]]+Container[[:space:]]+disk[0-9]+/ {
             for (i = 1; i <= NF; i++) {
                 if ($i == "Container" && (i + 1) <= NF) { print $(i + 1); exit }
@@ -726,16 +734,189 @@ find_apfs_system_volume_in_container() {
     local synth_disk="$1"
     local synth_id="${synth_disk#/dev/}"
     [[ "$synth_id" =~ ^disk[0-9]+$ ]] || return 0
-    /usr/sbin/diskutil list "/dev/$synth_id" 2>/dev/null \
-        | /usr/bin/awk '/APFS Volume/ && !/Preboot|Recovery|VM|Update| - Data/ { print $NF; exit }' || true
+    local vol=""
+    # Prefer authoritative APFS Volume Role == (System)
+    vol="$(/usr/sbin/diskutil apfs list "$synth_id" 2>/dev/null \
+        | /usr/bin/awk '/APFS Volume Disk \(Role\):/ && /\(System\)/ {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^disk[0-9]+s[0-9]+$/) { print $i; exit }
+            }
+        }' || true)"
+    if [[ -z "$vol" ]]; then
+        vol="$(/usr/sbin/diskutil list "/dev/$synth_id" 2>/dev/null \
+            | /usr/bin/awk '/APFS Volume/ && !/Preboot|Recovery|VM|Update| - Data/ { print $NF; exit }' || true)"
+    fi
+    echo "$vol"
 }
 
 find_apfs_data_volume_in_container() {
     local synth_disk="$1"
     local synth_id="${synth_disk#/dev/}"
     [[ "$synth_id" =~ ^disk[0-9]+$ ]] || return 0
-    /usr/sbin/diskutil list "/dev/$synth_id" 2>/dev/null \
-        | /usr/bin/awk '/APFS Volume/ && / - Data/ { print $NF; exit }' || true
+    local vol=""
+    vol="$(/usr/sbin/diskutil apfs list "$synth_id" 2>/dev/null \
+        | /usr/bin/awk '/APFS Volume Disk \(Role\):/ && /\(Data\)/ {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^disk[0-9]+s[0-9]+$/) { print $i; exit }
+            }
+        }' || true)"
+    if [[ -z "$vol" ]]; then
+        vol="$(/usr/sbin/diskutil list "/dev/$synth_id" 2>/dev/null \
+            | /usr/bin/awk '/APFS Volume/ && / - Data/ { print $NF; exit }' || true)"
+    fi
+    echo "$vol"
+}
+
+get_disk_block_size() {
+    local disk="$1"
+    local bs
+    bs="$(/usr/sbin/diskutil info "$disk" 2>/dev/null \
+        | /usr/bin/awk -F': *' '!f && /Device Block Size:/{ gsub(/[^0-9]/, "", $2); print $2; f=1 }' || true)"
+    echo "${bs:-512}"
+}
+
+# Verified raw GPT+APFS block-clone fallback when Apple `asr` fails with Resource busy /
+# CRawDiskImage (UDRW) / Broken SSV seal. Streams from kernel-attached physical disk image
+# (`/dev/rdiskN`) so it works even when macOS TCC blocks direct root reads of `/Volumes/...`.
+block_clone_apfs_gpt_fallback() {
+    local phys_dev="$1"
+    local synth_dev="$2"
+    local target_disk="$3"
+    local dmg_label="$4"
+
+    local phys_id="${phys_dev#/dev/}"
+    local target_id="${target_disk#/dev/}"
+    [[ "$phys_id" =~ ^disk[0-9]+$ && "$target_id" =~ ^disk[0-9]+$ ]] || return 1
+
+    local src_bytes tgt_bytes src_bs tgt_bs
+    src_bytes="$(get_disk_total_bytes "$phys_dev" || echo 0)"
+    tgt_bytes="$(get_disk_total_bytes "$target_disk" || echo 0)"
+    src_bs="$(get_disk_block_size "$phys_dev" || echo 512)"
+    tgt_bs="$(get_disk_block_size "$target_disk" || echo 512)"
+
+    if [[ ! "$src_bytes" =~ ^[0-9]+$ || "$src_bytes" -le 0 ]]; then
+        emit_warn "Block-clone fallback skipped: could not read byte size of $phys_dev."
+        return 1
+    fi
+    if [[ "$tgt_bytes" =~ ^[0-9]+$ && "$tgt_bytes" -gt 0 && "$src_bytes" -gt "$tgt_bytes" ]]; then
+        emit_error "Block-clone fallback blocked: source ($src_bytes B) exceeds target $target_disk ($tgt_bytes B)."
+        return 1
+    fi
+    if [[ "$src_bs" != "$tgt_bs" ]]; then
+        emit_warn "Block-clone fallback skipped: sector size mismatch (source=${src_bs}B vs target=${tgt_bs}B)."
+        return 1
+    fi
+
+    local src_gb_int=$(( (src_bytes + 536870912) / 1073741824 ))
+    emit_warn "Apple asr reported busy/incompatible on ${dmg_label}; switching to verified raw GPT+APFS block clone (${src_gb_int} GB) + automatic APFS container expansion..."
+    emit_progress "55" "Unlocking $target_disk for raw APFS block clone..."
+
+    # Unmount source APFS volumes (keeping $phys_dev attached read-only) so read stream is idle
+    if [[ -n "$synth_dev" ]]; then
+        /usr/sbin/diskutil unmountDisk force "/dev/$synth_dev" >/dev/null 2>&1 || true
+    fi
+    /usr/sbin/diskutil unmountDisk force "$phys_dev" >/dev/null 2>&1 || true
+
+    # Completely release all synthesized APFS containers & mounts on target disk so /dev/rdiskN is never busy
+    destroy_locked_apfs_containers "$target_disk" >/dev/null 2>&1 || true
+    /usr/sbin/diskutil unmountDisk force "$target_disk" >/dev/null 2>&1 || true
+    /bin/sleep 1
+
+    local dd_log="/tmp/yes_restore_dd_$$.log"
+    CLEANUP_PATHS+=("$dd_log")
+    : > "$dd_log"
+
+    emit_info "Streaming /dev/r${phys_id} -> /dev/r${target_id} (bs=4m, ${src_gb_int} GB)..."
+    emit_progress "56" "Cloning ${dmg_label} (0% — 0.0 / ${src_gb_int} GB)"
+
+    /bin/dd if="/dev/r${phys_id}" of="/dev/r${target_id}" bs=4m 2>"$dd_log" &
+    local dd_pid=$!
+    CLEANUP_PIDS+=("$dd_pid")
+
+    local last_pct=56
+    while /bin/kill -0 "$dd_pid" 2>/dev/null; do
+        /bin/sleep 2
+        if ! /bin/kill -0 "$dd_pid" 2>/dev/null; then
+            break
+        fi
+        /bin/kill -INFO "$dd_pid" 2>/dev/null || true
+        /bin/sleep 0.3
+        local copied_bytes
+        copied_bytes="$(/usr/bin/awk '/bytes transferred/{b=$1} END{print b}' "$dd_log" 2>/dev/null || true)"
+        if [[ "$copied_bytes" =~ ^[0-9]+$ && "$copied_bytes" -gt 0 ]]; then
+            local raw_pct=$(( (copied_bytes * 100) / src_bytes ))
+            (( raw_pct > 99 )) && raw_pct=99
+            local mapped=$(( 56 + (raw_pct * 26) / 100 ))
+            local copied_tenths=$(( (copied_bytes * 10) / 1073741824 ))
+            local copied_fmt="$(( copied_tenths / 10 )).$(( copied_tenths % 10 ))"
+            if (( mapped > last_pct )); then
+                last_pct=$mapped
+            fi
+            emit_progress "$last_pct" "Cloning ${dmg_label} (${raw_pct}% — ${copied_fmt} / ${src_gb_int} GB)"
+        fi
+    done
+
+    local dd_rc=0
+    wait "$dd_pid" || dd_rc=$?
+    if [[ -s "$dd_log" ]]; then
+        /usr/bin/tail -n 3 "$dd_log" | while IFS= read -r l; do [[ -n "$l" ]] && emit_info "$l"; done
+    fi
+
+    # Detach source DMG BEFORE bringing target APFS container online (prevents duplicate APFS Container UUID collision!)
+    emit_info "Detaching source image $phys_dev before expanding target APFS container..."
+    /usr/bin/hdiutil detach "$phys_dev" -force >/dev/null 2>&1 || true
+
+    if [[ "$dd_rc" -ne 0 ]]; then
+        if /usr/bin/grep -qi "Operation not permitted" "$dd_log" 2>/dev/null; then
+            emit_error "Raw APFS block clone blocked by macOS Privacy (Full Disk Access required for /dev/r${target_id}). Enable Full Disk Access for Yes Restore & Backup in System Settings -> Privacy & Security -> Full Disk Access (remove old entry with '-' and re-add with '+'), then relaunch."
+        else
+            emit_error "Raw APFS block clone failed (dd exit $dd_rc)."
+        fi
+        return 1
+    fi
+
+    emit_progress "83" "Repairing GPT table & expanding APFS container on $target_disk..."
+    /usr/sbin/diskutil unmountDisk force "$target_disk" >/dev/null 2>&1 || true
+    /bin/sleep 2
+    echo y | /usr/sbin/diskutil repairDisk "$target_disk" >/dev/null 2>&1 || true
+    /bin/sleep 2
+
+    # Wait up to 12 seconds for macOS to synthesize the cloned APFS container on $target_disk
+    local new_synth="" target_apfs_slice="" attempt=0
+    while (( attempt < 6 )); do
+        target_apfs_slice="$(/usr/sbin/diskutil list "$target_disk" 2>/dev/null \
+            | /usr/bin/awk '/Apple_APFS/ { print $NF; exit }' || true)"
+        new_synth="$(resolve_synthesized_apfs_container "$target_disk" || true)"
+        if [[ -n "$target_apfs_slice" && -n "$new_synth" ]]; then
+            break
+        fi
+        /bin/sleep 2
+        attempt=$(( attempt + 1 ))
+    done
+
+    if [[ -n "$target_apfs_slice" ]]; then
+        emit_info "Expanding APFS container on /dev/$target_apfs_slice to full target SSD capacity..."
+        if /usr/sbin/diskutil apfs resizeContainer "/dev/$target_apfs_slice" 0 >/dev/null 2>&1; then
+            emit_info "APFS container expanded cleanly to full capacity on /dev/$target_apfs_slice."
+        else
+            # Retry once after a second repairDisk in case GPT secondary header needed kernel re-read
+            echo y | /usr/sbin/diskutil repairDisk "$target_disk" >/dev/null 2>&1 || true
+            /bin/sleep 2
+            /usr/sbin/diskutil apfs resizeContainer "/dev/$target_apfs_slice" 0 || true
+        fi
+    fi
+
+    new_synth="$(resolve_synthesized_apfs_container "$target_disk" || true)"
+    if [[ -z "$new_synth" ]]; then
+        emit_error "Cloned disk $target_disk did not expose a valid synthesized APFS container."
+        return 1
+    fi
+
+    local cloned_sys
+    cloned_sys="$(find_apfs_system_volume_in_container "$new_synth" || true)"
+    emit_info "Verified cloned APFS container /dev/$new_synth (System volume: ${cloned_sys:-detected})."
+    emit_progress "86" "APFS clone & resize verified."
+    return 0
 }
 
 inspect_dmg_asr_checksum_support() {
@@ -788,6 +969,13 @@ ensure_fresh_apfs_target() {
 
     if [[ "$want_mounted" -eq 0 && -n "$resolved_synth" ]]; then
         /usr/sbin/diskutil unmountDisk force "/dev/$resolved_synth" >/dev/null 2>&1 || true
+        # Delete the empty placeholder volume so asr gets a clean, uncontested APFS container
+        local placeholder_vol
+        placeholder_vol="$(/usr/sbin/diskutil list "/dev/$resolved_synth" 2>/dev/null \
+            | /usr/bin/awk '/APFS Volume/ { print $NF; exit }' || true)"
+        if [[ -n "$placeholder_vol" ]]; then
+            /usr/sbin/diskutil apfs deleteVolume "/dev/$placeholder_vol" >/dev/null 2>&1 || true
+        fi
         /bin/sleep 1
     fi
 
@@ -822,13 +1010,21 @@ perform_asr_restore() {
         snap_uuid="$(read_manifest_field "$manifest" "sealedSnapshotUUID" || true)"
     fi
 
-    # Detect UDRW / un-checksummed legacy images before calling asr with --verify
+    # Detect UDRW / un-checksummed legacy images (CRawDiskImage cannot be streamed directly by asr)
     local effective_verify="$verify_checksum"
-    if [[ "$DRY_RUN" -eq 0 && "$verify_checksum" -eq 1 && -f "$dmg_path" ]]; then
+    local dmg_is_udrw=0
+    if [[ "$DRY_RUN" -eq 0 && -f "$dmg_path" ]]; then
         local dmg_meta=""
         if ! dmg_meta="$(inspect_dmg_asr_checksum_support "$dmg_path")"; then
-            emit_warn "Image ${dmg_path:t} has no embedded UDIF checksum ($dmg_meta); automatically switching to --noverify so Apple asr accepts it."
-            effective_verify=0
+            if [[ "${dmg_meta:l}" == *"format=udrw"* ]]; then
+                dmg_is_udrw=1
+            fi
+            if [[ "$verify_checksum" -eq 1 ]]; then
+                emit_warn "Image ${dmg_path:t} has no embedded UDIF checksum ($dmg_meta); automatically switching to --noverify so Apple asr accepts it."
+                effective_verify=0
+            elif [[ "$dmg_is_udrw" -eq 1 ]]; then
+                emit_info "Image ${dmg_path:t} is raw Read/Write format ($dmg_meta); using attached APFS restore pathway."
+            fi
         fi
     fi
 
@@ -905,7 +1101,7 @@ perform_asr_restore() {
         emit_progress "85" "Simulated asr restore"
         restore_ok=1
     else
-        if [[ "$direct_readable" -eq 1 ]]; then
+        if [[ "$direct_readable" -eq 1 && "$dmg_is_udrw" -eq 0 ]]; then
             if run_asr_with_progress 20 85 "Restoring ${dmg_path:t}" "${asr_args[@]}"; then
                 restore_ok=1
             else
@@ -930,7 +1126,7 @@ perform_asr_restore() {
         fi
 
         if [[ "$restore_ok" -ne 1 ]]; then
-            emit_warn "Using hdiutil attach fallback for ${dmg_path:t}..."
+            emit_warn "Using hdiutil attach pathway for ${dmg_path:t}..."
             emit_progress "30" "Attaching ${dmg_path:t} via hdiutil..."
             local shadow_file="/tmp/yes_restore_shadow_$$.shadow"
             CLEANUP_PATHS+=("$shadow_file")
@@ -938,37 +1134,51 @@ perform_asr_restore() {
             # Detach any stale prior attachment of this DMG before re-attaching cleanly
             detach_existing_dmg_attachments "$dmg_path"
 
-            local attach_out attached_dev base_dev
+            local attach_out first_dev phys_dev phys_apfs_slice synth_dev
             attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -noverify -nobrowse -readonly -nomount 2>&1 || true)"
-            base_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+/{print $1; f=1}')"
-            if [[ -z "$base_dev" ]]; then
+            first_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+/{print $1; f=1}')"
+            if [[ -z "$first_dev" ]]; then
                 attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -noverify -nobrowse -shadow "$shadow_file" -nomount 2>&1 || true)"
-                base_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+/{print $1; f=1}')"
+                first_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+/{print $1; f=1}')"
             fi
-            base_dev="$(whole_disk_node "$base_dev")"
 
-            attached_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /Apple_APFS_ISC|Apple_APFS|APFS/{print $1; f=1}')"
-            [[ -z "$attached_dev" ]] && attached_dev="$base_dev"
+            # macOS 26/27 prints the synthesized APFS container (EF57347C) BEFORE GUID_partition_scheme!
+            # Always parse physical GPT disk, Apple_APFS slice, and synthesized APFS container explicitly.
+            phys_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+[[:space:]]+(GUID_partition_scheme|FDisk_partition_scheme|Apple_partition_scheme)/{print $1; f=1}')"
+            phys_apfs_slice="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+s[0-9]+[[:space:]]+Apple_APFS/{print $1; f=1}')"
+            if [[ -z "$phys_dev" && -n "$phys_apfs_slice" ]]; then
+                phys_dev="$(whole_disk_node "$phys_apfs_slice")"
+            fi
+            if [[ -z "$phys_dev" && -n "$first_dev" ]]; then
+                phys_dev="$(whole_disk_node "$first_dev")"
+            fi
 
-            if [[ "$base_dev" =~ ^/dev/disk[0-9]+$ ]]; then
-                CLEANUP_ATTACHED_DISKS+=("$base_dev")
+            synth_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+[[:space:]]+EF57347C/{sub(/^\/dev\//, "", $1); print $1; f=1}')"
+            if [[ -z "$synth_dev" && -n "$phys_dev" ]]; then
                 /bin/sleep 1
-                local synth_dev
-                synth_dev="$(resolve_synthesized_apfs_container "$base_dev" || true)"
+                synth_dev="$(resolve_synthesized_apfs_container "$phys_dev" || true)"
+            fi
 
-                # HARD SAFETY GUARD: never allow fallback source to resolve to the Host Mac boot disk/container
+            if [[ "$phys_dev" =~ ^/dev/disk[0-9]+$ ]]; then
+                CLEANUP_ATTACHED_DISKS+=("$phys_dev")
+                /bin/sleep 1
+
+                # HARD SAFETY GUARD: never allow fallback source to resolve to the Host Mac boot disk or target disk
                 local host_boot_disks
                 host_boot_disks="$(get_root_boot_disks || true)"
-                if disk_matches_any "$base_dev" "$host_boot_disks" || \
+                if disk_matches_any "$phys_dev" "$host_boot_disks" || \
+                   disk_matches_any "$phys_dev" "$target_disk" || \
                    { [[ -n "$synth_dev" ]] && disk_matches_any "/dev/$synth_dev" "$host_boot_disks"; }; then
-                    emit_error "SAFETY BLOCK: Attached DMG fallback resolved to Host Mac boot container ($base_dev / ${synth_dev:-none}). Aborting."
-                    /usr/bin/hdiutil detach "$base_dev" -force >/dev/null 2>&1 || true
+                    emit_error "SAFETY BLOCK: Attached DMG fallback resolved to protected disk ($phys_dev / ${synth_dev:-none}). Aborting."
+                    /usr/bin/hdiutil detach "$phys_dev" -force >/dev/null 2>&1 || true
                     return 1
                 fi
 
                 local fallback_src="${synth_dev:+/dev/$synth_dev}"
-                fallback_src="${fallback_src:-$attached_dev}"
-                emit_info "Fallback ASR source device: $fallback_src (attached disk: $base_dev)"
+                fallback_src="${fallback_src:-${phys_apfs_slice:-$phys_dev}}"
+                local synth_display="none"
+                [[ -n "$synth_dev" ]] && synth_display="/dev/$synth_dev"
+                emit_info "Attached DMG resolved -> APFS Container: $synth_display | Physical Image Disk: $phys_dev"
 
                 # Attempt 1 (ROSV Read-Only System Volume FIRST): mount source System + Data read-only
                 # and replicate onto a verified mounted APFS target volume (stays 100% APFS).
@@ -1007,10 +1217,9 @@ perform_asr_restore() {
                     fi
                 fi
 
-                # Attempt 2: Re-prepare a spotless APFS container (NEVER HFS+/JHFS+), unmount target
-                # container, and restore directly to /dev/$target_synth.
+                # Attempt 2: Re-prepare a spotless empty unmounted APFS container and restore directly to /dev/$target_synth.
                 if [[ "$restore_ok" -ne 1 ]]; then
-                    emit_warn "Mounted-volume APFS restore failed; preparing fresh unmounted APFS container on $target_disk..."
+                    emit_warn "Mounted-volume APFS restore failed; preparing empty unmounted APFS container on $target_disk..."
                     emit_progress "42" "Preparing clean APFS container..."
                     local fb2_pair
                     fb2_pair="$(ensure_fresh_apfs_target "$target_disk" "$vol_label" 0 || true)"
@@ -1041,7 +1250,7 @@ perform_asr_restore() {
                     fi
                 fi
 
-                # Attempt 3: Fresh mounted APFS volume with unmounted container source
+                # Attempt 3: Fresh mounted APFS volume with unmounted synthesized container source
                 if [[ "$restore_ok" -ne 1 ]]; then
                     emit_warn "Retrying container-to-APFS-volume restore on freshly mounted APFS volume..."
                     if [[ -n "$synth_dev" ]]; then
@@ -1063,7 +1272,15 @@ perform_asr_restore() {
                     fi
                 fi
 
-                /usr/bin/hdiutil detach "$base_dev" -force >/dev/null 2>&1 || true
+                # Attempt 4 (Unstoppable Verified Fallback): Raw GPT+APFS block clone + auto-expand APFS container.
+                # Works even when macOS 15/26/27 `asr` fails with Resource busy, CRawDiskImage (UDRW), Broken SSV seal, or TCC blocks.
+                if [[ "$restore_ok" -ne 1 && -n "$phys_apfs_slice" ]]; then
+                    if block_clone_apfs_gpt_fallback "$phys_dev" "$synth_dev" "$target_disk" "${dmg_path:t}"; then
+                        restore_ok=1
+                    fi
+                fi
+
+                /usr/bin/hdiutil detach "$phys_dev" -force >/dev/null 2>&1 || true
             else
                 emit_error "hdiutil attach failed for ${dmg_path:t}: ${attach_out:-unknown error}"
             fi

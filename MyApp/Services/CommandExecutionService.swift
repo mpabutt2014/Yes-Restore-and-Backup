@@ -5,6 +5,7 @@
 //  Developed by Muhammad Muzammal Ashraf
 //
 
+import AppKit
 import Foundation
 import os
 
@@ -53,8 +54,126 @@ nonisolated struct EngineBatchJobSpec: Sendable {
     let arguments: [String]
 }
 
+/// Native AppKit administrator authentication & Full Disk Access pre-flight guard.
+/// Elevates via direct child `/usr/bin/sudo -k -S -p ""` instead of `osascript ... with administrator privileges`
+/// (`com.apple.authtrampoline`) so macOS preserves `Yes Restore & Backup.app` as the TCC Responsible Process
+/// and inherits Full Disk Access for `asr`, `diskutil`, and raw `/dev/disk*` operations.
+enum AdminElevationPrompt {
+    @MainActor
+    static func confirmFullDiskAccessIfNeeded() -> Bool {
+        if PermissionManagerService.checkFullDiskAccess() {
+            return true
+        }
+
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Full Disk Access Required for macOS Disk Operations"
+        alert.informativeText = """
+        macOS blocks Apple Software Restore (asr) and raw disk access (/dev/disk*) with 'Resource busy' or 'Operation not permitted' unless Yes Restore & Backup has Full Disk Access.
+
+        To enable (takes 10 seconds):
+        1. Click "Open Full Disk Access Settings" below
+        2. If "Yes Restore & Backup" is already listed from an older version, select it and click "–" to remove it
+        3. Click "+" and add Yes Restore & Backup.app, then quit & reopen the app.
+        """
+        alert.addButton(withTitle: "Open Full Disk Access Settings")
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Continue Anyway")
+
+        let response = alert.runModal()
+        switch response {
+        case .alertFirstButtonReturn:
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                NSWorkspace.shared.open(url)
+            }
+            return false
+        case .alertThirdButtonReturn:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Prompts for the macOS administrator password with a native secure text field and validates it
+    /// against `/usr/bin/sudo -k -S -p "" -v` before returning. Returns `nil` if cancelled.
+    @MainActor
+    static func requestValidatedAdminPassword(reason: String) async -> String? {
+        var lastError: String? = nil
+
+        for attempt in 1...3 {
+            NSApp.activate()
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "Administrator Authentication Required"
+            if let lastError {
+                alert.informativeText = "\(reason)\n\n\(lastError) (Attempt \(attempt) of 3)"
+            } else {
+                alert.informativeText = "\(reason)\n\nEnter your macOS login password. Elevation uses direct sudo so Full Disk Access is preserved for asr and disk imaging."
+            }
+
+            let secureField = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+            secureField.placeholderString = "Administrator Password"
+            alert.accessoryView = secureField
+            alert.addButton(withTitle: "Authenticate")
+            alert.addButton(withTitle: "Cancel")
+            alert.window.initialFirstResponder = secureField
+
+            let response = alert.runModal()
+            guard response == .alertFirstButtonReturn else {
+                return nil
+            }
+
+            let candidate = secureField.stringValue
+            secureField.stringValue = ""
+            guard !candidate.isEmpty else {
+                lastError = "Password cannot be empty."
+                continue
+            }
+
+            let isValid = await Task.detached(priority: .userInitiated) {
+                Self.validateSudoPassword(candidate)
+            }.value
+
+            if isValid {
+                return candidate
+            }
+            lastError = "Incorrect administrator password. Please try again."
+        }
+
+        return nil
+    }
+
+    nonisolated static func validateSudoPassword(_ password: String) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        process.arguments = ["-k", "-S", "-p", "", "-v"]
+        let inPipe = Pipe()
+        process.standardInput = inPipe
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+
+        do {
+            try process.run()
+            if let data = (password + "\n").data(using: .utf8) {
+                try? inPipe.fileHandleForWriting.write(contentsOf: data)
+            }
+            try? inPipe.fileHandleForWriting.close()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        } catch {
+            try? inPipe.fileHandleForWriting.close()
+            return false
+        }
+    }
+
+    nonisolated static func sudoArguments(forScriptPath scriptPath: String) -> [String] {
+        ["-k", "-S", "-p", "", "--", "/bin/zsh", "-f", scriptPath]
+    }
+}
+
 /// Executes the bundled `macdeploy.sh` engine with live streaming output, supporting both
-/// single jobs and single-prompt multi-Mac parallel batches with portable macOS admin elevation.
+/// single jobs and single-prompt multi-Mac parallel batches with TCC-preserving direct `sudo` elevation.
 actor CommandExecutionService {
     private var activeProcesses: [UUID: Process] = [:]
     private var singleCancelFlags: [UUID: URL] = [:]
@@ -70,7 +189,7 @@ actor CommandExecutionService {
         if let flagURL = singleCancelFlags[id] {
             FileManager.default.createFile(atPath: flagURL.path, contents: Data("1".utf8))
             singleCancelFlags.removeValue(forKey: id)
-            // Allow the privileged root runner a short grace window to SIGTERM/SIGKILL its child tree before terminating osascript
+            // Allow the privileged root runner a short grace window to SIGTERM/SIGKILL its child tree
             let proc = activeProcesses[id]
             Task {
                 try? await Task.sleep(for: .milliseconds(1500))
@@ -103,7 +222,6 @@ actor CommandExecutionService {
         batchProcesses.removeAll()
 
         if hadPrivilegedFlags {
-            // Give root runners a brief window to recursively stop child asr/hdiutil trees before terminating osascript
             Task {
                 try? await Task.sleep(for: .milliseconds(1200))
                 for proc in remainingActive where proc.isRunning {
@@ -153,7 +271,7 @@ actor CommandExecutionService {
     }
 
     /// Runs multiple `macdeploy.sh` jobs concurrently. When `requiresAdmin == true` and more than 1 job
-    /// is queued, launches all jobs inside ONE single macOS Administrator password prompt, streaming
+    /// is queued, launches all jobs inside ONE single TCC-preserving `sudo` invocation, streaming
     /// isolated per-job logs and supporting individual per-job cancellation.
     func runBundledEngineBatch(
         specs: [EngineBatchJobSpec],
@@ -201,7 +319,26 @@ actor CommandExecutionService {
             return
         }
 
-        // Single-prompt privileged parallel batch coordinator
+        let fdaProceed = await AdminElevationPrompt.confirmFullDiskAccessIfNeeded()
+        guard fdaProceed else {
+            for spec in specs {
+                onEvent(spec.jobID, .warning("Operation paused — enable Full Disk Access for Yes Restore & Backup in System Settings and relaunch the app."))
+                onJobFinished(spec.jobID, 126)
+            }
+            return
+        }
+
+        guard let adminPassword = await AdminElevationPrompt.requestValidatedAdminPassword(
+            reason: "Authorize parallel macOS restore/imaging batch (\(specs.count) jobs)."
+        ) else {
+            for spec in specs {
+                onEvent(spec.jobID, .warning("Administrator authorization cancelled by user."))
+                onJobFinished(spec.jobID, 128)
+            }
+            return
+        }
+
+        // Single-prompt privileged parallel batch coordinator via direct TCC-preserving sudo
         let batchID = UUID()
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("YesRestoreBatch-\(batchID.uuidString)", isDirectory: true)
@@ -350,12 +487,12 @@ actor CommandExecutionService {
             }
         }
 
-        let appleScript = "do shell script \(Self.appleScriptStringLiteral(coordinatorURL.path)) with administrator privileges"
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", appleScript]
-        process.standardInput = FileHandle.nullDevice
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        process.arguments = AdminElevationPrompt.sudoArguments(forScriptPath: coordinatorURL.path)
+        let inPipe = Pipe()
         let errPipe = Pipe()
+        process.standardInput = inPipe
         process.standardOutput = FileHandle.nullDevice
         process.standardError = errPipe
         batchProcesses[batchID] = process
@@ -397,12 +534,17 @@ actor CommandExecutionService {
 
             do {
                 try process.run()
+                if let pwData = (adminPassword + "\n").data(using: .utf8) {
+                    try? inPipe.fileHandleForWriting.write(contentsOf: pwData)
+                }
+                try? inPipe.fileHandleForWriting.close()
                 try? errPipe.fileHandleForWriting.close()
             } catch {
+                try? inPipe.fileHandleForWriting.close()
                 try? errPipe.fileHandleForWriting.close()
                 try? errPipe.fileHandleForReading.close()
                 for spec in specs {
-                    onEvent(spec.jobID, .error("Failed to launch administrator prompt: \(error.localizedDescription)"))
+                    onEvent(spec.jobID, .error("Failed to launch privileged sudo batch: \(error.localizedDescription)"))
                 }
                 self.clearBatchProcess(id: batchID)
                 resumeOnce(1)
@@ -413,7 +555,7 @@ actor CommandExecutionService {
         tailTask.cancel()
         drainBatchLogs()
 
-        // Drain any remaining unnotified jobs (e.g., if user clicked Cancel on macOS Admin prompt)
+        // Drain any remaining unnotified jobs
         for spec in specs {
             if let exitURL = jobExitURLs[spec.jobID],
                let raw = try? String(contentsOf: exitURL, encoding: .utf8),
@@ -545,14 +687,28 @@ actor CommandExecutionService {
         }
     }
 
-    /// Runs a command with native macOS admin authentication (`osascript`), streaming live
-    /// output from a private temporary log file (`0700`) with clean cancel-flag process-tree termination.
+    /// Runs a command with direct TCC-preserving `sudo` elevation (bypassing `com.apple.authtrampoline`),
+    /// streaming live output from a private temporary log file (`0700`) with clean cancel-flag termination.
     private func runPrivileged(
         jobID: UUID,
         scriptPath: String,
         arguments: [String],
         onEvent: @escaping @Sendable (EngineStreamEvent) -> Void
     ) async -> Int32 {
+        let fdaProceed = await AdminElevationPrompt.confirmFullDiskAccessIfNeeded()
+        guard fdaProceed else {
+            onEvent(.warning("Operation paused — enable Full Disk Access for Yes Restore & Backup in System Settings and relaunch the app."))
+            return 126
+        }
+
+        let cmdSummary = arguments.first.map { "macdeploy \($0)" } ?? "privileged disk operation"
+        guard let adminPassword = await AdminElevationPrompt.requestValidatedAdminPassword(
+            reason: "Authorize \(cmdSummary) on this Mac."
+        ) else {
+            onEvent(.warning("Administrator authorization cancelled by user."))
+            return 128
+        }
+
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("YesRestoreBackup-\(jobID.uuidString)", isDirectory: true)
         let runnerURL = tempDir.appendingPathComponent("runner.sh")
@@ -566,7 +722,6 @@ actor CommandExecutionService {
 
             let quotedArgs = ([scriptPath] + arguments).map { Self.shellQuote($0) }.joined(separator: " ")
             let qCancel = Self.shellQuote(cancelURL.path)
-            // Redirect strictly to stream.log (NOT tee) so osascript never captures and re-dumps the full log on non-zero exit
             let runnerBody = """
             #!/bin/zsh -f
             export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
@@ -661,12 +816,12 @@ actor CommandExecutionService {
             }
         }
 
-        let appleScript = "do shell script \(Self.appleScriptStringLiteral(runnerURL.path)) with administrator privileges"
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", appleScript]
-        process.standardInput = FileHandle.nullDevice
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        process.arguments = AdminElevationPrompt.sudoArguments(forScriptPath: runnerURL.path)
+        let inPipe = Pipe()
         let errPipe = Pipe()
+        process.standardInput = inPipe
         process.standardOutput = FileHandle.nullDevice
         process.standardError = errPipe
         activeProcesses[jobID] = process
@@ -702,11 +857,16 @@ actor CommandExecutionService {
             }
             do {
                 try process.run()
+                if let pwData = (adminPassword + "\n").data(using: .utf8) {
+                    try? inPipe.fileHandleForWriting.write(contentsOf: pwData)
+                }
+                try? inPipe.fileHandleForWriting.close()
                 try? errPipe.fileHandleForWriting.close()
             } catch {
+                try? inPipe.fileHandleForWriting.close()
                 try? errPipe.fileHandleForWriting.close()
                 try? errPipe.fileHandleForReading.close()
-                onEvent(.error("Failed to launch administrator prompt: \(error.localizedDescription)"))
+                onEvent(.error("Failed to launch privileged sudo runner: \(error.localizedDescription)"))
                 self.clearProcess(id: jobID)
                 resumeOnce(1)
             }
@@ -718,8 +878,8 @@ actor CommandExecutionService {
         return exitCode
     }
 
-    /// Filters raw `osascript` stderr so user cancellations produce clean warnings and
-    /// redundant AppleScript `execution error:` wrappers do not duplicate already-streamed logs.
+    /// Filters raw privileged runner (`sudo` / `osascript`) stderr so user cancellations produce clean
+    /// warnings and redundant wrappers do not duplicate already-streamed engine logs.
     nonisolated static func formatPrivilegedStderr(_ raw: String, hadStreamOutput: Bool) -> EngineStreamEvent? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }

@@ -938,7 +938,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.2.7\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.2.8\""))
         #expect(scriptSource.contains("whole_disk_node()"))
         #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
@@ -1011,7 +1011,7 @@ struct YesRestoreBackupTests {
         let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         #expect(recoverySource.hasPrefix("#!/bin/bash"))
-        #expect(recoverySource.contains("ENGINE_VERSION=\"2.2.7\""))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"2.2.8\""))
         #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
         #expect(!recoverySource.contains("exec /bin/zsh"))
         #expect(!recoverySource.contains("${0:A"))
@@ -1058,7 +1058,7 @@ struct YesRestoreBackupTests {
         #expect(launcherSyntax == 0)
     }
 
-    // MARK: - v2.2.7 Comprehensive Deep Audit & Regression Tests
+    // MARK: - v2.2.8 Comprehensive Deep Audit & Regression Tests
 
     @Test func catalogJSONAndTSVParityAndZeroAppleSilicon() throws {
         let appBundle = Bundle(for: AppController.self)
@@ -1314,7 +1314,7 @@ struct YesRestoreBackupTests {
         #expect(rc == 0)
         let lines = outLock.withLock { $0 }
         #expect(lines.contains(where: { $0.contains("44 models mapped") }))
-        #expect(lines.contains(where: { $0.contains("v2.2.7") }))
+        #expect(lines.contains(where: { $0.contains("v2.2.8") }))
     }
 
     @Test func imageLibrarySelfImportSafetyRenameTraversalAndSHA256() async throws {
@@ -1570,5 +1570,44 @@ struct YesRestoreBackupTests {
         #expect(sleepMgr.isPreventingSleep == true)
         sleepMgr.endActivity()
         #expect(sleepMgr.isPreventingSleep == false)
+    }
+
+    // MARK: - v2.2.8 TCC-Preserving Direct sudo & UDRW APFS Restore Regression Tests
+
+    @Test func tccPreservingSudoElevationAndV228RestoreHardeningPass() async throws {
+        // 1. Direct sudo arguments preserve parent app TCC attribution (zero authtrampoline)
+        let args = AdminElevationPrompt.sudoArguments(forScriptPath: "/tmp/runner.sh")
+        #expect(args == ["-k", "-S", "-p", "", "--", "/bin/zsh", "-f", "/tmp/runner.sh"])
+
+        // 2. Full Disk Access probe returns cleanly without throwing
+        _ = PermissionManagerService.checkFullDiskAccess()
+
+        // 3. macdeploy.sh & recovery_restore.sh include macOS 26/27 APFS-first hdiutil parsing + UDRW block-clone fallback
+        let appBundle = Bundle(for: AppController.self)
+        let macdeployURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
+        let recoveryURL = try #require(appBundle.url(forResource: "recovery_restore", withExtension: "sh"))
+        let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
+        let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
+
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.2.8\""))
+        #expect(macdeploySrc.contains("block_clone_apfs_gpt_fallback()"))
+        #expect(macdeploySrc.contains("find_apfs_system_volume_in_container()"))
+        #expect(macdeploySrc.contains("find_apfs_data_volume_in_container()"))
+        #expect(macdeploySrc.contains("GUID_partition_scheme"))
+        #expect(macdeploySrc.contains("EF57347C"))
+        #expect(macdeploySrc.contains("dmg_is_udrw"))
+        #expect(!macdeploySrc.contains("${synth_dev:+/dev/$synth_dev}${synth_dev:-none}"))
+
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.2.8\""))
+        #expect(recoverySrc.contains("/bin/dd if=\"/dev/r${phys_id}\" of=\"/dev/r${target_id}\" bs=4m"))
+        #expect(recoverySrc.contains("diskutil apfs resizeContainer"))
+        #expect(recoverySrc.contains("GUID_partition_scheme"))
+
+        // 4. Both scripts pass strict syntax validation
+        let executor = CommandExecutionService()
+        let zshRC = await executor.runUnprivileged(executable: "/bin/zsh", arguments: ["-f", "-n", macdeployURL.path]) { _ in }
+        let bashRC = await executor.runUnprivileged(executable: "/bin/bash", arguments: ["--noprofile", "--norc", "-n", recoveryURL.path]) { _ in }
+        #expect(zshRC == 0)
+        #expect(bashRC == 0)
     }
 }

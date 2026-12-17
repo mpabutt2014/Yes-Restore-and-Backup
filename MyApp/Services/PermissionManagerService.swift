@@ -6,6 +6,7 @@
 //
 
 import AppKit
+import Darwin
 import Foundation
 import UserNotifications
 
@@ -23,10 +24,10 @@ nonisolated struct PermissionManagerService: Sendable {
                 ManagedPermissionItem(
                     id: .fullDiskAccess,
                     title: "Full Disk Access",
-                    subtitle: "Required for reading APFS snapshots, Preboot/Cryptexes, and streaming external-drive DMGs/audit logs during privileged root restores without Operation Not Permitted errors.",
+                    subtitle: "Required so macOS lets elevated asr, diskutil, and raw block-clone tools access /dev/disk* and external-drive DMGs without 'Resource busy' or 'Operation not permitted' errors.",
                     detail: fdaGranted
-                        ? "Granted — direct protected disk inspection is active."
-                        : "Not granted. Add 'Yes Restore & Backup.app' in System Settings → Privacy & Security → Full Disk Access.",
+                        ? "Granted — direct protected disk access is active and inherited by sudo restores."
+                        : "Not granted. In System Settings → Privacy & Security → Full Disk Access, click '–' to remove any older entry, click '+' to add 'Yes Restore & Backup.app', then quit & reopen.",
                     state: fdaGranted ? .granted : .actionRequired,
                     systemSettingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
                     canRequestDirectly: false,
@@ -92,18 +93,18 @@ nonisolated struct PermissionManagerService: Sendable {
                 )
             )
 
-            // 4. Administrator Elevation (osascript)
-            let osascriptAvailable = FileManager.default.isExecutableFile(atPath: "/usr/bin/osascript")
+            // 4. Administrator Elevation (TCC-Preserving Direct sudo)
+            let sudoAvailable = FileManager.default.isExecutableFile(atPath: "/usr/bin/sudo")
             items.append(
                 ManagedPermissionItem(
                     id: .adminAutomation,
-                    title: "Administrator Privileges & Automation",
-                    subtitle: "Used on demand to run root diskutil erase, asr restore, and createinstallmedia securely.",
-                    detail: osascriptAvailable
-                        ? "Ready — macOS will prompt for your admin password when running destructive disk actions."
-                        : "/usr/bin/osascript is unavailable on this system.",
-                    state: osascriptAvailable ? .granted : .unavailable,
-                    systemSettingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
+                    title: "Administrator Privileges (TCC-Preserving sudo)",
+                    subtitle: "Runs root diskutil, asr, and raw disk clone directly under Yes Restore & Backup (bypassing authtrampoline) so Full Disk Access is inherited.",
+                    detail: sudoAvailable
+                        ? "Ready — direct sudo elevation preserves Full Disk Access for asr and /dev/disk* operations."
+                        : "/usr/bin/sudo is unavailable on this system.",
+                    state: sudoAvailable ? .granted : .unavailable,
+                    systemSettingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
                     canRequestDirectly: true,
                     canAutoFix: false
                 )
@@ -156,42 +157,60 @@ nonisolated struct PermissionManagerService: Sendable {
         }
     }
 
-    /// Runs a harmless `id -u` check through macOS admin authentication so technicians can verify
-    /// elevation works cleanly without modifying any disks.
+    /// Runs a harmless `id -u` check through direct TCC-preserving `sudo` so technicians can verify
+    /// root elevation and Full Disk Access inheritance without modifying any disks.
     nonisolated func testAdministratorElevation() async -> (success: Bool, message: String) {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-                process.arguments = ["-e", "do shell script \"/usr/bin/id -u\" with administrator privileges"]
-                process.standardInput = FileHandle.nullDevice
-                let outPipe = Pipe()
-                let errPipe = Pipe()
-                process.standardOutput = outPipe
-                process.standardError = errPipe
-
-                do {
-                    try process.run()
-                    try? outPipe.fileHandleForWriting.close()
-                    try? errPipe.fileHandleForWriting.close()
-                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    try? outPipe.fileHandleForReading.close()
-                    try? errPipe.fileHandleForReading.close()
-                    process.waitUntilExit()
-
-                    if process.terminationStatus == 0 {
-                        let uid = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                        continuation.resume(returning: (uid == "0", uid == "0" ? "Administrator elevation verified (effective UID 0)." : "Unexpected UID: \(uid)"))
-                    } else {
-                        let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Cancelled or denied."
-                        continuation.resume(returning: (false, errMsg))
-                    }
-                } catch {
-                    continuation.resume(returning: (false, error.localizedDescription))
-                }
-            }
+        guard let password = await AdminElevationPrompt.requestValidatedAdminPassword(
+            reason: "Verify administrator elevation (direct TCC-preserving sudo) for Yes Restore & Backup."
+        ) else {
+            return (false, "Administrator elevation test cancelled by user.")
         }
+
+        return await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+            process.arguments = ["-k", "-S", "-p", "", "--", "/usr/bin/id", "-u"]
+            let inPipe = Pipe()
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            process.standardInput = inPipe
+            process.standardOutput = outPipe
+            process.standardError = errPipe
+
+            do {
+                try process.run()
+                if let pwData = (password + "\n").data(using: .utf8) {
+                    try? inPipe.fileHandleForWriting.write(contentsOf: pwData)
+                }
+                try? inPipe.fileHandleForWriting.close()
+                try? outPipe.fileHandleForWriting.close()
+                try? errPipe.fileHandleForWriting.close()
+
+                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                try? outPipe.fileHandleForReading.close()
+                try? errPipe.fileHandleForReading.close()
+                process.waitUntilExit()
+
+                if process.terminationStatus == 0 {
+                    let uid = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let fdaNote = Self.checkFullDiskAccess()
+                        ? "Full Disk Access active & inherited."
+                        : "Note: Full Disk Access is not yet enabled for this app build."
+                    return (
+                        uid == "0",
+                        uid == "0"
+                            ? "Direct sudo elevation verified (UID 0). \(fdaNote)"
+                            : "Unexpected UID: \(uid)"
+                    )
+                } else {
+                    let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Denied."
+                    return (false, errMsg)
+                }
+            } catch {
+                return (false, error.localizedDescription)
+            }
+        }.value
     }
 
     /// Sets `0o755` executable permissions on bundled `macdeploy.sh`, `recovery_restore.sh`, `sysprep.sh`, and any deployed root launcher.
@@ -235,6 +254,24 @@ nonisolated struct PermissionManagerService: Sendable {
         return (granted, items.count)
     }
 
+    /// Authoritative kernel-level Full Disk Access probe using `open(2)` on TCC-protected files.
+    /// Avoids false positives from `access(2)` / `isReadableFile`.
+    nonisolated static func checkFullDiskAccess() -> Bool {
+        let probePaths = [
+            "/Library/Application Support/com.apple.TCC/TCC.db",
+            NSHomeDirectory() + "/Library/Safari/CloudTabs.db",
+            NSHomeDirectory() + "/Library/Safari/Bookmarks.plist"
+        ]
+        for path in probePaths {
+            let fd = Darwin.open(path, O_RDONLY)
+            if fd >= 0 {
+                Darwin.close(fd)
+                return true
+            }
+        }
+        return false
+    }
+
     // MARK: - Private Probes
 
     private nonisolated func fetchNotificationAuthorizationStatus() async -> UNAuthorizationStatus {
@@ -244,20 +281,6 @@ nonisolated struct PermissionManagerService: Sendable {
                 continuation.resume(returning: settings.authorizationStatus)
             }
         }
-    }
-
-    private nonisolated static func checkFullDiskAccess() -> Bool {
-        let probePaths = [
-            "/Library/Application Support/com.apple.TCC/TCC.db",
-            NSHomeDirectory() + "/Library/Safari/CloudTabs.db"
-        ]
-        for path in probePaths {
-            if FileManager.default.fileExists(atPath: path),
-               FileManager.default.isReadableFile(atPath: path) {
-                return true
-            }
-        }
-        return false
     }
 
     private nonisolated static func checkCLIExecutableBits(activeDrivePath: String) -> (allExecutable: Bool, detail: String) {

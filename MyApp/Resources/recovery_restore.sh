@@ -13,7 +13,7 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.2.7"
+ENGINE_VERSION="2.2.8"
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
 
 detect_default_drive() {
@@ -618,6 +618,71 @@ cmd_restore() {
                     restore_ok=1
                 fi
             fi
+        fi
+    fi
+
+    # Fallback for raw UDRW / CRawDiskImage / busy APFS containers: attach read-only and block-clone GPT+APFS + expand
+    if [ "$restore_ok" -ne 1 ]; then
+        emit_warn "Direct asr failed (possible UDRW raw disk image or APFS Resource busy); attaching $dmg_name for fallback restore..."
+        local attach_out phys_dev synth_dev phys_apfs_slice
+        attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -noverify -nobrowse -readonly -nomount 2>&1 || true)"
+        phys_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+[[:space:]]+(GUID_partition_scheme|FDisk_partition_scheme|Apple_partition_scheme)/{print $1; f=1}')"
+        phys_apfs_slice="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+s[0-9]+[[:space:]]+Apple_APFS/{print $1; f=1}')"
+        if [ -z "$phys_dev" ] && [ -n "$phys_apfs_slice" ]; then
+            phys_dev="$(whole_disk_node "$phys_apfs_slice")"
+        fi
+        synth_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+[[:space:]]+EF57347C/{sub(/^\/dev\//, "", $1); print $1; f=1}')"
+        if [ -z "$synth_dev" ] && [ -n "$phys_dev" ]; then
+            /bin/sleep 1
+            synth_dev="$(resolve_synthesized_apfs_container "$phys_dev")"
+        fi
+
+        if [ -n "$phys_dev" ] && [ -n "$phys_apfs_slice" ]; then
+            local src_bytes tgt_bytes src_bs tgt_bs
+            src_bytes="$(get_disk_total_bytes "$phys_dev")"
+            tgt_bytes="$(get_disk_total_bytes "$target_disk")"
+            src_bs="$(/usr/sbin/diskutil info "$phys_dev" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Device Block Size:/{gsub(/[^0-9]/, "", $2); print $2; f=1}')"
+            tgt_bs="$(/usr/sbin/diskutil info "$target_disk" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Device Block Size:/{gsub(/[^0-9]/, "", $2); print $2; f=1}')"
+            if [ -n "$src_bytes" ] && [ "$src_bytes" -gt 0 ] && [ "${src_bs:-512}" = "${tgt_bs:-512}" ]; then
+                if [ -z "$tgt_bytes" ] || [ "$tgt_bytes" -eq 0 ] || [ "$src_bytes" -le "$tgt_bytes" ]; then
+                    emit_info "Cloning attached GPT+APFS image $phys_dev -> $target_disk and expanding APFS container..."
+                    [ -n "$synth_dev" ] && /usr/sbin/diskutil unmountDisk force "/dev/$synth_dev" >/dev/null 2>&1 || true
+                    /usr/sbin/diskutil unmountDisk force "$phys_dev" >/dev/null 2>&1 || true
+                    local lc
+                    for lc in $(resolve_all_synthesized_apfs_containers "$target_disk"); do
+                        /usr/sbin/diskutil unmountDisk force "/dev/$lc" >/dev/null 2>&1 || true
+                        /usr/sbin/diskutil apfs deleteContainer "/dev/$lc" >/dev/null 2>&1 || true
+                    done
+                    /usr/sbin/diskutil unmountDisk force "$target_disk" >/dev/null 2>&1 || true
+                    /bin/sleep 1
+
+                    local phys_id="${phys_dev#/dev/}"
+                    local target_id="${target_disk#/dev/}"
+                    if /bin/dd if="/dev/r${phys_id}" of="/dev/r${target_id}" bs=4m; then
+                        /usr/bin/hdiutil detach "$phys_dev" -force >/dev/null 2>&1 || true
+                        /usr/sbin/diskutil unmountDisk force "$target_disk" >/dev/null 2>&1 || true
+                        /bin/sleep 2
+                        echo y | /usr/sbin/diskutil repairDisk "$target_disk" >/dev/null 2>&1 || true
+                        /bin/sleep 2
+                        local target_apfs_slice=""
+                        target_apfs_slice="$(/usr/sbin/diskutil list "$target_disk" 2>/dev/null | /usr/bin/awk '/Apple_APFS/{print $NF; exit}')"
+                        if [ -n "$target_apfs_slice" ]; then
+                            /usr/sbin/diskutil apfs resizeContainer "/dev/$target_apfs_slice" 0 || true
+                        fi
+                        if [ -n "$(resolve_synthesized_apfs_container "$target_disk")" ]; then
+                            restore_ok=1
+                        fi
+                    else
+                        /usr/bin/hdiutil detach "$phys_dev" -force >/dev/null 2>&1 || true
+                    fi
+                else
+                    /usr/bin/hdiutil detach "$phys_dev" -force >/dev/null 2>&1 || true
+                fi
+            else
+                /usr/bin/hdiutil detach "$phys_dev" -force >/dev/null 2>&1 || true
+            fi
+        elif [ -n "$phys_dev" ]; then
+            /usr/bin/hdiutil detach "$phys_dev" -force >/dev/null 2>&1 || true
         fi
     fi
 
