@@ -1,12 +1,22 @@
 # Yes Restore & Backup
 
-**Standalone Intel Mac (`x86_64`) macOS Restore, Mixed-Model Parallel Target Disk Mode, APFS SSV Backup, External Drive / Bootable USB Installer & Recovery CLI Workbench**
+**Standalone Intel Mac (`x86_64`) macOS Restore, Mixed-Model Parallel Target Disk Mode, Target Disk Sysprep ("Hello" Screen), APFS SSV Backup, External Drive / Bootable USB Installer & Recovery CLI Workbench**
 
 > **Version:** `2.2.10`  
+> **Latest Release:** [GitHub Releases (`v2.2.10`)](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/latest)  
 > **Author:** Muhammad Muzammal Ashraf  
 > **Target Hardware:** Intel Mac Series (`x86_64`) exclusively (44 Intel models, 2013–2020, macOS 11 Big Sur through macOS 26 Tahoe). Apple Silicon M-series target Macs are excluded by design; **both Apple Silicon (`arm64`) and Intel (`x86_64`) Macs can run the Host Desktop App**.  
 > **Requirements:** macOS 14.0+ (SwiftUI Desktop App) · macOS Recovery (Zsh + Pure Bash 3.2 fallback) · **Zero third-party dependencies** (no Homebrew, Python, `jq`, or `mist-cli`).  
 > **Printable User Guide (PDF):** [docs/Yes_Restore_and_Backup_User_Guide.pdf](docs/Yes_Restore_and_Backup_User_Guide.pdf)
+
+---
+
+## What's New in `v2.2.10`
+
+- **Separate `Clean User Data & Sysprep (Hello Screen)` Button on the Restore Page (`v2.2.10`):** Select any restored Target Disk Mode Intel Mac (no OS `.dmg` needed) and wipe all existing user accounts (`UID >= 500`), `/Users/*` home folders, auto-login/keychain caches, Setup Assistant markers, and cached Preboot user records—while keeping macOS intact—so the Intel Mac boots straight to the clean macOS **"Hello"** Setup Assistant for fresh user creation. Powered by the new standalone [`macdeploy sysprep-target`](#12-sysprep-target--clean-user-data--sysprep-a-target-disk-mode-mac-to-hello-screen) CLI engine subcommand.
+- **macOS 26/27 Apple Silicon Host `asr` Hardening (`v2.2.9`):** Automatically attaches raw `UDRW` and read-only `.dmg` images with a temporary `-shadow` file (eliminating `EROFS` errors), streams live `PINF`/`PSTT`/`PSTP` progress, and verifies genuine APFS Sealed System Volume restores when Apple Silicon's `APFSContainerEFIEmbed` returns benign error `49197` on Intel targets.
+- **TCC-Preserving `sudo` Elevation & UDRW APFS Restore (`v2.2.8`):** Uses native `sudo -S -A` elevation (with `osascript` fallback) so `Yes Restore & Backup.app`'s Full Disk Access permission is inherited by `asr` and `hdiutil` without Apple `authtrampoline` TCC drops or `Resource busy` stalls.
+- **46 Automated Swift Testing Unit & Integration Tests:** Covers all 16 CLI subcommands, Pure Bash 3.2 Recovery fallback, 44-model Intel catalog parity, TCC-preserving elevation, `-shadow` attach + `49197` verification guard, and end-to-end `sysprep-target` verification with **0 errors and 0 compiler warnings**.
 
 ---
 
@@ -32,10 +42,10 @@
 
 | Component | Shell / Runtime | Where It Runs | Role |
 | :--- | :--- | :--- | :--- |
-| **`Yes Restore & Backup.app`** | SwiftUI (`arm64` + `x86_64`) | Full macOS 14.0+ (Apple Silicon & Intel Hosts) | Full GUI workbench: Parallel TDM Restore, 4-Tab Backup/Images/Installers Hub, Model Rules, Audit History & PDF QC Certificates, Permissions, Auto Updater |
+| **`Yes Restore & Backup.app`** | SwiftUI (`arm64` + `x86_64`) | Full macOS 14.0+ (Apple Silicon & Intel Hosts) | Full GUI workbench: Parallel TDM Restore, 1-Click Target Disk Clean Sysprep ("Hello" Screen), 4-Tab Backup/Images/Installers Hub, Model Rules, Audit History & PDF QC Certificates, Permissions, Auto Updater |
 | **`/Volumes/<drive>/macdeploy`** | `/bin/bash` smart launcher | Full macOS Terminal & **every** Intel macOS Recovery | Auto-selects `macdeploy.sh` when `/bin/zsh` exists, or transparently falls back to `recovery_restore.sh` (Pure Bash 3.2) on older Recovery images lacking `/bin/zsh` |
-| **`macdeploy.sh`** | `/bin/zsh -f` | Full macOS Terminal & modern macOS Recovery (Catalina 10.15+) | Full 15-command CLI engine powering both the GUI and terminal automation |
-| **`recovery_restore.sh`** | `/bin/bash` (Bash 3.2) | **All** Intel macOS Recovery environments (High Sierra 10.13 – Tahoe 26+) | Lightweight Pure Bash 3.2 Recovery fallback for `menu`, `info`, `restore`, and `logs` |
+| **`macdeploy.sh`** | `/bin/zsh -f` | Full macOS Terminal & modern macOS Recovery (Catalina 10.15+) | Full **16-command** CLI engine (`v2.2.10`) powering both the GUI and terminal automation |
+| **`recovery_restore.sh`** | `/bin/bash` (Bash 3.2) | **All** Intel macOS Recovery environments (High Sierra 10.13 – Tahoe 26+) | Lightweight Pure Bash 3.2 Recovery fallback (`v2.2.10`) for `menu`, `info`, `restore`, and `logs` |
 | **`sysprep.sh`** | `/bin/zsh` | Full macOS (on a freshly prepared Intel master Mac) | Safe OOBE / *"Hello"* screen reset (removes temp user, `.AppleSetupDone`, NVRAM `boot-args`, local snapshots, Trash) without breaking SIP |
 
 ---
@@ -48,7 +58,7 @@ When you click **Deploy App & CLI to Drive** in the app (e.g., to `/Volumes/os`)
 /Volumes/os/
 ├── Yes Restore & Backup.app/          # Standalone Universal macOS app + bundled CLI & 44-model Intel catalog
 │   └── Contents/Resources/
-│       ├── macdeploy.sh               # Full Zsh CLI engine (v2.2.10)
+│       ├── macdeploy.sh               # Full 16-command Zsh CLI engine (v2.2.10)
 │       ├── recovery_restore.sh        # Pure Bash 3.2 Recovery fallback engine (v2.2.10)
 │       ├── sysprep.sh                 # Safe OOBE "Hello"-screen sysprep script
 │       ├── intel_models.json          # 44 Intel Mac models (SwiftUI app)
@@ -69,12 +79,12 @@ When you click **Deploy App & CLI to Drive** in the app (e.g., to `/Volumes/os`)
 ## Method of Use — Full macOS Desktop App (GUI)
 
 ### 1. First Launch & Permissions Setup
-1. Open **`Yes Restore & Backup.app`** on any Host Mac (Apple Silicon or Intel, macOS 14.0+).
+1. Open **`Yes Restore & Backup.app`** on any Host Mac (Apple Silicon or Intel, macOS 14.0+ — macOS 26/27 Tahoe fully supported).
 2. Open **Permissions** in the sidebar and review the 6 readiness checks:
    - **Full Disk Access:** Add `Yes Restore & Backup.app` in *System Settings → Privacy & Security → Full Disk Access* so privileged `asr` restores can stream `.dmg` files and inspect Preboot/Cryptexes directly without macOS TCC restrictions.
    - **Removable & External Volumes:** Allow access to `/Volumes` so the app can enumerate external SSDs and TDM targets.
    - **Notifications:** Click **Request** for completion alerts on long restores/backups.
-   - **Administrator Privileges:** Click **Test Admin Auth** to verify `osascript` elevation.
+   - **Administrator Privileges:** Click **Test Admin Auth** to verify TCC-preserving `sudo` / `osascript` elevation.
    - **Bundled CLI Executable Bits (`+x`):** Click **Repair** if any script lost executable bits.
    - **Imaging Drive Write Access:** Confirms your selected drive (default `/Volumes/os`) is mounted read-write.
 3. Open **Dashboard**, select your external imaging SSD, and click **Deploy App & CLI to Drive**.
@@ -89,7 +99,18 @@ When you click **Deploy App & CLI to Drive** in the app (e.g., to `/Volumes/os`)
    - Optionally enter Serial Number / Bench Notes (recorded in `restore_history.csv`).
    - Enable **Complete Security Erase** if the target Mac is FileVault-encrypted/locked (wipes APFS containers without needing a password or Recovery Key).
    - Optionally enable **Strict Checksum Verify (`--verify`)**, **Rename to `Macintosh HD`**, and **Auto-Eject When Finished**.
-5. Click **Erase & Restore** (one single Administrator password prompt authorizes the entire parallel batch, with live 1%–100% `asr --puppetstrings` progress, ETA, and automatic sleep prevention).
+5. Click **Erase & Restore** (one single Administrator password prompt authorizes the entire parallel batch, with live 1%–100% `asr --puppetstrings` / `PINF` progress, ETA, and automatic sleep prevention).
+
+### 2b. Clean User Data & Sysprep to *"Hello"* Screen (Separate Button on Restore Page)
+If you restored an image that already had an existing user account/data—or want to factory-prep any Target Disk Mode Intel Mac without re-erasing macOS:
+1. Keep (or reconnect) the restored Intel Mac in **Target Disk Mode** and select its disk in **Target Disk Restore** (no OS `.dmg` selection required).
+2. Click the separate purple **`Clean User Data & Sysprep (Hello Screen)`** button in the action bar and confirm.
+3. Under a single admin prompt (honoring **Auto-Eject** and **Dry-Run** mode), the engine cleanly:
+   - Deletes all non-system user records (`UID >= 500`) from the target's `dslocal` database and removes them from `admin.plist` & `staff.plist` (preserving `root`, `_*`, `daemon`, `nobody`, `Guest`).
+   - Deletes all user home directories under `/Users/*` (clearing `uchg` flags first, strictly preserving `Shared`, `Guest`, `.localized`, and `.DS_Store`) and empties target root `.Trash`.
+   - Removes `.AppleSetupDone`, `.AppleLanguageSetupDone`, `.AppleDiagnosticsSetupDone`, `.AppleBuddySetupDone`, `/private/etc/kcpassword`, Setup Assistant preferences, and clears `autoLoginUser` / `lastUserName` from `com.apple.loginwindow.plist`.
+   - Architecture-safely prunes cached `UID >= 500` user plists and `AdminUserRecoveryInfo.plist` on the target APFS `Preboot` volume without running cross-arch `updatePreboot` and without touching `boot.efi` or `cryptex1`.
+   - Syncs and cleanly ejects the target Mac so it boots straight to the macOS **"Hello"** Setup Assistant where the user can create a brand-new account.
 
 ### 3. Backup & Images Hub (4 Tabs)
 - **Tab 1 — Image Library:** Drag-and-drop `.dmg` files to import, inspect sidecar `.json` manifests, batch-verify SHA-256 checksums (`CryptoKit`), rename/delete images (automatically updating manifests and model overrides), re-compress between `ULFO` (LZFSE, fastest/smallest) and `UDZO` (zlib, widest compatibility), and purge stale staging temp files.
@@ -149,7 +170,7 @@ You can invoke the CLI engine from **Terminal.app** on any macOS host in two way
    # Execute full auto-restore (no prompt):
    /Volumes/os/macdeploy restore --yes
    ```
-6. When finished, reboot the Intel Mac (`reboot`) — it boots directly into the restored macOS (or straight to the clean *"Hello"* Setup Assistant if you used a Golden Master / `--clean-oobe` image).
+6. When finished, reboot the Intel Mac (`reboot`) — it boots directly into the restored macOS (or straight to the clean *"Hello"* Setup Assistant if you used a Golden Master / `--clean-oobe` / `sysprep-target` workflow).
 
 ### Recovery Menu Options
 - **Modern Recovery (Zsh — `macdeploy.sh`):**
@@ -169,7 +190,7 @@ You can invoke the CLI engine from **Terminal.app** on any macOS host in two way
 
 ## Complete CLI Command Reference (`macdeploy` / `macdeploy.sh`)
 
-### Summary Table of All Available Commands
+### Summary Table of All 16 Subcommands (+ Menu & Help)
 
 | Command | Full macOS | macOS Recovery | Needs `sudo` (Full macOS) | Purpose |
 | :--- | :---: | :---: | :---: | :--- |
@@ -186,6 +207,7 @@ You can invoke the CLI engine from **Terminal.app** on any macOS host in two way
 | `package-installer` | **Primary** | No | Yes | Packages an existing `Install macOS *.app` into a compressed `.dmg` + `.json` manifest |
 | `recompress` | **Primary** | Yes (Zsh) | No | Converts an existing `.dmg` between `ULFO` (LZFSE) and `UDZO` (zlib), re-runs `asr imagescan` & refreshes manifest |
 | `reset-oobe` | **Primary** | Yes (Zsh) | Yes | Removes `.AppleSetupDone` on a target mounted volume (`/Volumes/...`) so it boots to *"Hello"* Setup Assistant |
+| `sysprep-target` | **Primary** | Yes (Zsh) | Yes | Deletes all user accounts (`UID >= 500`) & `/Users/*` data on a restored TDM disk/volume, clears auto-login & Preboot caches, and resets to *"Hello"* Setup Assistant |
 | `sysprep` | **Primary** | No | Yes | Runs bundled `sysprep.sh` on a live Intel Mac to wipe temp user & reset to *"Hello"* Setup Assistant |
 | `verify` | Yes | Yes (Zsh) | No | Verifies SHA-256 & `hdiutil imageinfo` for one or all `.dmg` images, optionally generating missing `.json` manifests |
 | `logs` | Yes | Yes (Zsh & Bash) | No | Displays recent rows from `<drive>/logs/restore_history.csv` |
@@ -410,13 +432,37 @@ macdeploy reset-oobe --volume </Volumes/Target> [--yes] [--dry-run]
   sudo /Volumes/os/macdeploy reset-oobe --volume "/Volumes/Macintosh HD" --yes
   ```
 
-#### 12. `sysprep` — Full Safe Sysprep via `macdeploy`
+#### 12. `sysprep-target` — Clean User Data & Sysprep a Target Disk Mode Mac to *"Hello"* Screen
+```zsh
+macdeploy sysprep-target (--disk </dev/diskN> | --volume </Volumes/Target>) \
+  [--drive <path>] [--no-eject] [--yes] [--dry-run]
+```
+- `--disk </dev/diskN>` (alias `--target`): Whole disk of a restored Target Disk Mode Intel Mac (auto-resolves the APFS `Data` volume, or single-volume APFS/HFS+ on legacy macOS).
+- `--volume </Volumes/Target>`: Explicit mounted target Data volume path (strictly refuses `/` and `/System*`).
+- `--drive <path>`: Imaging drive root (hard-blocked from ever being modified).
+- `--no-eject`: Keep target disk attached after cleanup (default syncs and cleanly ejects).
+- `--yes` (`-y`) / `--dry-run`: Unattended execution or safe simulation.
+- **What it cleans (keeps macOS 100% intact):**
+  1. Removes all non-system `dslocal` user records (`UID >= 500`) and strips them from `admin.plist` & `staff.plist` (preserves `root`, `_*`, `daemon`, `nobody`, `Guest`).
+  2. Deletes user home directories under `/Users/*` (clears `uchg` flags first, preserves `Shared`, `Guest`, `.localized`, `.DS_Store`) and empties target root `.Trash`.
+  3. Deletes `.AppleSetupDone`, `.AppleLanguageSetupDone`, `.AppleDiagnosticsSetupDone`, `.AppleBuddySetupDone`, `/private/etc/kcpassword`, Setup Assistant preferences, and clears `autoLoginUser` / `lastUserName`.
+  4. Architecture-safely prunes cached `UID >= 500` user plists and `AdminUserRecoveryInfo.plist` on the APFS `Preboot` volume without touching `boot.efi` or `cryptex1`.
+- **Examples:**
+  ```zsh
+  # Clean all user data & reset a restored TDM Intel Mac to the fresh "Hello" screen
+  sudo /Volumes/os/macdeploy sysprep-target --disk /dev/disk4 --drive /Volumes/os --yes
+
+  # Preview cleanly without making any changes
+  /Volumes/os/macdeploy sysprep-target --disk /dev/disk4 --dry-run
+  ```
+
+#### 13. `sysprep` — Full Safe Sysprep on a Live Intel Mac via `macdeploy`
 ```zsh
 macdeploy sysprep [--user <Admin>] [--reboot | --shutdown | --no-power] [--yes] [--dry-run]
 ```
 - Delegates all flags directly to bundled `sysprep.sh` (see [Standalone Safe OOBE Sysprep](#standalone-safe-oobe-sysprep-sysprepsh) below).
 
-#### 13. `verify` — Verify Image Integrity & Generate Missing `.json` Manifests
+#### 14. `verify` — Verify Image Integrity & Generate Missing `.json` Manifests
 ```zsh
 macdeploy verify [--drive <path>] [--all | --image <file.dmg>] [--generate-manifests]
 ```
@@ -428,7 +474,7 @@ macdeploy verify [--drive <path>] [--all | --image <file.dmg>] [--generate-manif
   /Volumes/os/macdeploy verify --drive /Volumes/os --all --generate-manifests
   ```
 
-#### 14. `logs` — View Restore & Backup Audit History
+#### 15. `logs` — View Restore & Backup Audit History
 ```zsh
 macdeploy logs [--drive <path>] [--limit <N>]
 ```
@@ -492,10 +538,12 @@ sudo "/Volumes/os/Yes Restore & Backup.app/Contents/Resources/sysprep.sh" \
 
 ## Built-In Safety Locks & Protections
 
-- **Host Mac & Imaging Drive Hard Lock:** Both Swift (`DiskDiscoveryService`) and Shell (`get_backing_whole_disks` + `disk_matches_any`) resolve **both** synthesized APFS container disks (`disk3`) **and** their underlying physical store whole disks (`disk0`) so neither `/` (Host OS), any internal disk (in TDM/USB/install-os mode), nor the active imaging SSD (`/Volumes/os`) can ever be erased.
+- **Host Mac & Imaging Drive Hard Lock:** Both Swift (`DiskDiscoveryService`) and Shell (`get_backing_whole_disks` + `disk_matches_any`) resolve **both** synthesized APFS container disks (`disk3`) **and** their underlying physical store whole disks (`disk0`) so neither `/` (Host OS), any internal disk (in TDM/USB/install-os/sysprep-target mode), nor the active imaging SSD (`/Volumes/os`) can ever be erased or modified.
 - **Intel-Only Target Guardrail (`x86_64`):** Refuses Apple Silicon target Macs in Recovery restore and blocks non-`x86_64` `.dmg` manifests.
 - **Pre-Restore Capacity Guard:** Verifies target SSD byte capacity ≥ `.dmg` byte size *before* erasing the disk.
-- **Cross-Architecture Host Support:** Automatically detects Apple Silicon (`arm64`) Host Macs and passes `--no-personalization` to `asr` when restoring Intel (`x86_64`) targets.
+- **TCC-Preserving Elevation:** Uses native `sudo -S -A` elevation (with `osascript` fallback) so Full Disk Access granted to `Yes Restore & Backup.app` stays active across privileged `asr` and `hdiutil` calls.
+- **Cross-Architecture Host & macOS 26/27 Support:** Automatically detects Apple Silicon (`arm64`) Host Macs, passes `--no-personalization` to `asr`, attaches `UDRW`/read-only DMGs with a temporary `-shadow` file (`EROFS`-safe), and verifies APFS Sealed System Volume restores when Apple Silicon's `APFSContainerEFIEmbed` returns benign error `49197` on Intel targets.
+- **Cross-Arch Preboot-Safe Target Sysprep:** `sysprep-target` cleans cached `UID >= 500` user plists on the target APFS `Preboot` volume directly without running cross-architecture `diskutil apfs updatePreboot` and without touching `boot.efi` or `cryptex1`.
 - **Multi-Stage APFS Fallback:** Handles macOS TCC restrictions, Spotlight (`mds_stores`) busy locks, legacy UDRW/un-checksummed DMGs, and ROSV read-only system volumes cleanly without ever falling back to HFS+.
 - **Sleep & Quit Protection:** Prevents Mac idle sleep (`IOPMAssertion` / `ProcessInfo.beginActivity`) and prompts before quitting while disk jobs are active.
 
@@ -505,7 +553,9 @@ sudo "/Volumes/os/Yes Restore & Backup.app/Contents/Resources/sysprep.sh" \
 
 | Symptom | Fix |
 | :--- | :--- |
-| **`Operation not permitted` reading `.dmg` or writing logs on external SSD** | Grant **Full Disk Access** to `Yes Restore & Backup.app` in *System Settings → Privacy & Security → Full Disk Access* (the CLI also automatically falls back to `hdiutil` attach and forwards audit rows to the host app). |
+| **Restored Mac boots to an old user login instead of the *"Hello"* screen** | Select the restored Intel Mac in **Target Disk Restore** and click the purple **`Clean User Data & Sysprep (Hello Screen)`** button (or run `sudo /Volumes/os/macdeploy sysprep-target --disk /dev/diskN --yes`). |
+| **`Operation not permitted` reading `.dmg` or writing logs on external SSD** | Grant **Full Disk Access** to `Yes Restore & Backup.app` in *System Settings → Privacy & Security → Full Disk Access* (`v2.2.8+` preserves TCC via `sudo -S -A` and automatically falls back to `hdiutil` attach + host app audit forwarding). |
+| **Raw `UDRW` `.dmg` or macOS 26/27 Apple Silicon host `EROFS` / error `49197`** | Handled automatically in `v2.2.9+` via temporary `-shadow` attach, attached APFS restore pathway, and APFS Sealed System Volume verification guard. |
 | **Target Disk Mode Mac does not appear** | Use a true **Thunderbolt 3/4/5 data cable** (USB-C charging cables do not carry Thunderbolt TDM), power off the Intel Mac completely, hold **`T`** immediately after pressing Power, and check *System Settings → Privacy & Security → Allow accessories to connect*. |
 | **Target Intel Mac is FileVault-encrypted / asks for password** | Dismiss the macOS password prompt and enable **Complete Security Erase** (`--force-erase-locked`) to cryptographically wipe locked APFS containers before restore. |
 | **Older Intel Mac in Recovery says `zsh: not found`** | Always run `/Volumes/os/macdeploy` (not `macdeploy.sh` directly) — the launcher automatically runs Pure Bash 3.2 `recovery_restore.sh`. |
@@ -529,7 +579,7 @@ MyApp/
 ├── Resources/
 │   ├── intel_models.json              # 44 Intel Mac models (JSON)
 │   ├── intel_models.tsv               # 44 Intel Mac models (Recovery-safe TSV)
-│   ├── macdeploy.sh                   # Full Zsh CLI engine (v2.2.10)
+│   ├── macdeploy.sh                   # Full 16-command Zsh CLI engine (v2.2.10)
 │   ├── recovery_restore.sh            # Pure Bash 3.2 Recovery fallback engine (v2.2.10)
 │   └── sysprep.sh                     # Safe OOBE "Hello"-screen sysprep script
 ├── Services/
@@ -554,13 +604,13 @@ MyApp/
     ├── SettingsAndCLIView.swift
     └── TargetDiskRestoreView.swift
 YesRestoreBackupTests/
-└── YesRestoreBackupTests.swift        # 43 Swift Testing unit & integration tests
+└── YesRestoreBackupTests.swift        # 46 Swift Testing unit & integration tests
 ```
 
 ### Building & Testing in Xcode
 1. Open **`Yes Restore & Backup.xcodeproj`** in Xcode on macOS 14.0+.
 2. Select the **`Yes Restore & Backup`** scheme and press **`⌘R`** to build and run.
-3. Press **`⌘U`** (or run CLI below) to execute all **43 automated unit & integration tests**:
+3. Press **`⌘U`** (or run CLI below) to execute all **46 automated unit & integration tests**:
    ```zsh
    xcodebuild test \
      -project "Yes Restore & Backup.xcodeproj" \
@@ -570,7 +620,7 @@ YesRestoreBackupTests/
 
 ### Building a Universal (`arm64` + `x86_64`) Release Package
 ```zsh
-./scripts/build_release.sh --version 2.2.10 --build 1
+./scripts/build_release.sh --version 2.2.10 --build 21
 ```
 Produces in `dist/`:
 - `Yes Restore & Backup.app` (ad-hoc signed Universal binary)
