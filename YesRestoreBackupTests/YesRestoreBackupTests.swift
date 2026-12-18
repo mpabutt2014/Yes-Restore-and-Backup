@@ -938,7 +938,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.6.0\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.6.1\""))
         #expect(scriptSource.contains("whole_disk_node()"))
         #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
@@ -1011,7 +1011,7 @@ struct YesRestoreBackupTests {
         let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         #expect(recoverySource.hasPrefix("#!/bin/bash"))
-        #expect(recoverySource.contains("ENGINE_VERSION=\"2.6.0\""))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"2.6.1\""))
         #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
         #expect(!recoverySource.contains("exec /bin/zsh"))
         #expect(!recoverySource.contains("${0:A"))
@@ -1314,7 +1314,7 @@ struct YesRestoreBackupTests {
         #expect(rc == 0)
         let lines = outLock.withLock { $0 }
         #expect(lines.contains(where: { $0.contains("44 models mapped") }))
-        #expect(lines.contains(where: { $0.contains("v2.6.0") }))
+        #expect(lines.contains(where: { $0.contains("v2.6.1") }))
     }
 
     @Test func imageLibrarySelfImportSafetyRenameTraversalAndSHA256() async throws {
@@ -1589,7 +1589,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.0\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.1\""))
         #expect(macdeploySrc.contains("block_clone_apfs_gpt_fallback()"))
         #expect(macdeploySrc.contains("find_apfs_system_volume_in_container()"))
         #expect(macdeploySrc.contains("find_apfs_data_volume_in_container()"))
@@ -1598,7 +1598,7 @@ struct YesRestoreBackupTests {
         #expect(macdeploySrc.contains("dmg_is_udrw"))
         #expect(!macdeploySrc.contains("${synth_dev:+/dev/$synth_dev}${synth_dev:-none}"))
 
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.0\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.1\""))
         #expect(recoverySrc.contains("/bin/dd if=\"/dev/r${phys_id}\" of=\"/dev/r${target_id}\" bs=4m"))
         #expect(recoverySrc.contains("diskutil apfs resizeContainer"))
         #expect(recoverySrc.contains("GUID_partition_scheme"))
@@ -1621,8 +1621,8 @@ struct YesRestoreBackupTests {
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         // 1. Both scripts are bumped to 2.2.9 and prefer non-destructive -shadow attach before -readonly
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.0\""))
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.0\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.1\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.1\""))
         let shadowIdx = try #require(macdeploySrc.range(of: "-shadow \"$shadow_file\" -nomount")?.lowerBound)
         let readonlyIdx = try #require(macdeploySrc.range(of: "-readonly -nomount", range: shadowIdx..<macdeploySrc.endIndex)?.lowerBound)
         #expect(shadowIdx < readonlyIdx)
@@ -1674,7 +1674,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
 
         // 1. Verify subcommand & version exist
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.0\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.1\""))
         #expect(macdeploySrc.contains("cmd_sysprep_target()"))
         #expect(macdeploySrc.contains("sysprep-target) cmd_sysprep_target"))
 
@@ -3138,7 +3138,7 @@ struct YesRestoreBackupTests {
     }
 
     @Test func v260T2DFUtoTDMBlankSSDHandoffStoreRoundTripsAndAppMetadataIs260() throws {
-        #expect(AppMetadata.baseVersion == "2.6.0")
+        #expect(AppMetadata.baseVersion == "2.6.1")
 
         RecentT2DFUHandoffStore.shared.clearAll()
         defer { RecentT2DFUHandoffStore.shared.clearAll() }
@@ -3157,5 +3157,32 @@ struct YesRestoreBackupTests {
         #expect(loaded.macModelIdentifier == "MacBookAir9,1")
         #expect(loaded.aNumber == "A2179")
         #expect(loaded.isFresh == true)
+    }
+
+    // MARK: - v2.6.1 Non-Fatal Verified Restore, Depth-6 Preboot & Real-Time Live Progress Tests
+
+    @Test func v261BootCheckDepth6NonFatalEmbedAndLiveProgressEnginePass() throws {
+        let appBundle = Bundle(for: AppController.self)
+        let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
+        let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
+
+        // 1. Preboot/<UUID>/System/Library/CoreServices/boot.efi is at depth 5 -> MUST use -maxdepth 6 (never -maxdepth 4!)
+        #expect(scriptSource.contains(#"-maxdepth 6 -path "*/System/Library/CoreServices/boot.efi""#))
+        #expect(!scriptSource.contains(#"-maxdepth 4 -path "*/System/Library/CoreServices/boot.efi""#))
+
+        // 2. Real-time PTY unbuffered ASR streaming + 2-second APFS byte-throughput heartbeat
+        #expect(scriptSource.contains("get_apfs_container_used_bytes()"))
+        #expect(scriptSource.contains("/usr/bin/script -q /dev/null /usr/sbin/asr"))
+        #expect(scriptSource.contains("Live restore progress:"))
+
+        // 3. Verified macOS restores NEVER fail because of optional apfs.efi embed on T2 / 2015-2020 Intel Macs
+        #expect(scriptSource.contains(#"local strict_efi_embed="${5:-0}""#))
+        #expect(scriptSource.contains(#"ensure_intel_apfs_efi_and_bless "$target_disk" "$efi_label" "$target_model_id" "$has_t2" "0""#))
+        #expect(scriptSource.contains(#"ensure_intel_apfs_efi_and_bless "$target_disk" "$boot_label" "" "0" "1""#))
+        #expect(!scriptSource.contains("Refusing to mark restore as complete"))
+
+        // 4. Bundled yes-apfs-efi-embed helper exists and is executable
+        let embedURL = try #require(appBundle.url(forResource: "yes-apfs-efi-embed", withExtension: nil))
+        #expect(FileManager.default.isExecutableFile(atPath: embedURL.path))
     }
 }

@@ -35,9 +35,10 @@ struct TargetDiskRestoreView: View {
     @State private var showingSysprepConfirmation: Bool = false
     @State private var showingRepairBootConfirmation: Bool = false
 
-    // Collapsible TDM Quick Guide
+    // Collapsible TDM Quick Guide & Live Activity auto-scroll
     @State private var isTDMGuideExpanded: Bool = true
     @State private var didInitializeGuideState: Bool = false
+    @State private var liveTrackerScrollTrigger: Int = 0
 
     private var selectedDisks: [ConnectedDiskInfo] {
         controller.externalConnectedDisks.filter {
@@ -122,28 +123,44 @@ struct TargetDiskRestoreView: View {
 
     private var activeOrRecentTDMJobs: [ParallelJobState] {
         controller.jobs
-            .filter { $0.category == .tdmRestore }
+            .filter { $0.category == .tdmRestore || $0.title.hasPrefix("Repair Intel Boot") }
             .reversed()
     }
 
+    private var hasRunningTDMJob: Bool {
+        activeOrRecentTDMJobs.contains(where: \.isRunning)
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                instructionsBanner
-                #if arch(arm64)
-                appleSiliconHostBanner
-                #endif
-                tdmQuickGuideSection
-                diskSelectionSection
-                modelAndImageSection
-                restoreOptionsAndQCSection
-                actionRow
-                if !activeOrRecentTDMJobs.isEmpty {
-                    parallelQueueSection
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    instructionsBanner
+                        .id("tdmLiveTrackerTop")
+                    if !activeOrRecentTDMJobs.isEmpty {
+                        liveRestoreActivityHero(scrollProxy: scrollProxy)
+                    }
+                    #if arch(arm64)
+                    appleSiliconHostBanner
+                    #endif
+                    tdmQuickGuideSection
+                    diskSelectionSection
+                    modelAndImageSection
+                    restoreOptionsAndQCSection
+                    actionRow
+                    if activeOrRecentTDMJobs.count > 1 {
+                        parallelQueueSection
+                    }
+                    LiveConsoleView(controller: controller)
+                        .id("tdmLiveConsoleBottom")
                 }
-                LiveConsoleView(controller: controller)
+                .padding(20)
             }
-            .padding(20)
+            .onChange(of: liveTrackerScrollTrigger) { _, _ in
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    scrollProxy.scrollTo("tdmLiveTrackerTop", anchor: .top)
+                }
+            }
         }
         .navigationTitle("Target Disk Mode Restore (Intel)")
         .onAppear {
@@ -230,6 +247,7 @@ struct TargetDiskRestoreView: View {
                 perDiskOverrideImageIDs.removeAll()
                 serialInput = ""
                 notesInput = ""
+                liveTrackerScrollTrigger += 1
                 Task {
                     await controller.runParallelTDMRestores(
                         assignments: assignments,
@@ -256,6 +274,7 @@ struct TargetDiskRestoreView: View {
                 selectedDiskIDs.removeAll()
                 perDiskModelIDs.removeAll()
                 perDiskOverrideImageIDs.removeAll()
+                liveTrackerScrollTrigger += 1
                 Task {
                     await controller.runTargetDiskSysprep(
                         disks: targets,
@@ -281,6 +300,7 @@ struct TargetDiskRestoreView: View {
                 selectedDiskIDs.removeAll()
                 perDiskModelIDs.removeAll()
                 perDiskOverrideImageIDs.removeAll()
+                liveTrackerScrollTrigger += 1
                 Task {
                     for disk in targets {
                         await controller.repairIntelBoot(disk: disk, autoEject: ejectAfter)
@@ -1022,6 +1042,181 @@ struct TargetDiskRestoreView: View {
             .buttonStyle(.borderedProminent)
             .tint(controller.dryRunMode ? .orange : .red)
             .disabled(!allSelectedDisksReady)
+        }
+    }
+
+    // MARK: - Prominent Top-of-Screen Live Restore Activity Tracker (4-Stage Visual Pipeline)
+
+    private struct RestoreStageDescriptor: Identifiable {
+        let id: Int
+        let title: String
+        let icon: String
+    }
+
+    private static let tdmRestoreStages: [RestoreStageDescriptor] = [
+        RestoreStageDescriptor(id: 0, title: "1. Erase SSD", icon: "eraser.fill"),
+        RestoreStageDescriptor(id: 1, title: "2. Restore macOS", icon: "externaldrive.badge.plus"),
+        RestoreStageDescriptor(id: 2, title: "3. Preboot & Boot", icon: "checkmark.shield.fill"),
+        RestoreStageDescriptor(id: 3, title: "4. Finalize & Eject", icon: "eject.circle.fill")
+    ]
+
+    private func activeStageIndex(for job: ParallelJobState) -> Int {
+        if !job.isRunning && !job.didFail {
+            return 4 // All stages complete
+        }
+        let pct = Int((job.progress * 100).rounded())
+        let step = job.currentStep.lowercased()
+        if step.contains("eject") || step.contains("completed") || pct >= 97 {
+            return 3
+        }
+        if step.contains("preboot") || step.contains("cryptex") || step.contains("bless") || step.contains("boot") || step.contains("macintosh hd") || pct >= 87 {
+            return 2
+        }
+        if step.contains("restor") || step.contains("asr") || step.contains("attach") || step.contains("mount") || step.contains("replicat") || step.contains("clon") || pct >= 20 {
+            return 1
+        }
+        return 0
+    }
+
+    private func liveRestoreActivityHero(scrollProxy: ScrollViewProxy) -> some View {
+        let displayedJobs = activeOrRecentTDMJobs.filter(\.isRunning).isEmpty
+            ? Array(activeOrRecentTDMJobs.prefix(2))
+            : activeOrRecentTDMJobs.filter(\.isRunning)
+
+        return GroupBox {
+            TimelineView(.periodic(from: .now, by: hasRunningTDMJob ? 1 : 30)) { context in
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        Image(systemName: hasRunningTDMJob ? "waveform.path.ecg" : "checkmark.seal.fill")
+                            .font(.title3)
+                            .foregroundStyle(hasRunningTDMJob ? .blue : .green)
+                        Text(hasRunningTDMJob ? "Live Restore Progress — Real-Time Status" : "Latest Restore Result")
+                            .font(.headline)
+                        if hasRunningTDMJob {
+                            badge("LIVE TELEMETRY", color: .blue)
+                        }
+                        Spacer()
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                scrollProxy.scrollTo("tdmLiveConsoleBottom", anchor: .bottom)
+                            }
+                        } label: {
+                            Label("View Console Log", systemImage: "terminal.fill")
+                        }
+                        .controlSize(.small)
+                    }
+
+                    ForEach(displayedJobs) { job in
+                        let jobState = job.asActiveJobState()
+                        let pctInt = Int(max(0, min(1.0, job.progress)) * 100)
+                        let stageIdx = activeStageIndex(for: job)
+                        let accent: Color = job.didFail ? .red : (job.isRunning ? .blue : .green)
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 8) {
+                                Image(systemName: job.isRunning
+                                      ? "bolt.circle.fill"
+                                      : (job.didFail ? "xmark.octagon.fill" : "checkmark.circle.fill"))
+                                    .font(.title3)
+                                    .foregroundStyle(accent)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(job.title)
+                                            .font(.subheadline.bold())
+                                        if job.isDryRun {
+                                            badge("DRY-RUN", color: .orange)
+                                        }
+                                        badge(
+                                            job.isRunning ? "IN PROGRESS" : (job.didFail ? "FAILED" : "SUCCESS"),
+                                            color: accent
+                                        )
+                                    }
+                                    Text(job.isRunning
+                                         ? (job.currentStep.isEmpty ? "Working..." : job.currentStep)
+                                         : (job.lastResultMessage ?? "Completed"))
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(job.didFail ? .red : .primary)
+                                        .lineLimit(2)
+                                }
+
+                                Spacer()
+
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    Text("\(pctInt)%")
+                                        .font(.title2.bold().monospacedDigit())
+                                        .foregroundStyle(accent)
+                                    HStack(spacing: 6) {
+                                        Text("Elapsed: \(jobState.formattedElapsed(now: context.date))")
+                                        if let eta = jobState.formattedETA(now: context.date) {
+                                            Text("• \(eta)")
+                                                .foregroundStyle(.blue)
+                                        }
+                                    }
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                }
+
+                                if job.isRunning {
+                                    let isCancelling = controller.cancellingJobIDs.contains(job.id)
+                                    Button(isCancelling ? "Cancelling…" : "Cancel", role: .destructive) {
+                                        Task { await controller.cancelJob(id: job.id) }
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(isCancelling)
+                                }
+                            }
+
+                            ProgressView(value: job.progress)
+                                .progressViewStyle(.linear)
+                                .tint(accent)
+
+                            // 4-Stage Visual Pipeline Stepper
+                            if job.title.hasPrefix("TDM Restore") {
+                                HStack(spacing: 8) {
+                                    ForEach(Self.tdmRestoreStages) { stage in
+                                        let isDone = stage.id < stageIdx || (!job.isRunning && !job.didFail)
+                                        let isCurrent = job.isRunning && stage.id == stageIdx
+                                        let isFailedHere = job.didFail && stage.id == stageIdx
+                                        let pillColor: Color = isFailedHere
+                                            ? .red
+                                            : (isDone ? .green : (isCurrent ? .blue : .secondary))
+
+                                        HStack(spacing: 5) {
+                                            Image(systemName: isFailedHere
+                                                  ? "xmark.circle.fill"
+                                                  : (isDone ? "checkmark.circle.fill" : (isCurrent ? "arrow.triangle.2.circlepath.circle.fill" : "circle")))
+                                                .font(.caption)
+                                                .foregroundStyle(pillColor)
+                                            Text(stage.title)
+                                                .font(.caption.weight(isCurrent ? .bold : .medium))
+                                                .foregroundStyle(isCurrent || isDone || isFailedHere ? pillColor : .secondary)
+                                                .lineLimit(1)
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .frame(maxWidth: .infinity)
+                                        .background(pillColor.opacity(isCurrent ? 0.16 : (isDone ? 0.10 : 0.05)))
+                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    }
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .background(accent.opacity(0.07))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(accent.opacity(0.28), lineWidth: 1)
+                        )
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            controller.selectJob(job.id)
+                        }
+                    }
+                }
+                .padding(4)
+            }
         }
     }
 

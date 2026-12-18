@@ -1992,7 +1992,11 @@ final class AppController {
             jobs[idx].currentStep = "\(phase) \(msg)"
             appendConsoleLine("[\(phase)] \(msg)", toJobIndex: idx)
         case .progress(let pct, let msg):
-            jobs[idx].progress = pct
+            if jobs[idx].isRunning {
+                jobs[idx].progress = max(jobs[idx].progress, pct)
+            } else {
+                jobs[idx].progress = pct
+            }
             if !msg.isEmpty { jobs[idx].currentStep = msg }
         case .info(let msg):
             appendConsoleLine("[INFO] \(msg)", toJobIndex: idx)

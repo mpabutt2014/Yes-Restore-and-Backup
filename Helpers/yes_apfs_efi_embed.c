@@ -1,12 +1,12 @@
 /*
  * yes_apfs_efi_embed.c — Native Zero-Dependency APFS EFI Jumpstart Driver Embedder
- * Yes Restore & Backup (v2.6.0)
+ * Yes Restore & Backup (v2.6.1)
  * Developed by Muhammad Muzammal Ashraf
  *
  * Purpose:
  *   On Apple Silicon macOS 26/27 Hosts, Apple stubbed out APFS.framework's
  *   APFSContainerEFIEmbed() to always return 49197 (0xC02D / ENOTSUP).
- *   While T2 Intel Macs (2018-2020) can sometimes boot via iBridge firmware,
+ *   While T2 Intel Macs (2018-2020) can boot via native iBridge/BootROM firmware,
  *   2013-2017 Non-T2 Intel Macs (e.g. MacBookPro14,2) require Apple's signed
  *   apfs.efi driver embedded in the APFS Container Superblock (nx_efi_jumpstart)
  *   so EFI BootROM can discover and boot APFS volumes in Startup Manager (Option).
@@ -14,8 +14,9 @@
  *   This standalone pure-C helper implements Apple's official APFS File System
  *   Reference specification for nx_efi_jumpstart_t ("JSDR") + spaceman allocation
  *   with full Fletcher-64 checksums, CAB+CIB support (64 MB to 16 TB+ containers),
- *   multi-extent support, in-memory metadata snapshot rollback, and mandatory
- *   verification via Apple's /sbin/fsck_apfs -n.
+ *   multi-extent support, reserved-range exclusion (nx_keylocker / xp_desc / xp_data /
+ *   omap), in-memory metadata snapshot rollback, and baseline-aware verification
+ *   via Apple's /sbin/fsck_apfs -n -l.
  *
  * Usage:
  *   yes-apfs-efi-embed --device /dev/rdiskXsY --efi /path/to/apfs.efi [--force]
@@ -51,8 +52,10 @@
 #define OBJ_EPHEMERAL                 0x80000000u
 
 #define NX_EFI_JUMPSTART_OFFSET       0x4F8u
+#define NX_KEYLOCKER_OFFSET           0x510u /* prange_t after 16-byte nx_fusion_uuid at 0x500 */
 #define MAX_JUMPSTART_EXTENTS         240u
 #define MAX_ROLLBACK_BLOCKS           16u
+#define MAX_RESERVED_RANGES           16u
 
 typedef struct {
     uint64_t o_cksum;
@@ -136,6 +139,30 @@ typedef struct {
     rollback_entry_t entries[MAX_ROLLBACK_BLOCKS];
     size_t count;
 } rollback_log_t;
+
+typedef struct {
+    prange_t ranges[MAX_RESERVED_RANGES];
+    size_t   count;
+} reserved_ranges_t;
+
+static void add_reserved_range(reserved_ranges_t *rr, uint64_t start, uint64_t len) {
+    if (!rr || len == 0 || rr->count >= MAX_RESERVED_RANGES) return;
+    rr->ranges[rr->count].start_paddr = start;
+    rr->ranges[rr->count].block_count = len;
+    rr->count++;
+}
+
+static bool is_paddr_reserved(const reserved_ranges_t *rr, uint64_t paddr) {
+    if (!rr) return false;
+    for (size_t i = 0; i < rr->count; i++) {
+        uint64_t s = rr->ranges[i].start_paddr;
+        uint64_t n = rr->ranges[i].block_count;
+        if (paddr >= s && (paddr - s) < n) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static uint64_t read_u64_le(const uint8_t *p) {
     uint64_t v = 0;
@@ -354,15 +381,15 @@ typedef struct {
     uint32_t bit_count;
 } alloc_chunk_run_t;
 
-/* Scan a single CIB for a chunk with an existing bitmap containing at least `need` free blocks.
- * If `contiguous_only` is true, requires a single contiguous run of `need` zero bits.
- * Otherwise collects up to `max_runs` runs across the chunk totaling `need` blocks.
+/* Scan a single CIB for a chunk with an existing bitmap containing at least `need` free blocks,
+ * strictly avoiding all container-reserved physical blocks (nx_keylocker, xp_desc, xp_data, omap, etc.).
  */
 static bool try_find_free_in_cib(
     int fd,
     uint64_t base_offset,
     uint64_t cib_paddr,
     uint64_t container_block_count,
+    const reserved_ranges_t *reserved,
     uint32_t need_blocks,
     bool contiguous_only,
     alloc_chunk_run_t *runs,
@@ -402,10 +429,10 @@ static bool try_find_free_in_cib(
         if (contiguous_only) {
             uint32_t run_start = 0;
             uint32_t run_len = 0;
-            /* Skip block 0..64 if chunk 0 to stay far away from container superblock/checkpoint area */
             uint32_t min_bit = (ci->ci_addr == 0) ? 1024u : 0u;
             for (uint32_t b = min_bit; b < ci->ci_block_count; b++) {
-                bool used = ((bmap[b >> 3] >> (b & 7u)) & 1u) != 0;
+                uint64_t paddr = ci->ci_addr + b;
+                bool used = (((bmap[b >> 3] >> (b & 7u)) & 1u) != 0) || is_paddr_reserved(reserved, paddr);
                 if (!used) {
                     if (run_len == 0) run_start = b;
                     run_len++;
@@ -430,7 +457,8 @@ static bool try_find_free_in_cib(
             uint32_t min_bit = (ci->ci_addr == 0) ? 1024u : 0u;
             uint32_t b = min_bit;
             while (b < ci->ci_block_count && remaining > 0 && rc < max_runs) {
-                bool used = ((bmap[b >> 3] >> (b & 7u)) & 1u) != 0;
+                uint64_t paddr = ci->ci_addr + b;
+                bool used = (((bmap[b >> 3] >> (b & 7u)) & 1u) != 0) || is_paddr_reserved(reserved, paddr);
                 if (used) {
                     b++;
                     continue;
@@ -438,7 +466,8 @@ static bool try_find_free_in_cib(
                 uint32_t start = b;
                 uint32_t len = 0;
                 while (b < ci->ci_block_count && len < remaining) {
-                    if (((bmap[b >> 3] >> (b & 7u)) & 1u) != 0) break;
+                    uint64_t cur_p = ci->ci_addr + b;
+                    if ((((bmap[b >> 3] >> (b & 7u)) & 1u) != 0) || is_paddr_reserved(reserved, cur_p)) break;
                     b++;
                     len++;
                 }
@@ -468,6 +497,7 @@ static bool find_allocation_in_spaceman(
     uint64_t base_offset,
     const uint8_t *sm_blk,
     uint64_t container_block_count,
+    const reserved_ranges_t *reserved,
     uint32_t need_blocks,
     alloc_chunk_run_t *runs,
     size_t max_runs,
@@ -532,7 +562,7 @@ static bool find_allocation_in_spaceman(
         bool contiguous = (pass == 0);
         for (size_t i = 0; i < cib_total; i++) {
             if (try_find_free_in_cib(fd, base_offset, cib_addrs[i], container_block_count,
-                                     need_blocks, contiguous, runs, max_runs, out_run_count)) {
+                                     reserved, need_blocks, contiguous, runs, max_runs, out_run_count)) {
                 free(cib_addrs);
                 return true;
             }
@@ -544,7 +574,9 @@ static bool find_allocation_in_spaceman(
     return false;
 }
 
-static int run_fsck_apfs_verify(const char *dev_path) {
+static int run_fsck_apfs_capture(const char *dev_path, char *out_buf, size_t out_cap) {
+    if (out_buf && out_cap > 0) out_buf[0] = '\0';
+
     /* Convert /dev/rdiskXsY -> /dev/diskXsY for fsck_apfs if needed */
     char clean_dev[256];
     if (strncmp(dev_path, "/dev/rdisk", 10) == 0) {
@@ -553,14 +585,41 @@ static int run_fsck_apfs_verify(const char *dev_path) {
         snprintf(clean_dev, sizeof(clean_dev), "%s", dev_path);
     }
 
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        return -1;
+    }
+
     pid_t pid = fork();
     if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
         return -1;
     }
     if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
         execl("/sbin/fsck_apfs", "fsck_apfs", "-n", "-l", clean_dev, (char *)NULL);
         _exit(127);
     }
+
+    close(pfd[1]);
+    size_t used = 0;
+    char tmp[1024];
+    ssize_t r;
+    while ((r = read(pfd[0], tmp, sizeof(tmp))) > 0) {
+        if (out_buf && out_cap > 1 && used < out_cap - 1) {
+            size_t avail = (out_cap - 1) - used;
+            size_t copy_n = ((size_t)r < avail) ? (size_t)r : avail;
+            memcpy(out_buf + used, tmp, copy_n);
+            used += copy_n;
+            out_buf[used] = '\0';
+        }
+    }
+    close(pfd[0]);
+
     int status = 0;
     if (waitpid(pid, &status, 0) < 0) {
         return -1;
@@ -569,6 +628,37 @@ static int run_fsck_apfs_verify(const char *dev_path) {
         return WEXITSTATUS(status);
     }
     return -1;
+}
+
+/* Returns true if fsck_apfs verified the container superblock, EFI jumpstart record,
+ * space manager, and object map with ZERO errors, and only stopped on the encryption
+ * keybag section (expected on unmounted cross-arch / T2 TDM containers where the Host
+ * Mac cannot unwrap the target hardware keybag offline).
+ */
+static bool fsck_failure_is_preexisting_keybag_only(const char *fsck_output) {
+    if (!fsck_output || fsck_output[0] == '\0') return false;
+    const char *enc_section = strstr(fsck_output, "Checking the encryption key structures.");
+    if (!enc_section) return false;
+    if (!strstr(fsck_output, "container keybag") && !strstr(fsck_output, "Encryption key structures")) {
+        return false;
+    }
+    /* Every section we modify (superblock, EFI jumpstart, space manager, object map)
+     * runs BEFORE "Checking the encryption key structures." and must have ZERO errors.
+     */
+    if (!strstr(fsck_output, "Checking the container superblock.") ||
+        !strstr(fsck_output, "Checking the space manager.") ||
+        !strstr(fsck_output, "Checking the object map.")) {
+        return false;
+    }
+    const char *first_err = strstr(fsck_output, "error:");
+    if (first_err && first_err < enc_section) {
+        return false;
+    }
+    const char *first_warn_js = strstr(fsck_output, "jumpstart");
+    if (first_warn_js && strstr(first_warn_js, "invalid") && strstr(first_warn_js, "invalid") < enc_section) {
+        return false;
+    }
+    return true;
 }
 
 static void print_usage(void) {
@@ -726,10 +816,45 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    /* Build strict reserved physical range table so we NEVER collide with keylocker, checkpoints, or omap */
+    reserved_ranges_t reserved;
+    memset(&reserved, 0, sizeof(reserved));
+    add_reserved_range(&reserved, 0, 1024);
+    uint32_t xp_desc_blocks = read_u32_le(nxsb + 104);
+    uint32_t xp_data_blocks = read_u32_le(nxsb + 108);
+    uint64_t xp_desc_base   = read_u64_le(nxsb + 112);
+    uint64_t xp_data_base   = read_u64_le(nxsb + 120);
+    if ((xp_desc_blocks & 0x80000000u) == 0 && xp_desc_blocks > 0) {
+        add_reserved_range(&reserved, xp_desc_base, xp_desc_blocks);
+    }
+    if ((xp_data_blocks & 0x80000000u) == 0 && xp_data_blocks > 0) {
+        add_reserved_range(&reserved, xp_data_base, xp_data_blocks);
+    }
+    uint64_t omap_oid   = read_u64_le(nxsb + 160);
+    uint64_t reaper_oid = read_u64_le(nxsb + 168);
+    if (omap_oid > 0)   add_reserved_range(&reserved, omap_oid, 1);
+    if (reaper_oid > 0) add_reserved_range(&reserved, reaper_oid, 1);
+    add_reserved_range(&reserved, sm_paddr, 1);
+    uint64_t keylocker_start  = read_u64_le(nxsb + NX_KEYLOCKER_OFFSET);
+    uint64_t keylocker_blocks = read_u64_le(nxsb + NX_KEYLOCKER_OFFSET + 8);
+    if (keylocker_start > 0 && keylocker_blocks > 0 && keylocker_blocks <= 1024) {
+        add_reserved_range(&reserved, keylocker_start, keylocker_blocks);
+    }
+
+    /* Capture pre-embed fsck_apfs baseline so pre-existing cross-arch keybag warnings never cause false rollbacks */
+    bool baseline_had_keybag_only = false;
+    char fsck_buf[16384];
+    if (!skip_fsck) {
+        int base_rc = run_fsck_apfs_capture(device_path, fsck_buf, sizeof(fsck_buf));
+        if (base_rc != 0 && fsck_failure_is_preexisting_keybag_only(fsck_buf)) {
+            baseline_had_keybag_only = true;
+        }
+    }
+
     /* Find free blocks inside a single initialized chunk (supports contiguous or multi-extent) */
     alloc_chunk_run_t runs[MAX_JUMPSTART_EXTENTS];
     size_t run_count = 0;
-    if (!find_allocation_in_spaceman(fd, base_offset, sm_blk, container_blocks,
+    if (!find_allocation_in_spaceman(fd, base_offset, sm_blk, container_blocks, &reserved,
                                      total_blocks, runs, MAX_JUMPSTART_EXTENTS, &run_count)) {
         free(efi_data);
         close(fd);
@@ -863,9 +988,19 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    const char *fsck_note = "";
     if (!skip_fsck) {
-        int fsck_rc = run_fsck_apfs_verify(device_path);
-        if (fsck_rc != 0) {
+        int fsck_rc = run_fsck_apfs_capture(device_path, fsck_buf, sizeof(fsck_buf));
+        if (fsck_rc == 0) {
+            fsck_note = " (fsck_apfs -n PASSED)";
+        } else if (baseline_had_keybag_only &&
+                   strstr(fsck_buf, "Checking the EFI jumpstart record.") != NULL &&
+                   fsck_failure_is_preexisting_keybag_only(fsck_buf)) {
+            fsck_note = " (EFI Jumpstart, Superblock & Space Manager PASSED; pre-existing cross-arch keybag note ignored)";
+        } else {
+            if (fsck_buf[0] != '\0') {
+                fprintf(stderr, "%s", fsck_buf);
+            }
             fprintf(stderr, "ERROR: fsck_apfs verification failed (rc=%d) after embedding apfs.efi — rolling back!\n", fsck_rc);
             apply_rollback(fd, base_offset, &rlog);
             free(efi_data);
@@ -875,8 +1010,7 @@ int main(int argc, char **argv) {
     }
 
     printf("OK: Embedded apfs.efi (%zu bytes, %u extent(s)) at nx_efi_jumpstart=0x%llx on %s%s.\n",
-           efi_len, extent_count, (unsigned long long)js_paddr, device_path,
-           skip_fsck ? "" : " (fsck_apfs -n PASSED)");
+           efi_len, extent_count, (unsigned long long)js_paddr, device_path, fsck_note);
     free(efi_data);
     close(fd);
     return 0;
