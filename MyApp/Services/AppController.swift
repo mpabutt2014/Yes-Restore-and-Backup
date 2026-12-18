@@ -130,6 +130,10 @@ final class AppController {
     // Isolated Apple Silicon (M-Series) Workbench Controller
     let appleSilicon = AppleSiliconController()
 
+    // Isolated Intel T2 DFU (BridgeOS) Workbench Controller (v2.6.0)
+    let intelT2DFU = IntelT2DFUController()
+    var isProbingBlankT2Model = false
+
     // Services
     private let catalogService = ModelCatalogService()
     private let diskService = DiskDiscoveryService()
@@ -2303,6 +2307,7 @@ final class AppController {
 
         await refreshAll()
         await appleSilicon.refreshAll(drivePath: activeDrivePath)
+        await intelT2DFU.refreshAll(drivePath: activeDrivePath)
         await refreshSyncPlan()
     }
 
@@ -2457,6 +2462,33 @@ final class AppController {
         )
     }
 
+    /// Read-only USB CPID:8012 / BDID hardware probe for blank / DFU-wiped Intel T2 Macs.
+    /// Identifies the exact Intel Mac model (e.g. `MacBookAir9,1` / `A2179`) without touching the SSD.
+    func probeBlankT2ModelViaUSB() async -> (modelID: String, summary: String)? {
+        guard !isProbingBlankT2Model else { return nil }
+        isProbingBlankT2Model = true
+        defer { isProbingBlankT2Model = false }
+
+        let service = IntelT2DFUService()
+        let hits = await service.probeNativeT2USBDFUDevices(catalog: intelT2DFU.models)
+        if let first = hits.first, let model = first.matchedModel {
+            RecentT2DFUHandoffStore.shared.record(
+                RecentT2DFUHandoffRecord(
+                    macModelIdentifier: model.macModelIdentifier,
+                    iBridgeIdentifier: model.iBridgeIdentifier,
+                    marketingName: model.marketingName,
+                    aNumber: model.aNumber,
+                    ecid: first.ecidHex,
+                    sourceLabel: "USB T2 Hardware Probe (BDID \(model.bdidHex))",
+                    recordedAt: Date()
+                )
+            )
+            statusBanner = "Identified Blank Intel T2 Mac via USB DFU Probe: \(model.marketingName) (\(model.macModelIdentifier) • \(model.aNumber)) — auto-selected latest compatible macOS!"
+            return (model.macModelIdentifier, "\(model.marketingName) (\(model.aNumber))")
+        }
+        statusBanner = "No Intel T2 Mac detected in USB DFU mode right now. Either plug it in DFU mode briefly for instant hardware ID, or type the bottom-case A-Number (e.g. A2179, A2141)."
+        return nil
+    }
 }
 
 private nonisolated final class SyncCancellationBox: @unchecked Sendable {

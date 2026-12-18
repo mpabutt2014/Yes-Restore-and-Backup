@@ -34,6 +34,7 @@ nonisolated struct LibrarySyncService: Sendable {
 
             let dmgCount = Self.countFiles(in: imgsDir, matchingExtensions: ["dmg"])
             let ipswCount = Self.countFiles(in: ipswDir, matchingExtensions: ["ipsw"])
+                + Self.countFiles(in: ipswDir.appendingPathComponent("intel-t2", isDirectory: true), matchingExtensions: ["ipsw"])
             let instCount = Self.countFiles(in: instDir, matchingExtensions: ["app", "pkg", "dmg"])
 
             let probeURL = fm.fileExists(atPath: rootURL.path)
@@ -63,7 +64,7 @@ nonisolated struct LibrarySyncService: Sendable {
         try await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
             let rootURL = URL(fileURLWithPath: path, isDirectory: true)
-            for sub in ["imgs", "ipsw", "installers", "logs/jobs"] {
+            for sub in ["imgs", "ipsw", "ipsw/intel-t2", "installers", "logs/jobs"] {
                 try fm.createDirectory(at: rootURL.appendingPathComponent(sub, isDirectory: true), withIntermediateDirectories: true)
             }
 
@@ -170,6 +171,7 @@ nonisolated struct LibrarySyncService: Sendable {
                 let hasWS = Self.hasExistingWorkspace(at: p)
                 let dmgCount = Self.countFiles(in: url.appendingPathComponent("imgs", isDirectory: true), matchingExtensions: ["dmg"])
                 let ipswCount = Self.countFiles(in: url.appendingPathComponent("ipsw", isDirectory: true), matchingExtensions: ["ipsw"])
+                    + Self.countFiles(in: url.appendingPathComponent("ipsw/intel-t2", isDirectory: true), matchingExtensions: ["ipsw"])
 
                 results.append(
                     MountedExternalVolumeOption(
@@ -969,6 +971,34 @@ nonisolated struct LibrarySyncService: Sendable {
                 sidecarSHA256: sha
             )
         }
+        // Also include Intel T2 BridgeOS IPSWs stored in ipsw/intel-t2/
+        if category == .appleSiliconIPSWs {
+            let t2Dir = dir.appendingPathComponent("intel-t2", isDirectory: true)
+            if let t2URLs = try? fm.contentsOfDirectory(
+                at: t2Dir,
+                includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                for url in t2URLs {
+                    let fname = url.lastPathComponent
+                    if fname.hasPrefix(".") || fname.hasSuffix(".part") || fname.hasSuffix(".yes_sync_part") || fname.hasSuffix(".tmp") {
+                        continue
+                    }
+                    guard url.pathExtension.lowercased() == "ipsw" else { continue }
+                    let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey])
+                    let relKey = "intel-t2/\(fname)"
+                    map[relKey] = ScannedEntry(
+                        url: url,
+                        name: relKey,
+                        isDirectory: false,
+                        sizeBytes: Int64(vals?.fileSize ?? 0),
+                        modifiedDate: vals?.contentModificationDate ?? .distantPast,
+                        sidecarSHA256: nil
+                    )
+                }
+            }
+        }
+
         return map
     }
 

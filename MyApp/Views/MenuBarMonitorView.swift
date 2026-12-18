@@ -42,11 +42,11 @@ struct MenuBarMonitorView: View {
             }
 
             HStack {
-                Text("TDM Eligible Disks:")
+                Text("TDM / T2 DFU / M-Series:")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("\(controller.tdmCandidateDisks.count)")
+                Text("\(controller.tdmCandidateDisks.count) / \(controller.intelT2DFU.devices.count) / \(controller.appleSilicon.devices.count)")
                     .font(.caption.bold().monospacedDigit())
             }
 

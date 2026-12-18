@@ -140,7 +140,7 @@ jobs:
           - **\`Yes_Restore_and_Backup_User_Guide.pdf\`** — Complete macOS App & Recovery Environment User Guide
           - **\`update.json\`** & **\`SHA256SUMS.txt\`** — Verified SHA-256 checksums & custom updater manifest
 
-          > **Note:** Previous release **\`v2.2.10\`** is preserved on GitHub Releases as **\`Yes Restore & Backup v2.2.10 — Intel Only\`**.
+          > **Preserved Baselines:** **\`v2.5.1\`** (**Core Stable** without Intel T2 DFU bundle) and **\`v2.2.10\`** (**Intel Only**) are both permanently preserved on GitHub Releases.
           EOF
 
       - name: Build Universal macOS App, ZIP & DMG
@@ -226,6 +226,12 @@ jobs:
           m_models = m["models"]
           assert len(m_models) >= 47, f"Expected >= 47 M-Series models, got {len(m_models)}"
           print(f"Apple Silicon catalog OK: {len(m_models)} M-Series models.")
+
+          with open("MyApp/Resources/intel_t2_models.json") as f:
+              t2 = json.load(f)
+          t2_models = t2["models"]
+          assert len(t2_models) == 16, f"Expected 16 Intel T2 models, got {len(t2_models)}"
+          print(f"Intel T2 DFU catalog OK: {len(t2_models)} T2 models.")
           PY
 
           echo "All Universal binary, VDM helper, checksum, catalog parity & CLI smoke checks passed."

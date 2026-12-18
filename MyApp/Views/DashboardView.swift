@@ -108,38 +108,58 @@ struct DashboardView: View {
     }
 
     private var kpiGrid: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 12)], spacing: 12) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 185), spacing: 12)], spacing: 12) {
             statCard(
-                title: "TDM Target Disks",
+                title: "Intel TDM Targets",
                 value: "\(controller.tdmCandidateDisks.count)",
                 subtitle: controller.isRefreshingDisks
-                    ? "Scanning connected disks…"
-                    : "\(controller.thunderboltTDMDisks.count) Thunderbolt detected",
+                    ? "Scanning external disks…"
+                    : "\(controller.thunderboltTDMDisks.count) Thunderbolt • Host hidden",
                 icon: "bolt.horizontal.circle.fill",
-                tint: controller.tdmCandidateDisks.isEmpty ? .secondary : .blue
+                tint: controller.tdmCandidateDisks.isEmpty ? .secondary : .blue,
+                destination: .tdmRestore
+            )
+            statCard(
+                title: "Intel T2 DFU Macs",
+                value: "\(controller.intelT2DFU.devices.count)",
+                subtitle: controller.intelT2DFU.selectedIPSW.map { "BridgeOS \($0.productVersion ?? $0.displayLabel) ready" }
+                    ?? "Auto-Firmware BridgeOS ready",
+                icon: "cpu.fill",
+                tint: controller.intelT2DFU.devices.isEmpty ? .orange.opacity(0.8) : .orange,
+                destination: .intelT2DFU
+            )
+            statCard(
+                title: "Apple Silicon DFU",
+                value: "\(controller.appleSilicon.devices.count)",
+                subtitle: controller.appleSilicon.localIPSWs.first.map { "macOS \($0.productVersion ?? $0.displayLabel) IPSW ready" }
+                    ?? "M1–M4 Auto-Firmware ready",
+                icon: "cpu",
+                tint: controller.appleSilicon.devices.isEmpty ? .indigo.opacity(0.8) : .indigo,
+                destination: .appleSilicon
             )
             statCard(
                 title: "macOS DMG Images",
                 value: "\(controller.images.count)",
-                subtitle: "\(controller.images.filter { !$0.isUnusedByCatalog }.count) active • \(controller.images.filter { $0.isUnusedByCatalog }.count) unused",
+                subtitle: "\(controller.images.filter { !$0.isUnusedByCatalog }.count) active • \(controller.missingRequiredOSVersions.count) missing tiers",
                 icon: "opticaldiscdrive.fill",
-                tint: .purple
+                tint: .purple,
+                destination: .backupAndImages
             )
             statCard(
-                title: "Intel Models Mapped",
-                value: "\(controller.intelModels.count)",
-                subtitle: "2013–2020 (Big Sur → Tahoe)",
+                title: "Mapped Mac Models",
+                value: "\(controller.intelModels.count + controller.intelT2DFU.models.count + controller.appleSilicon.models.count)",
+                subtitle: "\(controller.intelModels.count) Intel • \(controller.intelT2DFU.models.count) T2 • \(controller.appleSilicon.models.count) M-Series",
                 icon: "laptopcomputer",
-                tint: .green
+                tint: .green,
+                destination: .modelRules
             )
             statCard(
-                title: "Missing OS Versions",
-                value: "\(controller.missingRequiredOSVersions.count)",
-                subtitle: controller.missingRequiredOSVersions.isEmpty
-                    ? "All Intel OS tiers present"
-                    : controller.missingRequiredOSVersions.map(\.osName).joined(separator: ", "),
-                icon: "arrow.down.circle.fill",
-                tint: controller.missingRequiredOSVersions.isEmpty ? .green : .orange
+                title: "Local DFU IPSWs",
+                value: "\(controller.appleSilicon.localIPSWs.count + controller.intelT2DFU.localIPSWs.count)",
+                subtitle: "\(controller.appleSilicon.localIPSWs.count) M-Series • \(controller.intelT2DFU.localIPSWs.count) T2 BridgeOS",
+                icon: "arrow.down.doc.fill",
+                tint: .teal,
+                destination: .intelT2DFU
             )
         }
     }
@@ -450,26 +470,41 @@ struct DashboardView: View {
         }
     }
 
-    private func statCard(title: String, value: String, subtitle: String, icon: String, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Image(systemName: icon)
-                    .font(.title3)
-                    .foregroundStyle(tint)
-                Spacer()
-                Text(value)
-                    .font(.title.bold().monospacedDigit())
+    private func statCard(
+        title: String,
+        value: String,
+        subtitle: String,
+        icon: String,
+        tint: Color,
+        destination: AppSection? = nil
+    ) -> some View {
+        Button {
+            if let destination {
+                controller.selectedSection = destination
             }
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-            Text(subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Image(systemName: icon)
+                        .font(.title3)
+                        .foregroundStyle(tint)
+                    Spacer()
+                    Text(value)
+                        .font(.title.bold().monospacedDigit())
+                }
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(.quaternary.opacity(0.4))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
         }
-        .padding(12)
-        .background(.quaternary.opacity(0.4))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .buttonStyle(.plain)
     }
 
     private func iconForSeverity(_ severity: CheckSeverity) -> String {

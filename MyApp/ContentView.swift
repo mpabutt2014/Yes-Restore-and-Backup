@@ -12,27 +12,28 @@ struct ContentView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(AppSection.allCases, selection: $controller.selectedSection) { section in
-                Label {
-                    HStack {
-                        Text(section.rawValue)
-                        Spacer()
-                        if section == .tdmRestore && !controller.tdmCandidateDisks.isEmpty {
-                            badge("\(controller.tdmCandidateDisks.count)", color: .blue)
-                        } else if section == .appleSilicon && !controller.appleSilicon.devices.isEmpty {
-                            badge("\(controller.appleSilicon.devices.count)", color: .indigo)
-                        } else if section == .permissions && controller.permissionsActionRequiredCount > 0 {
-                            badge("\(controller.permissionsActionRequiredCount)", color: .orange)
-                        } else if section == .updates && controller.availableUpdateRelease != nil {
-                            badge("NEW", color: .green)
-                        }
-                    }
-                } icon: {
-                    Image(systemName: section.systemImage)
+            List(selection: $controller.selectedSection) {
+                Section("Restore & Deploy") {
+                    sidebarRow(.dashboard)
+                    sidebarRow(.tdmRestore)
+                    sidebarRow(.intelT2DFU)
+                    sidebarRow(.appleSilicon)
                 }
-                .tag(section)
+
+                Section("Library & Bench Tools") {
+                    sidebarRow(.backupAndImages)
+                    sidebarRow(.modelRules)
+                    sidebarRow(.auditHistory)
+                }
+
+                Section("System") {
+                    sidebarRow(.permissions)
+                    sidebarRow(.updates)
+                    sidebarRow(.settings)
+                }
             }
-            .navigationSplitViewColumnWidth(min: 205, ideal: 230, max: 265)
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 215, ideal: 240, max: 275)
             .safeAreaInset(edge: .bottom) {
                 VStack(alignment: .leading, spacing: 6) {
                     Divider()
@@ -63,6 +64,8 @@ struct ContentView: View {
                     DashboardView(controller: controller)
                 case .tdmRestore:
                     TargetDiskRestoreView(controller: controller)
+                case .intelT2DFU:
+                    IntelT2DFURestoreView(controller: controller)
                 case .appleSilicon:
                     AppleSiliconRestoreView(controller: controller)
                 case .backupAndImages:
@@ -103,12 +106,35 @@ struct ContentView: View {
                 }
             }
         }
-        .frame(minWidth: 960, minHeight: 640)
+        .frame(minWidth: 980, minHeight: 650)
         .task {
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                 await controller.refreshAll()
             }
         }
+    }
+
+    private func sidebarRow(_ section: AppSection) -> some View {
+        Label {
+            HStack {
+                Text(section.rawValue)
+                Spacer()
+                if section == .tdmRestore && !controller.tdmCandidateDisks.isEmpty {
+                    badge("\(controller.tdmCandidateDisks.count)", color: .blue)
+                } else if section == .intelT2DFU && !controller.intelT2DFU.devices.isEmpty {
+                    badge("\(controller.intelT2DFU.devices.count)", color: .orange)
+                } else if section == .appleSilicon && !controller.appleSilicon.devices.isEmpty {
+                    badge("\(controller.appleSilicon.devices.count)", color: .indigo)
+                } else if section == .permissions && controller.permissionsActionRequiredCount > 0 {
+                    badge("\(controller.permissionsActionRequiredCount)", color: .orange)
+                } else if section == .updates && controller.availableUpdateRelease != nil {
+                    badge("NEW", color: .green)
+                }
+            }
+        } icon: {
+            Image(systemName: section.systemImage)
+        }
+        .tag(section)
     }
 
     private func badge(_ text: String, color: Color) -> some View {

@@ -788,6 +788,25 @@ struct TargetDiskRestoreView: View {
                     }
                     .labelsHidden()
 
+                    Button {
+                        Task {
+                            if let hit = await controller.probeBlankT2ModelViaUSB() {
+                                selectedModelID = hit.modelID
+                                for disk in selectedDisks {
+                                    perDiskModelIDs[disk.id] = hit.modelID
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(
+                            controller.isProbingBlankT2Model ? "Probing T2..." : "Identify Blank T2 (DFU Probe)",
+                            systemImage: "wave.3.right.circle.fill"
+                        )
+                    }
+                    .controlSize(.small)
+                    .disabled(controller.isProbingBlankT2Model)
+                    .help("Read-only USB CPID:8012 / BDID hardware probe to identify a wiped Intel T2 Mac automatically.")
+
                     if !selectedDisks.isEmpty {
                         Button("Apply to All Selected") {
                             for disk in selectedDisks {

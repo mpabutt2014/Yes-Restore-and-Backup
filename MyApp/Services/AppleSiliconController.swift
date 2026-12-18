@@ -59,6 +59,9 @@ final class AppleSiliconController {
     var officialFeedEntries: [OfficialIPSWFeedEntry] = []
     var isFetchingOfficialFeed: Bool = false
     var officialFeedError: String?
+    var lastFirmwareCheck: FirmwareCheckResult?
+    var isCheckingFirmware: Bool = false
+    var autoSelectedIPSWID: String?
 
     var isDownloadingIPSW: Bool = false
     var ipswDownloadProgress: Double = 0
@@ -76,6 +79,7 @@ final class AppleSiliconController {
 
     @ObservationIgnored private var nextLineID: Int = 1
     @ObservationIgnored private let service = AppleSiliconService()
+    @ObservationIgnored private let firmwareEngine = DFUFirmwareEngineService()
     @ObservationIgnored private let oobeService = AppleSiliconOOBEService()
     @ObservationIgnored private let auditService = AuditAndSyncService()
     @ObservationIgnored private let sleepManager = SleepPreventionManager()
@@ -133,6 +137,9 @@ final class AppleSiliconController {
         self.ignoredNonMSeriesCount = scanResult.ignoredNonMSeriesCount
         self.lastScanError = scanResult.errorMessage
         self.localIPSWs = ipsws
+        if let best = DFUFirmwareEngineService.selectBestLocalIPSW(from: ipsws) {
+            self.autoSelectedIPSWID = best.id
+        }
         self.hostPortInventory = portInv
         self.contentCacheStatus = cacheStatus
         syncSelectedVDMPort(from: portInv)
@@ -572,7 +579,55 @@ final class AppleSiliconController {
     func refreshLocalIPSWs(drivePath: String) async {
         isScanningIPSWs = true
         self.localIPSWs = await service.scanLocalIPSWLibrary(drivePath: drivePath)
+        if let best = DFUFirmwareEngineService.selectBestLocalIPSW(from: self.localIPSWs) {
+            self.autoSelectedIPSWID = best.id
+        } else {
+            self.autoSelectedIPSWID = nil
+        }
         self.isScanningIPSWs = false
+    }
+
+    /// Built-In Auto-Firmware Engine (Apple Silicon M-Series):
+    /// Checks official Apple MESU + signed CDN fallback, compares against local IPSWs,
+    /// and automatically selects the newest verified local macOS IPSW.
+    func checkForLatestMacOSFirmware(drivePath: String) async {
+        guard !isCheckingFirmware else { return }
+        isCheckingFirmware = true
+        officialFeedError = nil
+        let result = await firmwareEngine.checkLatestFirmware(for: .appleSiliconMacOS, drivePath: drivePath)
+        self.lastFirmwareCheck = result
+        self.localIPSWs = result.localIPSWs
+        self.officialFeedEntries = result.remoteEntries
+        self.officialFeedError = result.errorMessage
+        self.autoSelectedIPSWID = result.autoSelectedLocalIPSW?.id
+        self.statusMessage = result.statusSummary
+        self.isCheckingFirmware = false
+    }
+
+    func downloadLatestMacOSAndAutoSelect(drivePath: String) async {
+        guard !isDownloadingIPSW else { return }
+        if officialFeedEntries.isEmpty {
+            await checkForLatestMacOSFirmware(drivePath: drivePath)
+        }
+        guard let latest = officialFeedEntries.first else {
+            statusMessage = officialFeedError ?? "No signed macOS IPSW found in Apple feed."
+            return
+        }
+        await downloadOfficialIPSW(entry: latest, toDrive: drivePath)
+        if let best = DFUFirmwareEngineService.selectBestLocalIPSW(from: localIPSWs) {
+            self.autoSelectedIPSWID = best.id
+            self.lastFirmwareCheck = FirmwareCheckResult(
+                track: .appleSiliconMacOS,
+                localIPSWs: localIPSWs,
+                remoteEntries: officialFeedEntries,
+                autoSelectedLocalIPSW: best,
+                latestRemoteEntry: officialFeedEntries.first,
+                updateAvailable: DFUFirmwareEngineService.isRemoteNewer(officialFeedEntries.first, thanLocal: best),
+                feedSourceLabel: lastFirmwareCheck?.feedSourceLabel ?? "Apple MESU Official Feed",
+                checkedAt: Date(),
+                errorMessage: nil
+            )
+        }
     }
 
     func fetchOfficialAppleIPSWs() async {

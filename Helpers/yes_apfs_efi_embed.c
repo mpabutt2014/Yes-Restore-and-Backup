@@ -1,6 +1,6 @@
 /*
  * yes_apfs_efi_embed.c — Native Zero-Dependency APFS EFI Jumpstart Driver Embedder
- * Yes Restore & Backup (v2.5.1)
+ * Yes Restore & Backup (v2.6.0)
  * Developed by Muhammad Muzammal Ashraf
  *
  * Purpose:

@@ -9,6 +9,7 @@ import SwiftUI
 
 private enum ModelRulesPlatformTab: String, CaseIterable, Identifiable {
     case intel = "Intel Macs (x86_64)"
+    case intelT2DFU = "Intel T2 DFU (BridgeOS)"
     case appleSilicon = "Apple Silicon (M-Series)"
 
     var id: String { rawValue }
@@ -24,21 +25,45 @@ struct ModelRulesView: View {
         ["All"] + Array(Set(controller.intelModels.map(\.family))).sorted()
     }
 
+    private var t2Families: [String] {
+        ["All"] + Array(Set(controller.intelT2DFU.models.map(\.family))).sorted()
+    }
+
     private var mSeriesFamilies: [String] {
         ["All"] + Array(Set(controller.appleSilicon.models.map(\.family))).sorted()
     }
 
     private var activeFamilies: [String] {
-        selectedPlatform == .intel ? intelFamilies : mSeriesFamilies
+        switch selectedPlatform {
+        case .intel: return intelFamilies
+        case .intelT2DFU: return t2Families
+        case .appleSilicon: return mSeriesFamilies
+        }
     }
 
     private var filteredIntelModels: [IntelMacModel] {
         controller.intelModels.filter { model in
             let matchesFamily = (selectedFamily == "All") || (model.family == selectedFamily)
+            let aNum = IntelTDMModelDetector.aNumber(forModelIdentifier: model.modelIdentifier) ?? ""
             let matchesSearch = searchText.isEmpty
                 || model.modelIdentifier.localizedCaseInsensitiveContains(searchText)
                 || model.marketingName.localizedCaseInsensitiveContains(searchText)
                 || model.latestOSName.localizedCaseInsensitiveContains(searchText)
+                || aNum.localizedCaseInsensitiveContains(searchText)
+            return matchesFamily && matchesSearch
+        }
+    }
+
+    private var filteredT2Models: [IntelT2MacModel] {
+        controller.intelT2DFU.models.filter { model in
+            let matchesFamily = (selectedFamily == "All") || (model.family == selectedFamily)
+            let matchesSearch = searchText.isEmpty
+                || model.macModelIdentifier.localizedCaseInsensitiveContains(searchText)
+                || model.iBridgeIdentifier.localizedCaseInsensitiveContains(searchText)
+                || model.marketingName.localizedCaseInsensitiveContains(searchText)
+                || model.aNumber.localizedCaseInsensitiveContains(searchText)
+                || model.bdidHex.localizedCaseInsensitiveContains(searchText)
+                || model.dfuPortLocation.localizedCaseInsensitiveContains(searchText)
             return matchesFamily && matchesSearch
         }
     }
@@ -59,7 +84,8 @@ struct ModelRulesView: View {
         VStack(alignment: .leading, spacing: 12) {
             Picker("Architecture", selection: $selectedPlatform) {
                 Text("Intel Macs (\(controller.intelModels.count))").tag(ModelRulesPlatformTab.intel)
-                Text("Apple Silicon M-Series (\(controller.appleSilicon.models.count))").tag(ModelRulesPlatformTab.appleSilicon)
+                Text("Intel T2 DFU (\(controller.intelT2DFU.models.count))").tag(ModelRulesPlatformTab.intelT2DFU)
+                Text("Apple Silicon (\(controller.appleSilicon.models.count))").tag(ModelRulesPlatformTab.appleSilicon)
             }
             .pickerStyle(.segmented)
             .padding([.horizontal, .top], 20)
@@ -68,13 +94,8 @@ struct ModelRulesView: View {
             }
 
             HStack(spacing: 12) {
-                TextField(
-                    selectedPlatform == .intel
-                        ? "Search Intel model ID, name, or macOS version…"
-                        : "Search M-Series model ID, name, chip (M1–M4), or DFU port…",
-                    text: $searchText
-                )
-                .textFieldStyle(.roundedBorder)
+                TextField(searchPlaceholder, text: $searchText)
+                    .textFieldStyle(.roundedBorder)
 
                 Picker("Family", selection: $selectedFamily) {
                     ForEach(activeFamilies, id: \.self) { fam in
@@ -88,24 +109,48 @@ struct ModelRulesView: View {
             switch selectedPlatform {
             case .intel:
                 intelRulesList
+            case .intelT2DFU:
+                intelT2RulesList
             case .appleSilicon:
                 appleSiliconRulesList
             }
         }
-        .navigationTitle(
-            selectedPlatform == .intel
-                ? "Model Rules — Intel (\(filteredIntelModels.count))"
-                : "Model Rules — Apple Silicon (\(filteredMSeriesModels.count))"
-        )
+        .navigationTitle(navigationTitleText)
         .task {
-            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
-               controller.appleSilicon.localIPSWs.isEmpty {
-                await controller.appleSilicon.refreshLocalIPSWs(drivePath: controller.activeDrivePath)
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+                if controller.appleSilicon.localIPSWs.isEmpty {
+                    await controller.appleSilicon.refreshLocalIPSWs(drivePath: controller.activeDrivePath)
+                }
+                if controller.intelT2DFU.localIPSWs.isEmpty {
+                    await controller.intelT2DFU.refreshAll(drivePath: controller.activeDrivePath)
+                }
             }
         }
     }
 
-    // MARK: - Intel Macs Rules List (Unchanged Intel Matching & Override Logic)
+    private var searchPlaceholder: String {
+        switch selectedPlatform {
+        case .intel:
+            return "Search Intel model ID, A-Number (A2179), name, or macOS version…"
+        case .intelT2DFU:
+            return "Search T2 model ID, iBridge2,*, A-Number, BDID (0x3F), or DFU port…"
+        case .appleSilicon:
+            return "Search M-Series model ID, name, chip (M1–M4), or DFU port…"
+        }
+    }
+
+    private var navigationTitleText: String {
+        switch selectedPlatform {
+        case .intel:
+            return "Model Rules — Intel (\(filteredIntelModels.count))"
+        case .intelT2DFU:
+            return "Model Rules — Intel T2 DFU (\(filteredT2Models.count))"
+        case .appleSilicon:
+            return "Model Rules — Apple Silicon (\(filteredMSeriesModels.count))"
+        }
+    }
+
+    // MARK: - Intel Macs Rules List
 
     private var intelRulesList: some View {
         List(filteredIntelModels) { model in
@@ -118,6 +163,15 @@ struct ModelRulesView: View {
                     HStack(spacing: 6) {
                         Text(model.modelIdentifier)
                             .font(.system(.subheadline, design: .monospaced).bold())
+                        if let aNum = IntelTDMModelDetector.aNumber(forModelIdentifier: model.modelIdentifier) {
+                            Text(aNum)
+                                .font(.caption2.monospaced().bold())
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.blue.opacity(0.14))
+                                .foregroundStyle(.blue)
+                                .clipShape(Capsule())
+                        }
                         if model.hasT2 {
                             Text("T2")
                                 .font(.caption2.bold())
@@ -193,6 +247,71 @@ struct ModelRulesView: View {
         .listStyle(.inset)
     }
 
+    // MARK: - Intel T2 DFU (16 Official T2 Models)
+
+    private var intelT2RulesList: some View {
+        List(filteredT2Models) { model in
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(model.macModelIdentifier)
+                            .font(.system(.subheadline, design: .monospaced).bold())
+                        Text(model.iBridgeIdentifier)
+                            .font(.caption2.monospaced().bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.18))
+                            .foregroundStyle(.orange)
+                            .clipShape(Capsule())
+                        Text(model.aNumber)
+                            .font(.caption2.monospaced().bold())
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.blue.opacity(0.14))
+                            .foregroundStyle(.blue)
+                            .clipShape(Capsule())
+                        Text("BDID \(model.bdidHex)")
+                            .font(.caption2.monospaced())
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.secondary.opacity(0.14))
+                            .foregroundStyle(.secondary)
+                            .clipShape(Capsule())
+                    }
+                    Text(model.marketingName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        Image(systemName: "cable.connector.horizontal")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        Text("T2 DFU Port: \(model.dfuPortLocation)")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                }
+
+                Spacer()
+
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text("macOS \(model.latestMacOSName) (\(model.latestMacOSMajor))")
+                        .font(.subheadline.weight(.medium))
+                    if let t2IPSW = controller.intelT2DFU.selectedIPSW {
+                        Text("BridgeOS: \(t2IPSW.displayLabel)")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    } else {
+                        Text("Uses Latest Signed BridgeOS (Apple)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        }
+        .listStyle(.inset)
+    }
+
     // MARK: - Apple Silicon (M-Series) Rules & Apple 120694 DFU Port Catalog
 
     private var appleSiliconRulesList: some View {
@@ -248,7 +367,7 @@ struct ModelRulesView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("No local IPSW matched in ipsw/")
+                        Text("Download Newer Signed IPSW")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }

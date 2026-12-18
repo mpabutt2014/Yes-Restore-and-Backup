@@ -1,0 +1,544 @@
+//
+//  IntelT2DFUController.swift
+//  Yes Restore & Backup
+//
+//  Developed by Muhammad Muzammal Ashraf
+//
+
+import AppKit
+import Foundation
+import Observation
+
+@Observable
+@MainActor
+final class IntelT2DFUController {
+    var models: [IntelT2MacModel] = []
+    var readiness: AppleSiliconReadinessStatus?
+    var devices: [IntelT2Device] = []
+    var usbProbeHits: [IntelT2USBDFUProbeHit] = []
+    var ignoredNonT2Count: Int = 0
+    var lastScanError: String?
+    var isScanningDevices: Bool = false
+
+    // Built-In 1-Click USB-PD VDM DFU & Restart State (shares yes-vdm-helper)
+    var hostPortInventory: HostVDMPortInventory?
+    var selectedVDMPortRID: Int = 0
+    var isRunningVDMAction: Bool = false
+    var isPollingPostVDM: Bool = false
+    var vdmStatusBanner: String?
+    var vdmStatusIsError: Bool = false
+    @ObservationIgnored private var postVDMPollTask: Task<Void, Never>?
+
+    // Interactive T2 3-Second Laptop DFU Countdown State
+    var dfuCountdownActive: Bool = false
+    var dfuCountdownSeconds: Int = 3
+    var dfuCountdownDetected: Bool = false
+    @ObservationIgnored private var dfuCountdownTask: Task<Void, Never>?
+
+    // Built-In Auto-Firmware Engine State (Intel T2 BridgeOS)
+    var localIPSWs: [IPSWImageInfo] = []
+    var selectedIPSWID: String?
+    var officialFeedEntries: [OfficialIPSWFeedEntry] = []
+    var lastFirmwareCheck: FirmwareCheckResult?
+    var isCheckingFirmware: Bool = false
+    var isDownloadingFirmware: Bool = false
+    var firmwareDownloadProgress: Double = 0
+    var firmwareDownloadStep: String = ""
+    var firmwareDownloadLog: [ConsoleLine] = []
+    var firmwareDownloadDidFail: Bool = false
+    var firmwareDownloadResult: String?
+    @ObservationIgnored private var activeDownloadJobID: UUID?
+
+    // Parallel T2 DFU Restore / Revive Jobs
+    var jobs: [IntelT2JobState] = []
+    var selectedJobID: UUID?
+    var statusMessage: String?
+    var lastCompletedT2ModelForTDMHandoff: IntelT2MacModel?
+
+    @ObservationIgnored private var nextLineID: Int = 1
+    @ObservationIgnored private let t2Service = IntelT2DFUService()
+    @ObservationIgnored private let sharedHardwareService = AppleSiliconService()
+    @ObservationIgnored private let firmwareEngine = DFUFirmwareEngineService()
+    @ObservationIgnored private let auditService = AuditAndSyncService()
+    @ObservationIgnored private let sleepManager = SleepPreventionManager()
+
+    init() {
+        self.models = t2Service.loadCatalog()
+    }
+
+    var selectedIPSW: IPSWImageInfo? {
+        if let selectedIPSWID, let match = localIPSWs.first(where: { $0.id == selectedIPSWID }) {
+            return match
+        }
+        return DFUFirmwareEngineService.selectBestLocalIPSW(from: localIPSWs)
+    }
+
+    var runningJobs: [IntelT2JobState] {
+        jobs.filter(\.isRunning)
+    }
+
+    var hasRunningJob: Bool {
+        !runningJobs.isEmpty || isDownloadingFirmware
+    }
+
+    var runningDeviceECIDs: Set<String> {
+        Set(runningJobs.map(\.ecid))
+    }
+
+    var selectedJob: IntelT2JobState? {
+        if let selectedJobID, let found = jobs.first(where: { $0.id == selectedJobID }) {
+            return found
+        }
+        return jobs.first
+    }
+
+    var usbCPorts: [AppleSiliconHostPortInfo] {
+        hostPortInventory?.usbCPorts ?? []
+    }
+
+    var hasAnyT2InTrueDFU: Bool {
+        devices.contains(where: { $0.bootState == .dfu })
+    }
+
+    // MARK: - Refresh & Auto-Firmware Check
+
+    func refreshAll(drivePath: String, checkRemoteFeed: Bool = false) async {
+        isScanningDevices = true
+        async let readinessTask = sharedHardwareService.checkReadiness()
+        async let scanTask = t2Service.scanConnectedT2Devices(catalog: models)
+        async let portsTask = sharedHardwareService.listHostUSBPorts()
+        async let localIPSWTask = firmwareEngine.scanLocalIPSWLibrary(for: .intelT2BridgeOS, drivePath: drivePath)
+
+        let (r, scan, ports, ipsws) = await (readinessTask, scanTask, portsTask, localIPSWTask)
+        self.readiness = r
+        self.devices = scan.devices
+        self.usbProbeHits = scan.usbProbeHits
+        self.ignoredNonT2Count = scan.ignoredNonT2Count
+        self.lastScanError = scan.errorMessage
+        self.hostPortInventory = ports
+        self.localIPSWs = ipsws
+        self.autoSelectLatestLocalIPSW()
+        self.syncSelectedVDMPort(from: ports)
+        self.isScanningDevices = false
+
+        // Record any detected T2 model into the 30-min DFU -> TDM handoff cache automatically
+        for dev in scan.devices {
+            if let m = dev.matchedModel {
+                RecentT2DFUHandoffStore.shared.record(
+                    RecentT2DFUHandoffRecord(
+                        macModelIdentifier: m.macModelIdentifier,
+                        iBridgeIdentifier: m.iBridgeIdentifier,
+                        marketingName: m.marketingName,
+                        aNumber: m.aNumber,
+                        ecid: dev.ecid,
+                        sourceLabel: "Intel T2 DFU Detected",
+                        recordedAt: Date()
+                    )
+                )
+            }
+        }
+
+        if checkRemoteFeed {
+            await checkForLatestBridgeOSFirmware(drivePath: drivePath)
+        }
+    }
+
+    func refreshDevicesAndReadiness() async {
+        isScanningDevices = true
+        async let r = sharedHardwareService.checkReadiness()
+        async let s = t2Service.scanConnectedT2Devices(catalog: models)
+        async let p = sharedHardwareService.listHostUSBPorts()
+        let (newR, scan, ports) = await (r, s, p)
+        self.readiness = newR
+        self.devices = scan.devices
+        self.usbProbeHits = scan.usbProbeHits
+        self.ignoredNonT2Count = scan.ignoredNonT2Count
+        self.lastScanError = scan.errorMessage
+        self.hostPortInventory = ports
+        self.syncSelectedVDMPort(from: ports)
+        self.isScanningDevices = false
+    }
+
+    func autoSelectLatestLocalIPSW() {
+        if let best = DFUFirmwareEngineService.selectBestLocalIPSW(from: localIPSWs) {
+            // Keep manual selection only if it still exists; otherwise always auto-select latest
+            if let existing = selectedIPSWID, localIPSWs.contains(where: { $0.id == existing }) {
+                return
+            }
+            selectedIPSWID = best.id
+        } else {
+            selectedIPSWID = nil
+        }
+    }
+
+    private func syncSelectedVDMPort(from inv: HostVDMPortInventory) {
+        let ports = inv.usbCPorts
+        guard !ports.isEmpty else { return }
+        if ports.contains(where: { $0.rid == selectedVDMPortRID }) { return }
+        if let ridZero = ports.first(where: { $0.rid == 0 && $0.isConnected }) {
+            selectedVDMPortRID = ridZero.rid
+        } else if let connected = ports.first(where: \.isConnected) {
+            selectedVDMPortRID = connected.rid
+        } else if let first = ports.first {
+            selectedVDMPortRID = first.rid
+        }
+    }
+
+    // MARK: - Built-In Auto-Firmware Engine (Check + Download Latest + Auto-Select)
+
+    func checkForLatestBridgeOSFirmware(drivePath: String) async {
+        guard !isCheckingFirmware else { return }
+        isCheckingFirmware = true
+        let result = await firmwareEngine.checkLatestFirmware(for: .intelT2BridgeOS, drivePath: drivePath)
+        self.lastFirmwareCheck = result
+        self.localIPSWs = result.localIPSWs
+        self.officialFeedEntries = result.remoteEntries
+        if let best = result.autoSelectedLocalIPSW {
+            self.selectedIPSWID = best.id
+        }
+        self.isCheckingFirmware = false
+        self.statusMessage = result.statusSummary
+    }
+
+    func downloadLatestAndAutoSelect(drivePath: String) async {
+        guard !isDownloadingFirmware else { return }
+        if officialFeedEntries.isEmpty {
+            await checkForLatestBridgeOSFirmware(drivePath: drivePath)
+        }
+        guard let latest = officialFeedEntries.first else {
+            statusMessage = lastFirmwareCheck?.errorMessage ?? "No signed BridgeOS IPSW available from Apple feed."
+            return
+        }
+        await downloadFirmwareEntry(latest, drivePath: drivePath)
+    }
+
+    func downloadFirmwareEntry(_ entry: OfficialIPSWFeedEntry, drivePath: String) async {
+        guard !isDownloadingFirmware else { return }
+        let jobID = UUID()
+        activeDownloadJobID = jobID
+        isDownloadingFirmware = true
+        firmwareDownloadProgress = 0.01
+        firmwareDownloadStep = "Preparing BridgeOS \(entry.productVersion) download..."
+        firmwareDownloadLog = []
+        firmwareDownloadDidFail = false
+        firmwareDownloadResult = nil
+        sleepManager.beginActivity(reason: "Downloading BridgeOS IPSW \(entry.displayLabel)")
+
+        let res = await firmwareEngine.downloadFirmware(
+            entry: entry,
+            track: .intelT2BridgeOS,
+            toDrive: drivePath,
+            jobID: jobID,
+            onLine: { [weak self] line in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.firmwareDownloadLog.append(self.makeLine(line))
+                    if self.firmwareDownloadLog.count > 2000 {
+                        self.firmwareDownloadLog.removeFirst(self.firmwareDownloadLog.count - 2000)
+                    }
+                }
+            },
+            onProgress: { [weak self] pct, step in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.firmwareDownloadProgress = pct
+                    self.firmwareDownloadStep = step
+                }
+            }
+        )
+
+        sleepManager.endActivity()
+        isDownloadingFirmware = false
+        activeDownloadJobID = nil
+        firmwareDownloadDidFail = !res.success
+        firmwareDownloadResult = res.message
+        statusMessage = res.message
+
+        // Rescan & force auto-select the newly downloaded latest BridgeOS IPSW!
+        let updated = await firmwareEngine.scanLocalIPSWLibrary(for: .intelT2BridgeOS, drivePath: drivePath)
+        self.localIPSWs = updated
+        if let url = res.finalURL, let match = updated.first(where: { $0.fileURL.standardizedFileURL == url.standardizedFileURL }) {
+            self.selectedIPSWID = match.id
+        } else if let best = DFUFirmwareEngineService.selectBestLocalIPSW(from: updated) {
+            self.selectedIPSWID = best.id
+        }
+        self.lastFirmwareCheck = FirmwareCheckResult(
+            track: .intelT2BridgeOS,
+            localIPSWs: updated,
+            remoteEntries: officialFeedEntries,
+            autoSelectedLocalIPSW: selectedIPSW,
+            latestRemoteEntry: officialFeedEntries.first,
+            updateAvailable: DFUFirmwareEngineService.isRemoteNewer(officialFeedEntries.first, thanLocal: selectedIPSW),
+            feedSourceLabel: lastFirmwareCheck?.feedSourceLabel ?? "Apple MESU Official Feed",
+            checkedAt: Date(),
+            errorMessage: nil
+        )
+    }
+
+    func cancelFirmwareDownload() {
+        if let id = activeDownloadJobID {
+            firmwareEngine.cancelDownload(jobID: id)
+        }
+    }
+
+    func importLocalIPSW(from url: URL, drivePath: String) async {
+        do {
+            let dest = try await firmwareEngine.importLocalIPSW(from: url, track: .intelT2BridgeOS, toDrive: drivePath)
+            let updated = await firmwareEngine.scanLocalIPSWLibrary(for: .intelT2BridgeOS, drivePath: drivePath)
+            self.localIPSWs = updated
+            if let match = updated.first(where: { $0.fileURL.standardizedFileURL == dest.standardizedFileURL }) {
+                self.selectedIPSWID = match.id
+            }
+            statusMessage = "Imported & selected BridgeOS IPSW: \(dest.lastPathComponent)"
+        } catch {
+            statusMessage = "BridgeOS IPSW import failed: \(error.localizedDescription)"
+        }
+    }
+
+    func deleteLocalIPSW(_ ipsw: IPSWImageInfo, drivePath: String) async {
+        do {
+            try await firmwareEngine.deleteLocalIPSW(ipsw, track: .intelT2BridgeOS, drivePath: drivePath)
+            self.localIPSWs = await firmwareEngine.scanLocalIPSWLibrary(for: .intelT2BridgeOS, drivePath: drivePath)
+            if selectedIPSWID == ipsw.id {
+                selectedIPSWID = nil
+                autoSelectLatestLocalIPSW()
+            }
+            statusMessage = "Deleted BridgeOS IPSW: \(ipsw.fileName)"
+        } catch {
+            statusMessage = "Failed deleting BridgeOS IPSW: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - 1-Click VDM DFU & Restart + 3-Second T2 Keyboard Countdown
+
+    func runVDMAction(_ action: VDMActionKind) async {
+        guard !isRunningVDMAction else { return }
+        postVDMPollTask?.cancel()
+        isPollingPostVDM = false
+        isRunningVDMAction = true
+        vdmStatusIsError = false
+        vdmStatusBanner = action == .enterDFU
+            ? "Sending Apple USB-PD DFU trigger on Host Port RID \(selectedVDMPortRID)..."
+            : "Sending Apple USB-PD Restart trigger on Host Port RID \(selectedVDMPortRID)..."
+
+        let result = await sharedHardwareService.runVDMAction(action, rid: selectedVDMPortRID)
+        isRunningVDMAction = false
+
+        if !result.success {
+            vdmStatusIsError = true
+            vdmStatusBanner = result.output
+            statusMessage = result.output
+            return
+        }
+
+        if action == .rebootTarget {
+            vdmStatusIsError = false
+            vdmStatusBanner = "Restart signal sent on Port RID \(selectedVDMPortRID). Intel T2 Mac is rebooting."
+            statusMessage = vdmStatusBanner
+            try? await Task.sleep(for: .seconds(2))
+            await refreshDevicesAndReadiness()
+            return
+        }
+
+        vdmStatusIsError = false
+        vdmStatusBanner = "DFU signal sent! Waiting for Intel T2 Mac (iBridge2 / CPID:8012) to enumerate in DFU..."
+        isPollingPostVDM = true
+        postVDMPollTask = Task { [weak self] in
+            guard let self else { return }
+            for _ in 1...12 {
+                if Task.isCancelled { break }
+                try? await Task.sleep(for: .milliseconds(1500))
+                if Task.isCancelled { break }
+                await self.refreshDevicesAndReadiness()
+                if self.hasAnyT2InTrueDFU {
+                    self.isPollingPostVDM = false
+                    self.vdmStatusIsError = false
+                    self.vdmStatusBanner = "TRUE T2 DFU READY — Intel T2 Mac detected and ready for BridgeOS Restore/Revive."
+                    self.statusMessage = self.vdmStatusBanner
+                    return
+                }
+            }
+            if !Task.isCancelled {
+                self.isPollingPostVDM = false
+                self.vdmStatusIsError = true
+                self.vdmStatusBanner = "DFU trigger sent, but no T2 Mac enumerated in DFU within 18s. Confirm standard USB-C data cable in the front-left USB-C port (or try the 3-second keyboard combo below)."
+            }
+        }
+    }
+
+    func startT2LaptopDFUCountdown() {
+        stopT2Countdown()
+        dfuCountdownActive = true
+        dfuCountdownDetected = false
+        dfuCountdownSeconds = 3
+        dfuCountdownTask = Task { [weak self] in
+            guard let self else { return }
+            for sec in stride(from: 3, through: 1, by: -1) {
+                if Task.isCancelled { return }
+                self.dfuCountdownSeconds = sec
+                try? await Task.sleep(for: .seconds(1))
+            }
+            for _ in 1...10 {
+                if Task.isCancelled { return }
+                await self.refreshDevicesAndReadiness()
+                if self.hasAnyT2InTrueDFU {
+                    self.dfuCountdownDetected = true
+                    self.dfuCountdownActive = false
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(1200))
+            }
+            self.dfuCountdownActive = false
+        }
+    }
+
+    func stopT2Countdown() {
+        dfuCountdownTask?.cancel()
+        dfuCountdownTask = nil
+        dfuCountdownActive = false
+        dfuCountdownDetected = false
+    }
+
+    func quitAppleConfiguratorApp() async {
+        _ = AppleSiliconService.quitAppleConfiguratorGUI()
+        try? await Task.sleep(for: .milliseconds(600))
+        await refreshDevicesAndReadiness()
+    }
+
+    // MARK: - Parallel ECID-Targeted T2 DFU Restore & Revive
+
+    func startT2Operation(
+        for device: IntelT2Device,
+        operation: IntelT2OperationKind,
+        ipsw: IPSWImageInfo?,
+        drivePath: String,
+        dryRun: Bool,
+        onAuditRecorded: @escaping () async -> Void
+    ) {
+        guard !runningDeviceECIDs.contains(device.ecid) else {
+            statusMessage = "A T2 DFU job is already running for \(device.displayName)."
+            return
+        }
+
+        let effectiveIPSW = ipsw ?? selectedIPSW
+        let ipswLabel = effectiveIPSW?.displayLabel ?? "Latest Signed BridgeOS (Apple)"
+        let job = IntelT2JobState(
+            ecid: device.ecid,
+            deviceDisplayName: device.displayName,
+            matchedModel: device.matchedModel,
+            operation: operation,
+            ipswLabel: ipswLabel
+        )
+        jobs.insert(job, at: 0)
+        selectedJobID = job.id
+        sleepManager.beginActivity(reason: "Intel T2 \(operation.displayTitle) (\(device.displayName))")
+
+        Task { [weak self] in
+            guard let self else { return }
+            let result = await self.t2Service.runT2DFUOperation(
+                device: device,
+                operation: operation,
+                ipsw: effectiveIPSW,
+                dryRun: dryRun,
+                jobID: job.id,
+                onLine: { [weak self] line in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        job.consoleLines.append(self.makeLine(line))
+                        if job.consoleLines.count > 5000 {
+                            job.consoleLines.removeFirst(job.consoleLines.count - 5000)
+                        }
+                    }
+                },
+                onProgress: { pct, step in
+                    Task { @MainActor in
+                        job.progress = pct
+                        job.currentStep = step
+                    }
+                }
+            )
+
+            self.sleepManager.endActivity()
+            job.isRunning = false
+            job.completedAt = Date()
+            job.didFail = (result.exitCode != 0)
+            job.resultSummary = result.summary
+            job.diagnosis = result.diagnosis
+            self.statusMessage = result.summary
+
+            if result.exitCode == 0, operation == .dfuRestore, let m = device.matchedModel {
+                self.lastCompletedT2ModelForTDMHandoff = m
+            }
+
+            // Persist saved log & audit CSV entry
+            let logTitle = "\(operation.rawValue)_\(device.matchedModel?.macModelIdentifier ?? device.iBridgeType)_\(device.ecid)"
+            job.savedLogURL = await self.auditService.saveJobLog(
+                title: logTitle,
+                lines: job.consoleLines.map(\.text),
+                toDrive: drivePath
+            )
+
+            let durationSec = max(1, Int((job.completedAt ?? Date()).timeIntervalSince(job.startedAt)))
+            let statusStr = dryRun ? "DRY-RUN" : (result.exitCode == 0 ? "SUCCESS" : "FAILED")
+            let ts = ISO8601DateFormatter().string(from: Date())
+            let fields: [String] = [
+                ts,
+                operation.rawValue,
+                device.serialNumber.isEmpty ? device.ecid : device.serialNumber,
+                device.matchedModel?.macModelIdentifier ?? device.iBridgeType,
+                device.displayName,
+                "Apple T2 (CPID:0x8012)",
+                "N/A",
+                "Internal SSD",
+                "DFU",
+                "N/A",
+                effectiveIPSW?.fileName ?? "Apple Signed BridgeOS",
+                effectiveIPSW?.displayLabel ?? "BridgeOS",
+                "\(durationSec)",
+                statusStr,
+                result.summary
+            ]
+            let csvRow = fields.map { field -> String in
+                let escaped = field.replacingOccurrences(of: "\"", with: "\"\"")
+                return "\"\(escaped)\""
+            }.joined(separator: ",")
+            _ = await self.auditService.appendRawAuditCSVRow(csvRow, toDrive: drivePath)
+            await onAuditRecorded()
+            await self.refreshDevicesAndReadiness()
+        }
+    }
+
+    func startBatchOperation(
+        operation: IntelT2OperationKind,
+        ipsw: IPSWImageInfo?,
+        drivePath: String,
+        dryRun: Bool,
+        onAuditRecorded: @escaping () async -> Void
+    ) {
+        let targets = devices.filter { !runningDeviceECIDs.contains($0.ecid) && !$0.detectedViaNativeUSBOnly }
+        guard !targets.isEmpty else {
+            statusMessage = "No cfgutil-ready Intel T2 Macs available for batch \(operation.cfgutilSubcommand)."
+            return
+        }
+        for dev in targets {
+            startT2Operation(
+                for: dev,
+                operation: operation,
+                ipsw: ipsw,
+                drivePath: drivePath,
+                dryRun: dryRun,
+                onAuditRecorded: onAuditRecorded
+            )
+        }
+    }
+
+    func cancelJob(_ job: IntelT2JobState) {
+        t2Service.cancelJob(id: job.id)
+    }
+
+    private func makeLine(_ text: String) -> ConsoleLine {
+        let id = nextLineID
+        nextLineID += 1
+        return ConsoleLine(id: id, text: text)
+    }
+}

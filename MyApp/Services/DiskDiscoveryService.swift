@@ -488,6 +488,17 @@ nonisolated struct DiskDiscoveryService: Sendable {
                     hwModelSource = busHit.source
                     if hwSerialHint == nil { hwSerialHint = busHit.serialNumber }
                 }
+
+                // Layer 0 (v2.6.0): Recent Intel T2 DFU -> TDM Blank-SSD Handoff (30-min TTL)
+                // If the user just erased/restored BridgeOS on a T2 Mac in Intel T2 DFU mode and rebooted it
+                // into Target Disk Mode with a blank SSD, automatically carry over its exact Intel Mac model!
+                if hwModelHint == nil,
+                   mountedVolumes.isEmpty,
+                   (busProtocol.localizedCaseInsensitiveContains("thunderbolt") || mediaName.localizedCaseInsensitiveContains("apple ssd")),
+                   let handoff = RecentT2DFUHandoffStore.shared.latestFreshRecord() {
+                    hwModelHint = handoff.macModelIdentifier
+                    hwModelSource = "Verified via T2 DFU Handoff (\(handoff.aNumber))"
+                }
             }
 
             results.append(

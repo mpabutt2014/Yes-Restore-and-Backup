@@ -130,12 +130,21 @@ struct AppleSiliconRestoreView: View {
         .task {
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                 await mSeries.refreshAll(drivePath: controller.activeDrivePath)
-                if let firstIPSW = mSeries.localIPSWs.first, selectedIPSWID == "__APPLE_LATEST__" {
-                    selectedIPSWID = firstIPSW.id
+                if mSeries.lastFirmwareCheck == nil {
+                    await mSeries.checkForLatestMacOSFirmware(drivePath: controller.activeDrivePath)
+                }
+                if let autoID = mSeries.autoSelectedIPSWID ?? mSeries.localIPSWs.first?.id,
+                   selectedIPSWID == "__APPLE_LATEST__" {
+                    selectedIPSWID = autoID
                 }
                 if mSeries.hasAnyDeviceInIBootRecovery {
                     isRescueGuideExpanded = true
                 }
+            }
+        }
+        .onChange(of: mSeries.autoSelectedIPSWID) { _, newAutoID in
+            if let newAutoID, !newAutoID.isEmpty {
+                selectedIPSWID = newAutoID
             }
         }
         .onChange(of: mSeries.devices) { _, newDevices in
@@ -259,6 +268,7 @@ struct AppleSiliconRestoreView: View {
     private var dfuRestoreSection: some View {
         VStack(alignment: .leading, spacing: 16) {
             hostReadinessCard
+            autoFirmwareEngineCard
             vdmHardwareControlCard
             connectedDevicesCard
             iBootRecoveryAndDFURescueCard
@@ -267,6 +277,108 @@ struct AppleSiliconRestoreView: View {
                 activeJobsAndConsoleCard
             }
             ipswLibraryAndDownloaderCard
+        }
+    }
+
+    // MARK: - Built-In Auto-Firmware Engine Card (M-Series macOS IPSW)
+
+    private var autoFirmwareEngineCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text("Auto-Selected M-Series Firmware:")
+                                .font(.subheadline.bold())
+                            if let sel = selectedLocalIPSW {
+                                Label("\(sel.displayLabel) (Auto-Selected)", systemImage: "checkmark.seal.fill")
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.green.opacity(0.16))
+                                    .foregroundStyle(.green)
+                                    .clipShape(Capsule())
+                            } else {
+                                Label("Online Latest Signed macOS (Apple)", systemImage: "icloud.and.arrow.down")
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.indigo.opacity(0.16))
+                                    .foregroundStyle(.indigo)
+                                    .clipShape(Capsule())
+                            }
+                        }
+
+                        if let check = mSeries.lastFirmwareCheck {
+                            HStack(spacing: 8) {
+                                Text(check.statusSummary)
+                                    .font(.caption)
+                                    .foregroundStyle(check.updateAvailable ? .orange : .secondary)
+                                Text("• Source: \(check.feedSourceLabel)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Text("Checks official Apple MESU feed, downloads the latest signed UniversalMac IPSW to \(controller.activeDrivePath)/ipsw/, verifies SHA-1, and selects it automatically.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Spacer()
+
+                    HStack(spacing: 8) {
+                        Button {
+                            Task { await mSeries.checkForLatestMacOSFirmware(drivePath: controller.activeDrivePath) }
+                        } label: {
+                            Label(mSeries.isCheckingFirmware ? "Checking..." : "Check Latest", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        .disabled(mSeries.isCheckingFirmware || mSeries.isDownloadingIPSW)
+
+                        Button {
+                            Task { await mSeries.downloadLatestMacOSAndAutoSelect(drivePath: controller.activeDrivePath) }
+                        } label: {
+                            Label(
+                                mSeries.isDownloadingIPSW
+                                    ? "Downloading..."
+                                    : (mSeries.lastFirmwareCheck?.updateAvailable == true || mSeries.localIPSWs.isEmpty
+                                        ? "Download Latest & Auto-Select"
+                                        : "Re-Verify Latest"),
+                                systemImage: "arrow.down.circle.fill"
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.indigo)
+                        .disabled(mSeries.isDownloadingIPSW || mSeries.isCheckingFirmware)
+                    }
+                }
+
+                if mSeries.isDownloadingIPSW {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(mSeries.ipswDownloadStep)
+                                .font(.caption.bold())
+                            Spacer()
+                            Text("\(Int(mSeries.ipswDownloadProgress * 100))%")
+                                .font(.caption.monospacedDigit())
+                            Button("Cancel", role: .destructive) {
+                                mSeries.cancelIPSWDownload()
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                        }
+                        ProgressView(value: mSeries.ipswDownloadProgress)
+                            .tint(.indigo)
+                    }
+                    .padding(8)
+                    .background(Color.indigo.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            .padding(6)
+        } label: {
+            Label("Built-In Auto-Firmware Engine (Apple Silicon macOS)", systemImage: "arrow.down.doc.fill")
+                .font(.headline)
         }
     }
 

@@ -938,7 +938,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.5.1\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.6.0\""))
         #expect(scriptSource.contains("whole_disk_node()"))
         #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
@@ -1011,7 +1011,7 @@ struct YesRestoreBackupTests {
         let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         #expect(recoverySource.hasPrefix("#!/bin/bash"))
-        #expect(recoverySource.contains("ENGINE_VERSION=\"2.5.1\""))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"2.6.0\""))
         #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
         #expect(!recoverySource.contains("exec /bin/zsh"))
         #expect(!recoverySource.contains("${0:A"))
@@ -1314,7 +1314,7 @@ struct YesRestoreBackupTests {
         #expect(rc == 0)
         let lines = outLock.withLock { $0 }
         #expect(lines.contains(where: { $0.contains("44 models mapped") }))
-        #expect(lines.contains(where: { $0.contains("v2.5.1") }))
+        #expect(lines.contains(where: { $0.contains("v2.6.0") }))
     }
 
     @Test func imageLibrarySelfImportSafetyRenameTraversalAndSHA256() async throws {
@@ -1589,7 +1589,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.5.1\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.0\""))
         #expect(macdeploySrc.contains("block_clone_apfs_gpt_fallback()"))
         #expect(macdeploySrc.contains("find_apfs_system_volume_in_container()"))
         #expect(macdeploySrc.contains("find_apfs_data_volume_in_container()"))
@@ -1598,7 +1598,7 @@ struct YesRestoreBackupTests {
         #expect(macdeploySrc.contains("dmg_is_udrw"))
         #expect(!macdeploySrc.contains("${synth_dev:+/dev/$synth_dev}${synth_dev:-none}"))
 
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.5.1\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.0\""))
         #expect(recoverySrc.contains("/bin/dd if=\"/dev/r${phys_id}\" of=\"/dev/r${target_id}\" bs=4m"))
         #expect(recoverySrc.contains("diskutil apfs resizeContainer"))
         #expect(recoverySrc.contains("GUID_partition_scheme"))
@@ -1621,8 +1621,8 @@ struct YesRestoreBackupTests {
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         // 1. Both scripts are bumped to 2.2.9 and prefer non-destructive -shadow attach before -readonly
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.5.1\""))
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.5.1\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.0\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.0\""))
         let shadowIdx = try #require(macdeploySrc.range(of: "-shadow \"$shadow_file\" -nomount")?.lowerBound)
         let readonlyIdx = try #require(macdeploySrc.range(of: "-readonly -nomount", range: shadowIdx..<macdeploySrc.endIndex)?.lowerBound)
         #expect(shadowIdx < readonlyIdx)
@@ -1674,7 +1674,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
 
         // 1. Verify subcommand & version exist
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.5.1\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.0\""))
         #expect(macdeploySrc.contains("cmd_sysprep_target()"))
         #expect(macdeploySrc.contains("sysprep-target) cmd_sysprep_target"))
 
@@ -2792,7 +2792,7 @@ struct YesRestoreBackupTests {
         #expect(text.contains("[STEP 4/4 • 33%] Installing System"))
     }
 
-    // MARK: - v2.5.1 Core Stable Verification Tests (Zero-Prompt, Host Protection, Intel Boot Fix & Strict TDM Detection)
+    // MARK: - v2.6.0 Core Stable Verification Tests (Zero-Prompt, Host Protection, Intel Boot Fix & Strict TDM Detection)
 
     @Test func v251ZeroPromptAuthValidationAndSudoersGeneration() {
         #expect(ZeroPromptAuthService.isValidPosixUsername("techlab") == true)
@@ -2924,7 +2924,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        // Confirm v2.5.1 physical store helper, arm64-safe bless, source DMG Cryptexes copy & Host guards exist
+        // Confirm v2.6.0 physical store helper, arm64-safe bless, source DMG Cryptexes copy & Host guards exist
         #expect(scriptSource.contains("resolve_physical_apfs_store_slice()"))
         #expect(scriptSource.contains("resolve_apfs_volume_group_uuid()"))
         #expect(scriptSource.contains("Copying Intel (x86_64) Preboot/Cryptexes from source DMG"))
@@ -2955,5 +2955,207 @@ struct YesRestoreBackupTests {
         #expect(linesLock.withLock { $0 }.contains("PARSED=disk4s2"))
         #expect(!linesLock.withLock { $0 }.contains(where: { $0.contains("6475DBAC") }))
     }
-}
 
+    // MARK: - v2.6.0 Intel T2 DFU Engine, Built-In Auto-Firmware Engine & DFU-to-TDM Handoff Tests
+
+    @Test func v260IntelT2CatalogCoversAll16T2MacsWithUniqueBDIDAndParity() throws {
+        let appBundle = Bundle(for: AppController.self)
+        let t2Service = IntelT2DFUService()
+        let t2Models = t2Service.loadCatalog(from: appBundle)
+        #expect(t2Models.count == 16)
+
+        let intelModels = ModelCatalogService().loadCatalog(from: appBundle)
+        let intelT2IDs = Set(intelModels.filter(\.hasT2).map(\.modelIdentifier))
+
+        var seenIBridge = Set<String>()
+        var seenBDID = Set<String>()
+        for model in t2Models {
+            #expect(model.iBridgeIdentifier.hasPrefix("iBridge2,"))
+            #expect(model.cpidHex.lowercased() == "0x8012")
+            #expect(!model.aNumber.isEmpty && model.aNumber.hasPrefix("A"))
+            #expect(!model.dfuPortLocation.isEmpty)
+            #expect(!model.dfuEntrySteps.isEmpty)
+            #expect(intelT2IDs.contains(model.macModelIdentifier))
+            #expect(seenIBridge.insert(model.iBridgeIdentifier).inserted)
+            #expect(seenBDID.insert(model.normalizedBDIDHex).inserted)
+        }
+
+        // Spot-check verified hardware BDID mappings
+        let air2020 = try #require(t2Models.first(where: { $0.macModelIdentifier == "MacBookAir9,1" }))
+        #expect(air2020.iBridgeIdentifier == "iBridge2,15")
+        #expect(air2020.normalizedBDIDHex == "3F")
+        #expect(air2020.aNumber == "A2179")
+
+        let mbp16 = try #require(t2Models.first(where: { $0.macModelIdentifier == "MacBookPro16,1" }))
+        #expect(mbp16.iBridgeIdentifier == "iBridge2,14")
+        #expect(mbp16.normalizedBDIDHex == "3A")
+        #expect(mbp16.aNumber == "A2141")
+    }
+
+    @Test func v260IntelT2StrictFilterAndNativeUSBCPID8012ProbeWork() throws {
+        let appBundle = Bundle(for: AppController.self)
+        let t2Service = IntelT2DFUService()
+        let catalog = t2Service.loadCatalog(from: appBundle)
+        let catalogIDs = Set(catalog.map(\.iBridgeIdentifier))
+
+        // Allowed Intel T2 devices ONLY
+        #expect(IntelT2Device.isAllowedIntelT2Mac(deviceType: "iBridge2,15", deviceClass: "iBridge", catalogIBridgeIDs: catalogIDs) == true)
+        #expect(IntelT2Device.isAllowedIntelT2Mac(deviceType: "iBridge2,1", deviceClass: "iBridge", catalogIBridgeIDs: catalogIDs) == true)
+        #expect(IntelT2Device.isAllowedIntelT2Mac(deviceType: "", deviceClass: "iBridge", catalogIBridgeIDs: catalogIDs) == true)
+
+        // Hard-blocked: Apple Silicon, iOS, VirtualMac, unknown
+        for (devType, devClass) in [
+            ("Mac15,12", "Mac"),
+            ("MacBookAir10,1", "Mac"),
+            ("MacBookPro18,3", "Mac"),
+            ("iPhone16,2", "iPhone"),
+            ("iPad14,5", "iPad"),
+            ("VirtualMac2,1", "Mac"),
+            ("", "Mac"),
+            ("", "")
+        ] {
+            #expect(IntelT2Device.isAllowedIntelT2Mac(deviceType: devType, deviceClass: devClass, catalogIBridgeIDs: catalogIDs) == false)
+        }
+
+        // Native USB CPID:8012 + BDID parser matches T2 Macs & strictly rejects M-Series CPID:8103
+        let sampleIOReg = """
+        +-o Apple Mobile Device (DFU Mode)@01100000
+          "USB Serial Number" = "SDOM:01 CPID:8012 CPRV:10 CPFM:03 SCEP:01 BDID:3F ECID:0011223344556677 IBFL:3D SRTG:[iBoot-3401.0.0.1.16]"
+        +-o Apple Mobile Device (DFU Mode)@02100000
+          "USB Serial Number" = "SDOM:01 CPID:8103 CPRV:11 CPFM:03 SCEP:01 BDID:24 ECID:0099887766554433 SRTG:[iBoot-6723.140.2]"
+        """
+        let hits = IntelT2DFUService.parseIORegT2DFUHits(fromText: sampleIOReg, catalog: catalog)
+        #expect(hits.count == 1)
+        #expect(hits[0].cpidHex == "0x8012")
+        #expect(hits[0].bdidHex == "3F")
+        #expect(hits[0].matchedModel?.macModelIdentifier == "MacBookAir9,1")
+        #expect(hits[0].matchedModel?.aNumber == "A2179")
+    }
+
+    @Test func v260AutoFirmwareEngineParsesBridgeOSFeedFallbackAndAutoSelectsLatest() throws {
+        // 1. Official Apple BridgeOS MESU XML parser
+        let bridgeXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+          <key>MobileDeviceSoftwareVersionsByVersion</key>
+          <dict>
+            <key>1</key>
+            <dict>
+              <key>MobileDeviceSoftwareVersions</key>
+              <dict>
+                <key>iBridge2,15</key>
+                <dict>
+                  <key>24P6005</key>
+                  <dict>
+                    <key>Restore</key>
+                    <dict>
+                      <key>ProductVersion</key><string>11.0</string>
+                      <key>BuildVersion</key><string>24P6005</string>
+                      <key>FirmwareURL</key><string>https://updates.cdn-apple.com/2026/iBridge2,1,iBridge2,15_11.0_24P6005_Restore.ipsw</string>
+                      <key>FirmwareSHA1</key><string>cc2fc87bc5730000000000000000000000000000</string>
+                    </dict>
+                  </dict>
+                </dict>
+                <key>iBridge2,14</key>
+                <dict>
+                  <key>24P6005</key>
+                  <dict>
+                    <key>Restore</key>
+                    <dict>
+                      <key>ProductVersion</key><string>11.0</string>
+                      <key>BuildVersion</key><string>24P6005</string>
+                      <key>FirmwareURL</key><string>https://updates.cdn-apple.com/2026/iBridge2,1,iBridge2,15_11.0_24P6005_Restore.ipsw</string>
+                      <key>FirmwareSHA1</key><string>cc2fc87bc5730000000000000000000000000000</string>
+                    </dict>
+                  </dict>
+                </dict>
+              </dict>
+            </dict>
+          </dict>
+        </dict>
+        </plist>
+        """.data(using: .utf8)!
+        let parsedBridge = DFUFirmwareEngineService.parseOfficialBridgeOSFeedXML(bridgeXML)
+        #expect(parsedBridge.count == 1)
+        #expect(parsedBridge[0].productVersion == "11.0")
+        #expect(parsedBridge[0].buildVersion == "24P6005")
+        #expect(parsedBridge[0].supportedModels == ["iBridge2,14", "iBridge2,15"])
+
+        // 2. Fallback JSON parser strictly enforces signed=true AND updates.cdn-apple.com host
+        let fallbackJSON = """
+        {
+          "firmwares": [
+            {
+              "identifier": "iBridge2,1",
+              "version": "11.0",
+              "buildid": "24P6005",
+              "url": "https://updates.cdn-apple.com/2026/iBridge2,1_11.0_24P6005_Restore.ipsw",
+              "sha1sum": "cc2fc87bc573",
+              "signed": true
+            },
+            {
+              "identifier": "iBridge2,1",
+              "version": "12.0",
+              "buildid": "25P9999",
+              "url": "https://evil.example.com/iBridge2,1_12.0_25P9999_Restore.ipsw",
+              "sha1sum": "deadbeef",
+              "signed": true
+            },
+            {
+              "identifier": "iBridge2,1",
+              "version": "9.0",
+              "buildid": "22P1000",
+              "url": "https://updates.cdn-apple.com/2024/iBridge2,1_9.0_22P1000_Restore.ipsw",
+              "sha1sum": "1111",
+              "signed": false
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let fbEntries = DFUFirmwareEngineService.parseFallbackIPSWMeJSON(fallbackJSON, track: .intelT2BridgeOS)
+        #expect(fbEntries.count == 1)
+        #expect(fbEntries[0].productVersion == "11.0")
+
+        // 3. Auto-select always picks newest valid local IPSW
+        let older = IPSWImageInfo(
+            id: "/tmp/old.ipsw", fileURL: URL(fileURLWithPath: "/tmp/old.ipsw"),
+            fileName: "iBridge_10.6_23P6068_Restore.ipsw", sizeBytes: 740_000_000,
+            modifiedDate: nil, productVersion: "10.6", buildVersion: "23P6068",
+            supportedProductTypes: ["iBridge2,15"], isValidManifest: true
+        )
+        let newer = IPSWImageInfo(
+            id: "/tmp/new.ipsw", fileURL: URL(fileURLWithPath: "/tmp/new.ipsw"),
+            fileName: "iBridge_11.0_24P6005_Restore.ipsw", sizeBytes: 742_000_000,
+            modifiedDate: nil, productVersion: "11.0", buildVersion: "24P6005",
+            supportedProductTypes: ["iBridge2,15"], isValidManifest: true
+        )
+        let best = DFUFirmwareEngineService.selectBestLocalIPSW(from: [older, newer], forModelIdentifier: "iBridge2,15")
+        #expect(best?.id == newer.id)
+        #expect(DFUFirmwareEngineService.isRemoteNewer(parsedBridge[0], thanLocal: older) == true)
+        #expect(DFUFirmwareEngineService.isRemoteNewer(parsedBridge[0], thanLocal: newer) == false)
+    }
+
+    @Test func v260T2DFUtoTDMBlankSSDHandoffStoreRoundTripsAndAppMetadataIs260() throws {
+        #expect(AppMetadata.baseVersion == "2.6.0")
+
+        RecentT2DFUHandoffStore.shared.clearAll()
+        defer { RecentT2DFUHandoffStore.shared.clearAll() }
+
+        let rec = RecentT2DFUHandoffRecord(
+            macModelIdentifier: "MacBookAir9,1",
+            iBridgeIdentifier: "iBridge2,15",
+            marketingName: "MacBook Air (Retina, 13-inch, 2020, Intel)",
+            aNumber: "A2179",
+            ecid: "0x0011223344556677",
+            sourceLabel: "Intel T2 DFU Restore",
+            recordedAt: Date()
+        )
+        RecentT2DFUHandoffStore.shared.record(rec)
+        let loaded = try #require(RecentT2DFUHandoffStore.shared.latestFreshRecord())
+        #expect(loaded.macModelIdentifier == "MacBookAir9,1")
+        #expect(loaded.aNumber == "A2179")
+        #expect(loaded.isFresh == true)
+    }
+}
