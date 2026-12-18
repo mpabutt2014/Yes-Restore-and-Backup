@@ -2,8 +2,8 @@
 
 **Standalone Intel Mac (`x86_64`) & Apple Silicon (`M1`–`M4`) macOS Restore, 1-Click DFU / Restart VDM Control, `!` iBoot Recovery Rescue, Parallel Target Disk Mode, Target Disk Sysprep ("Hello" Screen), APFS SSV Backup & Recovery CLI Workbench**
 
-> **Version:** `2.3.0`  
-> **Latest Release:** [GitHub Releases (`v2.3.0`)](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/latest)  
+> **Version:** `2.3.1`  
+> **Latest Release:** [GitHub Releases (`v2.3.1`)](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/latest)  
 > **Intel-Only Archive Release:** [`v2.2.10 — Intel Only`](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/tag/v2.2.10) (preserved permanently on GitHub Releases)  
 > **Author:** Muhammad Muzammal Ashraf  
 > **Target Hardware:** **Intel Mac Series (`x86_64`)** (44 models, 2013–2020, TDM / Recovery / APFS `.dmg`) **+ Dedicated Isolated Apple Silicon (`M1`–`M4`) Section** (47-model official Apple `120694` DFU port guide, built-in 1-Click `Put Mac into DFU` & `Restart Target Mac` USB-PD VDM engine, 4-Layer `!` iBoot Recovery Rescue, parallel ECID DFU `.ipsw` Restore/Revive, and Zero-USB / Zero-`.app` Host OS Cache Accelerator for Without-DFU restores). **Both Apple Silicon (`arm64`) and Intel (`x86_64`) Macs can run the Host Desktop App**.  
@@ -12,7 +12,15 @@
 
 ---
 
-## What's New in `v2.3.0`
+## What's New in `v2.3.1`
+
+- **Apple Silicon DFU Step 4 Progress & Post-Flash Transition Hardening (`v2.3.1`):**
+  - **OpenStep Plist & 4-Step Progress Mapping:** Parses Apple's native `cfgutil --progress` OpenStep plist lines (`Progress = "0.33";`, `Step 4 of 4: Installing System`) across all 4 steps so `Step 4/4` reflects true overall progress and clearly notifies you when `cfgutil` pauses console output while flashing NAND and rebooting.
+  - **Smart Post-Step-4 Transition Timeout Detection (`Error 4042` / `Code -402652943`):** Distinguishes early DFU failures from Apple `DeviceService`'s 10-minute post-flash `RestoreOS → BootedOS` USB reconnect timeout (`CHECK TARGET SCREEN` badge + 1-click **`Allow Accessories → Always`** shortcut to Privacy & Security).
+  - **Accurate Host SSD Free-Space Guard & 1-Click Apple Configurator Cache Rescue:** Reads real unallocated free space on the Host boot SSD (without APFS purgeable snapshots hiding a full disk), warns before starting DFU Restore when `< 60 GB` free, and adds 1-click **`Move Mac IPSW to Drive`** (moves cached `UniversalMac_*.ipsw` straight into `/Volumes/os/ipsw/`) and **`Clear Configurator Cache`** buttons.
+  - **51 Automated Swift Testing Tests:** Zero errors, zero warnings, zero Intel side code modified.
+
+### `v2.3.0` Highlights
 
 - **Dedicated Isolated `Apple Silicon (M-Series)` Section (`v2.3.0`):** Completely isolated from Intel Target Disk Mode (zero Intel restore/erase/backup/catalog/sysprep code modified), built with zero third-party dependencies:
   1. **Tab 1 — With DFU Mode (Clean OS + Firmware `.ipsw`):**
@@ -665,12 +673,12 @@ YesRestoreBackupTests/
 
 ### Building a Universal (`arm64` + `x86_64`) Release Package
 ```zsh
-./scripts/build_release.sh --version 2.3.0 --build 22
+./scripts/build_release.sh --version 2.3.1 --build 23
 ```
 Produces in `dist/`:
 - `Yes Restore & Backup.app` (ad-hoc signed Universal binary + Universal `yes-vdm-helper`)
-- `Yes-Restore-and-Backup-v2.3.0-macOS-Universal.zip`
-- `Yes-Restore-and-Backup-v2.3.0-macOS-Universal.dmg`
+- `Yes-Restore-and-Backup-v2.3.1-macOS-Universal.zip`
+- `Yes-Restore-and-Backup-v2.3.1-macOS-Universal.dmg`
 - `SHA256SUMS.txt` & `update.json`
 
 ---

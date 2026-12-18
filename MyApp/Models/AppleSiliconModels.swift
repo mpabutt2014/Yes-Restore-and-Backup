@@ -90,6 +90,51 @@ nonisolated struct DFUErrorDiagnosis: Equatable, Sendable {
     let title: String
     let cause: String
     let recommendedSteps: [String]
+    let isLikelyPostFlashSuccess: Bool
+
+    init(
+        code: String,
+        title: String,
+        cause: String,
+        recommendedSteps: [String],
+        isLikelyPostFlashSuccess: Bool = false
+    ) {
+        self.code = code
+        self.title = title
+        self.cause = cause
+        self.recommendedSteps = recommendedSteps
+        self.isLikelyPostFlashSuccess = isLikelyPostFlashSuccess
+    }
+}
+
+nonisolated struct ConfiguratorFirmwareCacheInfo: Equatable, Sendable {
+    let directoryPath: String
+    let totalBytes: Int64
+    let macIPSWCount: Int
+    let otherFileCount: Int
+
+    static let empty = ConfiguratorFirmwareCacheInfo(
+        directoryPath: "",
+        totalBytes: 0,
+        macIPSWCount: 0,
+        otherFileCount: 0
+    )
+
+    var totalFileCount: Int {
+        macIPSWCount + otherFileCount
+    }
+
+    var hasCachedFiles: Bool {
+        totalBytes > 0 && totalFileCount > 0
+    }
+
+    var hasMacIPSWs: Bool {
+        macIPSWCount > 0
+    }
+
+    var formattedTotalSize: String {
+        ByteCountFormatter.string(fromByteCount: max(0, totalBytes), countStyle: .file)
+    }
 }
 
 nonisolated struct ContentCacheStatus: Sendable {
@@ -366,6 +411,33 @@ nonisolated struct AppleSiliconReadinessStatus: Sendable {
     let hostFreeSpaceBytes: Int64
     let isAppleSiliconHost: Bool
     let vdmHelperPath: String?
+    let configuratorCache: ConfiguratorFirmwareCacheInfo
+
+    init(
+        cfgutilPath: String?,
+        cfgutilVersion: String?,
+        appleConfiguratorAppRunning: Bool,
+        tssReachable: Bool,
+        tssStatusDetail: String,
+        nativeUSBDFUCount: Int,
+        nativeUSBRecoveryCount: Int,
+        hostFreeSpaceBytes: Int64,
+        isAppleSiliconHost: Bool,
+        vdmHelperPath: String?,
+        configuratorCache: ConfiguratorFirmwareCacheInfo = .empty
+    ) {
+        self.cfgutilPath = cfgutilPath
+        self.cfgutilVersion = cfgutilVersion
+        self.appleConfiguratorAppRunning = appleConfiguratorAppRunning
+        self.tssReachable = tssReachable
+        self.tssStatusDetail = tssStatusDetail
+        self.nativeUSBDFUCount = nativeUSBDFUCount
+        self.nativeUSBRecoveryCount = nativeUSBRecoveryCount
+        self.hostFreeSpaceBytes = hostFreeSpaceBytes
+        self.isAppleSiliconHost = isAppleSiliconHost
+        self.vdmHelperPath = vdmHelperPath
+        self.configuratorCache = configuratorCache
+    }
 
     var isCfgutilReady: Bool {
         cfgutilPath != nil

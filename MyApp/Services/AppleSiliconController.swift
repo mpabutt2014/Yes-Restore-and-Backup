@@ -37,6 +37,7 @@ final class AppleSiliconController {
     // Without-DFU Host OS Content Cache State
     var contentCacheStatus: ContentCacheStatus?
     var isUpdatingContentCache: Bool = false
+    var isManagingConfiguratorCache: Bool = false
 
     var localIPSWs: [IPSWImageInfo] = []
     var isScanningIPSWs: Bool = false
@@ -303,6 +304,32 @@ final class AppleSiliconController {
         try? await Task.sleep(for: .milliseconds(600))
         contentCacheStatus = await service.fetchContentCacheStatus()
         isUpdatingContentCache = false
+    }
+
+    func moveConfiguratorMacIPSWsToDrive(drivePath: String) async {
+        guard !isManagingConfiguratorCache else { return }
+        isManagingConfiguratorCache = true
+        statusMessage = "Moving cached UniversalMac IPSW(s) to \(drivePath)/ipsw..."
+        let res = await service.moveConfiguratorMacIPSWsToDrive(drivePath: drivePath)
+        isManagingConfiguratorCache = false
+        statusMessage = res.message
+        await refreshAll(drivePath: drivePath)
+    }
+
+    func clearConfiguratorFirmwareCache(drivePath: String) async {
+        guard !isManagingConfiguratorCache else { return }
+        isManagingConfiguratorCache = true
+        statusMessage = "Clearing Apple Configurator Firmware cache..."
+        let res = await service.clearConfiguratorFirmwareCache()
+        isManagingConfiguratorCache = false
+        statusMessage = res.message
+        await refreshDevicesAndReadiness()
+    }
+
+    func openPrivacyAndSecuritySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     func openInternetSharingSettings() {
@@ -581,7 +608,13 @@ final class AppleSiliconController {
             jobs[idx].progress = (exitCode == 0) ? 1.0 : jobs[idx].progress
             jobs[idx].completedAt = Date()
             jobs[idx].lastResultMessage = summary
-            jobs[idx].currentStep = (exitCode == 0) ? "Completed" : "Failed (exit \(exitCode))"
+            if exitCode == 0 {
+                jobs[idx].currentStep = "Completed"
+            } else if diagnosis?.isLikelyPostFlashSuccess == true {
+                jobs[idx].currentStep = "Check Target Mac Screen — Post-Step-4 Transition Timeout (exit \(exitCode))"
+            } else {
+                jobs[idx].currentStep = "Failed (exit \(exitCode))"
+            }
             jobs[idx].diagnosis = diagnosis
         }
         statusMessage = summary

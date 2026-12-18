@@ -2112,4 +2112,72 @@ struct YesRestoreBackupTests {
         #expect(dryResult.exitCode == 0)
         #expect(dryResult.summary.contains("Dry-Run"))
     }
+
+    @Test func v231CfgutilPlistProgressPostFlashTimeoutAndConfiguratorCacheRescue() async throws {
+        // 1. OpenStep plist decimal progress & 4-step progress mapping
+        let plistPct = try #require(AppleSiliconService.parseCfgutilPlistProgress(from: "Progress = \"0.33\";"))
+        #expect(abs(plistPct - 0.33) < 0.001)
+        let smallPct = try #require(AppleSiliconService.parseCfgutilPlistProgress(from: "Progress = \"0.09375\";"))
+        #expect(abs(smallPct - 0.09375) < 0.0001)
+
+        let step4 = try #require(AppleSiliconService.parseCfgutilStepFraction(from: "Step = \"Step 4 of 4: Installing System\";"))
+        #expect(step4.current == 4 && step4.total == 4)
+        let bracketStep = try #require(AppleSiliconService.parseCfgutilStepFraction(from: "}Step 4 of 4: Installing System [4/4] 33%"))
+        #expect(bracketStep.current == 4 && bracketStep.total == 4)
+
+        let mappedStep4 = AppleSiliconService.mapCfgutilOverallProgress(stepIndex: 4, stepTotal: 4, stepFraction: 0.33)
+        #expect(mappedStep4 > 0.70 && mappedStep4 < 0.75)
+
+        // 2. Post-Step-4 RestoreOS -> BootedOS timeout triggers isLikelyPostFlashSuccess
+        let postFlashLog = """
+        Step = "Step 4 of 4: Installing System";
+        Progress = "0.33";
+        cfgutil restore failed with exit code 1.
+        """
+        let postDiag = try #require(AppleSiliconService.diagnoseCfgutilError(exitCode: 1, logText: postFlashLog))
+        #expect(postDiag.isLikelyPostFlashSuccess == true)
+        #expect(postDiag.title.contains("Step 4/4"))
+
+        // Early pre-Step-4 Error 4042 must NOT be marked as likely post-flash success
+        let early4042 = try #require(
+            AppleSiliconService.diagnoseCfgutilError(
+                exitCode: 1,
+                logText: "AMRestoreErrorDomain error 4042 - Gave up waiting for device to transition"
+            )
+        )
+        #expect(early4042.isLikelyPostFlashSuccess == false)
+        #expect(early4042.code == "Error 4042")
+
+        // 3. Configurator Firmware cache inspect, move Mac IPSW to drive, and clear remaining cache
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("yes_v231_cache_test_\(UUID().uuidString)", isDirectory: true)
+        let fakeCache = tempRoot.appendingPathComponent("Firmware", isDirectory: true)
+        let fakeDrive = tempRoot.appendingPathComponent("Drive", isDirectory: true)
+        try fm.createDirectory(at: fakeCache, withIntermediateDirectories: true)
+        try fm.createDirectory(at: fakeDrive, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let macIPSW = fakeCache.appendingPathComponent("UniversalMac_15.4_24E248_Restore.ipsw")
+        let phoneIPSW = fakeCache.appendingPathComponent("iPhone11,8_18.7.2_Restore.ipsw")
+        try Data(repeating: 0x41, count: 4096).write(to: macIPSW)
+        try Data(repeating: 0x42, count: 2048).write(to: phoneIPSW)
+
+        let info = AppleSiliconService.inspectConfiguratorFirmwareCache(at: fakeCache)
+        #expect(info.macIPSWCount == 1)
+        #expect(info.otherFileCount == 1)
+        #expect(info.totalBytes == 6144)
+
+        let service = AppleSiliconService()
+        let moveRes = await service.moveConfiguratorMacIPSWsToDrive(drivePath: fakeDrive.path, cacheDirectoryURL: fakeCache)
+        #expect(moveRes.movedCount == 1)
+        #expect(moveRes.freedBytes == 4096)
+        #expect(fm.fileExists(atPath: fakeDrive.appendingPathComponent("ipsw/UniversalMac_15.4_24E248_Restore.ipsw").path))
+        #expect(!fm.fileExists(atPath: macIPSW.path))
+        #expect(fm.fileExists(atPath: phoneIPSW.path))
+
+        let clearRes = await service.clearConfiguratorFirmwareCache(cacheDirectoryURL: fakeCache)
+        #expect(clearRes.removedCount == 1)
+        #expect(clearRes.freedBytes == 2048)
+        #expect(!fm.fileExists(atPath: phoneIPSW.path))
+    }
 }

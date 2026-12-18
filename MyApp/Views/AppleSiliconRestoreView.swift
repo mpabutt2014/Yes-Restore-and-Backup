@@ -144,7 +144,11 @@ struct AppleSiliconRestoreView: View {
             let recoveryWarning = selectedHasIBootRecovery
                 ? "\n\n⚠️ WARNING: One or more selected Macs are in ! iBoot Recovery (Not True DFU). If Restore fails with Error 4042, use 'Put Mac into DFU (1-Click)' first!"
                 : ""
-            Text("This will COMPLETELY ERASE all data and reflash firmware + clean macOS ('Hello' screen) on:\n\n\(names)\n\nImage: \(ipswDesc)\(recoveryWarning)\n\nDo NOT unplug the USB-C cable during restore.")
+            let lowSpaceWarning: String = {
+                guard let r = mSeries.readiness, !r.hasRecommendedHostFreeSpace else { return "" }
+                return "\n\n⚠️ LOW HOST SSD SPACE: Only \(r.formattedHostFreeSpace) free on this Host Mac (< 60 GB recommended). Free space or click 'Move Mac IPSW to Drive' first to avoid slowdowns or stalls."
+            }()
+            Text("This will COMPLETELY ERASE all data and reflash firmware + clean macOS ('Hello' screen) on:\n\n\(names)\n\nImage: \(ipswDesc)\(recoveryWarning)\(lowSpaceWarning)\n\nDo NOT unplug the USB-C cable during restore.")
         }
         .alert("DFU Revive — Repair Firmware & RecoveryOS", isPresented: $showingReviveConfirm) {
             Button("Cancel", role: .cancel) {}
@@ -309,15 +313,58 @@ struct AppleSiliconRestoreView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
 
-                if let r, !r.hasRecommendedHostFreeSpace {
-                    HStack(spacing: 10) {
-                        Image(systemName: "internaldrive.fill")
-                            .foregroundStyle(.orange)
-                        Text("Host Mac boot SSD has only \(r.formattedHostFreeSpace) free. Apple's restore daemon needs ≥ 60 GB free to unpack a 15–18 GB IPSW cleanly.")
-                            .font(.caption)
+                if let r, (!r.hasRecommendedHostFreeSpace || r.configuratorCache.hasCachedFiles) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: r.hasRecommendedHostFreeSpace ? "externaldrive.badge.timemachine" : "internaldrive.trianglebadge.exclamationmark")
+                                .foregroundStyle(r.hasRecommendedHostFreeSpace ? .indigo : .orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                if !r.hasRecommendedHostFreeSpace {
+                                    Text("Low Host SSD Space: \(r.formattedHostFreeSpace) free (< 60 GB recommended for 20–24 GB IPSW extraction).")
+                                        .font(.caption.bold())
+                                }
+                                if r.configuratorCache.hasCachedFiles {
+                                    Text("Apple Configurator Firmware cache is holding \(r.configuratorCache.formattedTotalSize) on your Host SSD (\(r.configuratorCache.macIPSWCount) Mac IPSW, \(r.configuratorCache.otherFileCount) other). Moving Mac IPSWs to \(controller.activeDrivePath)/ipsw speeds up restores 2–3× and frees internal SSD space.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                        }
+                        HStack(spacing: 8) {
+                            if r.configuratorCache.hasMacIPSWs {
+                                Button {
+                                    Task { await mSeries.moveConfiguratorMacIPSWsToDrive(drivePath: controller.activeDrivePath) }
+                                } label: {
+                                    Label("Move Mac IPSW to Drive", systemImage: "arrow.right.doc.on.clipboard")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.indigo)
+                                .controlSize(.small)
+                                .disabled(mSeries.isManagingConfiguratorCache || mSeries.hasRunningJob)
+                            }
+                            if r.configuratorCache.hasCachedFiles {
+                                Button {
+                                    Task { await mSeries.clearConfiguratorFirmwareCache(drivePath: controller.activeDrivePath) }
+                                } label: {
+                                    Label("Clear Configurator Cache (\(r.configuratorCache.formattedTotalSize))", systemImage: "trash")
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(.orange)
+                                .controlSize(.small)
+                                .disabled(mSeries.isManagingConfiguratorCache || mSeries.hasRunningJob)
+                            }
+                            Button {
+                                mSeries.openPrivacyAndSecuritySettings()
+                            } label: {
+                                Label("Allow Accessories → Always", systemImage: "lock.shield")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
                     }
-                    .padding(8)
-                    .background(Color.orange.opacity(0.1))
+                    .padding(10)
+                    .background((r.hasRecommendedHostFreeSpace ? Color.indigo : Color.orange).opacity(0.1))
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
             }
@@ -859,8 +906,15 @@ struct AppleSiliconRestoreView: View {
                                     .font(.subheadline.bold())
                                 pill(job.operation == .dfuRestore ? "RESTORE" : "REVIVE", color: job.operation == .dfuRestore ? .red : .indigo)
                                 if job.isDryRun { pill("DRY-RUN", color: .secondary) }
-                                if job.didFail { pill("FAILED", color: .red) }
-                                else if !job.isRunning { pill("SUCCESS", color: .green) }
+                                if job.didFail {
+                                    if job.diagnosis?.isLikelyPostFlashSuccess == true {
+                                        pill("CHECK TARGET SCREEN", color: .orange)
+                                    } else {
+                                        pill("FAILED", color: .red)
+                                    }
+                                } else if !job.isRunning {
+                                    pill("SUCCESS", color: .green)
+                                }
                             }
                             Text("\(job.currentStep) • \(job.ipswName)")
                                 .font(.caption)
@@ -920,15 +974,16 @@ struct AppleSiliconRestoreView: View {
                         .background(Color.black.opacity(0.06))
                         .clipShape(RoundedRectangle(cornerRadius: 8))
 
-                        // Layer 3: Smart Error 21 / 4013 / 4042 Diagnostic Card
+                        // Layer 3: Smart Error 21 / 4013 / 4042 / Post-Flash Timeout Diagnostic Card
                         if let diag = activeJob.diagnosis {
+                            let accentColor: Color = diag.isLikelyPostFlashSuccess ? .orange : .red
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(spacing: 8) {
-                                    Image(systemName: "stethoscope")
-                                        .foregroundStyle(.red)
+                                    Image(systemName: diag.isLikelyPostFlashSuccess ? "checkmark.circle.trianglebadge.exclamationmark" : "stethoscope")
+                                        .foregroundStyle(accentColor)
                                     Text("\(diag.code) — \(diag.title)")
                                         .font(.subheadline.bold())
-                                        .foregroundStyle(.red)
+                                        .foregroundStyle(accentColor)
                                     Spacer()
                                 }
                                 Text(diag.cause)
@@ -939,6 +994,17 @@ struct AppleSiliconRestoreView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 HStack(spacing: 8) {
+                                    if diag.isLikelyPostFlashSuccess {
+                                        Button {
+                                            mSeries.openPrivacyAndSecuritySettings()
+                                        } label: {
+                                            Label("Allow Accessories → Always", systemImage: "lock.shield")
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(.orange)
+                                        .controlSize(.small)
+                                    }
+
                                     Button {
                                         Task { await mSeries.runVDMAction(.enterDFU) }
                                     } label: {
@@ -961,7 +1027,7 @@ struct AppleSiliconRestoreView: View {
                                 }
                             }
                             .padding(10)
-                            .background(Color.red.opacity(0.08))
+                            .background(accentColor.opacity(0.1))
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                         }
                     }

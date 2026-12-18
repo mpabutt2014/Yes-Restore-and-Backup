@@ -78,19 +78,174 @@ nonisolated struct AppleSiliconService: Sendable {
         #endif
     }
 
+    /// Returns the real immediately usable free space on the Host boot SSD (without letting
+    /// macOS APFS purgeable snapshots mask a nearly-full internal drive during 20–24 GB IPSW restores).
     nonisolated static func hostBootVolumeFreeBytes() -> Int64 {
         let rootURL = URL(fileURLWithPath: "/")
         let values = try? rootURL.resourceValues(forKeys: [
-            .volumeAvailableCapacityForImportantUsageKey,
-            .volumeAvailableCapacityKey
+            .volumeAvailableCapacityKey,
+            .volumeAvailableCapacityForImportantUsageKey
         ])
-        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 {
+        let standard = Int64(values?.volumeAvailableCapacity ?? 0)
+        let important = values?.volumeAvailableCapacityForImportantUsage ?? 0
+        if standard > 0 && important > 0 {
+            return min(standard, important)
+        }
+        if standard > 0 {
+            return standard
+        }
+        if important > 0 {
             return important
         }
-        if let standard = values?.volumeAvailableCapacity, standard > 0 {
-            return Int64(standard)
-        }
         return 0
+    }
+
+    nonisolated static func configuratorFirmwareCacheDirectoryURL() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Group Containers/K36BKF7T3D.group.com.apple.configurator/Library/Caches/Firmware", isDirectory: true)
+    }
+
+    nonisolated static func inspectConfiguratorFirmwareCache(at directoryURL: URL? = nil) -> ConfiguratorFirmwareCacheInfo {
+        let dir = directoryURL ?? configuratorFirmwareCacheDirectoryURL()
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return ConfiguratorFirmwareCacheInfo(
+                directoryPath: dir.path,
+                totalBytes: 0,
+                macIPSWCount: 0,
+                otherFileCount: 0
+            )
+        }
+
+        var totalBytes: Int64 = 0
+        var macCount = 0
+        var otherCount = 0
+
+        for url in items {
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            guard values?.isRegularFile == true else { continue }
+            let size = Int64(values?.fileSize ?? 0)
+            totalBytes += max(0, size)
+            let name = url.lastPathComponent
+            if name.hasPrefix("UniversalMac_") && url.pathExtension.lowercased() == "ipsw" {
+                macCount += 1
+            } else {
+                otherCount += 1
+            }
+        }
+
+        return ConfiguratorFirmwareCacheInfo(
+            directoryPath: dir.path,
+            totalBytes: totalBytes,
+            macIPSWCount: macCount,
+            otherFileCount: otherCount
+        )
+    }
+
+    nonisolated func moveConfiguratorMacIPSWsToDrive(
+        drivePath: String,
+        cacheDirectoryURL: URL? = nil
+    ) async -> (movedCount: Int, freedBytes: Int64, message: String) {
+        await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            let cacheDir = cacheDirectoryURL ?? Self.configuratorFirmwareCacheDirectoryURL()
+            let destDir = Self.ipswDirectoryURL(forDrive: drivePath)
+
+            guard let items = try? fm.contentsOfDirectory(
+                at: cacheDir,
+                includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                return (0, 0, "Apple Configurator Firmware cache is empty or inaccessible.")
+            }
+
+            let macIPSWs = items.filter {
+                $0.lastPathComponent.hasPrefix("UniversalMac_") && $0.pathExtension.lowercased() == "ipsw"
+            }
+            guard !macIPSWs.isEmpty else {
+                return (0, 0, "No cached UniversalMac_*.ipsw files found in Apple Configurator cache.")
+            }
+
+            do {
+                try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+            } catch {
+                return (0, 0, "Cannot create \(destDir.path): \(error.localizedDescription)")
+            }
+
+            var movedCount = 0
+            var freedBytes: Int64 = 0
+
+            for srcURL in macIPSWs {
+                let size = Int64((try? srcURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                let dstURL = destDir.appendingPathComponent(srcURL.lastPathComponent)
+                do {
+                    if fm.fileExists(atPath: dstURL.path) {
+                        // Already present on imaging drive; safely remove duplicate Host cache copy
+                        try fm.removeItem(at: srcURL)
+                        movedCount += 1
+                        freedBytes += max(0, size)
+                    } else {
+                        try fm.copyItem(at: srcURL, to: dstURL)
+                        try fm.removeItem(at: srcURL)
+                        movedCount += 1
+                        freedBytes += max(0, size)
+                    }
+                } catch {
+                    return (
+                        movedCount,
+                        freedBytes,
+                        "Failed moving \(srcURL.lastPathComponent) to \(destDir.path): \(error.localizedDescription)"
+                    )
+                }
+            }
+
+            let freedStr = ByteCountFormatter.string(fromByteCount: freedBytes, countStyle: .file)
+            return (
+                movedCount,
+                freedBytes,
+                "Moved \(movedCount) Mac IPSW\(movedCount == 1 ? "" : "s") to \(destDir.path) and freed \(freedStr) on Host SSD."
+            )
+        }.value
+    }
+
+    nonisolated func clearConfiguratorFirmwareCache(
+        cacheDirectoryURL: URL? = nil
+    ) async -> (removedCount: Int, freedBytes: Int64, message: String) {
+        await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            let cacheDir = cacheDirectoryURL ?? Self.configuratorFirmwareCacheDirectoryURL()
+            guard let items = try? fm.contentsOfDirectory(
+                at: cacheDir,
+                includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                return (0, 0, "Apple Configurator Firmware cache is already empty.")
+            }
+
+            var removed = 0
+            var freed: Int64 = 0
+            for url in items {
+                let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+                guard values?.isRegularFile == true else { continue }
+                let ext = url.pathExtension.lowercased()
+                guard ext == "ipsw" || ext == "part" || ext == "tmp" || ext == "dmg" else { continue }
+                let size = Int64(values?.fileSize ?? 0)
+                if (try? fm.removeItem(at: url)) != nil {
+                    removed += 1
+                    freed += max(0, size)
+                }
+            }
+
+            if removed == 0 {
+                return (0, 0, "No cached firmware files to remove.")
+            }
+            let freedStr = ByteCountFormatter.string(fromByteCount: freed, countStyle: .file)
+            return (removed, freed, "Cleared \(removed) cached firmware file\(removed == 1 ? "" : "s") and freed \(freedStr) on Host SSD.")
+        }.value
     }
 
     nonisolated static func findVDMHelperPath() -> String? {
@@ -130,6 +285,7 @@ nonisolated struct AppleSiliconService: Sendable {
         let vdmPath = Self.findVDMHelperPath()
         let isArmHost = Self.isAppleSiliconHost()
         let hostFree = Self.hostBootVolumeFreeBytes()
+        let cacheInfo = Self.inspectConfiguratorFirmwareCache()
         let appRunning = await MainActor.run { Self.isAppleConfiguratorGUIRunning() }
 
         async let versionTask: String? = {
@@ -150,7 +306,8 @@ nonisolated struct AppleSiliconService: Sendable {
             nativeUSBRecoveryCount: usb.recovery,
             hostFreeSpaceBytes: hostFree,
             isAppleSiliconHost: isArmHost,
-            vdmHelperPath: vdmPath
+            vdmHelperPath: vdmPath,
+            configuratorCache: cacheInfo
         )
     }
 
@@ -964,6 +1121,32 @@ nonisolated struct AppleSiliconService: Sendable {
         guard exitCode != 0 else { return nil }
         let lower = logText.lowercased()
 
+        let reachedStep4Install = lower.contains("step 4 of 4") || lower.contains("installing system")
+        let hasDiskSpaceFailure = lower.contains("no space left") || lower.contains("enospc") || lower.contains("not enough space") || lower.contains("disk full")
+        let hasHardInterrupt = lower.contains("4013") || lower.contains("tss") || lower.contains("not eligible") || hasDiskSpaceFailure
+        let isPostFlashTransitionTimeout = reachedStep4Install && !hasHardInterrupt && (
+            lower.contains("4042") ||
+            lower.contains("gave up waiting for device to transition") ||
+            lower.contains("bootedos") ||
+            lower.contains("-402652943") ||
+            lower.contains("timed out") ||
+            lower.contains("failed with exit code 1")
+        )
+
+        if isPostFlashTransitionTimeout {
+            return DFUErrorDiagnosis(
+                code: "Post-Flash Timeout (Check Target Screen!)",
+                title: "RestoreOS Reached Step 4/4 — Target Mac May Already Be Restored",
+                cause: "Apple's cfgutil reached Step 4 of 4 (Installing System) and waited ~10 minutes for the rebooted Mac to reconnect over USB Ethernet (ncm / Code -402652943 / Error 4042). On macOS 15–27 Hosts, this commonly happens AFTER the OS flash already succeeded — especially when 'Allow accessories to connect' is not set to 'Always' or Host SSD free space is below 60 GB.",
+                recommendedSteps: [
+                    "CHECK THE TARGET MAC SCREEN FIRST: If it shows the 'Hello' / Language Selection screen (or is finishing its Apple-logo progress bar), your restore ALREADY SUCCEEDED 100%!",
+                    "On this Host Mac, open System Settings → Privacy & Security → Allow accessories to connect → set to 'Always' so freshly restored Macs reconnect cleanly.",
+                    "Ensure ≥ 60 GB free on this Host Mac's internal SSD (click 'Move Mac IPSW to Drive' or 'Clear Configurator Cache' above) and select a local IPSW in /Volumes/os/ipsw/."
+                ],
+                isLikelyPostFlashSuccess: true
+            )
+        }
+
         if lower.contains("4042") || lower.contains("gave up waiting for device to transition") {
             return DFUErrorDiagnosis(
                 code: "Error 4042",
@@ -1098,7 +1281,16 @@ nonisolated struct AppleSiliconService: Sendable {
             proc.standardOutput = stdoutPipe
             proc.standardError = stderrPipe
 
-            let progressLock = OSAllocatedUnfairLock(initialState: (progress: 0.05, lastError: "", allLogs: [String]()))
+            let progressLock = OSAllocatedUnfairLock(
+                initialState: (
+                    progress: 0.05,
+                    stepIndex: 0,
+                    stepTotal: 4,
+                    lastStepLabel: "Connecting to Apple Silicon Mac...",
+                    lastError: "",
+                    allLogs: [String]()
+                )
+            )
 
             let handleChunk: @Sendable (Data) -> Void = { data in
                 guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
@@ -1109,6 +1301,7 @@ nonisolated struct AppleSiliconService: Sendable {
                     onLine(trimmed)
 
                     let parsed = Self.parseCfgutilProgressLine(trimmed)
+                    let stepMeta = Self.parseCfgutilStepFraction(from: trimmed)
                     let updated: (Double, String)? = progressLock.withLock { state in
                         state.allLogs.append(trimmed)
                         if state.allLogs.count > 200 {
@@ -1117,12 +1310,36 @@ nonisolated struct AppleSiliconService: Sendable {
                         if trimmed.localizedCaseInsensitiveContains("error:") || trimmed.localizedCaseInsensitiveContains("failed") {
                             state.lastError = trimmed
                         }
+                        if let stepMeta {
+                            state.stepIndex = stepMeta.current
+                            state.stepTotal = max(1, stepMeta.total)
+                        }
+                        if let step = parsed.step {
+                            state.lastStepLabel = step
+                        }
                         if let pct = parsed.progress {
-                            let clamped = max(state.progress, min(0.98, pct))
+                            let mapped = Self.mapCfgutilOverallProgress(
+                                stepIndex: state.stepIndex,
+                                stepTotal: state.stepTotal,
+                                stepFraction: pct
+                            )
+                            let clamped = max(state.progress, min(0.96, mapped))
                             state.progress = clamped
-                            return (clamped, parsed.step ?? trimmed)
+
+                            let displayLabel: String
+                            if state.stepIndex >= 4 && pct >= 0.30 {
+                                displayLabel = "Step 4/4: Installing System — Flashing NAND & Rebooting (Apple cfgutil pauses console here for 5–15 min; do NOT unplug!)"
+                            } else {
+                                displayLabel = parsed.step ?? state.lastStepLabel
+                            }
+                            return (clamped, displayLabel)
                         } else if let step = parsed.step {
-                            state.progress = min(0.95, state.progress + 0.02)
+                            let baseForStep = Self.mapCfgutilOverallProgress(
+                                stepIndex: state.stepIndex,
+                                stepTotal: state.stepTotal,
+                                stepFraction: 0.0
+                            )
+                            state.progress = max(state.progress, min(0.94, baseForStep))
                             return (state.progress, step)
                         }
                         return nil
@@ -1197,9 +1414,73 @@ nonisolated struct AppleSiliconService: Sendable {
         return max(0.0, min(1.0, val / 100.0))
     }
 
+    /// Parses OpenStep plist progress lines emitted by `cfgutil --progress`:
+    /// e.g. `Progress = "0.33";` or `Progress = 0.09375;`
+    nonisolated static func parseCfgutilPlistProgress(from line: String) -> Double? {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"Progress\s*=\s*"?([0-9]+(?:\.[0-9]+)?)"?\s*;?"#,
+            options: [.caseInsensitive]
+        ) else {
+            return nil
+        }
+        let range = NSRange(line.startIndex..<line.endIndex, in: line)
+        guard let match = regex.firstMatch(in: line, range: range),
+              match.numberOfRanges > 1,
+              let numRange = Range(match.range(at: 1), in: line),
+              let val = Double(line[numRange]) else {
+            return nil
+        }
+        if val > 1.0 && val <= 100.0 {
+            return max(0.0, min(1.0, val / 100.0))
+        }
+        return max(0.0, min(1.0, val))
+    }
+
+    /// Parses step indicator from `Step 4 of 4: Installing System` or `[4/4]`.
+    nonisolated static func parseCfgutilStepFraction(from line: String) -> (current: Int, total: Int)? {
+        let patterns = [
+            #"Step\s+([0-9]+)\s+of\s+([0-9]+)"#,
+            #"\[([0-9]+)/([0-9]+)\]"#
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
+            let range = NSRange(line.startIndex..<line.endIndex, in: line)
+            if let match = regex.firstMatch(in: line, range: range),
+               match.numberOfRanges > 2,
+               let r1 = Range(match.range(at: 1), in: line),
+               let r2 = Range(match.range(at: 2), in: line),
+               let cur = Int(line[r1]),
+               let tot = Int(line[r2]),
+               cur >= 1, tot >= cur {
+                return (cur, tot)
+            }
+        }
+        return nil
+    }
+
+    /// Maps multi-step `cfgutil` progress (`Step 1..4 of 4`) cleanly across 0.05...0.96
+    /// so `Step 4 of 4 [33%]` reflects real overall progress (~72%) instead of looking stuck at 33%.
+    nonisolated static func mapCfgutilOverallProgress(stepIndex: Int, stepTotal: Int, stepFraction: Double) -> Double {
+        let clampedFraction = max(0.0, min(1.0, stepFraction))
+        guard stepIndex >= 1, stepTotal >= 2 else {
+            return max(0.05, min(0.96, clampedFraction))
+        }
+        if stepTotal == 4 {
+            switch stepIndex {
+            case 1: return 0.05 + clampedFraction * 0.20 // 0.05 .. 0.25
+            case 2: return 0.25 + clampedFraction * 0.20 // 0.25 .. 0.45
+            case 3: return 0.45 + clampedFraction * 0.15 // 0.45 .. 0.60
+            default: return 0.60 + clampedFraction * 0.36 // 0.60 .. 0.96
+            }
+        }
+        let span = 0.91 / Double(stepTotal)
+        let base = 0.05 + Double(stepIndex - 1) * span
+        return max(0.05, min(0.96, base + clampedFraction * span))
+    }
+
     nonisolated static func parseCfgutilProgressLine(_ line: String) -> (progress: Double?, step: String?) {
         let lower = line.lowercased()
-        let pct = parseProgressPercent(from: line)
+        let pct = parseProgressPercent(from: line) ?? parseCfgutilPlistProgress(from: line)
 
         let step: String?
         if lower.contains("download") {
