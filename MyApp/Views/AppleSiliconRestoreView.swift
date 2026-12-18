@@ -1267,132 +1267,54 @@ struct AppleSiliconRestoreView: View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: "checkmark.shield.fill")
                 .font(.title2)
-                .foregroundStyle(.purple)
+                .foregroundStyle(.green)
             VStack(alignment: .leading, spacing: 4) {
-                Text("Apple Silicon (M1–M4) Secure Enclave-Safe OOBE & Clean User Data")
-                    .font(.headline)
-                Text("Unlike Intel Target Disk Mode, Apple Silicon binds accounts to Secure Enclave Volume Ownership (LocalPolicy) and hardware APFS keybags. Never delete the sole Volume Owner's dslocal plist manually — use Mode 1 (2-min hardware Erase Assistant) when booted, Mode 2 (USB-C DFU) when locked / no password, or Mode 3 (Remote Thunderbolt Bridge / Recovery).")
+                HStack(spacing: 8) {
+                    Text("Host MacBook Protected & Excluded — Target Macs Only")
+                        .font(.headline)
+                    pill("HOST SAFE", color: .green)
+                }
+                Text("This running Host MacBook is permanently protected and excluded from all erase, backup, and user-data clearing modes. To wipe a target Apple Silicon (M1–M4) Mac cleanly to the 'Hello' screen, use External Bench Drive Helper (Mode 1), USB-C DFU Restore (Mode 2), or Remote SSH Target Mac (Mode 3).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.purple.opacity(0.08))
+        .background(Color.green.opacity(0.08))
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
     private var oobeMode1LocalAndBenchCard: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Best when the M-Series Mac boots into macOS. Cryptographically wipes all user data & encryption keys in ~2 minutes while keeping macOS intact and rebooting cleanly to the factory 'Hello' screen.")
+                Text("Deploy our standalone M-Series OOBE helper to your external imaging drive, then plug that drive into ANY booted target M1–M4 Mac and double-click 'M-Series OOBE Reset.command' to launch Apple's ~2-minute Factory 'Hello' Reset safely on the target Mac (Host MacBook is never touched).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
                 HStack(spacing: 10) {
                     Button {
-                        Task { await mSeries.runLocalOOBEPreflight() }
+                        Task { await mSeries.deployMOOBEHelpers(toDrive: controller.activeDrivePath) }
                     } label: {
-                        Label(
-                            mSeries.isRunningOOBE ? "Checking…" : "Run Pre-Flight Check",
-                            systemImage: "stethoscope"
-                        )
+                        Label("Deploy m-oobe Bench Helper to Drive", systemImage: "externaldrive.badge.plus")
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.indigo)
                     .disabled(mSeries.isRunningOOBE)
 
-                    Button {
-                        Task {
-                            await mSeries.launchLocalEraseAssistant(drivePath: controller.activeDrivePath)
-                            await controller.refreshSavedJobLogs()
-                        }
-                    } label: {
-                        Label("Erase This Mac → 'Hello' Screen (~2 min)", systemImage: "sparkles")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .disabled(mSeries.isRunningOOBE || (mSeries.oobePreflight != nil && mSeries.oobePreflight?.canLaunchEraseAssistant == false))
+                    Spacer()
 
-                    Button {
-                        Task { await mSeries.deployMOOBEHelpers(toDrive: controller.activeDrivePath) }
-                    } label: {
-                        Label("Deploy m-oobe Bench Helper to Drive", systemImage: "externaldrive.badge.plus")
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(mSeries.isRunningOOBE)
+                    pill("Target Library: \(URL(fileURLWithPath: controller.activeDrivePath).lastPathComponent)", color: .blue)
                 }
 
-                Text("Tip: After clicking 'Deploy m-oobe Bench Helper to Drive', plug \(controller.activeDrivePath) into ANY booted M-Series Mac and double-click 'M-Series OOBE Reset.command' to run pre-flight + launch Factory 'Hello' Reset in 1 click.")
+                Text("How it works on the target Mac: Plug \(controller.activeDrivePath) into the target M-Series Mac → double-click 'M-Series OOBE Reset.command' → authenticates once and cryptographically shreds all user data in ~2 minutes while preserving macOS.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-
-                if let pre = mSeries.oobePreflight {
-                    Divider()
-                    HStack(spacing: 12) {
-                        metricTile(title: "Chip / Model", value: pre.modelIdentifier.isEmpty ? pre.chipName : pre.modelIdentifier)
-                        metricTile(title: "macOS", value: "\(pre.osVersion) (\(pre.osBuild))")
-                        metricTile(title: "Volume Owners", value: "\(pre.volumeOwnerCount)")
-                        metricTile(title: "FileVault", value: pre.fileVaultEnabled ? "ON" : "Off")
-                        metricTile(title: "Find My", value: pre.findMyActive ? "ACTIVE" : "Clear")
-                    }
-
-                    if !pre.warnings.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(pre.warnings, id: \.self) { warn in
-                                Label(warn, systemImage: "exclamationmark.triangle.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                    }
-
-                    if !pre.localUsers.isEmpty {
-                        Divider()
-                        Text("Safe Extra-User Cleanup (Preserves Volume Ownership & Apps)")
-                            .font(.subheadline.bold())
-
-                        ForEach(pre.localUsers, id: \.username) { (user: AppleSiliconLocalUserInfo) in
-                            let guardResult = AppleSiliconOOBEService.canSafelyDeleteUser(user, allUsers: pre.localUsers)
-                            HStack(spacing: 10) {
-                                Image(systemName: user.isVolumeOwner ? "person.badge.key.fill" : "person.fill")
-                                    .foregroundStyle(user.isVolumeOwner ? Color.purple : Color.secondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text("\(user.realName) (\(user.username))")
-                                            .font(.subheadline.weight(.medium))
-                                        pill("UID \(user.uid)", color: .secondary)
-                                        if user.isVolumeOwner {
-                                            pill("VOLUME OWNER", color: .purple)
-                                        }
-                                        if user.isCurrentUser {
-                                            pill("ACTIVE SESSION", color: .blue)
-                                        }
-                                    }
-                                    Text(guardResult.allowed ? user.homePath : guardResult.reason)
-                                        .font(.caption2)
-                                        .foregroundStyle(guardResult.allowed ? Color.secondary : Color.orange)
-                                }
-                                Spacer()
-                                Button(role: .destructive) {
-                                    pendingDeleteLocalUser = user
-                                } label: {
-                                    Label("Remove User", systemImage: "trash")
-                                }
-                                .controlSize(.small)
-                                .disabled(!guardResult.allowed || mSeries.isRunningOOBE)
-                            }
-                            .padding(8)
-                            .background(Color.secondary.opacity(0.05))
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                        }
-                    }
-                }
             }
             .padding(4)
         } label: {
             HStack(spacing: 8) {
-                Label("Mode 1 — Instant Factory OOBE (Booted M-Series Mac) & Bench Helper", systemImage: "sparkles")
+                Label("Mode 1 — External Drive Bench Helper (For Booted Target M-Series Macs)", systemImage: "sparkles")
                     .font(.headline)
                 pill("2 MIN • KEEPS OS", color: .green)
             }
@@ -1439,11 +1361,20 @@ struct AppleSiliconRestoreView: View {
                     .foregroundStyle(.secondary)
 
                 HStack(spacing: 10) {
-                    TextField("Target Hostname or IP (e.g. MacBook-Pro.local)", text: $remoteSSHHost)
+                    TextField("Target Hostname or IP (e.g. Target-MacBook.local)", text: $remoteSSHHost)
                         .textFieldStyle(.roundedBorder)
                     TextField("Admin Username", text: $remoteSSHUser)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 170)
+                }
+
+                if HostMachineProtection.isHostSelfTargetAddress(remoteSSHHost) {
+                    Label(
+                        "Blocked by Host MacBook Protection: '\(remoteSSHHost)' points to this Host MacBook. Enter an external target Mac's hostname or IP.",
+                        systemImage: "hand.raised.fill"
+                    )
+                    .font(.caption.bold())
+                    .foregroundStyle(.red)
                 }
 
                 HStack(spacing: 10) {

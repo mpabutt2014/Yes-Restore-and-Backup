@@ -70,11 +70,34 @@ struct DashboardView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(AppMetadata.appName)
                     .font(.largeTitle.bold())
-                Text("Intel Mac Series (\(AppMetadata.targetArchitecture)) + Apple Silicon Workbench • Developed by \(AppMetadata.author)")
+                Text("\(AppMetadata.targetArchitecture) • v\(AppUpdateService.currentAppVersion) • Developed by \(AppMetadata.author)")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            HStack(spacing: 8) {
+                Button {
+                    controller.selectedSection = .permissions
+                } label: {
+                    Label(
+                        controller.isZeroPromptAccessActive ? "Zero-Prompt: ON" : "Setup Zero-Prompt",
+                        systemImage: controller.isZeroPromptAccessActive ? "checkmark.shield.fill" : "key.fill"
+                    )
+                    .font(.caption.bold())
+                }
+                .buttonStyle(.bordered)
+                .tint(controller.isZeroPromptAccessActive ? .green : .orange)
+                .help("Configure One-Time Zero-Prompt Access so backups and restores never ask for a password again.")
+
+                Label("Host Protected", systemImage: "lock.shield.fill")
+                    .font(.caption.bold())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.green.opacity(0.14))
+                    .foregroundStyle(.green)
+                    .clipShape(Capsule())
+                    .help("This Host MacBook is permanently protected & hidden from Restore, Backup, and OOBE wiping modes.")
+            }
             Button {
                 Task { await controller.runQuickHardwareInfoCLI() }
             } label: {

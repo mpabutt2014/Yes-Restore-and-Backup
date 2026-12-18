@@ -55,9 +55,9 @@ nonisolated struct EngineBatchJobSpec: Sendable {
 }
 
 /// Native AppKit administrator authentication & Full Disk Access pre-flight guard.
-/// Elevates via direct child `/usr/bin/sudo -k -S -p ""` instead of `osascript ... with administrator privileges`
-/// (`com.apple.authtrampoline`) so macOS preserves `Yes Restore & Backup.app` as the TCC Responsible Process
-/// and inherits Full Disk Access for `asr`, `diskutil`, and raw `/dev/disk*` operations.
+/// Elevates via direct child `/usr/bin/sudo` (either passwordless Zero-Prompt runner or `-k -S -p ""`)
+/// instead of `osascript ... with administrator privileges` (`com.apple.authtrampoline`) so macOS
+/// preserves `Yes Restore & Backup.app` as the TCC Responsible Process and inherits Full Disk Access.
 enum AdminElevationPrompt {
     @MainActor
     static func confirmFullDiskAccessIfNeeded() -> Bool {
@@ -96,9 +96,15 @@ enum AdminElevationPrompt {
     }
 
     /// Prompts for the macOS administrator password with a native secure text field and validates it
-    /// against `/usr/bin/sudo -k -S -p "" -v` before returning. Returns `nil` if cancelled.
+    /// against `/usr/bin/sudo -k -S -p "" -v` before returning. When `offerEnableZeroPrompt` is true
+    /// and One-Time Zero-Prompt Access is not yet enabled, offers an inline checkbox to install it
+    /// immediately so future backups, restores, and DFU operations run with zero prompts.
     @MainActor
-    static func requestValidatedAdminPassword(reason: String) async -> String? {
+    static func requestValidatedAdminPassword(
+        reason: String,
+        offerEnableZeroPrompt: Bool = false
+    ) async -> String? {
+        let shouldShowCheckbox = offerEnableZeroPrompt && !ZeroPromptAuthService.isActive()
         var lastError: String? = nil
 
         for attempt in 1...3 {
@@ -112,9 +118,28 @@ enum AdminElevationPrompt {
                 alert.informativeText = "\(reason)\n\nEnter your macOS login password. Elevation uses direct sudo so Full Disk Access is preserved for asr and disk imaging."
             }
 
-            let secureField = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+            let secureField = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
             secureField.placeholderString = "Administrator Password"
-            alert.accessoryView = secureField
+
+            var enableZeroPromptCheckbox: NSButton?
+            if shouldShowCheckbox {
+                let container = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 54))
+                secureField.frame = NSRect(x: 0, y: 28, width: 340, height: 24)
+                let checkbox = NSButton(
+                    checkboxWithTitle: "Enable One-Time Access (never ask again)",
+                    target: nil,
+                    action: nil
+                )
+                checkbox.frame = NSRect(x: 0, y: 2, width: 340, height: 20)
+                checkbox.state = .on
+                container.addSubview(secureField)
+                container.addSubview(checkbox)
+                alert.accessoryView = container
+                enableZeroPromptCheckbox = checkbox
+            } else {
+                alert.accessoryView = secureField
+            }
+
             alert.addButton(withTitle: "Authenticate")
             alert.addButton(withTitle: "Cancel")
             alert.window.initialFirstResponder = secureField
@@ -136,6 +161,9 @@ enum AdminElevationPrompt {
             }.value
 
             if isValid {
+                if enableZeroPromptCheckbox?.state == .on {
+                    _ = await ZeroPromptAuthService.install(adminPassword: candidate)
+                }
                 return candidate
             }
             lastError = "Incorrect administrator password. Please try again."
@@ -173,7 +201,7 @@ enum AdminElevationPrompt {
 }
 
 /// Executes the bundled `macdeploy.sh` engine with live streaming output, supporting both
-/// single jobs and single-prompt multi-Mac parallel batches with TCC-preserving direct `sudo` elevation.
+/// single jobs and single-prompt/zero-prompt multi-Mac parallel batches with TCC-preserving `sudo`.
 actor CommandExecutionService {
     private var activeProcesses: [UUID: Process] = [:]
     private var singleCancelFlags: [UUID: URL] = [:]
@@ -189,7 +217,6 @@ actor CommandExecutionService {
         if let flagURL = singleCancelFlags[id] {
             FileManager.default.createFile(atPath: flagURL.path, contents: Data("1".utf8))
             singleCancelFlags.removeValue(forKey: id)
-            // Allow the privileged root runner a short grace window to SIGTERM/SIGKILL its child tree
             let proc = activeProcesses[id]
             Task {
                 try? await Task.sleep(for: .milliseconds(1500))
@@ -260,7 +287,6 @@ actor CommandExecutionService {
         if requiresAdmin {
             return await runPrivileged(jobID: jobID, scriptPath: scriptURL.path, arguments: arguments, onEvent: onEvent)
         } else {
-            // Pass `-f` (--no-rcs) so user shell dotfiles (~/.zshenv) cannot interfere with or stall execution
             return await runUnprivileged(
                 jobID: jobID,
                 executable: "/bin/zsh",
@@ -271,8 +297,8 @@ actor CommandExecutionService {
     }
 
     /// Runs multiple `macdeploy.sh` jobs concurrently. When `requiresAdmin == true` and more than 1 job
-    /// is queued, launches all jobs inside ONE single TCC-preserving `sudo` invocation, streaming
-    /// isolated per-job logs and supporting individual per-job cancellation.
+    /// is queued, uses One-Time Zero-Prompt Access automatically if installed (zero password popups!),
+    /// or launches all jobs inside ONE single TCC-preserving `sudo` invocation.
     func runBundledEngineBatch(
         specs: [EngineBatchJobSpec],
         requiresAdmin: Bool,
@@ -328,17 +354,29 @@ actor CommandExecutionService {
             return
         }
 
-        guard let adminPassword = await AdminElevationPrompt.requestValidatedAdminPassword(
-            reason: "Authorize parallel macOS restore/imaging batch (\(specs.count) jobs)."
-        ) else {
-            for spec in specs {
-                onEvent(spec.jobID, .warning("Administrator authorization cancelled by user."))
-                onJobFinished(spec.jobID, 128)
+        var useZeroPrompt = await Task.detached(priority: .userInitiated) {
+            ZeroPromptAuthService.isActive()
+        }.value
+
+        var adminPassword: String? = nil
+        if !useZeroPrompt {
+            guard let pw = await AdminElevationPrompt.requestValidatedAdminPassword(
+                reason: "Authorize parallel macOS restore/imaging batch (\(specs.count) jobs).",
+                offerEnableZeroPrompt: true
+            ) else {
+                for spec in specs {
+                    onEvent(spec.jobID, .warning("Administrator authorization cancelled by user."))
+                    onJobFinished(spec.jobID, 128)
+                }
+                return
             }
-            return
+            adminPassword = pw
+            useZeroPrompt = await Task.detached(priority: .userInitiated) {
+                ZeroPromptAuthService.isActive()
+            }.value
         }
 
-        // Single-prompt privileged parallel batch coordinator via direct TCC-preserving sudo
+        // Single-prompt / Zero-Prompt privileged parallel batch coordinator via direct TCC-preserving sudo
         let batchID = UUID()
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("YesRestoreBatch-\(batchID.uuidString)", isDirectory: true)
@@ -397,7 +435,6 @@ actor CommandExecutionService {
                 scriptLines.append("CANCEL_FLAGS[\(key)]=\(qCancel)")
             }
 
-            // Poll for individual per-job cancellation flags while waiting for all children to finish
             scriptLines.append("""
             while true; do
               alive=0
@@ -489,10 +526,21 @@ actor CommandExecutionService {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        process.arguments = AdminElevationPrompt.sudoArguments(forScriptPath: coordinatorURL.path)
-        let inPipe = Pipe()
+        let inPipe: Pipe?
+        if useZeroPrompt {
+            process.arguments = ZeroPromptAuthService.zeroPromptSudoArguments(
+                mode: "--runner-script",
+                arguments: [coordinatorURL.path]
+            )
+            process.standardInput = FileHandle.nullDevice
+            inPipe = nil
+        } else {
+            process.arguments = AdminElevationPrompt.sudoArguments(forScriptPath: coordinatorURL.path)
+            let p = Pipe()
+            process.standardInput = p
+            inPipe = p
+        }
         let errPipe = Pipe()
-        process.standardInput = inPipe
         process.standardOutput = FileHandle.nullDevice
         process.standardError = errPipe
         batchProcesses[batchID] = process
@@ -534,13 +582,13 @@ actor CommandExecutionService {
 
             do {
                 try process.run()
-                if let pwData = (adminPassword + "\n").data(using: .utf8) {
+                if let inPipe, let pw = adminPassword, let pwData = (pw + "\n").data(using: .utf8) {
                     try? inPipe.fileHandleForWriting.write(contentsOf: pwData)
                 }
-                try? inPipe.fileHandleForWriting.close()
+                try? inPipe?.fileHandleForWriting.close()
                 try? errPipe.fileHandleForWriting.close()
             } catch {
-                try? inPipe.fileHandleForWriting.close()
+                try? inPipe?.fileHandleForWriting.close()
                 try? errPipe.fileHandleForWriting.close()
                 try? errPipe.fileHandleForReading.close()
                 for spec in specs {
@@ -555,7 +603,6 @@ actor CommandExecutionService {
         tailTask.cancel()
         drainBatchLogs()
 
-        // Drain any remaining unnotified jobs
         for spec in specs {
             if let exitURL = jobExitURLs[spec.jobID],
                let raw = try? String(contentsOf: exitURL, encoding: .utf8),
@@ -687,8 +734,8 @@ actor CommandExecutionService {
         }
     }
 
-    /// Runs a command with direct TCC-preserving `sudo` elevation (bypassing `com.apple.authtrampoline`),
-    /// streaming live output from a private temporary log file (`0700`) with clean cancel-flag termination.
+    /// Runs a command with direct TCC-preserving `sudo` elevation (zero-prompt when One-Time Access is enabled,
+    /// otherwise direct `-k -S` password prompt), streaming live output from a private temporary log file (`0700`).
     private func runPrivileged(
         jobID: UUID,
         scriptPath: String,
@@ -701,12 +748,24 @@ actor CommandExecutionService {
             return 126
         }
 
-        let cmdSummary = arguments.first.map { "macdeploy \($0)" } ?? "privileged disk operation"
-        guard let adminPassword = await AdminElevationPrompt.requestValidatedAdminPassword(
-            reason: "Authorize \(cmdSummary) on this Mac."
-        ) else {
-            onEvent(.warning("Administrator authorization cancelled by user."))
-            return 128
+        var useZeroPrompt = await Task.detached(priority: .userInitiated) {
+            ZeroPromptAuthService.isActive()
+        }.value
+
+        var adminPassword: String? = nil
+        if !useZeroPrompt {
+            let cmdSummary = arguments.first.map { "macdeploy \($0)" } ?? "privileged disk operation"
+            guard let pw = await AdminElevationPrompt.requestValidatedAdminPassword(
+                reason: "Authorize \(cmdSummary) on this Mac.",
+                offerEnableZeroPrompt: true
+            ) else {
+                onEvent(.warning("Administrator authorization cancelled by user."))
+                return 128
+            }
+            adminPassword = pw
+            useZeroPrompt = await Task.detached(priority: .userInitiated) {
+                ZeroPromptAuthService.isActive()
+            }.value
         }
 
         let tempDir = FileManager.default.temporaryDirectory
@@ -818,10 +877,21 @@ actor CommandExecutionService {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        process.arguments = AdminElevationPrompt.sudoArguments(forScriptPath: runnerURL.path)
-        let inPipe = Pipe()
+        let inPipe: Pipe?
+        if useZeroPrompt {
+            process.arguments = ZeroPromptAuthService.zeroPromptSudoArguments(
+                mode: "--runner-script",
+                arguments: [runnerURL.path]
+            )
+            process.standardInput = FileHandle.nullDevice
+            inPipe = nil
+        } else {
+            process.arguments = AdminElevationPrompt.sudoArguments(forScriptPath: runnerURL.path)
+            let p = Pipe()
+            process.standardInput = p
+            inPipe = p
+        }
         let errPipe = Pipe()
-        process.standardInput = inPipe
         process.standardOutput = FileHandle.nullDevice
         process.standardError = errPipe
         activeProcesses[jobID] = process
@@ -857,13 +927,13 @@ actor CommandExecutionService {
             }
             do {
                 try process.run()
-                if let pwData = (adminPassword + "\n").data(using: .utf8) {
+                if let inPipe, let pw = adminPassword, let pwData = (pw + "\n").data(using: .utf8) {
                     try? inPipe.fileHandleForWriting.write(contentsOf: pwData)
                 }
-                try? inPipe.fileHandleForWriting.close()
+                try? inPipe?.fileHandleForWriting.close()
                 try? errPipe.fileHandleForWriting.close()
             } catch {
-                try? inPipe.fileHandleForWriting.close()
+                try? inPipe?.fileHandleForWriting.close()
                 try? errPipe.fileHandleForWriting.close()
                 try? errPipe.fileHandleForReading.close()
                 onEvent(.error("Failed to launch privileged sudo runner: \(error.localizedDescription)"))

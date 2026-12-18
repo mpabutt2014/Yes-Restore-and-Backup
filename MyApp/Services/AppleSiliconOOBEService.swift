@@ -51,12 +51,14 @@ nonisolated struct AppleSiliconOOBEPreflight: Sendable {
     }
 }
 
-/// Safe Apple Silicon (M1–M4) Clean User Data & Factory OOBE ("Hello" Screen) Engine.
-/// Respects Secure Enclave Volume Ownership (`LocalPolicy`) and hardware APFS keybags:
-/// - Mode 1: Instant Hardware-Clean OOBE (`Erase Assistant` ~2 min, keeps OS) + `/Volumes/os/m-oobe` drive helper
-///           + Safe Extra-User Cleanup (`sysadminctl -deleteUser` with sole-Volume-Owner hard block)
-/// - Mode 2: Zero-Password Host-Driven Wipe via USB-C DFU (`cfgutil restore`, integrated with Tab 1)
-/// - Mode 3: Remote Host -> Target OOBE over Thunderbolt Bridge / LAN SSH + Recovery Erase Mac Guide
+/// Safe Apple Silicon (M1–M4) Clean User Data & Factory OOBE ("Hello" Screen) Engine (v2.5.1).
+///
+/// HOST MACBOOK PROTECTION:
+/// Never runs destructive erase or user account deletion against this running Host MacBook!
+/// All wiping/cleaning actions target ONLY external target Macs:
+/// - Mode 1: Remote Host -> Target M-Series Mac over Thunderbolt Bridge / LAN SSH (strictly rejects localhost/Host IPs/Host IOPlatformUUID)
+/// - Mode 2: Deploy `/Volumes/<drive>/m-oobe` & clickable `M-Series OOBE Reset.command` to external bench drive for plugging into a target M-Series Mac
+/// - Mode 3: Zero-Password Host-Driven Wipe via USB-C DFU (`cfgutil restore`, Tab 1)
 nonisolated struct AppleSiliconOOBEService: Sendable {
     static let eraseAssistantAppPath = "/System/Library/CoreServices/Erase Assistant.app"
 
@@ -91,8 +93,8 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
         return owners
     }
 
-    /// Evaluates whether a local user account can be safely deleted on Apple Silicon without breaking
-    /// Secure Enclave Volume Ownership (`LocalPolicy`) or logging out the active session.
+    /// Evaluates whether a local user account can be safely deleted on an Apple Silicon target without
+    /// breaking Secure Enclave Volume Ownership (`LocalPolicy`) or logging out the active session.
     static func canSafelyDeleteUser(
         _ user: AppleSiliconLocalUserInfo,
         allUsers: [AppleSiliconLocalUserInfo]
@@ -148,227 +150,77 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
         ]
     }
 
+    /// Validates that an SSH host string does NOT point to this running Host MacBook.
+    static func validateRemoteTargetHost(_ host: String) -> (allowed: Bool, reason: String?) {
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty else {
+            return (false, "Enter the target M-Series Mac's hostname or IP address (e.g., Target-MacBook.local or Thunderbolt Bridge IP).")
+        }
+        if HostMachineProtection.isHostSelfTargetAddress(cleanHost) {
+            return (
+                false,
+                "Blocked by Host MacBook Protection: '\(cleanHost)' resolves to this Host MacBook. Only external/remote target Macs may be inspected or erased."
+            )
+        }
+        return (true, nil)
+    }
+
     static func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
     }
 
-    // MARK: - Local On-Device Pre-Flight Check
+    // MARK: - Local Host Safety Guard (Host Erase & Local User Deletion Permanently Blocked)
 
     nonisolated func runLocalPreflight(
         onLine: @escaping @Sendable (String) -> Void
     ) async -> AppleSiliconOOBEPreflight {
         await Task.detached(priority: .userInitiated) {
-            onLine("======================================================================")
-            onLine("  Yes Restore & Backup — Apple Silicon OOBE & Clean User Data Pre-Flight")
-            onLine("  Developed by Muhammad Muzammal Ashraf")
-            onLine("======================================================================")
-
-            let isArm = Self.runRead("/usr/bin/uname", ["-m"]) == "arm64"
-
             let chip = Self.runRead("/usr/sbin/sysctl", ["-n", "machdep.cpu.brand_string"])
             let model = Self.runRead("/usr/sbin/sysctl", ["-n", "hw.model"])
             let osVer = Self.runRead("/usr/bin/sw_vers", ["-productVersion"])
             let osBuild = Self.runRead("/usr/bin/sw_vers", ["-buildVersion"])
-            let hasEraseApp = FileManager.default.fileExists(atPath: Self.eraseAssistantAppPath)
-
-            onLine("[INFO] Architecture : \(isArm ? "Apple Silicon (arm64)" : "Intel (x86_64)")")
-            onLine("[INFO] Chip / Model : \(chip.isEmpty ? "Unknown" : chip) (\(model.isEmpty ? "Unknown" : model))")
-            onLine("[INFO] macOS Build  : macOS \(osVer) (\(osBuild))")
-            onLine("[INFO] Erase Asst.  : \(hasEraseApp ? "Available (\(Self.eraseAssistantAppPath))" : "Not Found")")
-
-            let fvOut = Self.runRead("/usr/bin/fdesetup", ["status"])
-            let fvOn = fvOut.localizedCaseInsensitiveContains("FileVault is On")
-            onLine("[INFO] FileVault    : \(fvOn ? "Enabled (Secure Enclave keybag active)" : "Off")")
-
-            let battOut = Self.runRead("/usr/bin/pmset", ["-g", "batt"])
-            let acConnected = battOut.localizedCaseInsensitiveContains("AC Power")
-            var batteryPct: Int?
-            if let regex = try? NSRegularExpression(pattern: #"(\d{1,3})%"#),
-               let m = regex.firstMatch(in: battOut, range: NSRange(battOut.startIndex..., in: battOut)),
-               let r = Range(m.range(at: 1), in: battOut) {
-                batteryPct = Int(battOut[r])
-            }
-            let powerSummary = acConnected
-                ? "AC Power Connected\(batteryPct.map { " (\($0)%)" } ?? "")"
-                : "Battery Power\(batteryPct.map { " (\($0)%)" } ?? "")"
-            onLine("[INFO] Power State  : \(powerSummary)")
-
-            let nvramOut = Self.runRead("/usr/sbin/nvram", ["-p"])
-            let findMy = nvramOut.contains("fmm-mobileme-token-FMM")
-            if findMy {
-                onLine("[WARN] Find My Mac / Activation Lock token detected in NVRAM — sign out of iCloud / Apple Account during Erase Assistant.")
-            } else {
-                onLine("[INFO] Find My Mac  : No active Find My token detected in NVRAM.")
-            }
-
-            // Volume Owners & Local Accounts (>= UID 500)
-            let apfsUsersOut = Self.runRead("/usr/sbin/diskutil", ["apfs", "listUsers", "/"])
-            let ownerUUIDs = Self.parseAPFSVolumeOwnerUUIDs(from: apfsUsersOut)
-            let currentUser = NSUserName()
-            let dsclList = Self.runRead("/usr/bin/dscl", [".", "-list", "/Users", "UniqueID"])
-
-            var users: [AppleSiliconLocalUserInfo] = []
-            for rawLine in dsclList.components(separatedBy: .newlines) {
-                let parts = rawLine.split(whereSeparator: { $0.isWhitespace })
-                guard parts.count >= 2, let uid = Int(parts[1]), uid >= 500 else { continue }
-                let uname = String(parts[0])
-                guard !uname.hasPrefix("_") else { continue }
-
-                let uuidRaw = Self.runRead("/usr/bin/dscl", [".", "-read", "/Users/\(uname)", "GeneratedUID"])
-                    .replacingOccurrences(of: "GeneratedUID:", with: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .uppercased()
-                let realNameRaw = Self.runRead("/usr/bin/dscl", [".", "-read", "/Users/\(uname)", "RealName"])
-                    .replacingOccurrences(of: "RealName:", with: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let homeRaw = Self.runRead("/usr/bin/dscl", [".", "-read", "/Users/\(uname)", "NFSHomeDirectory"])
-                    .replacingOccurrences(of: "NFSHomeDirectory:", with: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-
-                let isOwner = !uuidRaw.isEmpty && ownerUUIDs.contains(uuidRaw)
-                users.append(
-                    AppleSiliconLocalUserInfo(
-                        username: uname,
-                        realName: realNameRaw.isEmpty ? uname : realNameRaw,
-                        uid: uid,
-                        generatedUUID: uuidRaw,
-                        homePath: homeRaw.isEmpty ? "/Users/\(uname)" : homeRaw,
-                        isVolumeOwner: isOwner,
-                        isCurrentUser: (uname == currentUser)
-                    )
-                )
-            }
-            users.sort { $0.uid < $1.uid }
-
-            for u in users {
-                var flags: [String] = []
-                if u.isVolumeOwner { flags.append("Volume Owner") }
-                if u.isCurrentUser { flags.append("Active Session") }
-                let tag = flags.isEmpty ? "Standard/Secondary" : flags.joined(separator: ", ")
-                onLine("[INFO] Local Account: \(u.username) (UID \(u.uid)) — \(tag)")
-            }
-
-            var warnings: [String] = []
-            if !isArm {
-                warnings.append("This Mac is running on Intel hardware. Local Apple Silicon Erase Assistant runs on M1–M4 Macs; for Intel targets use Target Disk Restore -> Clean User Data & Sysprep.")
-            }
-            if !hasEraseApp {
-                warnings.append("Erase Assistant.app was not found (requires macOS 12 Monterey or newer on Apple Silicon).")
-            }
-            if !acConnected, let pct = batteryPct, pct < 30 {
-                warnings.append("Battery is at \(pct)% without AC power. Connect power before erasing.")
-            }
-            if findMy {
-                warnings.append("Find My Mac token detected — ensure Apple Account password is available or Activation Lock is disabled before wiping.")
-            }
-            if users.filter(\.isVolumeOwner).isEmpty && isArm {
-                warnings.append("No APFS Volume Owner detected on '/'. Use DFU Restore if Erase Assistant refuses to run.")
-            }
-
-            for w in warnings {
-                onLine("[WARN] \(w)")
-            }
-            onLine("[DONE] Pre-flight inspection complete (\(users.count) local account(s), \(users.filter(\.isVolumeOwner).count) Volume Owner(s)).")
-
+            let isArm = Self.runRead("/usr/bin/uname", ["-m"]) == "arm64"
+            onLine("[INFO] Host MacBook Protection is ACTIVE — local Host Mac (\(model)) is permanently protected and excluded from all erase/user-clearing modes.")
+            onLine("[INFO] Use Remote Target Mac (SSH over Thunderbolt Bridge / LAN), USB-C DFU Restore (Tab 1), or Deploy /m-oobe to an External Bench Drive.")
             return AppleSiliconOOBEPreflight(
                 isAppleSilicon: isArm,
                 chipName: chip.isEmpty ? (isArm ? "Apple Silicon" : "Intel") : chip,
                 modelIdentifier: model,
                 osVersion: osVer,
                 osBuild: osBuild,
-                eraseAssistantInstalled: hasEraseApp,
+                eraseAssistantInstalled: false,
                 eraseAssistantPath: Self.eraseAssistantAppPath,
-                fileVaultEnabled: fvOn,
-                acPowerConnected: acConnected,
-                batteryPercent: batteryPct,
-                findMyActive: findMy,
-                localUsers: users,
-                warnings: warnings
+                fileVaultEnabled: false,
+                acPowerConnected: true,
+                batteryPercent: nil,
+                findMyActive: false,
+                localUsers: [],
+                warnings: [
+                    "Host MacBook Protection is active: this Host Mac cannot be erased or have its user accounts cleared from Yes Restore & Backup."
+                ]
             )
         }.value
     }
 
-    // MARK: - Mode 1A: Launch Official Apple Erase Assistant (Hardware-Clean 2-Min OOBE)
-
     nonisolated func launchLocalEraseAssistant(
         onLine: @escaping @Sendable (String) -> Void
     ) async -> (success: Bool, message: String) {
-        await Task.detached(priority: .userInitiated) {
-            onLine("[1/2] Verifying Apple Erase Assistant binary...")
-            guard FileManager.default.fileExists(atPath: Self.eraseAssistantAppPath) else {
-                let msg = "Erase Assistant.app not found at \(Self.eraseAssistantAppPath). Requires Apple Silicon with macOS 12+."
-                onLine("[ERROR] \(msg)")
-                return (false, msg)
-            }
-            onLine("[2/2] Launching Apple Erase All Content & Settings (Secure Enclave Factory OOBE)...")
-            let res = Self.runCommand("/usr/bin/open", [Self.eraseAssistantAppPath])
-            if res.exitCode == 0 {
-                let msg = "Erase Assistant launched. Authenticate with the admin password to cryptographically shred user data and reboot cleanly to the 'Hello' screen (~2 min)."
-                onLine("[DONE] \(msg)")
-                return (true, msg)
-            } else {
-                let fallback = Self.runCommand("/usr/bin/open", ["-b", "com.apple.Erase-Assistant"])
-                if fallback.exitCode == 0 {
-                    let msg = "Erase Assistant launched via bundle ID."
-                    onLine("[DONE] \(msg)")
-                    return (true, msg)
-                }
-                let err = res.stderr.isEmpty ? "Failed to launch Erase Assistant (exit \(res.exitCode))." : res.stderr
-                onLine("[ERROR] \(err)")
-                return (false, err)
-            }
-        }.value
+        let msg = "Blocked by Host MacBook Protection: Local Erase Assistant cannot be launched on this Host MacBook. Target a remote Mac over SSH, use USB-C DFU Restore, or deploy m-oobe to an external drive."
+        onLine("[ERROR] \(msg)")
+        return (false, msg)
     }
-
-    // MARK: - Mode 1B: Safe Extra User Account Removal (Preserves Volume Ownership)
 
     nonisolated func deleteExtraLocalUser(
         user: AppleSiliconLocalUserInfo,
         allUsers: [AppleSiliconLocalUserInfo],
         onLine: @escaping @Sendable (String) -> Void
     ) async -> (success: Bool, message: String) {
-        let guardResult = Self.canSafelyDeleteUser(user, allUsers: allUsers)
-        guard guardResult.allowed else {
-            onLine("[ERROR] \(guardResult.reason)")
-            return (false, guardResult.reason)
-        }
-
-        return await Task.detached(priority: .userInitiated) {
-            onLine("======================================================================")
-            onLine("  Apple Silicon Safe Extra-User Cleanup: \(user.username)")
-            onLine("======================================================================")
-            onLine("[1/2] Requesting administrator authorization for sysadminctl -deleteUser \(user.username)...")
-
-            let shellCmd = Self.buildSysadminctlDeleteShellCommand(username: user.username)
-            let res = await AppleSiliconService.runPrivilegedShellCommand(
-                shellCmd,
-                prompt: "Yes Restore & Backup needs administrator permission to remove secondary account '\(user.username)' and its home folder."
-            )
-
-            for line in (res.stdout + "\n" + res.stderr).components(separatedBy: .newlines) {
-                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    onLine(trimmed)
-                }
-            }
-
-            if res.exitCode == 0 {
-                let msg = "Removed secondary account '\(user.username)' cleanly while preserving Apple Silicon Volume Ownership."
-                onLine("[DONE] \(msg)")
-                return (true, msg)
-            }
-            if res.stderr.localizedCaseInsensitiveContains("user canceled") || res.stderr.contains("-128") {
-                let msg = "Administrator prompt canceled."
-                onLine("[WARN] \(msg)")
-                return (false, msg)
-            }
-            let err = "sysadminctl failed with exit code \(res.exitCode)."
-            onLine("[ERROR] \(err)")
-            return (false, err)
-        }.value
+        let msg = "Blocked by Host MacBook Protection: Local Host MacBook user accounts cannot be deleted from Yes Restore & Backup."
+        onLine("[ERROR] \(msg)")
+        return (false, msg)
     }
 
-    // MARK: - Mode 1C: Deploy /Volumes/<drive>/m-oobe + Clickable Bench Helper
+    // MARK: - Mode 1: Deploy /Volumes/<drive>/m-oobe + Clickable Bench Helper (For External Target Macs)
 
     nonisolated func deployMOOBEHelpers(
         toDrive drivePath: String,
@@ -395,7 +247,7 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
 
                 onLine("[OK] Deployed executable CLI: \(cliURL.path)")
                 onLine("[OK] Deployed clickable launcher: \(cmdURL.path)")
-                let msg = "Deployed M-Series OOBE bench helpers to \(drivePath). Plug this drive into any booted M-Series Mac and double-click 'M-Series OOBE Reset.command'."
+                let msg = "Deployed M-Series OOBE bench helpers to \(drivePath). Plug this external drive into any target M-Series Mac and double-click 'M-Series OOBE Reset.command'."
                 onLine("[DONE] \(msg)")
                 return (true, msg)
             } catch {
@@ -456,27 +308,31 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
     static func generateMOOBECommandLauncher() -> String {
         """
         #!/bin/bash
-        # Double-click on any booted Apple Silicon (M1-M4) Mac to run pre-flight & launch Factory 'Hello' Reset
+        # Double-click on any booted target Apple Silicon (M1-M4) Mac to run pre-flight & launch Factory 'Hello' Reset
         DIR="$(cd "$(dirname "$0")" && pwd)"
         "$DIR/m-oobe"
         """
     }
 
-    // MARK: - Mode 3: Remote Host -> Target OOBE over Thunderbolt Bridge / LAN SSH
+    // MARK: - Mode 2: Remote Host -> Target OOBE over Thunderbolt Bridge / LAN SSH (Host-Protected!)
 
     nonisolated func runRemoteSSHInspect(
         host: String,
         adminUser: String,
         onLine: @escaping @Sendable (String) -> Void
     ) async -> (success: Bool, message: String) {
-        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanHost.isEmpty else {
-            let msg = "Enter the target M-Series Mac's hostname or IP address (e.g., MacBook-Pro.local or Thunderbolt Bridge IP)."
+        let check = Self.validateRemoteTargetHost(host)
+        guard check.allowed else {
+            let msg = check.reason ?? "Invalid target host."
             onLine("[ERROR] \(msg)")
             return (false, msg)
         }
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hostUUID = HostMachineProtection.hostPlatformUUID
 
         let remoteCmd = """
+        REMOTE_UUID="$(ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null | awk -F'"' '/IOPlatformUUID/{print $4; exit}')"; \
+        if [ -n "\(hostUUID)" ] && [ "$REMOTE_UUID" = "\(hostUUID)" ]; then echo "[ERROR] Blocked by Host MacBook Protection: SSH target resolved to this Host MacBook (matching IOPlatformUUID)."; exit 99; fi; \
         echo "[INFO] Hostname : $(scutil --get ComputerName 2>/dev/null || hostname)"; \
         echo "[INFO] Arch/Chip: $(uname -m) — $(sysctl -n machdep.cpu.brand_string 2>/dev/null)"; \
         echo "[INFO] Model    : $(sysctl -n hw.model 2>/dev/null)"; \
@@ -503,14 +359,18 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
         adminUser: String,
         onLine: @escaping @Sendable (String) -> Void
     ) async -> (success: Bool, message: String) {
-        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanHost.isEmpty else {
-            let msg = "Enter the target M-Series Mac's hostname or IP address first."
+        let check = Self.validateRemoteTargetHost(host)
+        guard check.allowed else {
+            let msg = check.reason ?? "Invalid target host."
             onLine("[ERROR] \(msg)")
             return (false, msg)
         }
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hostUUID = HostMachineProtection.hostPlatformUUID
 
         let remoteCmd = """
+        REMOTE_UUID="$(ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null | awk -F'"' '/IOPlatformUUID/{print $4; exit}')"; \
+        if [ -n "\(hostUUID)" ] && [ "$REMOTE_UUID" = "\(hostUUID)" ]; then echo "[ERROR] Blocked by Host MacBook Protection: SSH target resolved to this Host MacBook (matching IOPlatformUUID). Refusing to launch Erase Assistant."; exit 99; fi; \
         if [ "$(uname -m)" != "arm64" ]; then echo "[ERROR] Target is not Apple Silicon ($(uname -m))."; exit 1; fi; \
         open "/System/Library/CoreServices/Erase Assistant.app" || open -b com.apple.Erase-Assistant; \
         echo "[DONE] Erase Assistant opened on target M-Series Mac display — click Continue & authenticate on the target screen to finish clean 'Hello' wipe (~2 min)."
@@ -549,6 +409,12 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
                 if !t.isEmpty { onLine("[WARN] \(t)") }
             }
 
+            if res.exitCode == 99 {
+                let msg = "Blocked by Host MacBook Protection: remote target matched this Host MacBook's hardware UUID."
+                onLine("[ERROR] \(msg)")
+                return (false, msg)
+            }
+
             if res.exitCode == 0 {
                 let msg = "\(title) completed."
                 onLine("[DONE] \(msg)")
@@ -564,11 +430,13 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
     }
 
     /// Opens macOS Terminal with an interactive SSH session when password login is required on a target M-Series Mac.
+    /// Rejects any address that targets the Host MacBook itself.
     @MainActor
     static func openInteractiveSSHTerminal(host: String, adminUser: String, launchEraseAssistant: Bool) {
+        let check = validateRemoteTargetHost(host)
+        guard check.allowed else { return }
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanUser = adminUser.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanHost.isEmpty else { return }
         let target = cleanUser.isEmpty ? cleanHost : "\(cleanUser)@\(cleanHost)"
         let sshCmd: String
         if launchEraseAssistant {
@@ -607,7 +475,7 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
         do {
             try proc.run()
         } catch {
-            return (127, "", error.localizedDescription)
+            return (1, "", error.localizedDescription)
         }
 
         let deadline = Date().addingTimeInterval(timeout)
@@ -616,11 +484,16 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
         }
         if proc.isRunning {
             proc.terminate()
-            return (124, "", "Timed out after \(Int(timeout))s")
+            Thread.sleep(forTimeInterval: 0.1)
         }
 
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
         let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        try? outPipe.fileHandleForReading.close()
+        try? errPipe.fileHandleForReading.close()
+
         return (
             proc.terminationStatus,
             String(data: outData, encoding: .utf8) ?? "",

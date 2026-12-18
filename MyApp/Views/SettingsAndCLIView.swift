@@ -101,6 +101,18 @@ struct SettingsAndCLIView: View {
                             }
                         }
 
+                        HStack {
+                            Text("Zero-Prompt Access:")
+                                .frame(width: 165, alignment: .trailing)
+                            Text(controller.isZeroPromptAccessActive ? "Active (zero password prompts during backup/restore)" : "Not enabled (prompts per job)")
+                                .font(.callout)
+                                .foregroundStyle(controller.isZeroPromptAccessActive ? .green : .orange)
+                            Spacer()
+                            Button(controller.isZeroPromptAccessActive ? "Manage…" : "Enable One-Time…") {
+                                controller.selectedSection = .permissions
+                            }
+                        }
+
                         Toggle("Dry-Run Safe Simulation Mode (simulates destructive commands without altering disks)", isOn: $controller.dryRunMode)
                     }
                     .padding(8)

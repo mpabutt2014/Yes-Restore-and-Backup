@@ -23,10 +23,10 @@ nonisolated struct PermissionManagerService: Sendable {
             items.append(
                 ManagedPermissionItem(
                     id: .fullDiskAccess,
-                    title: "Full Disk Access",
-                    subtitle: "Required so macOS lets elevated asr, diskutil, and raw block-clone tools access /dev/disk* and external-drive DMGs without 'Resource busy' or 'Operation not permitted' errors.",
+                    title: "Full Disk Access (One-Time macOS Setting)",
+                    subtitle: "Required once so macOS lets elevated asr, diskutil, and raw block-clone tools access /dev/disk* and external-drive DMGs without permission errors.",
                     detail: fdaGranted
-                        ? "Granted — direct protected disk access is active and inherited by sudo restores."
+                        ? "Granted — direct protected disk access is active and inherited automatically by Zero-Prompt restores."
                         : "Not granted. In System Settings → Privacy & Security → Full Disk Access, click '–' to remove any older entry, click '+' to add 'Yes Restore & Backup.app', then quit & reopen.",
                     state: fdaGranted ? .granted : .actionRequired,
                     systemSettingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
@@ -35,17 +35,48 @@ nonisolated struct PermissionManagerService: Sendable {
                 )
             )
 
-            // 2. Removable & External Volumes Access
+            // 2. One-Time Zero-Prompt Administrator Access
+            let zeroPromptStatus = ZeroPromptAuthService.evaluateStatus()
+            let sudoAvailable = FileManager.default.isExecutableFile(atPath: "/usr/bin/sudo")
+            let adminState: PermissionGrantState
+            let adminDetail: String
+            switch zeroPromptStatus {
+            case .active:
+                adminState = .granted
+                adminDetail = "One-Time Zero-Prompt Access ACTIVE — backups, TDM restores, EFI repairs, and DFU tools run with ZERO password prompts while preserving Full Disk Access."
+            case .notInstalled:
+                adminState = sudoAvailable ? .notDetermined : .unavailable
+                adminDetail = sudoAvailable
+                    ? "Not enabled yet. Click 'Enable One-Time Access' once to eliminate all future password popups during backup and restore."
+                    : "/usr/bin/sudo is unavailable on this system."
+            case .misconfigured(let reason):
+                adminState = .actionRequired
+                adminDetail = "\(reason) Click 'Enable One-Time Access' to repair cleanly."
+            }
+            items.append(
+                ManagedPermissionItem(
+                    id: .adminAutomation,
+                    title: "One-Time Zero-Prompt Root Access",
+                    subtitle: "Installs a root-owned whitelisted helper (/Library/PrivilegedHelperTools) + visudo-validated rule so backup & restore never ask for a password again.",
+                    detail: adminDetail,
+                    state: adminState,
+                    systemSettingsURL: nil,
+                    canRequestDirectly: sudoAvailable,
+                    canAutoFix: sudoAvailable && !zeroPromptStatus.isActive
+                )
+            )
+
+            // 3. Removable & External Volumes Access
             let driveExists = FileManager.default.fileExists(atPath: activeDrivePath)
             let driveListable = driveExists && ((try? FileManager.default.contentsOfDirectory(atPath: activeDrivePath)) != nil)
             let removableState: PermissionGrantState
             let removableDetail: String
             if driveListable {
                 removableState = .granted
-                removableDetail = "Granted — able to read /Volumes and inspect active drive '\(activeDrivePath)'."
+                removableDetail = "Granted — able to read /Volumes and inspect active library '\(activeDrivePath)'."
             } else if !driveExists {
                 removableState = .unavailable
-                removableDetail = "Drive '\(activeDrivePath)' is not mounted. Connect your imaging drive to verify removable volume access."
+                removableDetail = "Path '\(activeDrivePath)' is not mounted. Connect your imaging drive to verify removable volume access."
             } else {
                 removableState = .actionRequired
                 removableDetail = "Access to '\(activeDrivePath)' is restricted in Privacy & Security → Files and Folders."
@@ -63,7 +94,7 @@ nonisolated struct PermissionManagerService: Sendable {
                 )
             )
 
-            // 3. macOS Notifications
+            // 4. macOS Notifications
             let notifItemState: PermissionGrantState
             let notifDetail: String
             switch notifStatus {
@@ -84,28 +115,11 @@ nonisolated struct PermissionManagerService: Sendable {
                 ManagedPermissionItem(
                     id: .notifications,
                     title: "macOS Completion Notifications",
-                    subtitle: "Sends native alerts when 15–20 minute restores, backups, or SHA-256 verifications complete.",
+                    subtitle: "Sends native alerts when restores, backups, or SHA-256 verifications complete.",
                     detail: notifDetail,
                     state: notifItemState,
                     systemSettingsURL: "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
                     canRequestDirectly: notifStatus == .notDetermined,
-                    canAutoFix: false
-                )
-            )
-
-            // 4. Administrator Elevation (TCC-Preserving Direct sudo)
-            let sudoAvailable = FileManager.default.isExecutableFile(atPath: "/usr/bin/sudo")
-            items.append(
-                ManagedPermissionItem(
-                    id: .adminAutomation,
-                    title: "Administrator Privileges (TCC-Preserving sudo)",
-                    subtitle: "Runs root diskutil, asr, and raw disk clone directly under Yes Restore & Backup (bypassing authtrampoline) so Full Disk Access is inherited.",
-                    detail: sudoAvailable
-                        ? "Ready — direct sudo elevation preserves Full Disk Access for asr and /dev/disk* operations."
-                        : "/usr/bin/sudo is unavailable on this system.",
-                    state: sudoAvailable ? .granted : .unavailable,
-                    systemSettingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
-                    canRequestDirectly: true,
                     canAutoFix: false
                 )
             )
@@ -130,7 +144,7 @@ nonisolated struct PermissionManagerService: Sendable {
             items.append(
                 ManagedPermissionItem(
                     id: .imagingDriveWritable,
-                    title: "Imaging Drive Write Access",
+                    title: "Imaging Library Write Access",
                     subtitle: "Required to save new .dmg backups, sidecar .json manifests, audit logs, and Recovery CLI updates.",
                     detail: writableDetail,
                     state: writableState,
@@ -157,11 +171,52 @@ nonisolated struct PermissionManagerService: Sendable {
         }
     }
 
-    /// Runs a harmless `id -u` check through direct TCC-preserving `sudo` so technicians can verify
-    /// root elevation and Full Disk Access inheritance without modifying any disks.
-    nonisolated func testAdministratorElevation() async -> (success: Bool, message: String) {
+    /// Prompts once for the administrator password and installs the root-owned Zero-Prompt runner
+    /// and `visudo -cf`-validated sudoers rule so future backup/restore operations never prompt again.
+    nonisolated func enableZeroPromptAccess() async -> (success: Bool, message: String) {
+        if ZeroPromptAuthService.isActive() {
+            return (true, "One-Time Zero-Prompt Access is already active — zero password prompts enabled.")
+        }
         guard let password = await AdminElevationPrompt.requestValidatedAdminPassword(
-            reason: "Verify administrator elevation (direct TCC-preserving sudo) for Yes Restore & Backup."
+            reason: "Enable One-Time Zero-Prompt Access for Yes Restore & Backup. You will not be asked for your password again during backups, restores, or DFU tools.",
+            offerEnableZeroPrompt: false
+        ) else {
+            return (false, "One-Time Access setup cancelled by user.")
+        }
+        return await ZeroPromptAuthService.install(adminPassword: password)
+    }
+
+    /// Cleanly removes One-Time Zero-Prompt Access (no prompt needed if currently active).
+    nonisolated func revokeZeroPromptAccess() async -> (success: Bool, message: String) {
+        if ZeroPromptAuthService.isActive() {
+            return await ZeroPromptAuthService.revoke(adminPassword: nil)
+        }
+        guard FileManager.default.fileExists(atPath: ZeroPromptAuthService.runnerPath)
+            || FileManager.default.fileExists(atPath: ZeroPromptAuthService.sudoersPath) else {
+            return (true, "One-Time Zero-Prompt Access is not currently installed.")
+        }
+        guard let password = await AdminElevationPrompt.requestValidatedAdminPassword(
+            reason: "Remove Yes Restore & Backup One-Time Access configuration.",
+            offerEnableZeroPrompt: false
+        ) else {
+            return (false, "Revoke cancelled by user.")
+        }
+        return await ZeroPromptAuthService.revoke(adminPassword: password)
+    }
+
+    /// Verifies root elevation. Uses Zero-Prompt non-interactive check if enabled (zero popups),
+    /// otherwise runs a one-off `id -u` check through direct TCC-preserving `sudo`.
+    nonisolated func testAdministratorElevation() async -> (success: Bool, message: String) {
+        if ZeroPromptAuthService.isActive() {
+            let fdaNote = Self.checkFullDiskAccess()
+                ? "Full Disk Access active & inherited."
+                : "Note: Full Disk Access is not yet enabled for this app build."
+            return (true, "One-Time Zero-Prompt Access verified (UID 0, zero password prompts). \(fdaNote)")
+        }
+
+        guard let password = await AdminElevationPrompt.requestValidatedAdminPassword(
+            reason: "Verify administrator elevation (direct TCC-preserving sudo) for Yes Restore & Backup.",
+            offerEnableZeroPrompt: true
         ) else {
             return (false, "Administrator elevation test cancelled by user.")
         }
@@ -197,10 +252,11 @@ nonisolated struct PermissionManagerService: Sendable {
                     let fdaNote = Self.checkFullDiskAccess()
                         ? "Full Disk Access active & inherited."
                         : "Note: Full Disk Access is not yet enabled for this app build."
+                    let zpNote = ZeroPromptAuthService.isActive() ? " One-Time Zero-Prompt Access is now active." : ""
                     return (
                         uid == "0",
                         uid == "0"
-                            ? "Direct sudo elevation verified (UID 0). \(fdaNote)"
+                            ? "Direct sudo elevation verified (UID 0). \(fdaNote)\(zpNote)"
                             : "Unexpected UID: \(uid)"
                     )
                 } else {
@@ -314,11 +370,11 @@ nonisolated struct PermissionManagerService: Sendable {
     private nonisolated static func checkImagingDriveWritable(activeDrivePath: String) -> (PermissionGrantState, String) {
         let fm = FileManager.default
         guard fm.fileExists(atPath: activeDrivePath) else {
-            return (.unavailable, "Drive '\(activeDrivePath)' is not currently mounted.")
+            return (.unavailable, "Path '\(activeDrivePath)' is not currently mounted.")
         }
         if fm.isWritableFile(atPath: activeDrivePath) {
-            return (.granted, "Drive '\(activeDrivePath)' is mounted read-write and ready for backups & logs.")
+            return (.granted, "Library '\(activeDrivePath)' is mounted read-write and ready for backups & logs.")
         }
-        return (.actionRequired, "Drive '\(activeDrivePath)' is read-only (check format/permissions or unlock volume).")
+        return (.actionRequired, "Path '\(activeDrivePath)' is read-only (check format/permissions or unlock volume).")
     }
 }

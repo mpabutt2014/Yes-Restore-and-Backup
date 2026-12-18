@@ -938,7 +938,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.5.0\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.5.1\""))
         #expect(scriptSource.contains("whole_disk_node()"))
         #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
@@ -1011,7 +1011,7 @@ struct YesRestoreBackupTests {
         let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         #expect(recoverySource.hasPrefix("#!/bin/bash"))
-        #expect(recoverySource.contains("ENGINE_VERSION=\"2.5.0\""))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"2.5.1\""))
         #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
         #expect(!recoverySource.contains("exec /bin/zsh"))
         #expect(!recoverySource.contains("${0:A"))
@@ -1314,7 +1314,7 @@ struct YesRestoreBackupTests {
         #expect(rc == 0)
         let lines = outLock.withLock { $0 }
         #expect(lines.contains(where: { $0.contains("44 models mapped") }))
-        #expect(lines.contains(where: { $0.contains("v2.5.0") }))
+        #expect(lines.contains(where: { $0.contains("v2.5.1") }))
     }
 
     @Test func imageLibrarySelfImportSafetyRenameTraversalAndSHA256() async throws {
@@ -1589,7 +1589,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.5.0\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.5.1\""))
         #expect(macdeploySrc.contains("block_clone_apfs_gpt_fallback()"))
         #expect(macdeploySrc.contains("find_apfs_system_volume_in_container()"))
         #expect(macdeploySrc.contains("find_apfs_data_volume_in_container()"))
@@ -1598,7 +1598,7 @@ struct YesRestoreBackupTests {
         #expect(macdeploySrc.contains("dmg_is_udrw"))
         #expect(!macdeploySrc.contains("${synth_dev:+/dev/$synth_dev}${synth_dev:-none}"))
 
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.5.0\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.5.1\""))
         #expect(recoverySrc.contains("/bin/dd if=\"/dev/r${phys_id}\" of=\"/dev/r${target_id}\" bs=4m"))
         #expect(recoverySrc.contains("diskutil apfs resizeContainer"))
         #expect(recoverySrc.contains("GUID_partition_scheme"))
@@ -1621,8 +1621,8 @@ struct YesRestoreBackupTests {
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         // 1. Both scripts are bumped to 2.2.9 and prefer non-destructive -shadow attach before -readonly
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.5.0\""))
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.5.0\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.5.1\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.5.1\""))
         let shadowIdx = try #require(macdeploySrc.range(of: "-shadow \"$shadow_file\" -nomount")?.lowerBound)
         let readonlyIdx = try #require(macdeploySrc.range(of: "-readonly -nomount", range: shadowIdx..<macdeploySrc.endIndex)?.lowerBound)
         #expect(shadowIdx < readonlyIdx)
@@ -1674,7 +1674,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
 
         // 1. Verify subcommand & version exist
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.5.0\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.5.1\""))
         #expect(macdeploySrc.contains("cmd_sysprep_target()"))
         #expect(macdeploySrc.contains("sysprep-target) cmd_sysprep_target"))
 
@@ -2791,4 +2791,169 @@ struct YesRestoreBackupTests {
         let text = await audit.readJobLog(at: fileURL)
         #expect(text.contains("[STEP 4/4 • 33%] Installing System"))
     }
+
+    // MARK: - v2.5.1 Core Stable Verification Tests (Zero-Prompt, Host Protection, Intel Boot Fix & Strict TDM Detection)
+
+    @Test func v251ZeroPromptAuthValidationAndSudoersGeneration() {
+        #expect(ZeroPromptAuthService.isValidPosixUsername("techlab") == true)
+        #expect(ZeroPromptAuthService.isValidPosixUsername("john.doe_1") == true)
+        #expect(ZeroPromptAuthService.isValidPosixUsername("") == false)
+        #expect(ZeroPromptAuthService.isValidPosixUsername("root; rm -rf /") == false)
+        #expect(ZeroPromptAuthService.isValidPosixUsername("user name") == false)
+
+        let rule = ZeroPromptAuthService.sudoersRuleContent(forUsername: "techlab")
+        #expect(rule.contains("Defaults!/Library/PrivilegedHelperTools/com.muzammal.yes-restore-backup.runner !requiretty"))
+        #expect(rule.contains("techlab ALL=(root) NOPASSWD: /Library/PrivilegedHelperTools/com.muzammal.yes-restore-backup.runner"))
+
+        let runner = ZeroPromptAuthService.runnerScriptContent()
+        #expect(runner.contains("--ping)"))
+        #expect(runner.contains("--engine)"))
+        #expect(runner.contains("--runner-script)"))
+        #expect(runner.contains("--vdm)"))
+        #expect(runner.contains("--efi-embed)"))
+        #expect(runner.contains("--asset-cache)"))
+        #expect(runner.contains("--self-uninstall)"))
+        #expect(runner.contains("reject_path_traversal"))
+
+        let args = ZeroPromptAuthService.zeroPromptSudoArguments(mode: "--ping", arguments: [])
+        #expect(args == ["-n", ZeroPromptAuthService.runnerPath, "--ping"])
+    }
+
+    @Test func v251HostMacBookProtectionBlocksSelfTargets() async {
+        // Loopback & local host addresses MUST be rejected for remote SSH OOBE
+        #expect(HostMachineProtection.isHostSelfTargetAddress("localhost") == true)
+        #expect(HostMachineProtection.isHostSelfTargetAddress("127.0.0.1") == true)
+        #expect(HostMachineProtection.isHostSelfTargetAddress("127.0.1.1") == true)
+        #expect(HostMachineProtection.isHostSelfTargetAddress("::1") == true)
+        #expect(HostMachineProtection.isHostSelfTargetAddress("0.0.0.0") == true)
+        #expect(HostMachineProtection.isHostSelfTargetAddress("192.168.99.254") == false)
+
+        let localhostCheck = AppleSiliconOOBEService.validateRemoteTargetHost("localhost")
+        #expect(localhostCheck.allowed == false)
+        #expect(localhostCheck.reason?.contains("Host MacBook Protection") == true)
+
+        // Local Host Erase Assistant & Local User Deletion MUST be permanently blocked
+        let oobe = AppleSiliconOOBEService()
+        let eraseRes = await oobe.launchLocalEraseAssistant { _ in }
+        #expect(eraseRes.success == false)
+        #expect(eraseRes.message.contains("Host MacBook Protection"))
+
+        let fakeUser = AppleSiliconLocalUserInfo(
+            username: "secondary", realName: "Secondary", uid: 502,
+            generatedUUID: "11111111-2222-3333-4444-555555555555",
+            homePath: "/Users/secondary", isVolumeOwner: false, isCurrentUser: false
+        )
+        let delRes = await oobe.deleteExtraLocalUser(user: fakeUser, allUsers: [fakeUser]) { _ in }
+        #expect(delRes.success == false)
+        #expect(delRes.message.contains("Host MacBook Protection"))
+
+        // Host boot & internal disks MUST be identified as Host disks
+        let hostBoot = ConnectedDiskInfo(
+            id: "disk0", deviceIdentifier: "disk0", deviceNode: "/dev/disk0",
+            mediaName: "APPLE SSD", sizeBytes: 500_000_000_000, busProtocol: "Apple Fabric",
+            isInternal: true, isRemovable: false, isDiskImage: false, isBootDisk: true,
+            isImagingDrive: false, smartStatus: "Verified", volumes: []
+        )
+        let externalTDM = ConnectedDiskInfo(
+            id: "disk4", deviceIdentifier: "disk4", deviceNode: "/dev/disk4",
+            mediaName: "APPLE SSD AP0256N", sizeBytes: 251_000_193_024, busProtocol: "Thunderbolt",
+            isInternal: false, isRemovable: true, isDiskImage: false, isBootDisk: false,
+            isImagingDrive: false, smartStatus: "Verified", volumes: []
+        )
+        #expect(HostMachineProtection.isHostDisk(hostBoot) == true)
+        #expect(HostMachineProtection.isHostDisk(externalTDM) == false)
+    }
+
+    @Test func v251IntelTDMDetectorRejectsMultiModelListsAndSupportsANumberLookup() throws {
+        // 1. Multi-model PlatformSupport.plist MUST return nil (fixes wrong TDM model detection!)
+        let fm = FileManager.default
+        let tmpPreboot = fm.temporaryDirectory.appendingPathComponent("YesPrebootTest_\(UUID().uuidString)", isDirectory: true)
+        let volDir = tmpPreboot.appendingPathComponent("DEBA55F6-38AA-4F13-AC37-88AF3FA9499B/System/Library/CoreServices", isDirectory: true)
+        try fm.createDirectory(at: volDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpPreboot) }
+
+        let multiPlatformSupport: NSDictionary = [
+            "SupportedBoardIds": [
+                "Mac-0CFF9C7C2B63DF8D", // MacBookAir9,1
+                "Mac-E1008331FDC96864", // MacBookPro16,1
+                "Mac-CAD6701F7CEA0921"  // MacBookPro14,2
+            ],
+            "SupportedModelProperties": ["MacBookAir9,1", "MacBookPro16,1", "MacBookPro14,2"]
+        ]
+        multiPlatformSupport.write(to: volDir.appendingPathComponent("PlatformSupport.plist"), atomically: true)
+        let platformOnlyHit = IntelTDMModelDetector.inspectPrebootDirectory(at: tmpPreboot)
+        #expect(platformOnlyHit.modelIdentifier == nil)
+        #expect(platformOnlyHit.confidence == .none)
+
+        // 2. Single-board personalized Preboot artifact (BridgeVersion.plist) MUST match cleanly
+        let singleBoardBridge: NSDictionary = ["BridgeModel": "Mac-0CFF9C7C2B63DF8D"]
+        singleBoardBridge.write(to: volDir.appendingPathComponent("BridgeVersion.plist"), atomically: true)
+        let singleBoardHit = IntelTDMModelDetector.inspectPrebootDirectory(at: tmpPreboot)
+        #expect(singleBoardHit.modelIdentifier == "MacBookAir9,1")
+        #expect(singleBoardHit.confidence == .verifiedPreboot)
+
+        // 3. install.log compatibility arrays MUST be ignored; explicit hw.model line MUST match
+        let noisyInstallLog = """
+        Checking compatibility against MacBookPro15,1, MacBookPro16,1, MacBookAir9,1
+        Validating supported list: Mac-E1008331FDC96864 Mac-0CFF9C7C2B63DF8D
+        """
+        #expect(IntelTDMModelDetector.scanInstallLogHardwareLines(fromText: noisyInstallLog) == nil)
+
+        let cleanInstallLog = """
+        Checking compatibility against MacBookPro15,1, MacBookPro16,1, MacBookAir9,1
+        osinstallersetupd: hw.model = MacBookAir9,1
+        """
+        let logHit = try #require(IntelTDMModelDetector.scanInstallLogHardwareLines(fromText: cleanInstallLog))
+        #expect(logHit.model == "MacBookAir9,1")
+
+        // 4. Bottom-case Apple A-Number lookup table resolves wiped SSDs accurately
+        let catalog = ModelCatalogService().loadCatalog(from: Bundle(for: AppController.self))
+        let a2179 = IntelTDMModelDetector.lookupModels(query: "A2179", in: catalog)
+        #expect(a2179.map(\.modelIdentifier) == ["MacBookAir9,1"])
+        let a2179NoPrefix = IntelTDMModelDetector.lookupModels(query: "2179", in: catalog)
+        #expect(a2179NoPrefix.map(\.modelIdentifier) == ["MacBookAir9,1"])
+        let a1993 = IntelTDMModelDetector.lookupModels(query: "A1993", in: catalog)
+        #expect(a1993.map(\.modelIdentifier) == ["Macmini8,1"])
+        let a2141 = IntelTDMModelDetector.lookupModels(query: "A2141", in: catalog)
+        #expect(a2141.contains(where: { $0.modelIdentifier == "MacBookPro16,1" }))
+        #expect(IntelTDMModelDetector.aNumber(forModelIdentifier: "MacBookAir9,1") == "A2179")
+    }
+
+    @Test func v251MacDeployPhysicalStoreParserRejectsUUIDAndUsesArm64SafeBless() async throws {
+        let appBundle = Bundle(for: AppController.self)
+        let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
+        let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
+
+        // Confirm v2.5.1 physical store helper, arm64-safe bless, source DMG Cryptexes copy & Host guards exist
+        #expect(scriptSource.contains("resolve_physical_apfs_store_slice()"))
+        #expect(scriptSource.contains("resolve_apfs_volume_group_uuid()"))
+        #expect(scriptSource.contains("Copying Intel (x86_64) Preboot/Cryptexes from source DMG"))
+        #expect(scriptSource.contains("HOST PROTECTION BLOCK: Refusing to back up the live Host MacBook"))
+        #expect(scriptSource.contains("HOST PROTECTION BLOCK: Refusing to reset OOBE on the live Host MacBook"))
+        #expect(scriptSource.contains("APPLE T2 SECURITY CHIP NOTICE"))
+
+        // Unit-test the exact regex/awk logic against real `diskutil apfs list` output with a trailing UUID
+        let executor = CommandExecutionService()
+        let probe = """
+        sample='
+        APFS Container (1 found)
+        |
+        +-- Container disk5 8A1B2C3D-1234-5678-90AB-CDEF12345678
+            ====================================================
+            APFS Container Reference:     disk5
+            APFS Physical Store Disk:     disk4s2
+            +-< Physical Store disk4s2 6475DBAC-DC2E-4056-B1ED-505559D1A80E
+        '
+        parsed="$(printf '%s\n' "$sample" | /usr/bin/awk '/APFS Physical Store Disk:/ {print $NF; exit}')"
+        echo "PARSED=$parsed"
+        """
+        let linesLock = OSAllocatedUnfairLock(initialState: [String]())
+        let rc = await executor.runUnprivileged(executable: "/bin/zsh", arguments: ["-fc", probe]) { event in
+            if case .rawLine(let l) = event { linesLock.withLock { $0.append(l) } }
+        }
+        #expect(rc == 0)
+        #expect(linesLock.withLock { $0 }.contains("PARSED=disk4s2"))
+        #expect(!linesLock.withLock { $0 }.contains(where: { $0.contains("6475DBAC") }))
+    }
 }
+

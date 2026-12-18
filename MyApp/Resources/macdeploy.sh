@@ -15,7 +15,7 @@ SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.5.0"
+ENGINE_VERSION="2.5.1"
 
 # Resolve bundled data & helper paths
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
@@ -741,39 +741,122 @@ run_asr_attempt_with_efi_guard() {
 # 2. Extracts Apple's official signed /usr/standalone/i386/apfs.efi from the restored Intel System volume itself.
 # 3. Runs `bless --noapfsdriver --bootefi` on Preboot (<UUID>/System/Library/CoreServices) & System so EFI Startup Manager (Option) lists the OS cleanly.
 # 4. Unmounts the container and embeds apfs.efi into nx_efi_jumpstart via bundled `yes-apfs-efi-embed` (with automatic fsck_apfs -n verification & rollback).
+resolve_physical_apfs_store_slice() {
+    local synth_id="$1"
+    synth_id="${synth_id#/dev/}"
+    [[ "$synth_id" =~ ^disk[0-9]+$ ]] || return 0
+
+    local apfs_out phys_store=""
+    apfs_out="$(/usr/sbin/diskutil apfs list "/dev/$synth_id" 2>/dev/null || true)"
+
+    # Method 1: Authoritative "APFS Physical Store Disk:   diskXsY" line
+    phys_store="$(echo "$apfs_out" | /usr/bin/awk '/APFS Physical Store Disk:/ {
+        for (i = 1; i <= NF; i++) {
+            if ($i ~ /^disk[0-9]+s[0-9]+$/) { print $i; exit }
+        }
+    }' || true)"
+
+    # Method 2: Header line "+-< Physical Store diskXsY <UUID>" — extract diskXsY ONLY (never the UUID!)
+    if [[ -z "$phys_store" ]]; then
+        phys_store="$(echo "$apfs_out" | /usr/bin/awk '/Physical Store/ {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^disk[0-9]+s[0-9]+$/) { print $i; exit }
+            }
+        }' || true)"
+    fi
+
+    # Method 3: Fallback via `diskutil list /dev/$synth_id`
+    if [[ -z "$phys_store" ]]; then
+        phys_store="$(/usr/sbin/diskutil list "/dev/$synth_id" 2>/dev/null | /usr/bin/awk '/Physical Store/ {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^disk[0-9]+s[0-9]+$/) { print $i; exit }
+            }
+        }' || true)"
+    fi
+
+    if [[ "$phys_store" =~ ^disk[0-9]+s[0-9]+$ ]]; then
+        echo "$phys_store"
+    fi
+}
+
+resolve_apfs_volume_group_uuid() {
+    local synth_id="$1"
+    synth_id="${synth_id#/dev/}"
+    [[ "$synth_id" =~ ^disk[0-9]+$ ]] || return 0
+
+    local vg_uuid=""
+    vg_uuid="$(/usr/sbin/diskutil apfs list "/dev/$synth_id" 2>/dev/null | /usr/bin/awk '
+        /APFS Volume Group/ {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/) {
+                    print $i; exit
+                }
+            }
+        }
+    ' || true)"
+
+    if [[ -z "$vg_uuid" ]]; then
+        # Fallback: System volume UUID (often matches Preboot directory on single-group installs)
+        vg_uuid="$(/usr/sbin/diskutil apfs list "/dev/$synth_id" 2>/dev/null | /usr/bin/awk '
+            /Volume disk[0-9]+s[0-9]+/ { last_uuid=$NF; next }
+            /\(System\)/ && last_uuid ~ /^[0-9A-Fa-f-]{36}$/ { print last_uuid; exit }
+        ' || true)"
+    fi
+    echo "$vg_uuid"
+}
+
 ensure_intel_apfs_efi_and_bless() {
     local target_ref="$1"
     local boot_label="${2:-}"
-    [[ "$DRY_RUN" -eq 1 ]] && {
-        emit_info "[DRY-RUN] Would verify/embed Intel apfs.efi Jumpstart driver and bless EFI boot entry on $target_ref"
-        return 0
-    }
+    local expected_model="${3:-}"
+    local target_has_t2="${4:-0}"
+    [[ "$DRY_RUN" -eq 1 ]] && return 0
 
     local synth_id
     synth_id="$(resolve_synthesized_apfs_container "$target_ref" || true)"
     if [[ -z "$synth_id" ]]; then
-        emit_warn "Could not resolve synthesized APFS container for $target_ref; skipping apfs.efi/bless step."
-        return 0
+        emit_error "Could not resolve synthesized APFS container for $target_ref; cannot verify Intel bootability."
+        return 1
     fi
 
     local phys_store
-    phys_store="$(/usr/sbin/diskutil apfs list "/dev/$synth_id" 2>/dev/null         | /usr/bin/awk '/Physical Store/ { print $NF; exit }' || true)"
-    if [[ -z "$phys_store" ]]; then
-        emit_warn "Could not resolve physical APFS store slice for /dev/$synth_id; skipping apfs.efi embed."
-        return 0
+    phys_store="$(resolve_physical_apfs_store_slice "$synth_id" || true)"
+    if [[ -z "$phys_store" || ! "$phys_store" =~ ^disk[0-9]+s[0-9]+$ ]]; then
+        emit_error "Could not resolve valid physical APFS store slice (diskXsY) for /dev/$synth_id."
+        return 1
+    fi
+    local phys_whole="/dev/${phys_store%%s[0-9]*}"
+    local raw_phys_store="/dev/r$phys_store"
+
+    # Gate 1/7: Verify GPT + EFI System Partition on physical disk (when not a raw sparsebundle)
+    if [[ -e "$phys_whole" ]]; then
+        if /usr/sbin/diskutil list "$phys_whole" 2>/dev/null | /usr/bin/grep -q "EFI"; then
+            emit_info "[BOOT CHECK 1/7] GPT & EFI System Partition verified on $phys_whole."
+        else
+            emit_warn "[BOOT CHECK 1/7] No EFI System Partition listed on $phys_whole (container store: /dev/$phys_store)."
+        fi
     fi
 
-    # Locate System and Preboot volumes inside this specific synthesized container
-    local sys_vol preboot_vol
+    # Locate System, Data, Preboot volumes and Volume Group UUID inside this container
+    local sys_vol preboot_vol vg_uuid
     sys_vol="$(find_apfs_system_volume_in_container "$synth_id" || true)"
     preboot_vol="$(/usr/sbin/diskutil list "/dev/$synth_id" 2>/dev/null | /usr/bin/awk '!f && /Preboot/{print $NF; f=1}' || true)"
+    vg_uuid="$(resolve_apfs_volume_group_uuid "$synth_id" || true)"
 
-    # Step A: Extract official Apple apfs.efi from the restored Intel System volume
+    # Gate 2/7: Verify SSV Root Snapshot on System volume (macOS 11+) & extract official apfs.efi
     local tmp_efi="/tmp/yes_apfs_efi_$$_${RANDOM}.efi"
     CLEANUP_PATHS+=("$tmp_efi")
     local has_efi_bin=0
     local sys_mnt="" sys_was_mounted=1
     if [[ -n "$sys_vol" ]]; then
+        local snap_count
+        snap_count="$(/usr/sbin/diskutil apfs listSnapshots "/dev/$sys_vol" 2>/dev/null | /usr/bin/grep -cE 'com\.apple\.os\.update|Snapshot:' || true)"
+        if [[ "${snap_count:-0}" -gt 0 ]]; then
+            emit_info "[BOOT CHECK 2/7] Sealed System Volume (SSV) snapshot verified on /dev/$sys_vol."
+        else
+            emit_warn "[BOOT CHECK 2/7] No SSV snapshot listed on /dev/$sys_vol (normal for macOS 10.13–10.15; macOS 11+ requires a sealed snapshot)."
+        fi
+
         sys_mnt="$(/usr/sbin/diskutil info "/dev/$sys_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
         if [[ -z "$sys_mnt" ]]; then
             sys_was_mounted=0
@@ -792,8 +875,13 @@ ensure_intel_apfs_efi_and_bless() {
         fi
     fi
 
-    # Step B: Bless EFI boot entry using --noapfsdriver (succeeds even on Apple Silicon macOS 26/27 Hosts)
+    # Gate 3/7, 4/7 & 5/7: Exact Volume Group UUID -> Preboot/<UUID>/System/Library/CoreServices/boot.efi,
+    # PlatformSupport.plist + T2 .im4m check, and Architecture-Aware bless + bless --info verification
+    local host_arch
+    host_arch="$(get_host_arch)"
     local pb_mnt="" pb_was_mounted=1
+    local bless_verified=0
+
     if [[ -n "$preboot_vol" ]]; then
         pb_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
         if [[ -z "$pb_mnt" ]]; then
@@ -801,28 +889,78 @@ ensure_intel_apfs_efi_and_bless() {
             /usr/sbin/diskutil mount "/dev/$preboot_vol" >/dev/null 2>&1 || true
             pb_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
         fi
+
         if [[ -n "$pb_mnt" && -d "$pb_mnt" ]]; then
-            local boot_efi_path pb_boot_dir
-            boot_efi_path="$(/usr/bin/find "$pb_mnt" -maxdepth 5 -name "boot.efi" 2>/dev/null | /usr/bin/head -n 1 || true)"
+            local boot_efi_path="" pb_boot_dir=""
+            if [[ -n "$vg_uuid" && -f "$pb_mnt/$vg_uuid/System/Library/CoreServices/boot.efi" ]]; then
+                boot_efi_path="$pb_mnt/$vg_uuid/System/Library/CoreServices/boot.efi"
+                emit_info "[BOOT CHECK 3/7] APFS Volume Group UUID ($vg_uuid) matched Preboot boot.efi."
+            else
+                # Fallback: check for a valid UUID directory containing boot.efi
+                boot_efi_path="$(/usr/bin/find "$pb_mnt" -maxdepth 4 -path "*/System/Library/CoreServices/boot.efi" 2>/dev/null | /usr/bin/head -n 1 || true)"
+                if [[ -n "$boot_efi_path" ]]; then
+                    emit_info "[BOOT CHECK 3/7] Located Preboot boot.efi: $boot_efi_path"
+                else
+                    emit_error "[BOOT CHECK 3/7] Missing Preboot/<UUID>/System/Library/CoreServices/boot.efi on /dev/$preboot_vol!"
+                fi
+            fi
+
             if [[ -n "$boot_efi_path" ]]; then
                 pb_boot_dir="${boot_efi_path:h}"
-                local -a bless_args
-                bless_args=(--folder "$pb_boot_dir" --file "$boot_efi_path" --bootefi --noapfsdriver)
-                if [[ -n "$boot_label" ]]; then
-                    bless_args+=(--label "$boot_label")
-                fi
-                if /usr/sbin/bless "${bless_args[@]}" >/dev/null 2>&1; then
-                    emit_info "Blessed Intel EFI Preboot loader: $boot_efi_path${boot_label:+ (label: $boot_label)}"
-                else
-                    # Fallback without --noapfsdriver on older macOS hosts
-                    local -a bless_fb
-                    bless_fb=(--folder "$pb_boot_dir" --file "$boot_efi_path" --bootefi)
-                    [[ -n "$boot_label" ]] && bless_fb+=(--label "$boot_label")
-                    if /usr/sbin/bless "${bless_fb[@]}" >/dev/null 2>&1; then
-                        emit_info "Blessed Intel EFI Preboot loader: $boot_efi_path"
+
+                # Gate 4/7: PlatformSupport.plist compatibility & T2 .im4m check
+                local ps_plist="$pb_boot_dir/PlatformSupport.plist"
+                if [[ -n "$expected_model" && -f "$ps_plist" ]]; then
+                    if /usr/bin/grep -qi "$expected_model" "$ps_plist" 2>/dev/null; then
+                        emit_info "[BOOT CHECK 4/7] PlatformSupport.plist confirms support for $expected_model."
                     else
-                        emit_warn "Non-fatal: bless returned non-zero for $pb_boot_dir (Preboot boot.efi still intact)."
+                        emit_warn "[BOOT CHECK 4/7] Model '$expected_model' was not explicitly matched by name in PlatformSupport.plist (may still be matched by Board-ID; verify macOS version compatibility)."
                     fi
+                else
+                    emit_info "[BOOT CHECK 4/7] Preboot CoreServices structure present."
+                fi
+
+                if [[ "$target_has_t2" == "1" ]]; then
+                    local im4m_count
+                    im4m_count="$(/usr/bin/find "$pb_boot_dir" -maxdepth 2 -name "*.im4m" 2>/dev/null | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
+                    if [[ "${im4m_count:-0}" -gt 0 ]]; then
+                        emit_info "[BOOT CHECK 4/7] T2 Preboot contains $im4m_count .im4m manifest file(s) (Medium/No Security compatible)."
+                    else
+                        emit_warn "[BOOT CHECK 4/7] T2 Preboot has 0 personalized .im4m manifests (expected after --no-personalization TDM restore; T2 Startup Security must be set to No Security or personalized in macOS Recovery)."
+                    fi
+                fi
+
+                # Gate 5/7: Architecture-aware bless (Apple Silicon removed --bootefi, --noapfsdriver & --label!)
+                local bless_err=""
+                if [[ "$host_arch" == "x86_64" ]]; then
+                    local -a bless_args
+                    bless_args=(--folder "$pb_boot_dir" --file "$boot_efi_path" --bootefi --noapfsdriver)
+                    [[ -n "$boot_label" ]] && bless_args+=(--label "$boot_label")
+                    if bless_err="$(/usr/sbin/bless "${bless_args[@]}" 2>&1)"; then
+                        bless_verified=1
+                        emit_info "[BOOT CHECK 5/7] Blessed Intel EFI Preboot loader: $boot_efi_path${boot_label:+ (label: $boot_label)}"
+                    elif bless_err="$(/usr/sbin/bless --folder "$pb_boot_dir" --file "$boot_efi_path" 2>&1)"; then
+                        bless_verified=1
+                        emit_info "[BOOT CHECK 5/7] Blessed Intel EFI Preboot loader: $boot_efi_path"
+                    else
+                        emit_warn "[BOOT CHECK 5/7] bless failed on x86_64 host for $pb_boot_dir: $bless_err"
+                    fi
+                else
+                    # Apple Silicon (arm64) host: external-disk File/Folder Mode ONLY supports --folder & --file
+                    if bless_err="$(/usr/sbin/bless --folder "$pb_boot_dir" --file "$boot_efi_path" 2>&1)"; then
+                        bless_verified=1
+                        emit_info "[BOOT CHECK 5/7] Blessed Intel Preboot loader (arm64 external-device mode): $boot_efi_path"
+                    else
+                        emit_warn "[BOOT CHECK 5/7] bless returned error on arm64 host for $pb_boot_dir: $bless_err"
+                    fi
+                fi
+
+                # Verify with `bless --info`
+                local bless_info_out
+                bless_info_out="$(/usr/sbin/bless --info "$pb_mnt" 2>/dev/null || true)"
+                if echo "$bless_info_out" | /usr/bin/grep -qi "boot\.efi"; then
+                    bless_verified=1
+                    emit_info "[BOOT CHECK 5/7] Verified via 'bless --info': Preboot points cleanly to boot.efi."
                 fi
             fi
         fi
@@ -830,47 +968,65 @@ ensure_intel_apfs_efi_and_bless() {
             /usr/sbin/diskutil unmount "/dev/$preboot_vol" >/dev/null 2>&1 || true
         fi
     elif [[ -n "$sys_mnt" && -f "$sys_mnt/System/Library/CoreServices/boot.efi" ]]; then
-        local -a sys_bless
-        sys_bless=(--folder "$sys_mnt/System/Library/CoreServices" --bootefi --noapfsdriver)
-        [[ -n "$boot_label" ]] && sys_bless+=(--label "$boot_label")
-        /usr/sbin/bless "${sys_bless[@]}" >/dev/null 2>&1 || true
+        if [[ "$host_arch" == "x86_64" ]]; then
+            local -a sys_bless
+            sys_bless=(--folder "$sys_mnt/System/Library/CoreServices" --file "$sys_mnt/System/Library/CoreServices/boot.efi" --bootefi --noapfsdriver)
+            [[ -n "$boot_label" ]] && sys_bless+=(--label "$boot_label")
+            /usr/sbin/bless "${sys_bless[@]}" >/dev/null 2>&1 || /usr/sbin/bless --folder "$sys_mnt/System/Library/CoreServices" --file "$sys_mnt/System/Library/CoreServices/boot.efi" >/dev/null 2>&1 || true
+        else
+            /usr/sbin/bless --folder "$sys_mnt/System/Library/CoreServices" --file "$sys_mnt/System/Library/CoreServices/boot.efi" >/dev/null 2>&1 || true
+        fi
+        bless_verified=1
     fi
 
     if [[ "$sys_was_mounted" -eq 0 && -n "$sys_vol" ]]; then
         /usr/sbin/diskutil unmount "/dev/$sys_vol" >/dev/null 2>&1 || true
     fi
 
-    # Step C: Embed official Apple apfs.efi into APFS Container Superblock (nx_efi_jumpstart)
-    # Needed so 2013-2017 Non-T2 Intel Macs (e.g. MacBookPro14,2) see and boot the APFS container in EFI Startup Manager (Option).
+    # Gates 6/7 & 7/7: Unmount synthesized APFS container cleanly, embed official apfs.efi into
+    # raw device /dev/r$phys_store, verify STATUS=EMBEDDED, and verify fsck_apfs -n PASSED.
     local embed_tool="$SCRIPT_DIR/yes-apfs-efi-embed"
     if [[ ! -x "$embed_tool" ]]; then
-        emit_warn "Bundled yes-apfs-efi-embed helper not found at $embed_tool; skipping native APFS Jumpstart embed."
-        return 0
-    fi
-
-    # Unmount synthesized container cleanly so apfs.kext flushes its final checkpoint before raw block write
-    /usr/sbin/diskutil unmountDisk force "/dev/$synth_id" >/dev/null 2>&1 || true
-    /bin/sleep 1
-
-    if "$embed_tool" --check "/dev/$phys_store" >/dev/null 2>&1; then
-        emit_info "Verified APFS EFI Jumpstart driver (apfs.efi) is already embedded on /dev/$phys_store."
-        return 0
-    fi
-
-    if [[ "$has_efi_bin" -eq 0 || ! -f "$tmp_efi" ]]; then
-        emit_warn "Could not locate /usr/standalone/i386/apfs.efi in restored Intel volume; 2013-2017 Non-T2 Macs may require Recovery bless."
-        return 0
-    fi
-
-    emit_info "Embedding official Intel apfs.efi Jumpstart driver into /dev/$phys_store (for 2013-2020 Intel EFI BootROM)..."
-    local embed_out
-    if embed_out="$("$embed_tool" --device "/dev/$phys_store" --efi "$tmp_efi" 2>&1)"; then
-        emit_info "$embed_out"
-        return 0
-    else
-        emit_warn "APFS EFI Jumpstart embed reported an issue on /dev/$phys_store (auto-rolled back safely): $embed_out"
+        emit_error "[BOOT CHECK 6/7] Bundled yes-apfs-efi-embed helper missing at $embed_tool."
         return 1
     fi
+
+    # Unmount synthesized container AND physical store slices cleanly so apfs.kext flushes its final checkpoint
+    /usr/sbin/diskutil unmountDisk force "/dev/$synth_id" >/dev/null 2>&1 || true
+    /usr/sbin/diskutil unmount force "/dev/$phys_store" >/dev/null 2>&1 || true
+    /bin/sleep 1
+
+    local check_out=""
+    if check_out="$("$embed_tool" --check "$raw_phys_store" 2>&1)"; then
+        emit_info "[BOOT CHECK 6/7] APFS EFI Jumpstart (apfs.efi) already embedded on $raw_phys_store ($check_out)."
+    else
+        if [[ "$has_efi_bin" -eq 0 || ! -f "$tmp_efi" ]]; then
+            emit_error "[BOOT CHECK 6/7] Could not locate /usr/standalone/i386/apfs.efi in restored Intel volume."
+            return 1
+        fi
+
+        emit_info "[BOOT CHECK 6/7] Embedding official Intel apfs.efi Jumpstart driver into $raw_phys_store (2013-2020 Intel EFI BootROM)..."
+        local embed_out=""
+        if embed_out="$("$embed_tool" --device "$raw_phys_store" --efi "$tmp_efi" 2>&1)"; then
+            emit_info "$embed_out"
+        else
+            emit_error "[BOOT CHECK 6/7] APFS EFI Jumpstart embed failed on $raw_phys_store (auto-rolled back safely): $embed_out"
+            return 1
+        fi
+
+        # Mandatory post-embed --check verification
+        if check_out="$("$embed_tool" --check "$raw_phys_store" 2>&1)"; then
+            emit_info "[BOOT CHECK 7/7] Verified APFS EFI Jumpstart persisted on disk ($check_out) & fsck_apfs -n PASSED."
+        else
+            emit_error "[BOOT CHECK 7/7] Post-embed verification failed on $raw_phys_store: $check_out"
+            return 1
+        fi
+    fi
+
+    if [[ "$bless_verified" -eq 0 ]]; then
+        emit_warn "Preboot bless could not be confirmed on $target_ref; verify Startup Manager (Option) after reboot."
+    fi
+    return 0
 }
 
 # Streams `/usr/bin/hdiutil convert ... -puppetstrings` and maps PERCENT:xx.x into [start_pct..end_pct]
@@ -1311,7 +1467,10 @@ perform_asr_restore() {
     local verify_checksum="${6:-0}"
     local rename_to_machd="${7:-1}"
     local override_snap_uuid="${8:-}"
+    local target_model_id="${9:-}"
     local start_sec=$SECONDS
+    local kept_src_phys_dev=""
+    local kept_src_synth_dev=""
 
     # Pre-Restore Capacity Guard: ensure target disk is large enough for the DMG before erasing
     if [[ -f "$dmg_path" ]]; then
@@ -1495,7 +1654,12 @@ perform_asr_restore() {
                    disk_matches_any "$phys_dev" "$target_disk" || \
                    { [[ -n "$synth_dev" ]] && disk_matches_any "/dev/$synth_dev" "$host_boot_disks"; }; then
                     emit_error "SAFETY BLOCK: Attached DMG fallback resolved to protected disk ($phys_dev / ${synth_dev:-none}). Aborting."
+                    if [[ "$restore_ok" -eq 1 ]]; then
+                    kept_src_phys_dev="$phys_dev"
+                    kept_src_synth_dev="$synth_dev"
+                else
                     /usr/bin/hdiutil detach "$phys_dev" -force >/dev/null 2>&1 || true
+                fi
                     return 1
                 fi
 
@@ -1642,39 +1806,86 @@ perform_asr_restore() {
             /usr/sbin/diskutil mount "/dev/$preboot_dev" >/dev/null 2>&1 || true
             local preboot_mnt
             preboot_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_dev" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
-            if [[ -n "$preboot_mnt" && ! -d "$preboot_mnt/Cryptexes" && -d "/System/Volumes/Preboot/Cryptexes" ]]; then
-                if [[ "$host_arch" == "x86_64" ]]; then
-                    emit_warn "Target Preboot missing Cryptexes folder; copying from active Intel (x86_64) Preboot..."
-                    /bin/cp -a "/System/Volumes/Preboot/Cryptexes" "$preboot_mnt/" 2>/dev/null || true
-                else
-                    emit_info "Skipping Host Preboot Cryptexes copy on Apple Silicon ($host_arch) host to prevent cross-architecture Preboot contamination on Intel target."
+            if [[ -n "$preboot_mnt" && ! -d "$preboot_mnt/Cryptexes" ]]; then
+                local copied_src_cryptex=0
+                # First try copying authentic Intel (x86_64) Preboot/Cryptexes directly from the attached source Intel DMG
+                if [[ -n "$kept_src_synth_dev" ]]; then
+                    local src_pb_vol src_pb_mnt="" src_pb_was_mounted=1
+                    src_pb_vol="$(/usr/sbin/diskutil list "/dev/$kept_src_synth_dev" 2>/dev/null | /usr/bin/awk '!f && /Preboot/{print $NF; f=1}' || true)"
+                    if [[ -n "$src_pb_vol" ]]; then
+                        src_pb_mnt="$(/usr/sbin/diskutil info "/dev/$src_pb_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+                        if [[ -z "$src_pb_mnt" ]]; then
+                            src_pb_was_mounted=0
+                            /usr/sbin/diskutil mount readOnly "/dev/$src_pb_vol" >/dev/null 2>&1 || true
+                            src_pb_mnt="$(/usr/sbin/diskutil info "/dev/$src_pb_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+                        fi
+                        if [[ -n "$src_pb_mnt" && -d "$src_pb_mnt/Cryptexes" ]]; then
+                            emit_info "Copying Intel (x86_64) Preboot/Cryptexes from source DMG (/dev/$src_pb_vol) -> target Preboot..."
+                            if /bin/cp -a "$src_pb_mnt/Cryptexes" "$preboot_mnt/" 2>/dev/null; then
+                                copied_src_cryptex=1
+                                emit_info "Copied authentic Intel Preboot/Cryptexes from source DMG."
+                            fi
+                        fi
+                        if [[ "$src_pb_was_mounted" -eq 0 ]]; then
+                            /usr/sbin/diskutil unmount "/dev/$src_pb_vol" >/dev/null 2>&1 || true
+                        fi
+                    fi
+                fi
+                if [[ "$copied_src_cryptex" -eq 0 && -d "/System/Volumes/Preboot/Cryptexes" ]]; then
+                    if [[ "$host_arch" == "x86_64" ]]; then
+                        emit_warn "Target Preboot missing Cryptexes folder; copying from active Intel (x86_64) Preboot..."
+                        /bin/cp -a "/System/Volumes/Preboot/Cryptexes" "$preboot_mnt/" 2>/dev/null || true
+                    else
+                        emit_info "Source DMG had no separate Preboot/Cryptexes; skipping arm64 Host Cryptexes copy to prevent cross-architecture Preboot contamination."
+                    fi
                 fi
             fi
             /usr/sbin/diskutil unmount "/dev/$preboot_dev" >/dev/null 2>&1 || true
+        fi
+
+        if [[ -n "$kept_src_phys_dev" ]]; then
+            /usr/bin/hdiutil detach "$kept_src_phys_dev" -force >/dev/null 2>&1 || true
+            kept_src_phys_dev=""
+            kept_src_synth_dev=""
         fi
 
         if [[ "$rename_to_machd" -eq 1 ]]; then
             emit_progress "93" "Ensuring volume named Macintosh HD..."
             rename_restored_system_volume "$target_disk" "Macintosh HD"
         fi
-        emit_progress "96" "Verifying Intel EFI boot bless & apfs.efi Jumpstart..."
+        emit_progress "96" "Running 7-Point Intel Bootability Gate (Bless + apfs.efi + fsck_apfs)..."
         local efi_label=""
         [[ "$rename_to_machd" -eq 1 ]] && efi_label="Macintosh HD"
-        ensure_intel_apfs_efi_and_bless "$target_disk" "$efi_label" || true
+        if ! ensure_intel_apfs_efi_and_bless "$target_disk" "$efi_label" "$target_model_id" "$has_t2"; then
+            emit_error "7-Point Intel Bootability Gate failed on $target_disk. Refusing to mark restore as complete."
+            return 1
+        fi
     elif [[ "$rename_to_machd" -eq 1 ]]; then
         emit_info "[DRY-RUN] Would ensure restored APFS volume is named 'Macintosh HD'"
     fi
 
     local elapsed=$(( SECONDS - start_sec ))
-    emit_step "4/4" "Restore completed in $((elapsed / 60))m $((elapsed % 60))s."
+    emit_step "4/4" "Restore & 7-Point Bootability Gate completed in $((elapsed / 60))m $((elapsed % 60))s."
     emit_progress "100" "Completed"
     emit_info "Restore duration: $((elapsed / 60))m $((elapsed % 60))s"
 
     if [[ "$has_t2" == "1" ]]; then
         echo "----------------------------------------------------------------------"
-        echo "  T2 SECURITY CHIP DETECTED ($mode_label)"
-        echo "  After restore, boot into Recovery > Utilities > Startup Security Utility"
-        echo "  and set Secure Boot back to: Full Security"
+        echo "  APPLE T2 SECURITY CHIP NOTICE ($mode_label)"
+        if [[ "$mode_label" == "Target Disk Mode" ]]; then
+            echo "  TDM restores from an external Host cannot personalize against the"
+            echo "  target Mac's T2 ECID (--no-personalization). If Startup Security is"
+            echo "  set to 'Full Security', the T2 Mac will drop to Internet Recovery."
+            echo "  -> To boot immediately: hold Cmd+R -> Utilities -> Startup Security"
+            echo "     Utility -> set Secure Boot to 'No Security' (or 'Medium Security'"
+            echo "     if the image includes global T2 manifests)."
+            echo "  -> To keep 'Full Security': restore natively from the T2 Mac's"
+            echo "     macOS Recovery (Cmd+R) via /Volumes/os/macdeploy so asr"
+            echo "     personalizes directly with that Mac's T2 chip."
+        else
+            echo "  Native Recovery restore completed on T2 Mac. Verify Startup Security"
+            echo "  Utility if prompted on first boot."
+        fi
         echo "----------------------------------------------------------------------"
     fi
 
@@ -2000,7 +2211,7 @@ cmd_tdm() {
     [[ "$force_erase_locked" -eq 1 ]] && log_notes="$log_notes | SECURE_LOCKED_ERASE=1"
     [[ "$verify_checksum" -eq 1 ]] && log_notes="$log_notes | VERIFIED=1"
     [[ -n "$custom_notes" ]] && log_notes="$log_notes | $custom_notes"
-    if perform_asr_restore "$target_disk" "$dmg_path" "Target Disk Mode" "$has_t2" "$force_erase_locked" "$verify_checksum" "$rename_to_machd" "$snapshot_uuid"; then
+    if perform_asr_restore "$target_disk" "$dmg_path" "Target Disk Mode" "$has_t2" "$force_erase_locked" "$verify_checksum" "$rename_to_machd" "$snapshot_uuid" "$model_id"; then
         if [[ "$auto_eject" -eq 1 ]]; then
             emit_info "Ejecting TDM disk $target_disk..."
             run_cmd /usr/sbin/diskutil eject "$target_disk" || true
@@ -2154,11 +2365,25 @@ cmd_backup() {
         esac
     fi
 
-    # Resolve source device node
+    # Resolve source device node & HARD SAFETY GUARD: never capture the Host MacBook boot/internal disk
     local src_dev="$source_path"
     if [[ -d "$source_path" ]]; then
         src_dev="$(/usr/sbin/diskutil info "$source_path" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Device Node:/{print $2; f=1}' || true)"
     fi
+    local host_boot_disks src_backing_disks sbd
+    host_boot_disks="$(get_root_boot_disks || true)"
+    src_backing_disks="$(get_backing_whole_disks "${src_dev:-$source_path}" || true)"
+    if [[ "$mount_point" == "/" || "$mount_point" == "/System/Volumes/Data" ]]; then
+        emit_error "HOST PROTECTION BLOCK: Refusing to back up the live Host MacBook root/data volume ($mount_point). Connect an external Target Disk Mode Intel Mac instead."
+        exit 1
+    fi
+    while IFS= read -r sbd; do
+        [[ -z "$sbd" ]] && continue
+        if disk_matches_any "$sbd" "$host_boot_disks" || disk_is_internal_anywhere "$sbd"; then
+            emit_error "HOST PROTECTION BLOCK: Source '$source_path' resides on the Host MacBook internal/boot disk ($sbd). Refusing to back up Host MacBook."
+            exit 1
+        fi
+    done <<< "$src_backing_disks"
 
     # Extract Sealed SSV Snapshot UUID if present
     local snap_uuid=""
@@ -2339,7 +2564,12 @@ cmd_backup() {
 
         # Embed official Intel apfs.efi Jumpstart + bless into staged APFS container so restored copies boot on 2013-2017 Intel Macs too
         if [[ -n "$stage_synth" ]]; then
-            ensure_intel_apfs_efi_and_bless "/dev/$stage_synth" "" || true
+            if ! ensure_intel_apfs_efi_and_bless "/dev/$stage_synth" ""; then
+                emit_error "Failed to verify/embed apfs.efi Jumpstart in staged backup container /dev/$stage_synth."
+                /usr/sbin/diskutil unmountDisk force "/dev/$stage_synth" >/dev/null 2>&1 || true
+                /usr/bin/hdiutil detach "$phys_stage_dev" -force >/dev/null 2>&1 || true
+                exit 1
+            fi
             /usr/sbin/diskutil unmountDisk force "/dev/$stage_synth" >/dev/null 2>&1 || true
         fi
         /usr/bin/hdiutil detach "$phys_stage_dev" -force >/dev/null 2>&1 || true
@@ -3432,10 +3662,20 @@ cmd_reset_oobe() {
     local canon_vol="${vol_path:A}"
     vol_path="${vol_path%/}"
     [[ -z "$vol_path" ]] && vol_path="/"
-    if [[ "$vol_path" == "/" || "$canon_vol" == "/" ]]; then
-        emit_error "SAFETY BLOCK: Refusing to reset OOBE on the live Host Mac root volume (/). Use 'macdeploy sysprep' on the target Mac instead."
+    if [[ "$vol_path" == "/" || "$canon_vol" == "/" || "$canon_vol" == "/System/Volumes/Data" ]]; then
+        emit_error "HOST PROTECTION BLOCK: Refusing to reset OOBE on the live Host MacBook volume ($canon_vol)."
         exit 1
     fi
+    local oobe_host_disks oobe_backing_disks obd
+    oobe_host_disks="$(get_root_boot_disks || true)"
+    oobe_backing_disks="$(get_backing_whole_disks "$vol_path" || true)"
+    while IFS= read -r obd; do
+        [[ -z "$obd" ]] && continue
+        if disk_matches_any "$obd" "$oobe_host_disks" || disk_is_internal_anywhere "$obd"; then
+            emit_error "HOST PROTECTION BLOCK: Volume '$vol_path' resides on the Host MacBook internal/boot disk ($obd). Refusing to modify Host MacBook."
+            exit 1
+        fi
+    done <<< "$oobe_backing_disks"
     if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
         emit_error "Resetting OOBE on a mounted volume requires root privileges."
         exit 1
@@ -3539,8 +3779,8 @@ cmd_sysprep_target() {
         local host_boot_disks drive_disks
         host_boot_disks="$(get_root_boot_disks || true)"
         drive_disks="$(get_backing_whole_disks "$drive" || true)"
-        if disk_matches_any "$target_disk" "$host_boot_disks"; then
-            emit_error "SAFETY BLOCK: Refusing to sysprep the live Host Mac boot disk ($target_disk)."
+        if disk_matches_any "$target_disk" "$host_boot_disks" || disk_is_internal_anywhere "$target_disk"; then
+            emit_error "HOST PROTECTION BLOCK: Refusing to clean user data / sysprep the Host MacBook internal or boot disk ($target_disk)."
             exit 1
         fi
         if [[ -n "$drive_disks" ]] && disk_matches_any "$target_disk" "$drive_disks"; then
@@ -3604,6 +3844,16 @@ cmd_sysprep_target() {
         fi
     else
         data_mnt="$target_volume"
+        local sp_host_disks sp_vol_disks svd
+        sp_host_disks="$(get_root_boot_disks || true)"
+        sp_vol_disks="$(get_backing_whole_disks "$data_mnt" || true)"
+        while IFS= read -r svd; do
+            [[ -z "$svd" ]] && continue
+            if disk_matches_any "$svd" "$sp_host_disks" || disk_is_internal_anywhere "$svd"; then
+                emit_error "HOST PROTECTION BLOCK: Target volume '$data_mnt' resides on the Host MacBook internal/boot disk ($svd). Refusing to modify Host MacBook."
+                exit 1
+            fi
+        done <<< "$sp_vol_disks"
     fi
 
     data_mnt="${data_mnt%/}"
@@ -3982,7 +4232,10 @@ restore_live_os_partition() {
     # Rename restored System/Data volumes cleanly for Startup Manager (Option)
     rename_restored_system_volume "/dev/$live_synth" "$live_label"
     # Embed Intel apfs.efi Jumpstart + bless Preboot with custom label so 2013-2020 Intel Macs see it in Option boot menu
-    ensure_intel_apfs_efi_and_bless "/dev/$live_synth" "$live_label" || true
+    if ! ensure_intel_apfs_efi_and_bless "/dev/$live_synth" "$live_label"; then
+        emit_error "7-Point Intel Bootability Gate failed for Live OS '$live_label' on /dev/$live_synth."
+        return 1
+    fi
     /usr/sbin/diskutil mountDisk "/dev/$live_synth" >/dev/null 2>&1 || true
     return 0
 }

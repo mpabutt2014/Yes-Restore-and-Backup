@@ -51,6 +51,16 @@ struct MenuBarMonitorView: View {
             }
 
             HStack {
+                Text("Zero-Prompt Access:")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(controller.isZeroPromptAccessActive ? "Active" : "Not Enabled")
+                    .font(.caption.bold())
+                    .foregroundStyle(controller.isZeroPromptAccessActive ? .green : .orange)
+            }
+
+            HStack {
                 Text("Permissions:")
                     .font(.caption)
                     .foregroundStyle(.secondary)

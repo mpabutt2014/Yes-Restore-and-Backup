@@ -230,7 +230,7 @@ jobs:
 
           echo "All Universal binary, VDM helper, checksum, catalog parity & CLI smoke checks passed."
 
-      - name: Publish new GitHub Release (preserving v2.2.10 Intel Only)
+      - name: Publish new GitHub Release (preserving v2.2.10 Intel Only & v2.5.1 Core Stable)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
@@ -238,10 +238,14 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Ensure preserved Intel-Only v2.2.10 release carries the Intel Only title
+          # Ensure preserved baseline releases carry clear titles
           if gh release view "v2.2.10" >/dev/null 2>&1; then
             echo "Preserving & titling v2.2.10 as Intel Only..."
             gh release edit "v2.2.10" --title "Yes Restore & Backup v2.2.10 — Intel Only" || true
+          fi
+          if [[ "$TAG" != "v2.5.1" ]] && gh release view "v2.5.1" >/dev/null 2>&1; then
+            echo "Preserving & titling v2.5.1 as Core Stable..."
+            gh release edit "v2.5.1" --title "Yes Restore & Backup v2.5.1 — Core Stable" || true
           fi
 
           # If re-running the exact same tag, replace it cleanly
@@ -260,13 +264,18 @@ jobs:
             ASSETS+=("dist/Yes_Restore_and_Backup_User_Guide.pdf")
           fi
 
+          RELEASE_TITLE="Yes Restore & Backup v${VERSION}"
+          if [[ "$TAG" == "v2.5.1" ]]; then
+            RELEASE_TITLE="Yes Restore & Backup v2.5.1 — Core Stable"
+          fi
+
           gh release create "$TAG" \
             "${ASSETS[@]}" \
-            --title "Yes Restore & Backup v${VERSION}" \
+            --title "$RELEASE_TITLE" \
             --notes-file release_notes.md \
             --latest
 
-      - name: Prune older GitHub releases & tags (preserving latest + v2.2.10 Intel Only)
+      - name: Prune older GitHub releases & tags (preserving latest + v2.5.1 Core Stable + v2.2.10 Intel Only)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NEW_TAG: ${{ steps.version.outputs.tag }}
@@ -275,7 +284,7 @@ jobs:
           OLD_TAGS=$(gh release list --limit 100 --json tagName --jq '.[].tagName' || true)
           if [[ -n "$OLD_TAGS" ]]; then
             while IFS= read -r old_tag; do
-              [[ -z "$old_tag" || "$old_tag" == "$NEW_TAG" || "$old_tag" == "v2.2.10" ]] && continue
+              [[ -z "$old_tag" || "$old_tag" == "$NEW_TAG" || "$old_tag" == "v2.2.10" || "$old_tag" == "v2.5.1" ]] && continue
               echo "Deleting previous release and tag: ${old_tag}"
               gh release delete "$old_tag" --yes --cleanup-tag || true
             done <<< "$OLD_TAGS"

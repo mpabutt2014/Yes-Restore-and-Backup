@@ -481,11 +481,22 @@ nonisolated struct AppleSiliconService: Sendable {
             )
         }
         let clampedRID = max(0, min(32, rid))
-        let shellCmd = "\(Self.shellQuote(helperPath)) \(action.rawValue) --rid \(clampedRID)"
-        let res = await Self.runPrivilegedShellCommand(
-            shellCmd,
-            prompt: "Yes Restore & Backup needs administrator permission to send Apple USB-PD \(action == .enterDFU ? "DFU" : "Restart") signal over USB-C Port RID \(clampedRID)."
-        )
+        let res: SyncCommandOutput
+        if ZeroPromptAuthService.isActive() {
+            let zp = await Task.detached(priority: .userInitiated) {
+                ZeroPromptAuthService.runWhitelisted(
+                    mode: "--vdm",
+                    arguments: [helperPath, action.rawValue, "--rid", "\(clampedRID)"]
+                )
+            }.value
+            res = SyncCommandOutput(exitCode: zp.exitCode, stdout: zp.output, stderr: "", rawStdoutData: Data(zp.output.utf8))
+        } else {
+            let shellCmd = "\(Self.shellQuote(helperPath)) \(action.rawValue) --rid \(clampedRID)"
+            res = await Self.runPrivilegedShellCommand(
+                shellCmd,
+                prompt: "Yes Restore & Backup needs administrator permission to send Apple USB-PD \(action == .enterDFU ? "DFU" : "Restart") signal over USB-C Port RID \(clampedRID)."
+            )
+        }
         let combined = [res.stdout, res.stderr]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -574,6 +585,12 @@ nonisolated struct AppleSiliconService: Sendable {
                     if let v = props["isRestorable"], !v.isEmpty {
                         isRestorable = (v.lowercased() == "true" || v == "1" || v.lowercased() == "yes")
                     }
+                }
+
+                // HOST MACBOOK PROTECTION — never list this Host MacBook itself
+                if HostMachineProtection.isHostSerial(serial) {
+                    ignoredCount += 1
+                    continue
                 }
 
                 // STRICT M-SERIES FILTER — block iPhones, iPads, Watches, TVs, Intel T2 (iBridge)
@@ -1740,9 +1757,24 @@ nonisolated struct AppleSiliconService: Sendable {
         )
     }
 
+    nonisolated private static func runAssetCacheAction(
+        zeroPromptArgs: [String],
+        fallbackShell: String,
+        prompt: String
+    ) async -> SyncCommandOutput {
+        if ZeroPromptAuthService.isActive() {
+            let zp = await Task.detached(priority: .userInitiated) {
+                ZeroPromptAuthService.runWhitelisted(mode: "--asset-cache", arguments: zeroPromptArgs)
+            }.value
+            return SyncCommandOutput(exitCode: zp.exitCode, stdout: zp.output, stderr: "", rawStdoutData: Data(zp.output.utf8))
+        }
+        return await runPrivilegedShellCommand(fallbackShell, prompt: prompt)
+    }
+
     nonisolated func activateContentCache() async -> (success: Bool, message: String) {
-        let res = await Self.runPrivilegedShellCommand(
-            "/usr/bin/AssetCacheManagerUtil activate",
+        let res = await Self.runAssetCacheAction(
+            zeroPromptArgs: ["activate"],
+            fallbackShell: "/usr/bin/AssetCacheManagerUtil activate",
             prompt: "Yes Restore & Backup needs administrator permission to activate macOS Content Caching."
         )
         if res.exitCode == 0 {
@@ -1752,8 +1784,9 @@ nonisolated struct AppleSiliconService: Sendable {
     }
 
     nonisolated func deactivateContentCache() async -> (success: Bool, message: String) {
-        let res = await Self.runPrivilegedShellCommand(
-            "/usr/bin/AssetCacheManagerUtil deactivate",
+        let res = await Self.runAssetCacheAction(
+            zeroPromptArgs: ["deactivate"],
+            fallbackShell: "/usr/bin/AssetCacheManagerUtil deactivate",
             prompt: "Yes Restore & Backup needs administrator permission to deactivate macOS Content Caching."
         )
         if res.exitCode == 0 {
@@ -1764,8 +1797,9 @@ nonisolated struct AppleSiliconService: Sendable {
 
     nonisolated func configureThunderboltBridgeCaching() async -> (success: Bool, message: String) {
         let cmd = "/usr/bin/defaults write /Library/Preferences/com.apple.AssetCache.plist LocalSubnetsOnly -bool false && /usr/bin/AssetCacheManagerUtil reloadSettings"
-        let res = await Self.runPrivilegedShellCommand(
-            cmd,
+        let res = await Self.runAssetCacheAction(
+            zeroPromptArgs: ["enable-tb-bridge"],
+            fallbackShell: cmd,
             prompt: "Yes Restore & Backup needs administrator permission to enable Content Caching over Thunderbolt Bridge / Internet Sharing (LocalSubnetsOnly = false)."
         )
         if res.exitCode == 0 {
@@ -1777,8 +1811,9 @@ nonisolated struct AppleSiliconService: Sendable {
     nonisolated func moveContentCache(toDrive drivePath: String) async -> (success: Bool, message: String) {
         let targetDir = URL(fileURLWithPath: drivePath).appendingPathComponent("AssetCache", isDirectory: true).path
         let cmd = "/bin/mkdir -p \(Self.shellQuote(targetDir)) && /usr/bin/AssetCacheManagerUtil moveCacheTo \(Self.shellQuote(targetDir))"
-        let res = await Self.runPrivilegedShellCommand(
-            cmd,
+        let res = await Self.runAssetCacheAction(
+            zeroPromptArgs: ["moveCacheTo", targetDir],
+            fallbackShell: cmd,
             prompt: "Yes Restore & Backup needs administrator permission to move macOS Content Cache storage to \(targetDir)."
         )
         if res.exitCode == 0 {
@@ -1788,8 +1823,9 @@ nonisolated struct AppleSiliconService: Sendable {
     }
 
     nonisolated func flushSharedContentCache() async -> (success: Bool, message: String) {
-        let res = await Self.runPrivilegedShellCommand(
-            "/usr/bin/AssetCacheManagerUtil flushSharedCache",
+        let res = await Self.runAssetCacheAction(
+            zeroPromptArgs: ["flushSharedCache"],
+            fallbackShell: "/usr/bin/AssetCacheManagerUtil flushSharedCache",
             prompt: "Yes Restore & Backup needs administrator permission to flush the shared macOS Content Cache."
         )
         if res.exitCode == 0 {

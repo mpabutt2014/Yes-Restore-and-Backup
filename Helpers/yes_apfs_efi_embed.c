@@ -1,6 +1,6 @@
 /*
  * yes_apfs_efi_embed.c — Native Zero-Dependency APFS EFI Jumpstart Driver Embedder
- * Yes Restore & Backup (v2.4.0)
+ * Yes Restore & Backup (v2.5.1)
  * Developed by Muhammad Muzammal Ashraf
  *
  * Purpose:
@@ -608,10 +608,29 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    /* Auto-normalize /dev/diskXsY -> /dev/rdiskXsY to bypass kernel buffer cache & EBUSY on APFS stores */
+    char resolved_dev[512];
+    const char *open_path = device_path;
+    if (strncmp(device_path, "/dev/disk", 9) == 0) {
+        snprintf(resolved_dev, sizeof(resolved_dev), "/dev/rdisk%s", device_path + 9);
+        struct stat rst;
+        if (stat(resolved_dev, &rst) == 0) {
+            open_path = resolved_dev;
+        }
+    }
+
     int open_flags = check_only ? O_RDONLY : O_RDWR;
-    int fd = open(device_path, open_flags);
+    int fd = -1;
+    int last_errno = 0;
+    for (int attempt = 0; attempt < 12; attempt++) {
+        fd = open(open_path, open_flags);
+        if (fd >= 0) break;
+        last_errno = errno;
+        if (last_errno != EBUSY && last_errno != EAGAIN) break;
+        usleep(250000); /* 250ms backoff while apfs.kext finishes flushing */
+    }
     if (fd < 0) {
-        fprintf(stderr, "ERROR: Failed to open %s: %s\n", device_path, strerror(errno));
+        fprintf(stderr, "ERROR: Failed to open %s: %s\n", open_path, strerror(last_errno ? last_errno : errno));
         return 1;
     }
 
@@ -833,6 +852,9 @@ int main(int argc, char **argv) {
            && write_block(fd, base_offset, nxsb_paddr, nxsb)
            && write_block(fd, base_offset, 0, blk0)
            && (fsync(fd) == 0);
+    if (ok) {
+        (void)fcntl(fd, F_FULLFSYNC);
+    }
 
     if (!ok) {
         apply_rollback(fd, base_offset, &rlog);

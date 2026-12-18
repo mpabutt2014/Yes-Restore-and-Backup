@@ -86,6 +86,8 @@ final class AppController {
     var isTestingAdminAuth = false
     var isRequestingNotifications = false
     var isRepairingCLI = false
+    var isZeroPromptAccessActive = false
+    var isConfiguringZeroPrompt = false
 
     // Auto App Updater state
     var updateFeedURL: String = "" {
@@ -204,16 +206,24 @@ final class AppController {
         return nil
     }
 
+    /// All non-Host external physical disks (Host MacBook internal & boot disks are permanently hidden & protected).
+    var externalConnectedDisks: [ConnectedDiskInfo] {
+        connectedDisks.filter { !HostMachineProtection.isHostDisk($0) && !$0.isDiskImage }
+    }
+
     var tdmCandidateDisks: [ConnectedDiskInfo] {
-        connectedDisks.filter { $0.isTDMTargetAllowed }
+        externalConnectedDisks.filter { $0.isTDMTargetAllowed }
     }
 
     var thunderboltTDMDisks: [ConnectedDiskInfo] {
         tdmCandidateDisks.filter { $0.isThunderbolt }
     }
 
+    /// Mounted external macOS volumes eligible for Backup/Capture/OOBE (Host MacBook volumes permanently excluded).
     var mountedIntelSourceVolumes: [MountedVolumeInfo] {
-        connectedDisks.flatMap { $0.volumes }.filter { $0.detectedOSVersion != nil }
+        externalConnectedDisks
+            .flatMap { $0.volumes }
+            .filter { $0.detectedOSVersion != nil && $0.mountPoint != "/" && $0.mountPoint != "/System/Volumes/Data" }
     }
 
     var runningJobs: [ParallelJobState] {
@@ -378,6 +388,27 @@ final class AppController {
 
     func refreshPermissions() async {
         managedPermissions = await permissionService.evaluateAllPermissions(activeDrivePath: activeDrivePath)
+        isZeroPromptAccessActive = await Task.detached(priority: .utility) {
+            ZeroPromptAuthService.isActive()
+        }.value
+    }
+
+    func enableZeroPromptAccess() async {
+        guard !isConfiguringZeroPrompt else { return }
+        isConfiguringZeroPrompt = true
+        defer { isConfiguringZeroPrompt = false }
+        let result = await permissionService.enableZeroPromptAccess()
+        permissionStatusMessage = result.message
+        await refreshPermissions()
+    }
+
+    func revokeZeroPromptAccess() async {
+        guard !isConfiguringZeroPrompt else { return }
+        isConfiguringZeroPrompt = true
+        defer { isConfiguringZeroPrompt = false }
+        let result = await permissionService.revokeZeroPromptAccess()
+        permissionStatusMessage = result.message
+        await refreshPermissions()
     }
 
     func requestNotificationPermission() async {

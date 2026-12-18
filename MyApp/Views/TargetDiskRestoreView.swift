@@ -40,7 +40,7 @@ struct TargetDiskRestoreView: View {
     @State private var didInitializeGuideState: Bool = false
 
     private var selectedDisks: [ConnectedDiskInfo] {
-        controller.connectedDisks.filter {
+        controller.externalConnectedDisks.filter {
             selectedDiskIDs.contains($0.id)
             && $0.isTDMTargetAllowed
             && !controller.runningTargetDiskIDs.contains($0.id)
@@ -61,11 +61,7 @@ struct TargetDiskRestoreView: View {
 
     private var filteredModels: [IntelMacModel] {
         guard !modelSearchText.isEmpty else { return controller.intelModels }
-        return controller.intelModels.filter {
-            $0.modelIdentifier.localizedCaseInsensitiveContains(modelSearchText)
-            || $0.marketingName.localizedCaseInsensitiveContains(modelSearchText)
-            || $0.latestOSName.localizedCaseInsensitiveContains(modelSearchText)
-        }
+        return IntelTDMModelDetector.lookupModels(query: modelSearchText, in: controller.intelModels)
     }
 
     private var globalResolvedImage: OSImageItem? {
@@ -155,7 +151,7 @@ struct TargetDiskRestoreView: View {
                 didInitializeGuideState = true
                 isTDMGuideExpanded = controller.tdmCandidateDisks.isEmpty
             }
-            applyAutomaticTDMDetection(for: controller.connectedDisks)
+            applyAutomaticTDMDetection(for: controller.externalConnectedDisks)
         }
         .onChange(of: controller.connectedDisks) { _, newDisks in
             let validIDs = Set(newDisks.filter { $0.isTDMTargetAllowed && !controller.runningTargetDiskIDs.contains($0.id) }.map(\.id))
@@ -164,7 +160,7 @@ struct TargetDiskRestoreView: View {
             perDiskOverrideImageIDs = perDiskOverrideImageIDs.filter { validIDs.contains($0.key) }
             manuallyEditedModelDiskIDs.formIntersection(validIDs)
             knownAutoHandledDiskIDs.formIntersection(validIDs)
-            applyAutomaticTDMDetection(for: newDisks)
+            applyAutomaticTDMDetection(for: controller.externalConnectedDisks)
         }
         .onChange(of: controller.images) { _, newImages in
             let validImageIDs = Set(newImages.map(\.id))
@@ -173,10 +169,18 @@ struct TargetDiskRestoreView: View {
             }
             perDiskOverrideImageIDs = perDiskOverrideImageIDs.filter { $0.value.isEmpty || validImageIDs.contains($0.value) }
         }
-        .onChange(of: modelSearchText) { _, _ in
+        .onChange(of: modelSearchText) { _, newQuery in
             if !filteredModels.contains(where: { $0.modelIdentifier == selectedModelID }),
                let first = filteredModels.first {
                 selectedModelID = first.modelIdentifier
+            }
+            let trimmed = newQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, filteredModels.count == 1, let exact = filteredModels.first {
+                selectedModelID = exact.modelIdentifier
+                for disk in selectedDisks where disk.detectedModelHint == nil {
+                    perDiskModelIDs[disk.id] = exact.modelIdentifier
+                    manuallyEditedModelDiskIDs.insert(disk.id)
+                }
             }
         }
         .toolbar {
@@ -377,6 +381,14 @@ struct TargetDiskRestoreView: View {
                 Text("Connect 1–4 Intel Macs in Target Disk Mode (Thunderbolt) OR External USB/Thunderbolt Hard Drives & SSDs. Assign any Golden Master .dmg per disk for a 3–5 minute 'Hello'-screen restore (works from both Apple Silicon & Intel Host Macs).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    badge("Host MacBook Protected & Hidden", color: .green)
+                    badge(
+                        controller.isZeroPromptAccessActive ? "Zero-Prompt Access: ON" : "Tip: Enable Zero-Prompt in Permissions",
+                        color: controller.isZeroPromptAccessActive ? .green : .orange
+                    )
+                }
+                .padding(.top, 2)
             }
         }
         .padding(12)
@@ -541,12 +553,16 @@ struct TargetDiskRestoreView: View {
                 }
                 .padding(.bottom, 2)
 
-                if controller.connectedDisks.isEmpty {
-                    Text("No disks detected. Connect a target Intel Mac in Target Disk Mode and click Rescan Disks.")
-                        .foregroundStyle(.secondary)
-                        .padding(8)
+                if controller.externalConnectedDisks.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.shield.fill")
+                            .foregroundStyle(.green)
+                        Text("No external target disks detected (Host MacBook internal SSD is permanently protected & hidden). Connect an Intel Mac in Target Disk Mode and click Rescan Disks.")
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(8)
                 } else {
-                    ForEach(controller.connectedDisks) { disk in
+                    ForEach(controller.externalConnectedDisks) { disk in
                         let isBusy = controller.runningTargetDiskIDs.contains(disk.id)
                         let isSelected = selectedDiskIDs.contains(disk.id)
                         let canSelect = disk.isTDMTargetAllowed && !isBusy
@@ -592,9 +608,9 @@ struct TargetDiskRestoreView: View {
                                             }
                                             if let hint = disk.detectedModelHint {
                                                 let srcSuffix = disk.detectedModelSource.map { " • \($0)" } ?? ""
-                                                badge("Auto: \(hint)\(srcSuffix)", color: .purple)
-                                            } else if disk.isTDMTargetAllowed && disk.isThunderbolt {
-                                                badge("Model Not Broadcast — Select Below", color: .orange)
+                                                badge("Verified: \(hint)\(srcSuffix)", color: .green)
+                                            } else if disk.isTDMTargetAllowed {
+                                                badge("Blank / Wiped SSD — Select Model or Enter A-Number", color: .orange)
                                             }
                                             if let sn = disk.detectedSerialHint {
                                                 badge("SN: \(sn)", color: .teal)
@@ -762,7 +778,7 @@ struct TargetDiskRestoreView: View {
         GroupBox("2. Default Intel Mac Model & Automatic Latest OS Image") {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    TextField("Search Intel model (e.g. MacBookPro16,1 or 2019)…", text: $modelSearchText)
+                    TextField("Enter bottom-case A-Number (e.g. A2179, A2141) or Model (MacBookAir9,1)…", text: $modelSearchText)
                         .textFieldStyle(.roundedBorder)
                     Picker("Model", selection: $selectedModelID) {
                         ForEach(filteredModels) { model in
@@ -786,6 +802,9 @@ struct TargetDiskRestoreView: View {
                     HStack(spacing: 16) {
                         Label("Latest Official OS: \(model.latestOSLabel)", systemImage: "sparkles")
                             .font(.subheadline.weight(.medium))
+                        if let aNum = IntelTDMModelDetector.aNumber(forModelIdentifier: model.modelIdentifier) {
+                            badge(aNum, color: .indigo)
+                        }
                         Label(model.hasT2 ? "Apple T2 Security Chip" : "Non-T2 Intel Mac", systemImage: model.hasT2 ? "lock.shield.fill" : "cpu")
                             .font(.subheadline)
                             .foregroundStyle(model.hasT2 ? .orange : .secondary)
@@ -933,7 +952,7 @@ struct TargetDiskRestoreView: View {
                     .font(.caption)
                     .foregroundStyle(.red)
             } else if hasAnyT2Selected {
-                Label("T2 Mac reminder: Re-enable Full Security in Startup Security Utility after restore.", systemImage: "info.circle")
+                Label("T2 Mac (TDM): If target boots to Internet Recovery, hold Cmd+R → Startup Security Utility → Medium/No Security (or restore in Recovery for Full Security).", systemImage: "info.circle")
                     .font(.caption)
                     .foregroundStyle(.orange)
             }

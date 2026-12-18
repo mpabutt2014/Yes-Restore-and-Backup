@@ -14,10 +14,15 @@ struct PermissionsView: View {
         PermissionManagerService.computeReadinessSummary(items: controller.managedPermissions)
     }
 
+    private var fdaGranted: Bool {
+        controller.managedPermissions.first(where: { $0.id == .fullDiskAccess })?.state == .granted
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 readinessHeaderCard
+                oneTimeZeroPromptCard
 
                 if let msg = controller.permissionStatusMessage {
                     HStack(spacing: 8) {
@@ -41,11 +46,11 @@ struct PermissionsView: View {
                     }
                 }
 
-                fdaGuidanceCard
+                usbAndFdaGuidanceCard
             }
             .padding(20)
         }
-        .navigationTitle("Permission Manager")
+        .navigationTitle("Permissions & One-Time Setup")
         .toolbar {
             ToolbarItemGroup {
                 Button {
@@ -75,7 +80,7 @@ struct PermissionsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("System Permission Readiness")
                             .font(.headline)
-                        Text("Manage macOS privacy, disk access, administrator elevation, and CLI execution permissions in one place.")
+                        Text("Configure Full Disk Access & One-Time Zero-Prompt Access once — then run unlimited backups and restores with zero popups.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -99,6 +104,126 @@ struct PermissionsView: View {
             }
             .padding(6)
         }
+    }
+
+    private var oneTimeZeroPromptCard: some View {
+        let active = controller.isZeroPromptAccessActive
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    Image(systemName: active ? "checkmark.seal.fill" : "key.radiowaves.forward.fill")
+                        .font(.title)
+                        .foregroundStyle(active ? .green : .blue)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text("One-Time Zero-Prompt Access")
+                                .font(.headline)
+                            Text(active ? "ACTIVE — ZERO PROMPTS" : "NOT ENABLED")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background((active ? Color.green : Color.orange).opacity(0.16))
+                                .foregroundStyle(active ? .green : .orange)
+                                .clipShape(Capsule())
+                        }
+                        Text(
+                            active
+                            ? "All TDM restores, backups, EFI Boot repairs, VDM DFU restarts, and Content Cache actions run silently with zero password prompts while keeping Full Disk Access."
+                            : "Enter your macOS admin password ONCE to install our root-owned, visudo-validated whitelisted runner. You will never be prompted for a password during backup or restore again."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if active {
+                        Button(role: .destructive) {
+                            Task { await controller.revokeZeroPromptAccess() }
+                        } label: {
+                            Label(controller.isConfiguringZeroPrompt ? "Revoking…" : "Revoke Access", systemImage: "xmark.shield")
+                        }
+                        .controlSize(.regular)
+                        .disabled(controller.isConfiguringZeroPrompt)
+                    } else {
+                        Button {
+                            Task { await controller.enableZeroPromptAccess() }
+                        } label: {
+                            Label(controller.isConfiguringZeroPrompt ? "Enabling…" : "Enable One-Time Access", systemImage: "bolt.shield.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.regular)
+                        .disabled(controller.isConfiguringZeroPrompt)
+                    }
+                }
+
+                Divider()
+
+                HStack(spacing: 16) {
+                    setupStepBadge(
+                        step: "1",
+                        title: "Full Disk Access",
+                        done: fdaGranted,
+                        actionTitle: "Open Settings"
+                    ) {
+                        controller.openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                    }
+                    setupStepBadge(
+                        step: "2",
+                        title: "Zero-Prompt Root",
+                        done: active,
+                        actionTitle: active ? "Verified" : "Enable Now"
+                    ) {
+                        if !active {
+                            Task { await controller.enableZeroPromptAccess() }
+                        }
+                    }
+                    setupStepBadge(
+                        step: "3",
+                        title: "USB Accessories: Always",
+                        done: true,
+                        actionTitle: "Privacy Settings"
+                    ) {
+                        controller.openPrivacyAndSecuritySettings()
+                    }
+                }
+            }
+            .padding(8)
+        }
+    }
+
+    private func setupStepBadge(
+        step: String,
+        title: String,
+        done: Bool,
+        actionTitle: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            ZStack {
+                Circle()
+                    .fill(done ? Color.green.opacity(0.2) : Color.orange.opacity(0.18))
+                    .frame(width: 24, height: 24)
+                if done {
+                    Image(systemName: "checkmark")
+                        .font(.caption.bold())
+                        .foregroundStyle(.green)
+                } else {
+                    Text(step)
+                        .font(.caption.bold())
+                        .foregroundStyle(.orange)
+                }
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.caption.bold())
+                Button(actionTitle, action: action)
+                    .buttonStyle(.link)
+                    .font(.caption2)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(8)
+        .background(.quaternary.opacity(0.35))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     private func permissionCard(for item: ManagedPermissionItem) -> some View {
@@ -141,10 +266,18 @@ struct PermissionsView: View {
                 }
 
                 if item.id == .adminAutomation {
+                    if !controller.isZeroPromptAccessActive {
+                        Button(controller.isConfiguringZeroPrompt ? "Enabling…" : "Enable One-Time") {
+                            Task { await controller.enableZeroPromptAccess() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(controller.isConfiguringZeroPrompt || item.state == .unavailable)
+                    }
                     Button {
                         Task { await controller.testAdministratorElevation() }
                     } label: {
-                        Text(controller.isTestingAdminAuth ? "Testing…" : "Test Admin Auth")
+                        Text(controller.isTestingAdminAuth ? "Testing…" : "Verify Root")
                     }
                     .controlSize(.small)
                     .disabled(controller.isTestingAdminAuth || item.state == .unavailable)
@@ -180,12 +313,12 @@ struct PermissionsView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
-    private var fdaGuidanceCard: some View {
-        GroupBox("Quick Full Disk Access Setup") {
+    private var usbAndFdaGuidanceCard: some View {
+        GroupBox("One-Time Bench Setup Checklist") {
             VStack(alignment: .leading, spacing: 6) {
-                Text("1. Click 'Open Settings' on Full Disk Access above.")
-                Text("2. Click 'Reveal App in Finder' in the toolbar and drag 'Yes Restore & Backup.app' into the Full Disk Access list (or toggle it ON).")
-                Text("3. Return here and click 'Re-Check All' to confirm all permissions are green.")
+                Text("1. Full Disk Access: Click 'Open Settings' above, drag 'Yes Restore & Backup.app' into Full Disk Access, and toggle ON (one time only).")
+                Text("2. Zero-Prompt Root Access: Click 'Enable One-Time Access' above once. We install a root-owned whitelisted runner at /Library/PrivilegedHelperTools/com.muzammal.yes-restore-backup.runner with a visudo-validated rule — revoke anytime in 1 click.")
+                Text("3. Zero USB Popups (Apple Silicon Host): In System Settings → Privacy & Security → 'Allow accessories to connect', choose 'Always' so plugging in target Macs never shows a macOS 'Allow accessory?' popup.")
             }
             .font(.caption)
             .foregroundStyle(.secondary)

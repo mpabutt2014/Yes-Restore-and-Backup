@@ -7,20 +7,55 @@
 
 import Foundation
 
+nonisolated enum IntelTDMDetectionConfidence: String, Equatable, Sendable {
+    case verifiedVolume = "Verified: macOS Volume"
+    case verifiedPreboot = "Verified: Single-Board Preboot"
+    case verifiedHardwareBus = "Verified: Hardware Bus"
+    case none = "Blank / Wiped SSD"
+}
+
 nonisolated struct IntelTDMDetectionResult: Equatable, Sendable {
     let modelIdentifier: String?
     let serialNumber: String?
     let source: String?
+    let confidence: IntelTDMDetectionConfidence
 
-    static let empty = IntelTDMDetectionResult(modelIdentifier: nil, serialNumber: nil, source: nil)
+    init(
+        modelIdentifier: String?,
+        serialNumber: String?,
+        source: String?,
+        confidence: IntelTDMDetectionConfidence = .none
+    ) {
+        self.modelIdentifier = modelIdentifier
+        self.serialNumber = serialNumber
+        self.source = source
+        self.confidence = confidence
+    }
+
+    static let empty = IntelTDMDetectionResult(
+        modelIdentifier: nil,
+        serialNumber: nil,
+        source: nil,
+        confidence: .none
+    )
 }
 
-/// 4-Layer Intel Target Disk Mode (TDM) Automatic Model Detector:
-/// - Layer 1: Thunderbolt & USB IORegistry / System Profiler hardware bus probe (works on wiped / '?' SSDs when advertised)
-/// - Layer 2: Unencrypted APFS Preboot Board-ID & manifest probe (works even when FileVault is locked)
-/// - Layer 3: Deep mounted macOS volume probe (DiagnosticReports .diag/.ips, Users/*/com.apple.SystemProfiler.plist,
-///            SystemConfiguration, MDM activation record, install.log)
-/// - Layer 4: Apple EFI Board-ID & SystemProfiler marketing-name lookup tables covering all 2013–2020 Intel Macs
+nonisolated struct AppleANumberEntry: Identifiable, Hashable, Sendable {
+    let aNumber: String
+    let modelIdentifiers: [String]
+    let summary: String
+
+    var id: String { aNumber }
+}
+
+/// High-Precision Intel Target Disk Mode (TDM) Automatic Model Detector (v2.5.1):
+/// - Strict Single-Model Invariant: refuses multi-model compatibility lists (`PlatformSupport.plist`,
+///   `BuildManifest.plist`, universal `.im4m` manifests) so blank or restored SSDs NEVER guess a wrong model.
+/// - Host Mac Exclusion: never returns the Host Mac's own model identifier or Board-ID from bus dumps.
+/// - Layer 1: Target-scoped Thunderbolt & USB TDM IORegistry / System Profiler hardware probe
+/// - Layer 2: Unencrypted APFS Preboot single-board probe (FileVault-safe, strictly excludes PlatformSupport.plist)
+/// - Layer 3: Deep mounted macOS volume probe (MDM record, DiagnosticReports, SystemProfiler plists, hardware lines of install.log)
+/// - Layer 4: Verified Apple EFI Board-ID, Marketing String & Bottom-Case `A-Number` lookup tables (2013–2020 Intel Macs)
 nonisolated enum IntelTDMModelDetector {
 
     // MARK: - Verified Apple Intel EFI Board-ID -> Model Identifier Table (2013–2020)
@@ -85,41 +120,156 @@ nonisolated enum IntelTDMModelDetector {
         "MAC-27AD2F918AE68F61": "MacPro7,1"
     ]
 
+    // MARK: - Verified Apple Bottom-Case A-Number -> Intel Model Identifier Table (2013–2020)
+
+    static let aNumberCatalog: [AppleANumberEntry] = [
+        // MacBook Air (Intel)
+        AppleANumberEntry(aNumber: "A1465", modelIdentifiers: ["MacBookAir7,1", "MacBookAir6,1"], summary: "MacBook Air 11-inch (2013–2015)"),
+        AppleANumberEntry(aNumber: "A1466", modelIdentifiers: ["MacBookAir7,2", "MacBookAir6,2"], summary: "MacBook Air 13-inch (2013–2017)"),
+        AppleANumberEntry(aNumber: "A1932", modelIdentifiers: ["MacBookAir8,2", "MacBookAir8,1"], summary: "MacBook Air Retina 13-inch (2018–2019, T2)"),
+        AppleANumberEntry(aNumber: "A2179", modelIdentifiers: ["MacBookAir9,1"], summary: "MacBook Air Retina 13-inch (2020 Intel, T2)"),
+
+        // MacBook Pro 13-inch (Intel)
+        AppleANumberEntry(aNumber: "A1502", modelIdentifiers: ["MacBookPro12,1", "MacBookPro11,1"], summary: "MacBook Pro Retina 13-inch (2013–2015)"),
+        AppleANumberEntry(aNumber: "A1708", modelIdentifiers: ["MacBookPro14,1", "MacBookPro13,1"], summary: "MacBook Pro 13-inch (2016–2017, 2 TB3 Ports)"),
+        AppleANumberEntry(aNumber: "A1706", modelIdentifiers: ["MacBookPro14,2", "MacBookPro13,2"], summary: "MacBook Pro 13-inch (2016–2017, 4 TB3 Ports)"),
+        AppleANumberEntry(aNumber: "A1989", modelIdentifiers: ["MacBookPro15,2"], summary: "MacBook Pro 13-inch (2018–2019, 4 TB3 Ports, T2)"),
+        AppleANumberEntry(aNumber: "A2159", modelIdentifiers: ["MacBookPro15,4"], summary: "MacBook Pro 13-inch (2019, 2 TB3 Ports, T2)"),
+        AppleANumberEntry(aNumber: "A2251", modelIdentifiers: ["MacBookPro16,2"], summary: "MacBook Pro 13-inch (2020, 4 TB3 Ports, T2)"),
+        AppleANumberEntry(aNumber: "A2289", modelIdentifiers: ["MacBookPro16,3"], summary: "MacBook Pro 13-inch (2020, 2 TB3 Ports, T2)"),
+
+        // MacBook Pro 15-inch & 16-inch (Intel)
+        AppleANumberEntry(aNumber: "A1398", modelIdentifiers: ["MacBookPro11,4", "MacBookPro11,5", "MacBookPro11,2", "MacBookPro11,3"], summary: "MacBook Pro Retina 15-inch (2013–2015)"),
+        AppleANumberEntry(aNumber: "A1707", modelIdentifiers: ["MacBookPro14,3", "MacBookPro13,3"], summary: "MacBook Pro 15-inch (2016–2017)"),
+        AppleANumberEntry(aNumber: "A1990", modelIdentifiers: ["MacBookPro15,1", "MacBookPro15,3"], summary: "MacBook Pro 15-inch (2018–2019, T2)"),
+        AppleANumberEntry(aNumber: "A2141", modelIdentifiers: ["MacBookPro16,1", "MacBookPro16,4"], summary: "MacBook Pro 16-inch (2019, T2)"),
+
+        // MacBook 12-inch
+        AppleANumberEntry(aNumber: "A1534", modelIdentifiers: ["MacBook10,1", "MacBook9,1"], summary: "MacBook 12-inch Retina (2016–2017)"),
+
+        // iMac & iMac Pro
+        AppleANumberEntry(aNumber: "A1418", modelIdentifiers: ["iMac18,2", "iMac18,1", "iMac16,2", "iMac16,1"], summary: "iMac 21.5-inch (2015–2017)"),
+        AppleANumberEntry(aNumber: "A1419", modelIdentifiers: ["iMac18,3", "iMac17,1"], summary: "iMac 27-inch Retina 5K (2015–2017)"),
+        AppleANumberEntry(aNumber: "A2116", modelIdentifiers: ["iMac19,2"], summary: "iMac 21.5-inch Retina 4K (2019)"),
+        AppleANumberEntry(aNumber: "A2115", modelIdentifiers: ["iMac20,1", "iMac20,2", "iMac19,1"], summary: "iMac 27-inch Retina 5K (2019–2020)"),
+        AppleANumberEntry(aNumber: "A1862", modelIdentifiers: ["iMacPro1,1"], summary: "iMac Pro 27-inch (2017, T2)"),
+
+        // Mac mini & Mac Pro
+        AppleANumberEntry(aNumber: "A1347", modelIdentifiers: ["Macmini7,1"], summary: "Mac mini (Late 2014)"),
+        AppleANumberEntry(aNumber: "A1993", modelIdentifiers: ["Macmini8,1"], summary: "Mac mini (2018, T2)"),
+        AppleANumberEntry(aNumber: "A1481", modelIdentifiers: ["MacPro6,1"], summary: "Mac Pro (Late 2013)"),
+        AppleANumberEntry(aNumber: "A1991", modelIdentifiers: ["MacPro7,1"], summary: "Mac Pro (2019, T2)")
+    ]
+
+    /// Looks up matching Intel Mac models by bottom-case Apple `A-Number` (e.g. `A2179` or `2179`),
+    /// model identifier (`MacBookAir9,1`), or marketing name substring from the loaded catalog.
+    static func lookupModels(query: String, in catalog: [IntelMacModel]) -> [IntelMacModel] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return catalog }
+        let upper = trimmed.uppercased()
+
+        // Direct A-number match (e.g. "A2179" or "2179")
+        let normalizedA: String = upper.hasPrefix("A") ? upper : "A\(upper)"
+        if let entry = aNumberCatalog.first(where: { $0.aNumber == normalizedA }) {
+            let order = Dictionary(uniqueKeysWithValues: entry.modelIdentifiers.enumerated().map { ($1, $0) })
+            let matched = catalog.filter { order[$0.modelIdentifier] != nil }
+                .sorted { (order[$0.modelIdentifier] ?? 99) < (order[$1.modelIdentifier] ?? 99) }
+            if !matched.isEmpty {
+                return matched
+            }
+        }
+
+        // Partial A-number prefix match (e.g. "A21")
+        if upper.hasPrefix("A") && upper.count >= 2 && upper.dropFirst().allSatisfy(\.isNumber) {
+            let matchingIDs = Set(
+                aNumberCatalog
+                    .filter { $0.aNumber.hasPrefix(upper) }
+                    .flatMap(\.modelIdentifiers)
+            )
+            if !matchingIDs.isEmpty {
+                return catalog.filter { matchingIDs.contains($0.modelIdentifier) }
+            }
+        }
+
+        // Fallback: model identifier, marketing name, or year match
+        return catalog.filter { model in
+            model.modelIdentifier.localizedCaseInsensitiveContains(trimmed)
+                || model.marketingName.localizedCaseInsensitiveContains(trimmed)
+                || "\(model.year)".contains(trimmed)
+        }
+    }
+
+    /// Returns the `A-Number` string (e.g., `A2179`) for a known Intel model identifier.
+    static func aNumber(forModelIdentifier modelIdentifier: String) -> String? {
+        aNumberCatalog.first(where: { $0.modelIdentifiers.contains(modelIdentifier) })?.aNumber
+    }
+
     /// Maps an Apple EFI Board-ID (e.g. `Mac-CAD6701F7CEA0921`) to its exact Intel Model Identifier (`MacBookPro14,2`).
     static func modelIdentifier(forBoardID boardID: String) -> String? {
         let normalized = boardID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         return boardIDToModel[normalized]
     }
 
-    /// Extracts an Apple Board-ID (`Mac-[0-9A-F]{16}`) from arbitrary plist/log text and resolves it to an Intel model identifier.
-    static func extractModelFromBoardID(in text: String) -> String? {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"\bMac-[0-9A-Fa-f]{16}\b"#,
-            options: [.caseInsensitive]
-        ) else {
-            return nil
-        }
-        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
-        for match in matches {
-            guard let range = Range(match.range, in: text) else { continue }
-            let candidate = String(text[range])
-            if let model = modelIdentifier(forBoardID: candidate) {
-                return model
+    /// Extracts ALL distinct Intel model identifiers resolved from direct model IDs and Apple EFI Board-IDs in `text`.
+    static func extractAllIntelModels(in text: String) -> (directModels: Set<String>, boardModels: Set<String>) {
+        var direct: Set<String> = []
+        if let modelRegex = try? NSRegularExpression(
+            pattern: #"\b(MacBookPro|MacBookAir|MacBook|iMacPro|iMac|Macmini|MacPro)\d+,\d+\b"#
+        ) {
+            let matches = modelRegex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+            for match in matches {
+                guard let range = Range(match.range, in: text) else { continue }
+                let candidate = String(text[range])
+                if !DiskDiscoveryService.isAppleSiliconModelIdentifier(candidate) {
+                    direct.insert(candidate)
+                }
             }
         }
-        return nil
+
+        var board: Set<String> = []
+        if let boardRegex = try? NSRegularExpression(
+            pattern: #"\bMac-[0-9A-Fa-f]{16}\b"#,
+            options: [.caseInsensitive]
+        ) {
+            let matches = boardRegex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+            for match in matches {
+                guard let range = Range(match.range, in: text) else { continue }
+                let candidate = String(text[range])
+                if let resolved = modelIdentifier(forBoardID: candidate) {
+                    board.insert(resolved)
+                }
+            }
+        }
+
+        return (direct, board)
     }
 
-    /// Extracts an Intel model identifier from any text by checking explicit identifiers first (`MacBookPro14,2`),
-    /// then Apple EFI Board-IDs (`Mac-CAD6701F7CEA0921`).
+    /// Strict Single-Model Extractor:
+    /// Returns a model ONLY if `text` resolves to **exactly ONE** unique Intel Mac model (ignoring any
+    /// multi-model compatibility lists like `PlatformSupport.plist`, `BuildManifest.plist`, or universal `.im4m`).
+    static func extractUniqueSingleModel(
+        from text: String,
+        excludingModels: Set<String> = []
+    ) -> (model: String, viaBoardID: Bool)? {
+        let found = extractAllIntelModels(in: text)
+        let combined = found.directModels.union(found.boardModels).subtracting(excludingModels)
+        guard combined.count == 1, let only = combined.first else {
+            return nil
+        }
+        let viaBoardOnly = !found.directModels.contains(only) && found.boardModels.contains(only)
+        return (only, viaBoardOnly)
+    }
+
+    /// Backwards-compatible wrapper that strictly enforces the single-model invariant.
+    static func extractModelFromBoardID(in text: String) -> String? {
+        let found = extractAllIntelModels(in: text)
+        guard found.boardModels.count == 1, let only = found.boardModels.first else { return nil }
+        return only
+    }
+
+    /// Backwards-compatible wrapper that strictly enforces the single-model invariant.
     static func extractModelFromAnyText(_ text: String) -> (model: String, viaBoardID: Bool)? {
-        if let direct = DiskDiscoveryService.extractIntelModelIdentifier(from: text) {
-            return (direct, false)
-        }
-        if let boardModel = extractModelFromBoardID(in: text) {
-            return (boardModel, true)
-        }
-        return nil
+        extractUniqueSingleModel(from: text)
     }
 
     /// Matches human-readable `CPU Names` marketing strings written by macOS About This Mac inside
@@ -128,7 +278,6 @@ nonisolated enum IntelTDMModelDetector {
     static func matchModelFromMarketingString(_ raw: String) -> String? {
         let s = raw.lowercased()
         guard !s.isEmpty else { return nil }
-        // Never match Apple Silicon M1/M2/M3/M4 strings
         if s.contains("m1") || s.contains("m2") || s.contains("m3") || s.contains("m4") || s.contains("mac studio") {
             return nil
         }
@@ -222,11 +371,16 @@ nonisolated enum IntelTDMModelDetector {
         return nil
     }
 
-    // MARK: - Layer 3: Deep Mounted macOS Volume Inspection
+    // MARK: - Layer 3: Deep Mounted macOS Volume Inspection (External Targets Only)
 
     static func inspectMountedVolume(at mountPoint: String) -> IntelTDMDetectionResult {
+        // Hard safety guard: never inspect the Host Mac root volume as a TDM target
+        if mountPoint == "/" || mountPoint == "/System/Volumes/Data" {
+            return .empty
+        }
+
         let fm = FileManager.default
-        let dataCompanionPath = mountPoint == "/" ? "/" : "\(mountPoint) - Data"
+        let dataCompanionPath = "\(mountPoint) - Data"
         let dataRoots: [String]
         if fm.fileExists(atPath: dataCompanionPath) && dataCompanionPath != mountPoint {
             dataRoots = [dataCompanionPath, mountPoint]
@@ -238,7 +392,7 @@ nonisolated enum IntelTDMModelDetector {
         var detectedSource: String?
         var detectedSerial: String?
 
-        // 3A. MDM / DEP Activation Record (serial + sometimes model)
+        // 3A. MDM / DEP Activation Record (serial + single-machine model)
         for root in dataRoots {
             let activationPlist = "\(root)/private/var/db/ConfigurationProfiles/Settings/.cloudConfigRecordFound"
             if let data = try? Data(contentsOf: URL(fileURLWithPath: activationPlist)),
@@ -246,14 +400,14 @@ nonisolated enum IntelTDMModelDetector {
                 if detectedSerial == nil, let sn = plist["SerialNumber"] as? String, !sn.isEmpty {
                     detectedSerial = sn
                 }
-                if detectedModel == nil, let found = extractModelFromAnyText(String(describing: plist)) {
+                if detectedModel == nil, let found = extractUniqueSingleModel(from: String(describing: plist)) {
                     detectedModel = found.model
                     detectedSource = "MDM Activation Record"
                 }
             }
         }
 
-        // 3B. DiagnosticReports (.ips / .diag / .panic) — contains exact Hardware Model on nearly every used Mac
+        // 3B. DiagnosticReports (.ips / .diag / .panic) — contains exact Hardware Model of THIS machine
         if detectedModel == nil {
             for root in dataRoots {
                 let diagDir = "\(root)/Library/Logs/DiagnosticReports"
@@ -265,7 +419,7 @@ nonisolated enum IntelTDMModelDetector {
             }
         }
 
-        // 3C. User & System SystemProfiler plists (About This Mac writes CPU Names into /Users/<user>/Library/Preferences/)
+        // 3C. User & System SystemProfiler plists (About This Mac writes CPU Names)
         if detectedModel == nil {
             for root in dataRoots {
                 var candidatePlists = [
@@ -284,7 +438,7 @@ nonisolated enum IntelTDMModelDetector {
                         continue
                     }
                     let dumped = String(describing: plist)
-                    if let found = extractModelFromAnyText(dumped) {
+                    if let found = extractUniqueSingleModel(from: dumped) {
                         detectedModel = found.model
                         detectedSource = "SystemProfiler Plist"
                         break
@@ -304,11 +458,11 @@ nonisolated enum IntelTDMModelDetector {
             }
         }
 
-        // 3D. /private/var/log/install.log (head + tail slice for Board-ID / model ID)
+        // 3D. /private/var/log/install.log — ONLY explicit hardware identification lines (never compatibility arrays)
         if detectedModel == nil {
             for root in dataRoots {
                 let installLog = "\(root)/private/var/log/install.log"
-                if let found = scanLogFileSlice(at: installLog) {
+                if let found = scanInstallLogHardwareLines(at: installLog) {
                     detectedModel = found.model
                     detectedSource = found.viaBoardID ? "macOS Install Log (Board-ID)" : "macOS Install Log"
                     break
@@ -319,7 +473,8 @@ nonisolated enum IntelTDMModelDetector {
         return IntelTDMDetectionResult(
             modelIdentifier: detectedModel,
             serialNumber: detectedSerial,
-            source: detectedSource
+            source: detectedSource,
+            confidence: detectedModel != nil ? .verifiedVolume : .none
         )
     }
 
@@ -351,31 +506,46 @@ nonisolated enum IntelTDMModelDetector {
                   let text = String(data: chunk, encoding: .utf8) ?? String(data: chunk, encoding: .ascii) else {
                 continue
             }
-            if let found = extractModelFromAnyText(text) {
+            if let found = extractUniqueSingleModel(from: text) {
                 return found.model
             }
         }
         return nil
     }
 
-    private static func scanLogFileSlice(at path: String) -> (model: String, viaBoardID: Bool)? {
+    /// Scans `install.log` strictly for explicit machine hardware lines (`hw.model`, `Hardware Model`,
+    /// `Machine Model`, `board-id`) so compatibility/exclusion lists in installer logs never cause false matches.
+    static func scanInstallLogHardwareLines(fromText text: String) -> (model: String, viaBoardID: Bool)? {
+        let hardwareMarkers = ["hw.model", "hardware model", "machine model", "board-id", "boardid"]
+        let matchingLines = text
+            .components(separatedBy: .newlines)
+            .filter { line in
+                let lower = line.lowercased()
+                return hardwareMarkers.contains(where: { lower.contains($0) })
+            }
+            .joined(separator: "\n")
+        guard !matchingLines.isEmpty else { return nil }
+        return extractUniqueSingleModel(from: matchingLines)
+    }
+
+    private static func scanInstallLogHardwareLines(at path: String) -> (model: String, viaBoardID: Bool)? {
         guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? handle.close() }
         guard let head = try? handle.read(upToCount: 32768),
               let headText = String(data: head, encoding: .utf8) ?? String(data: head, encoding: .ascii) else {
             return nil
         }
-        if let found = extractModelFromAnyText(headText) {
-            return found
-        }
-        return nil
+        return scanInstallLogHardwareLines(fromText: headText)
     }
 
-    // MARK: - Layer 2: Unencrypted APFS Preboot Probe (Works Even on FileVault-Locked Intel Macs!)
+    // MARK: - Layer 2: Unencrypted APFS Preboot Probe (FileVault-Safe, Single-Board Strict)
 
-    /// Inspects an eligible external/TDM disk's unencrypted APFS `Preboot` volume for Apple EFI Board-IDs
-    /// and model identifiers. If Preboot is unmounted, temporarily mounts it read-only (no root required on
-    /// external removable/TDM disks) and always unmounts it cleanly before returning.
+    /// Inspects an eligible external/TDM disk's unencrypted APFS `Preboot` volume for single-machine
+    /// Apple EFI Board-IDs / model metadata.
+    ///
+    /// CRITICAL ACCURACY FIX (v2.5.1):
+    /// Explicitly EXCLUDES `PlatformSupport.plist` and multi-model `BuildManifest.plist` / universal `.im4m`
+    /// files (which list 20–30+ supported Macs). Only accepts artifacts that resolve to **exactly ONE** unique Intel model.
     static func inspectUnencryptedPrebootVolume(
         prebootDeviceID: String,
         existingMountPoint: String?
@@ -384,7 +554,6 @@ nonisolated enum IntelTDMModelDetector {
         var mountedByUs = false
 
         if mountPoint.isEmpty {
-            // Attempt fast unprivileged read-only mount of unencrypted Preboot
             guard DiskDiscoveryService.runSync("/usr/sbin/diskutil", arguments: ["mount", "readOnly", prebootDeviceID]) != nil else {
                 return .empty
             }
@@ -405,69 +574,83 @@ nonisolated enum IntelTDMModelDetector {
             }
         }
 
+        return inspectPrebootDirectory(at: URL(fileURLWithPath: mountPoint))
+    }
+
+    /// Pure testable Preboot directory inspector (rejects `PlatformSupport.plist` and multi-model lists).
+    static func inspectPrebootDirectory(at rootURL: URL) -> IntelTDMDetectionResult {
         let fm = FileManager.default
-        let rootURL = URL(fileURLWithPath: mountPoint)
         guard let entries = try? fm.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
             return .empty
         }
 
+        let blockedMultiModelFiles: Set<String> = [
+            "platformsupport.plist",
+            "buildmanifest.plist",
+            "restore.plist"
+        ]
+
         for entry in entries {
-            // Preboot contains <VolumeGroupUUID>/...
+            // Strictly single-machine Preboot artifacts only (NO PlatformSupport.plist!)
             let candidateFiles = [
                 entry.appendingPathComponent("System/Library/CoreServices/BridgeVersion.plist"),
                 entry.appendingPathComponent("usr/standalone/i386/SecureBoot.plist"),
                 entry.appendingPathComponent("Library/Preferences/SystemConfiguration/com.apple.Boot.plist"),
-                entry.appendingPathComponent("System/Library/CoreServices/PlatformSupport.plist"),
                 entry.appendingPathComponent("RestoreVersion.plist"),
                 entry.appendingPathComponent("System/Library/Caches/com.apple.corestorage/EncryptedRoot.plist.wipekey")
             ]
 
             for fileURL in candidateFiles where fm.fileExists(atPath: fileURL.path) {
+                guard !blockedMultiModelFiles.contains(fileURL.lastPathComponent.lowercased()) else { continue }
                 if let data = try? Data(contentsOf: fileURL) {
                     if let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) {
                         let dumped = String(describing: plist)
-                        if let found = extractModelFromAnyText(dumped) {
+                        if let found = extractUniqueSingleModel(from: dumped) {
                             return IntelTDMDetectionResult(
                                 modelIdentifier: found.model,
                                 serialNumber: nil,
-                                source: found.viaBoardID ? "Preboot Board-ID (FileVault-Safe)" : "Preboot Volume"
+                                source: found.viaBoardID ? "Preboot Board-ID (FileVault-Safe)" : "Preboot Volume",
+                                confidence: .verifiedPreboot
                             )
                         }
                     } else if let text = String(data: data, encoding: .ascii),
-                              let found = extractModelFromAnyText(text) {
+                              let found = extractUniqueSingleModel(from: text) {
                         return IntelTDMDetectionResult(
                             modelIdentifier: found.model,
                             serialNumber: nil,
-                            source: found.viaBoardID ? "Preboot Board-ID (FileVault-Safe)" : "Preboot Volume"
+                            source: found.viaBoardID ? "Preboot Board-ID (FileVault-Safe)" : "Preboot Volume",
+                            confidence: .verifiedPreboot
                         )
                     }
                 }
             }
 
-            // Also scan any top-level .plist or .im4m manifest files in Preboot/<UUID>/boot/ or usr/standalone/
+            // Scan single-board personalized firmware manifests only (skip CoreServices multi-model plists)
             let manifestDirs = [
                 entry.appendingPathComponent("boot"),
-                entry.appendingPathComponent("usr/standalone/firmware"),
-                entry.appendingPathComponent("System/Library/CoreServices")
+                entry.appendingPathComponent("usr/standalone/firmware")
             ]
             for dir in manifestDirs {
                 guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else {
                     continue
                 }
                 for file in files.prefix(12) {
+                    let lowerName = file.lastPathComponent.lowercased()
+                    guard !blockedMultiModelFiles.contains(lowerName) else { continue }
                     let ext = file.pathExtension.lowercased()
-                    guard ext == "plist" || ext == "im4m" || file.lastPathComponent.lowercased().contains("manifest") else {
+                    guard ext == "plist" || ext == "im4m" || lowerName.contains("manifest") else {
                         continue
                     }
                     let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
                     guard size > 0 && size <= 512_000 else { continue }
                     if let data = try? Data(contentsOf: file),
                        let ascii = String(data: data, encoding: .isoLatin1),
-                       let found = extractModelFromAnyText(ascii) {
+                       let found = extractUniqueSingleModel(from: ascii) {
                         return IntelTDMDetectionResult(
                             modelIdentifier: found.model,
                             serialNumber: nil,
-                            source: found.viaBoardID ? "Preboot Firmware Manifest (Board-ID)" : "Preboot Firmware Manifest"
+                            source: found.viaBoardID ? "Preboot Personalized Manifest (Board-ID)" : "Preboot Personalized Manifest",
+                            confidence: .verifiedPreboot
                         )
                     }
                 }
@@ -477,62 +660,106 @@ nonisolated enum IntelTDMModelDetector {
         return .empty
     }
 
-    // MARK: - Layer 1: Thunderbolt & USB Hardware Bus Probe (Works Even on Wiped / '?' Disks When Advertised)
+    // MARK: - Layer 1: Target-Scoped Thunderbolt & USB Hardware Bus Probe (Excludes Host Mac!)
 
-    /// Probes macOS IORegistry (`ioreg`) for the parent hardware chain of a specific BSD target disk (`diskN`),
-    /// extracting any Intel Model Identifier, Apple Board-ID, or USB/Thunderbolt Target Disk Mode descriptor
-    /// advertised by the connected Intel Mac hardware.
+    /// Probes macOS IORegistry (`ioreg`) around the specific BSD target disk (`diskN`) and Target Disk Mode
+    /// USB/Thunderbolt peer nodes, explicitly excluding the Host Mac's own model identifier & Board-ID.
     static func inspectHardwareBus(forWholeDisk wholeDiskID: String, busProtocol: String) -> IntelTDMDetectionResult {
-        // Walk IORegistry around this disk's controller/bridge
+        let hostExclusions = HostMachineProtection.hostModelExclusionSet()
+
+        // 1. Walk IORegistry strictly rooted at this specific target disk
         if let ioData = DiskDiscoveryService.runSync("/usr/sbin/ioreg", arguments: ["-r", "-n", wholeDiskID, "-l", "-w", "0"]),
            let ioText = String(data: ioData, encoding: .utf8),
-           let found = extractModelFromAnyText(ioText) {
+           let found = extractUniqueSingleModel(from: ioText, excludingModels: hostExclusions) {
             return IntelTDMDetectionResult(
                 modelIdentifier: found.model,
                 serialNumber: nil,
-                source: found.viaBoardID ? "Hardware Bus Board-ID" : "Hardware Bus Descriptor"
+                source: found.viaBoardID ? "Hardware Bus Board-ID" : "Hardware Bus Descriptor",
+                confidence: .verifiedHardwareBus
             )
         }
 
-        // For Thunderbolt Target Disk Mode: inspect Thunderbolt switch/device metadata
+        // 2. For Thunderbolt Target Disk Mode: inspect ONLY connected Apple Target Disk Mode peer nodes
         if busProtocol.localizedCaseInsensitiveContains("thunderbolt"),
            let tbData = DiskDiscoveryService.runSync("/usr/sbin/system_profiler", arguments: ["SPThunderboltDataType", "-xml"]),
-           let parsed = parseSystemProfilerHardwareHints(plistData: tbData) {
+           let parsed = parseSystemProfilerHardwareHints(plistData: tbData, excludingModels: hostExclusions) {
             return parsed
         }
 
-        // For USB-C Target Disk Mode (T2 Intel Macs): inspect USB TDM device descriptors
+        // 3. For USB-C Target Disk Mode (T2 Intel Macs): inspect ONLY Apple Target Disk Mode USB nodes
         if busProtocol.localizedCaseInsensitiveContains("usb"),
            let usbData = DiskDiscoveryService.runSync("/usr/sbin/system_profiler", arguments: ["SPUSBDataType", "-xml"]),
-           let parsed = parseUSBTDMHints(plistData: usbData) {
+           let parsed = parseUSBTDMHints(plistData: usbData, excludingModels: hostExclusions) {
             return parsed
         }
 
         return .empty
     }
 
-    /// Parses `system_profiler SPThunderboltDataType -xml` output for Apple Target Disk Mode nodes.
-    static func parseSystemProfilerHardwareHints(plistData: Data) -> IntelTDMDetectionResult? {
-        guard let root = try? PropertyListSerialization.propertyList(from: plistData, format: nil) else {
-            return nil
-        }
-        let dumped = String(describing: root)
-        if let found = extractModelFromAnyText(dumped) {
-            return IntelTDMDetectionResult(
-                modelIdentifier: found.model,
-                serialNumber: nil,
-                source: "Thunderbolt TDM Bus"
-            )
-        }
-        return nil
-    }
-
-    /// Parses `system_profiler SPUSBDataType -xml` output for Apple Target Disk Mode USB nodes (e.g. T2 Macs).
-    static func parseUSBTDMHints(plistData: Data) -> IntelTDMDetectionResult? {
+    /// Parses `system_profiler SPThunderboltDataType -xml` strictly looking at connected Apple Target Disk Mode
+    /// peer nodes (ignoring Host Mac Thunderbolt bus controllers and multi-device hubs).
+    static func parseSystemProfilerHardwareHints(
+        plistData: Data,
+        excludingModels: Set<String> = HostMachineProtection.hostModelExclusionSet()
+    ) -> IntelTDMDetectionResult? {
         guard let root = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [[String: Any]] else {
             return nil
         }
-        var foundModel: String?
+
+        var matchedModels: Set<String> = []
+
+        func walk(_ node: [String: Any], depth: Int) {
+            let name = (node["_name"] as? String) ?? ""
+            let deviceName = (node["device_name_key"] as? String) ?? ""
+            let vendorName = (node["vendor_name_key"] as? String) ?? ""
+            let combinedTitle = "\(name) \(deviceName)".lowercased()
+
+            // Skip top-level Host Thunderbolt bus controller entries (depth == 0)
+            let isPeerTDMNode = depth > 0 && (
+                combinedTitle.contains("target disk")
+                    || (vendorName.localizedCaseInsensitiveContains("apple") && combinedTitle.contains("mac"))
+            )
+
+            if isPeerTDMNode {
+                // Inspect only this node's own scalar properties (not nested unrelated children)
+                var shallowCopy = node
+                shallowCopy.removeValue(forKey: "_items")
+                if let found = extractUniqueSingleModel(from: String(describing: shallowCopy), excludingModels: excludingModels) {
+                    matchedModels.insert(found.model)
+                }
+            }
+
+            if let children = node["_items"] as? [[String: Any]] {
+                for child in children {
+                    walk(child, depth: depth + 1)
+                }
+            }
+        }
+
+        for item in root {
+            walk(item, depth: 0)
+        }
+
+        guard matchedModels.count == 1, let only = matchedModels.first else {
+            return nil
+        }
+        return IntelTDMDetectionResult(
+            modelIdentifier: only,
+            serialNumber: nil,
+            source: "Thunderbolt TDM Bus",
+            confidence: .verifiedHardwareBus
+        )
+    }
+
+    /// Parses `system_profiler SPUSBDataType -xml` output for Apple Target Disk Mode USB nodes (e.g. T2 Macs).
+    static func parseUSBTDMHints(
+        plistData: Data,
+        excludingModels: Set<String> = HostMachineProtection.hostModelExclusionSet()
+    ) -> IntelTDMDetectionResult? {
+        guard let root = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [[String: Any]] else {
+            return nil
+        }
+        var foundModels: Set<String> = []
         var foundSerial: String?
 
         func walk(_ node: [String: Any]) {
@@ -542,14 +769,16 @@ nonisolated enum IntelTDMModelDetector {
                 || (manufacturer.localizedCaseInsensitiveContains("apple") && name.localizedCaseInsensitiveContains("mac"))
 
             if isTargetDiskNode {
-                let text = String(describing: node)
-                if foundModel == nil, let found = extractModelFromAnyText(text) {
-                    foundModel = found.model
+                var shallowCopy = node
+                shallowCopy.removeValue(forKey: "_items")
+                if let found = extractUniqueSingleModel(from: String(describing: shallowCopy), excludingModels: excludingModels) {
+                    foundModels.insert(found.model)
                 }
                 if foundSerial == nil,
                    let sn = node["serial_num"] as? String,
                    sn.count >= 10 && sn.count <= 14,
-                   sn.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+                   sn.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
+                   sn.uppercased() != HostMachineProtection.hostSerialNumber.uppercased() {
                     foundSerial = sn
                 }
             }
@@ -564,11 +793,13 @@ nonisolated enum IntelTDMModelDetector {
             walk(item)
         }
 
-        if foundModel != nil || foundSerial != nil {
+        let resolvedModel = foundModels.count == 1 ? foundModels.first : nil
+        if resolvedModel != nil || foundSerial != nil {
             return IntelTDMDetectionResult(
-                modelIdentifier: foundModel,
+                modelIdentifier: resolvedModel,
                 serialNumber: foundSerial,
-                source: foundModel != nil ? "USB Target Disk Mode Bus" : nil
+                source: resolvedModel != nil ? "USB Target Disk Mode Bus" : nil,
+                confidence: resolvedModel != nil ? .verifiedHardwareBus : .none
             )
         }
         return nil

@@ -10,7 +10,7 @@ import Foundation
 nonisolated enum AppMetadata {
     static let appName = "Yes Restore & Backup"
     static let author = "Muhammad Muzammal Ashraf"
-    static let baseVersion = "2.5.0"
+    static let baseVersion = "2.5.1"
     static var version: String {
         if let bundleVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !bundleVer.isEmpty,
@@ -20,7 +20,7 @@ nonisolated enum AppMetadata {
         }
         return baseVersion
     }
-    static let targetArchitecture = "Intel (x86_64) Only"
+    static let targetArchitecture = "Universal — Intel (x86_64 + T2) & Apple Silicon (M1–M4)"
 }
 
 nonisolated enum AppSection: String, CaseIterable, Identifiable, Sendable {

@@ -5,16 +5,183 @@
 //  Developed by Muhammad Muzammal Ashraf
 //
 
+import Darwin
 import DiskArbitration
 import Foundation
 
+/// Central Host MacBook Protection Engine (v2.5.1).
+/// Identifies the running Host MacBook's model, Board-ID, serial, IOPlatformUUID, and local network
+/// addresses/hostnames so Restore, Backup, TDM Discovery, DFU Scanning, and OOBE User Data Clearing
+/// NEVER list, probe, or target the Host MacBook itself.
+nonisolated enum HostMachineProtection {
+    static let hostModelIdentifier: String = {
+        readSysctl("hw.model")
+    }()
+
+    static let hostBoardID: String = {
+        parseIORegProperty("board-id")
+    }()
+
+    static let hostSerialNumber: String = {
+        parseIORegProperty("IOPlatformSerialNumber")
+    }()
+
+    static let hostPlatformUUID: String = {
+        parseIORegProperty("IOPlatformUUID")
+    }()
+
+    /// Returns the set of Intel model identifiers that correspond to the Host Mac itself
+    /// (empty on Apple Silicon hosts, or containing the Host's Intel model on Intel hosts).
+    static func hostModelExclusionSet() -> Set<String> {
+        var set: Set<String> = []
+        if !hostModelIdentifier.isEmpty,
+           !DiskDiscoveryService.isAppleSiliconModelIdentifier(hostModelIdentifier) {
+            set.insert(hostModelIdentifier)
+        }
+        if !hostBoardID.isEmpty,
+           let boardModel = IntelTDMModelDetector.modelIdentifier(forBoardID: hostBoardID) {
+            set.insert(boardModel)
+        }
+        return set
+    }
+
+    /// Returns `true` if `disk` belongs to the Host MacBook (boot disk or any internal disk).
+    static func isHostDisk(_ disk: ConnectedDiskInfo) -> Bool {
+        disk.isBootDisk || disk.isInternal
+    }
+
+    /// Returns `true` if `serial` matches this Host MacBook's own hardware serial number.
+    static func isHostSerial(_ serial: String) -> Bool {
+        let clean = serial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !clean.isEmpty, !hostSerialNumber.isEmpty else { return false }
+        return clean == hostSerialNumber.uppercased()
+    }
+
+    /// Returns `true` if `host` (hostname or IP address) resolves to or matches this Host MacBook
+    /// (blocks `localhost`, `127.x.x.x`, `::1`, `0.0.0.0`, this Mac's hostname / `.local`, and all local interface IPs).
+    static func isHostSelfTargetAddress(_ rawHost: String) -> Bool {
+        let cleaned = rawHost
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard !cleaned.isEmpty else { return false }
+
+        // Strip optional user@ prefix or :port suffix
+        let afterAt = cleaned.components(separatedBy: "@").last ?? cleaned
+        let hostOnly: String
+        if afterAt.contains(":"), afterAt.filter({ $0 == ":" }).count == 1 {
+            hostOnly = afterAt.components(separatedBy: ":").first ?? afterAt
+        } else {
+            hostOnly = afterAt
+        }
+
+        if hostOnly == "localhost"
+            || hostOnly == "localhost.localdomain"
+            || hostOnly == "0.0.0.0"
+            || hostOnly == "::1"
+            || hostOnly == "0:0:0:0:0:0:0:1"
+            || hostOnly.hasPrefix("127.")
+            || hostOnly.hasPrefix("fe80::1%") {
+            return true
+        }
+
+        let localNames = localHostNames()
+        if localNames.contains(hostOnly) || localNames.contains(hostOnly.replacingOccurrences(of: ".local", with: "")) {
+            return true
+        }
+
+        let localIPs = localInterfaceIPAddresses()
+        if localIPs.contains(hostOnly) {
+            return true
+        }
+
+        return false
+    }
+
+    static func localHostNames() -> Set<String> {
+        var names: Set<String> = []
+        let procHost = ProcessInfo.processInfo.hostName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !procHost.isEmpty {
+            names.insert(procHost)
+            names.insert(procHost.replacingOccurrences(of: ".local", with: ""))
+            if !procHost.hasSuffix(".local") { names.insert(procHost + ".local") }
+        }
+        if let localName = readCommandOutput("/usr/sbin/scutil", ["--get", "LocalHostName"])?.lowercased(), !localName.isEmpty {
+            names.insert(localName)
+            names.insert(localName + ".local")
+        }
+        return names
+    }
+
+    static func localInterfaceIPAddresses() -> Set<String> {
+        var addresses: Set<String> = ["127.0.0.1", "::1"]
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else {
+            return addresses
+        }
+        defer { freeifaddrs(ifaddr) }
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            if let sa = current.pointee.ifa_addr {
+                let family = sa.pointee.sa_family
+                if family == UInt8(AF_INET) || family == UInt8(AF_INET6) {
+                    var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    let result = getnameinfo(
+                        sa,
+                        socklen_t(sa.pointee.sa_len),
+                        &hostname,
+                        socklen_t(hostname.count),
+                        nil,
+                        0,
+                        NI_NUMERICHOST
+                    )
+                    if result == 0 {
+                        let ip = String(cString: hostname).lowercased()
+                        let withoutScope = ip.components(separatedBy: "%").first ?? ip
+                        if !withoutScope.isEmpty {
+                            addresses.insert(withoutScope)
+                        }
+                    }
+                }
+            }
+            ptr = current.pointee.ifa_next
+        }
+        return addresses
+    }
+
+    private static func readSysctl(_ key: String) -> String {
+        readCommandOutput("/usr/sbin/sysctl", ["-n", key]) ?? ""
+    }
+
+    private static func parseIORegProperty(_ propertyName: String) -> String {
+        guard let text = readCommandOutput("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"]) else {
+            return ""
+        }
+        for rawLine in text.components(separatedBy: .newlines) where rawLine.contains("\"\(propertyName)\"") {
+            if let eqIdx = rawLine.firstIndex(of: "=") {
+                let rhs = rawLine[rawLine.index(after: eqIdx)...]
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " \"<>"))
+                if !rhs.isEmpty {
+                    return rhs
+                }
+            }
+        }
+        return ""
+    }
+
+    private static func readCommandOutput(_ executable: String, _ arguments: [String]) -> String? {
+        guard let data = DiskDiscoveryService.runSync(executable, arguments: arguments),
+              let str = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
 /// Watches for real-time Thunderbolt Target Disk Mode & external SSD hot-plug events
 /// using Apple's native DiskArbitration framework (zero external dependencies).
-///
-/// Important: `DARegisterDiskAppearedCallback` fires immediately for every existing BSD
-/// disk/partition node on startup (often 50+ events at once). We suppress the initial
-/// enumeration burst and debounce subsequent events on our dedicated queue so hot-plug
-/// monitoring never floods disk scans.
 final class DiskHotPlugWatcher: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.yesrestorebackup.diskarbitration")
     private var session: DASession?
@@ -174,7 +341,6 @@ nonisolated struct DiskDiscoveryService: Sendable {
             } else if let devLoc = (info["DeviceLocation"] as? String)?.lowercased() {
                 isInternal = !devLoc.contains("external")
             } else {
-                // Fail closed if macOS omits Internal & DeviceLocation metadata
                 isInternal = true
             }
             let isRemovable = (info["RemovableMediaOrExternalDevice"] as? Bool) ?? !isInternal
@@ -190,7 +356,6 @@ nonisolated struct DiskDiscoveryService: Sendable {
                 candidateChildren.append(contentsOf: partitionMap[synthID] ?? [])
             }
 
-            // Secondary mount-point safety checks so boot disk & subdirectory imaging paths never fail open
             for child in candidateChildren {
                 guard let mp = child["MountPoint"] as? String, !mp.isEmpty else { continue }
                 if mp == "/" || mp == "/System/Volumes/Data" {
@@ -205,9 +370,11 @@ nonisolated struct DiskDiscoveryService: Sendable {
                 }
             }
 
+            // Host MacBook Protection: NEVER probe Host boot/internal disks for TDM model or volume capture
+            let isHostProtectedDisk = isBootDisk || isInternal
             var isFileVaultLocked = false
             var encryptedVolumeCount = 0
-            let isExternalPhysical = !isInternal && !isBootDisk && !isImagingDrive && !isDiskImage
+            let isExternalPhysical = !isHostProtectedDisk && !isImagingDrive && !isDiskImage
             var prebootCandidates: [(volID: String, mountPoint: String)] = []
 
             var mountedVolumes: [MountedVolumeInfo] = []
@@ -220,13 +387,11 @@ nonisolated struct DiskDiscoveryService: Sendable {
                     prebootCandidates.append((volID: volID, mountPoint: mountPoint))
                 }
 
-                // Inspect FileVault / encryption lock state for external TDM target volumes
                 if isExternalPhysical {
                     let directLock = Self.detectFileVaultLock(inVolumeInfo: child)
                     if directLock.isEncrypted { encryptedVolumeCount += 1 }
                     if directLock.isLocked { isFileVaultLocked = true }
 
-                    // Unmounted APFS volumes (including nameless FileVault-locked volumes) often hide lock state in diskutil info
                     let isSystemAux = rawVolName.map { ["Preboot", "Recovery", "VM", "Update"].contains($0) } ?? false
                     if mountPoint.isEmpty,
                        !isSystemAux,
@@ -253,7 +418,22 @@ nonisolated struct DiskDiscoveryService: Sendable {
                 let resolvedTotal = vSize > 0 ? vSize : Int64(capVals?.volumeTotalCapacity ?? 0)
                 let resolvedFree = Int64(capVals?.volumeAvailableCapacity ?? 0)
 
-                let inspection = Self.inspectMountedSystemVolume(at: mountPoint)
+                // Never inspect Host Mac's internal volumes as TDM/capture sources
+                let inspection: VolumeInspectionResult
+                if isHostProtectedDisk || mountPoint == "/" || mountPoint == "/System/Volumes/Data" {
+                    inspection = VolumeInspectionResult(
+                        osVersion: nil,
+                        osBuild: nil,
+                        isIntel: false,
+                        isOOBEReady: false,
+                        hasMDM: false,
+                        modelHint: nil,
+                        modelSource: nil,
+                        serialHint: nil
+                    )
+                } else {
+                    inspection = Self.inspectMountedSystemVolume(at: mountPoint)
+                }
 
                 mountedVolumes.append(
                     MountedVolumeInfo(
@@ -277,14 +457,14 @@ nonisolated struct DiskDiscoveryService: Sendable {
                 )
             }
 
-            // Multi-layer Intel TDM Auto-Model Detection for eligible external/TDM disks when mounted volumes did not yield a model
+            // High-Precision Intel TDM Auto-Model Detection for eligible external/TDM disks
             var hwModelHint: String?
             var hwModelSource: String?
             var hwSerialHint: String?
             let volumeAlreadyFoundModel = mountedVolumes.contains(where: { $0.detectedModelHint != nil })
 
             if isExternalPhysical && !volumeAlreadyFoundModel {
-                // Layer 2: Unencrypted APFS Preboot Board-ID probe (works even when FileVault is locked!)
+                // Layer 2: Unencrypted APFS Preboot single-board probe (FileVault-safe, rejects PlatformSupport.plist)
                 for preboot in prebootCandidates {
                     let prebootHit = IntelTDMModelDetector.inspectUnencryptedPrebootVolume(
                         prebootDeviceID: preboot.volID,
@@ -298,7 +478,7 @@ nonisolated struct DiskDiscoveryService: Sendable {
                     }
                 }
 
-                // Layer 1: Thunderbolt & USB IORegistry hardware bus probe (works on wiped / '?' disks when advertised)
+                // Layer 1: Target-scoped Thunderbolt & USB TDM hardware bus probe (excludes Host Mac!)
                 if hwModelHint == nil {
                     let busHit = IntelTDMModelDetector.inspectHardwareBus(
                         forWholeDisk: wholeID,
@@ -423,14 +603,13 @@ nonisolated struct DiskDiscoveryService: Sendable {
         return nil
     }
 
-    /// Inspects a Mach-O or Fat/Universal binary header directly in pure Swift (zero external tools,
-    /// never triggers macOS Xcode Command Line Tools `/usr/bin/lipo` install popups) to check for an `x86_64` slice.
+    /// Inspects a Mach-O or Fat/Universal binary header directly in pure Swift (zero external tools).
     nonisolated static func binaryContainsX86_64Slice(atPath path: String) -> Bool {
         guard let handle = FileHandle(forReadingAtPath: path) else { return false }
         defer { try? handle.close() }
         guard let header = try? handle.read(upToCount: 4096), header.count >= 8 else { return false }
 
-        let cpuTypeX86_64: UInt32 = 0x01000007 // CPU_TYPE_X86 | CPU_ARCH_ABI64
+        let cpuTypeX86_64: UInt32 = 0x01000007
 
         func readUInt32BE(at offset: Int) -> UInt32 {
             (UInt32(header[offset]) << 24)
@@ -448,11 +627,11 @@ nonisolated struct DiskDiscoveryService: Sendable {
 
         let magicBE = readUInt32BE(at: 0)
         switch magicBE {
-        case 0xFEEDFACF: // MH_MAGIC_64 (big-endian)
+        case 0xFEEDFACF:
             return readUInt32BE(at: 4) == cpuTypeX86_64
-        case 0xCFFAEDFE: // MH_CIGAM_64 (little-endian)
+        case 0xCFFAEDFE:
             return readUInt32LE(at: 4) == cpuTypeX86_64
-        case 0xCAFEBABE: // FAT_MAGIC (big-endian 32-bit fat_arch, 20 bytes each)
+        case 0xCAFEBABE:
             let nfat = Int(min(readUInt32BE(at: 4), 64))
             for i in 0..<nfat {
                 let off = 8 + i * 20
@@ -460,7 +639,7 @@ nonisolated struct DiskDiscoveryService: Sendable {
                 if readUInt32BE(at: off) == cpuTypeX86_64 { return true }
             }
             return false
-        case 0xBEBAFECA: // FAT_CIGAM (little-endian 32-bit fat_arch, 20 bytes each)
+        case 0xBEBAFECA:
             let nfat = Int(min(readUInt32LE(at: 4), 64))
             for i in 0..<nfat {
                 let off = 8 + i * 20
@@ -468,7 +647,7 @@ nonisolated struct DiskDiscoveryService: Sendable {
                 if readUInt32LE(at: off) == cpuTypeX86_64 { return true }
             }
             return false
-        case 0xCAFEBABF: // FAT_MAGIC_64 (big-endian 64-bit fat_arch_64, 32 bytes each)
+        case 0xCAFEBABF:
             let nfat = Int(min(readUInt32BE(at: 4), 64))
             for i in 0..<nfat {
                 let off = 8 + i * 32
@@ -476,7 +655,7 @@ nonisolated struct DiskDiscoveryService: Sendable {
                 if readUInt32BE(at: off) == cpuTypeX86_64 { return true }
             }
             return false
-        case 0xBFBAFECA: // FAT_CIGAM_64 (little-endian 64-bit fat_arch_64, 32 bytes each)
+        case 0xBFBAFECA:
             let nfat = Int(min(readUInt32LE(at: 4), 64))
             for i in 0..<nfat {
                 let off = 8 + i * 32
