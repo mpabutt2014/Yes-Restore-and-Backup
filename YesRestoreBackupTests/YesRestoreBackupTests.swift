@@ -2180,4 +2180,61 @@ struct YesRestoreBackupTests {
         #expect(clearRes.freedBytes == 2048)
         #expect(!fm.fileExists(atPath: phoneIPSW.path))
     }
+
+    // MARK: - v2.3.2 Intel ASR Backup APFS EFI Embed 49197 Guard & Staging Hardening Tests
+
+    @Test func v232BackupEfi49197GuardAndContainerFallback() async throws {
+        let appBundle = Bundle(for: AppController.self)
+        let macdeployURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
+        let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
+
+        // 1. Verify verify_asr_efi_embed_only_failure accepts custom done_pct and run_asr_attempt_with_efi_guard passes end_pct
+        #expect(macdeploySrc.contains("local done_pct=\"${2:-86}\""))
+        #expect(macdeploySrc.contains("verify_asr_efi_embed_only_failure \"$target_disk\" \"$end_pct\""))
+
+        // 2. Verify cmd_backup uses run_asr_attempt_with_efi_guard, Spotlight suppression, container sizing,
+        //    unmounted empty APFS staging container retry fallback, and clean unmount before hdiutil detach
+        let backupStart = try #require(macdeploySrc.range(of: "cmd_backup() {")?.lowerBound)
+        let backupEnd = try #require(macdeploySrc.range(of: "cmd_package_installer() {", range: backupStart..<macdeploySrc.endIndex)?.lowerBound)
+        let backupFn = String(macdeploySrc[backupStart..<backupEnd])
+
+        #expect(backupFn.contains("Capacity In Use By Volumes:"))
+        #expect(backupFn.contains("prepare_target_for_asr \"/Volumes/$stage_vol_name\""))
+        #expect(backupFn.contains("run_asr_attempt_with_efi_guard \"$phys_stage_dev\" 35 70"))
+        #expect(backupFn.contains("run_asr_attempt_with_efi_guard \"$phys_stage_dev\" 38 70"))
+        #expect(backupFn.contains("diskutil unmountDisk force \"/dev/$stage_synth\""))
+
+        // 3. Verify macdeploy.sh passes strict zsh syntax validation
+        let executor = CommandExecutionService()
+        let zshRC = await executor.runUnprivileged(executable: "/bin/zsh", arguments: ["-f", "-n", macdeployURL.path]) { _ in }
+        #expect(zshRC == 0)
+
+        // 4. Live Zsh harness: verify verify_asr_efi_embed_only_failure rejects empty/non-existent target even when 49197 appears
+        //    and verify backup --dry-run succeeds cleanly on a mock Intel volume directory without touching /Volumes
+        let harness = #"""
+        set -euo pipefail
+        MOCK_SRC="$(/usr/bin/mktemp -d /tmp/yes_v232_backup_src_XXXXXX)"
+        MOCK_OUT="$(/usr/bin/mktemp -d /tmp/yes_v232_backup_out_XXXXXX)"
+        trap '/bin/rm -rf "$MOCK_SRC" "$MOCK_OUT"' EXIT
+
+        /bin/mkdir -p "$MOCK_SRC/System/Library/CoreServices"
+        /usr/libexec/PlistBuddy -c "Add :ProductName string macOS" -c "Add :ProductVersion string 13.7.8" -c "Add :ProductBuildVersion string 22H730" "$MOCK_SRC/System/Library/CoreServices/SystemVersion.plist" >/dev/null
+
+        # Negative test: 49197 log line on non-existent target disk must FAIL guard (never false-positive)
+        source <(/usr/bin/awk '/^if \[\[ \$# -eq 0 \]\]; then/{exit} {print}' "$1")
+        LAST_ASR_LOG="$MOCK_OUT/fake_asr.log"
+        printf "%s\n" "Couldn't embed the APFS EFI driver - error 49197" > "$LAST_ASR_LOG"
+        if verify_asr_efi_embed_only_failure /dev/disk999 70; then
+            exit 98
+        fi
+
+        # Dry-run test of cmd_backup
+        /bin/zsh -f "$1" backup --source "$MOCK_SRC" --out "$MOCK_OUT/Intel_Test_Ventura.dmg" --drive "$MOCK_OUT" --dry-run >/dev/null
+        """#
+        let rc = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", "-c", harness, "--", macdeployURL.path]
+        ) { _ in }
+        #expect(rc == 0)
+    }
 }

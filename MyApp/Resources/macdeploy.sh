@@ -582,6 +582,7 @@ run_asr_with_progress() {
 # completed restore or accept a partial/broken container.
 verify_asr_efi_embed_only_failure() {
     local target_disk="$1"
+    local done_pct="${2:-86}"
     [[ -n "$LAST_ASR_LOG" && -f "$LAST_ASR_LOG" ]] || return 1
 
     # Must specifically match Apple asr's APFS EFI driver embed error (49197 / ENOTSUP)
@@ -716,7 +717,7 @@ verify_asr_efi_embed_only_failure() {
     emit_warn "Apple asr completed 100% of APFS volume replication before macOS host returned error 49197 (ENOTSUP) on legacy Intel apfs.efi Jumpstart embed."
     emit_info "Verified complete bootable APFS restore on /dev/$post_synth -> System: $sys_name ($sys_gb) | Data: ${data_name:-N/A} ($data_gb) | Preboot: $pb_gb (boot.efi verified) | Recovery: $rec_gb"
     emit_info "Modern Intel Macs (2015-2020 with High Sierra+ BootROM / T2 firmware) already have native APFS firmware and boot directly without embedded apfs.efi."
-    emit_progress "86" "Verified complete APFS restore (boot.efi intact)."
+    emit_progress "$done_pct" "Verified complete APFS replication (boot.efi intact)."
     return 0
 }
 
@@ -729,7 +730,7 @@ run_asr_attempt_with_efi_guard() {
     if run_asr_with_progress "$start_pct" "$end_pct" "$label" "$@"; then
         return 0
     fi
-    if verify_asr_efi_embed_only_failure "$target_disk"; then
+    if verify_asr_efi_embed_only_failure "$target_disk" "$end_pct"; then
         return 0
     fi
     return 1
@@ -2053,6 +2054,19 @@ cmd_backup() {
             (( used_gb < 45 )) && used_gb=45
         fi
     fi
+    if [[ -n "${src_dev:-}" ]]; then
+        local src_whole_cap src_synth_cap container_used_bytes container_used_gb
+        src_whole_cap="$(whole_disk_node "$src_dev")"
+        src_synth_cap="$(resolve_synthesized_apfs_container "$src_whole_cap" || true)"
+        if [[ -n "$src_synth_cap" ]]; then
+            container_used_bytes="$(/usr/sbin/diskutil apfs list "/dev/$src_synth_cap" 2>/dev/null \
+                | /usr/bin/awk '/Capacity In Use By Volumes:/ { for (i=1; i<=NF; i++) if ($i ~ /^[0-9]+$/) { print $i; exit } }' || true)"
+            if [[ "$container_used_bytes" =~ ^[0-9]+$ && "$container_used_bytes" -gt 0 ]]; then
+                container_used_gb=$(( (container_used_bytes / 1073741824) + 15 ))
+                (( container_used_gb > used_gb )) && used_gb=$container_used_gb
+            fi
+        fi
+    fi
 
     emit_step "3/6" "Creating GPT-wrapped APFS staging image (${used_gb}G, Spotlight disabled)..."
     emit_progress "30" "Creating staging sparsebundle..."
@@ -2077,6 +2091,10 @@ cmd_backup() {
         stage_dev="${synth_vol:-$stage_dev}"
     fi
 
+    if [[ "$DRY_RUN" -eq 0 && -d "/Volumes/$stage_vol_name" ]]; then
+        prepare_target_for_asr "/Volumes/$stage_vol_name"
+    fi
+
     emit_step "4/6" "Replicating APFS volume group via asr..."
     emit_progress "35" "Replicating OS into staging image..."
     local -a cap_args
@@ -2084,7 +2102,38 @@ cmd_backup() {
     if [[ -n "$snap_uuid" ]]; then
         cap_args+=(--toSnapshot "$snap_uuid")
     fi
-    run_asr_with_progress 35 70 "Replicating ${source_path:t}" "${cap_args[@]}"
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        run_asr_with_progress 35 70 "Replicating ${source_path:t}" "${cap_args[@]}"
+    else
+        if ! run_asr_attempt_with_efi_guard "$phys_stage_dev" 35 70 "Replicating ${source_path:t}" "${cap_args[@]}"; then
+            emit_warn "Mounted staging volume replication failed; preparing empty unmounted APFS staging container on $phys_stage_dev..."
+            local retry_synth
+            retry_synth="$(resolve_synthesized_apfs_container "$phys_stage_dev" || true)"
+            if [[ -n "$retry_synth" ]]; then
+                /usr/sbin/diskutil unmountDisk force "/dev/$retry_synth" >/dev/null 2>&1 || true
+                local placeholder_stage_vol
+                placeholder_stage_vol="$(/usr/sbin/diskutil list "/dev/$retry_synth" 2>/dev/null \
+                    | /usr/bin/awk '/APFS Volume/ { print $NF; exit }' || true)"
+                if [[ -n "$placeholder_stage_vol" ]]; then
+                    /usr/sbin/diskutil apfs deleteVolume "/dev/$placeholder_stage_vol" >/dev/null 2>&1 || true
+                fi
+                /bin/sleep 1
+                local -a retry_cap_args
+                retry_cap_args=(restore --source "${src_dev:-$source_path}" --target "/dev/$retry_synth" --erase --no-personalization --noprompt --noverify)
+                if [[ -n "$snap_uuid" ]]; then
+                    retry_cap_args+=(--toSnapshot "$snap_uuid")
+                fi
+                if ! run_asr_attempt_with_efi_guard "$phys_stage_dev" 38 70 "Replicating ${source_path:t} (APFS container)" "${retry_cap_args[@]}"; then
+                    emit_error "APFS volume group replication failed during backup capture (see asr output above)."
+                    exit 1
+                fi
+            else
+                emit_error "APFS volume group replication failed and no staging APFS container was found on $phys_stage_dev."
+                exit 1
+            fi
+        fi
+    fi
 
     # Verify Cryptexes & optionally strip .AppleSetupDone inside staged copy ONLY (non-destructive to source)
     if [[ "$DRY_RUN" -eq 0 ]]; then
@@ -2146,8 +2195,13 @@ cmd_backup() {
             done < <(/usr/sbin/diskutil list "$stage_list_target" 2>/dev/null | /usr/bin/awk '/APFS Volume/ && !/Preboot|Recovery|VM|Update/{print}')
         fi
 
-        # Detach the physical sparsebundle backing device so `hdiutil convert` never hits Resource Busy
+        # Unmount synthesized APFS volumes and detach the physical sparsebundle backing device
+        # cleanly so `hdiutil convert` never races diskarbitrationd or hits Resource Busy
+        if [[ -n "$stage_synth" ]]; then
+            /usr/sbin/diskutil unmountDisk force "/dev/$stage_synth" >/dev/null 2>&1 || true
+        fi
         /usr/bin/hdiutil detach "$phys_stage_dev" -force >/dev/null 2>&1 || true
+        /bin/sleep 1
     elif [[ "$clean_oobe_in_stage" -eq 1 ]]; then
         emit_info "[DRY-RUN] Would strip .AppleSetupDone inside staged backup copy only (source untouched)"
     fi

@@ -2,8 +2,8 @@
 
 **Standalone Intel Mac (`x86_64`) & Apple Silicon (`M1`–`M4`) macOS Restore, 1-Click DFU / Restart VDM Control, `!` iBoot Recovery Rescue, Parallel Target Disk Mode, Target Disk Sysprep ("Hello" Screen), APFS SSV Backup & Recovery CLI Workbench**
 
-> **Version:** `2.3.1`  
-> **Latest Release:** [GitHub Releases (`v2.3.1`)](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/latest)  
+> **Version:** `2.3.2`  
+> **Latest Release:** [GitHub Releases (`v2.3.2`)](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/latest)  
 > **Intel-Only Archive Release:** [`v2.2.10 — Intel Only`](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/tag/v2.2.10) (preserved permanently on GitHub Releases)  
 > **Author:** Muhammad Muzammal Ashraf  
 > **Target Hardware:** **Intel Mac Series (`x86_64`)** (44 models, 2013–2020, TDM / Recovery / APFS `.dmg`) **+ Dedicated Isolated Apple Silicon (`M1`–`M4`) Section** (47-model official Apple `120694` DFU port guide, built-in 1-Click `Put Mac into DFU` & `Restart Target Mac` USB-PD VDM engine, 4-Layer `!` iBoot Recovery Rescue, parallel ECID DFU `.ipsw` Restore/Revive, and Zero-USB / Zero-`.app` Host OS Cache Accelerator for Without-DFU restores). **Both Apple Silicon (`arm64`) and Intel (`x86_64`) Macs can run the Host Desktop App**.  
@@ -12,7 +12,14 @@
 
 ---
 
-## What's New in `v2.3.1`
+## What's New in `v2.3.2`
+
+- **Intel ASR Backup APFS EFI Embed `error 49197` Fix (`v2.3.2`):**
+  - **Strict `error 49197` Verification Guard in `cmd_backup`:** Fixes Intel Golden Master `.dmg` backups failing at Step `[4/6]` with `Couldn't embed the APFS EFI driver - error 49197` on Apple Silicon macOS 26/27 Host Macs (Catalina 10.15, Monterey 12, Ventura 13, Sonoma 14, Sequoia 15). When Apple `asr` finishes 100% APFS volume group replication before returning benign `ENOTSUP` (`49197`) on legacy Intel `apfs.efi` embedding, `macdeploy.sh` strictly verifies the staged `System`, `Data`, `Preboot` (`boot.efi`), and `Recovery` volumes and proceeds seamlessly to `hdiutil convert` + `asr imagescan`.
+  - **Backup Staging Resilience:** Sizes the staging `.sparsebundle` using full source APFS container usage (`Capacity In Use By Volumes + 15 GB`), suppresses Spotlight on the staging mount before `asr`, automatically retries against an empty unmounted APFS staging container if the mounted target fails pre-replication, and cleanly unmounts the synthesized staging container before `hdiutil detach` / `hdiutil convert`.
+  - **52 Automated Swift Testing Tests:** Zero errors, zero compiler warnings.
+
+### `v2.3.1` Highlights
 
 - **Apple Silicon DFU Step 4 Progress & Post-Flash Transition Hardening (`v2.3.1`):**
   - **OpenStep Plist & 4-Step Progress Mapping:** Parses Apple's native `cfgutil --progress` OpenStep plist lines (`Progress = "0.33";`, `Step 4 of 4: Installing System`) across all 4 steps so `Step 4/4` reflects true overall progress and clearly notifies you when `cfgutil` pauses console output while flashing NAND and rebooting.
