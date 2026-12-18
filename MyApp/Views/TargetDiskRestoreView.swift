@@ -30,6 +30,7 @@ struct TargetDiskRestoreView: View {
     @State private var renameToMacintoshHD: Bool = true
     @State private var showingEraseConfirmation: Bool = false
     @State private var showingSysprepConfirmation: Bool = false
+    @State private var showingRepairBootConfirmation: Bool = false
 
     // Collapsible TDM Quick Guide
     @State private var isTDMGuideExpanded: Bool = true
@@ -250,6 +251,30 @@ struct TargetDiskRestoreView: View {
         } message: {
             Text(sysprepConfirmationMessage)
         }
+        .alert(
+            "Repair Intel Boot (Embed apfs.efi + Bless Preboot)",
+            isPresented: $showingRepairBootConfirmation
+        ) {
+            Button("Cancel", role: .cancel) {}
+            Button(
+                controller.dryRunMode
+                    ? "Simulate Intel Boot Repair (\(selectedDisks.count))"
+                    : "Repair Boot Now (\(selectedDisks.count == 1 ? "5s" : "\(selectedDisks.count) Macs"))"
+            ) {
+                let targets = selectedDisks
+                let ejectAfter = autoEjectWhenFinished
+                selectedDiskIDs.removeAll()
+                perDiskModelIDs.removeAll()
+                perDiskOverrideImageIDs.removeAll()
+                Task {
+                    for disk in targets {
+                        await controller.repairIntelBoot(disk: disk, autoEject: ejectAfter)
+                    }
+                }
+            }
+        } message: {
+            Text(repairBootConfirmationMessage)
+        }
     }
 
     private func buildTargetAssignments() -> [TDMTargetAssignment] {
@@ -304,6 +329,18 @@ struct TargetDiskRestoreView: View {
 
         let extra = notices.isEmpty ? "" : "\n\n" + notices.joined(separator: "\n\n")
         return "\(prefix)This will ERASE and restore:\n\(targetLines)\(extra)"
+    }
+
+    private var repairBootConfirmationMessage: String {
+        let prefix = controller.dryRunMode ? "[DRY-RUN SIMULATION] " : ""
+        let targetLines = selectedDisks.map { disk in
+            "• \(disk.deviceNode) (\(disk.mediaName) — \(disk.formattedSize))"
+        }.joined(separator: "\n")
+        return """
+        \(prefix)Non-destructively extracts Apple's signed apfs.efi from the restored macOS volume, blesses Preboot with --noapfsdriver, embeds the APFS EFI Jumpstart record into the container superblock, and verifies with fsck_apfs — fixing flashing '?' folder & empty Option (⌥) boot menu on 2013–2017 Intel Macs in ~5 seconds without re-copying macOS:
+
+        \(targetLines)
+        """
     }
 
     private var sysprepConfirmationMessage: String {
@@ -846,6 +883,20 @@ struct TargetDiskRestoreView: View {
                     .foregroundStyle(.orange)
             }
             Spacer()
+            Button {
+                showingRepairBootConfirmation = true
+            } label: {
+                let count = selectedDisks.count
+                let repairLabel = controller.dryRunMode
+                    ? (count > 1 ? "Simulate Boot Repair (\(count))" : "Simulate Boot Repair")
+                    : (count > 1 ? "Repair Intel Boot (\(count))" : "Repair Intel Boot (apfs.efi + Bless)")
+                Label(repairLabel, systemImage: "wrench.and.screwdriver.fill")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.teal)
+            .disabled(selectedDisks.isEmpty)
+            .help("Fixes flashing '?' folder & missing Option (⌥) Boot Picker drive on already-restored 2013–2017 Intel Macs in ~5 seconds without erasing macOS.")
+
             Button {
                 showingSysprepConfirmation = true
             } label: {

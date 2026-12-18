@@ -15,6 +15,7 @@ struct DashboardView: View {
             VStack(alignment: .leading, spacing: 18) {
                 headerSection
                 kpiGrid
+                hostWorkspaceCard
                 driveAndDeployCard
                 preflightSection
                 LiveConsoleView(controller: controller)
@@ -42,6 +43,18 @@ struct DashboardView: View {
                 }
             }
         }
+        .sheet(isPresented: $controller.showExternalPickerSheet) {
+            ExternalDestinationPickerSheet(controller: controller)
+        }
+        .sheet(isPresented: $controller.showDeploySyncSheet) {
+            DeployAndTwoWaySyncSheet(controller: controller)
+        }
+        .sheet(isPresented: $controller.showMasterDriveBuilderSheet) {
+            MasterDriveBuilderSheet(controller: controller)
+        }
+        .sheet(isPresented: $controller.showBatchInstallersSheet) {
+            BatchExistingPartitionInstallersSheet(controller: controller)
+        }
     }
 
     private var headerSection: some View {
@@ -57,7 +70,7 @@ struct DashboardView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(AppMetadata.appName)
                     .font(.largeTitle.bold())
-                Text("Intel Mac Series (\(AppMetadata.targetArchitecture)) • Developed by \(AppMetadata.author)")
+                Text("Intel Mac Series (\(AppMetadata.targetArchitecture)) + Apple Silicon Workbench • Developed by \(AppMetadata.author)")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -108,32 +121,172 @@ struct DashboardView: View {
         }
     }
 
+    // MARK: - Host Mac Setup & Dual Workspace Switcher (v2.4.0)
+
+    private var hostWorkspaceCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 12) {
+                    Image(systemName: "macbook")
+                        .font(.title2)
+                        .foregroundStyle(.indigo)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Text("Host Mac Setup & Local Workspace")
+                                .font(.headline)
+                            if let st = controller.hostWorkspaceStatus {
+                                Text(st.isInitialized ? "READY" : "NOT INITIALIZED")
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background((st.isInitialized ? Color.green : Color.orange).opacity(0.16))
+                                    .foregroundStyle(st.isInitialized ? .green : .orange)
+                                    .clipShape(Capsule())
+                                if st.isAppInApplications {
+                                    Text("In /Applications")
+                                        .font(.caption2.bold())
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(Color.blue.opacity(0.14))
+                                        .foregroundStyle(.blue)
+                                        .clipShape(Capsule())
+                                }
+                            }
+                        }
+                        Text(controller.hostWorkspacePath)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        if let st = controller.hostWorkspaceStatus {
+                            Text("\(st.dmgCount) DMG(s) • \(st.ipswCount) IPSW(s) • \(st.installerCount) Installer(s) • \(st.formattedAvailable) free on Host")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Spacer()
+
+                    Picker("Active Workspace", selection: Binding(
+                        get: { controller.activeWorkspaceMode },
+                        set: { newMode in
+                            Task { await controller.switchActiveWorkspace(to: newMode) }
+                        }
+                    )) {
+                        ForEach(WorkspaceMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 210)
+                    .disabled(controller.hasRunningJob || controller.isSyncingImages)
+                    .help("Switch the active library between your local Host Mac Workspace and your External Imaging Drive.")
+
+                    Button("Change…") {
+                        controller.pickHostWorkspaceFolder()
+                    }
+                    .disabled(controller.hasRunningJob || controller.isSyncingImages)
+
+                    Button {
+                        controller.openHostWorkspaceInFinder()
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .help("Open Host Mac Workspace in Finder")
+
+                    Button {
+                        Task { await controller.setupOnHostMac(installToApplications: true, switchToHost: false) }
+                    } label: {
+                        Label(
+                            controller.isSettingUpHost ? "Setting Up…" : "Setup on Host Mac",
+                            systemImage: "macbook.and.arrow.down"
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.indigo)
+                    .disabled(controller.hasRunningJob || controller.isSettingUpHost || controller.isSyncingImages)
+                }
+            }
+            .padding(6)
+        }
+    }
+
+    // MARK: - External Drive, Two-Way Sync & Whole-Disk Master Builder Card
+
     private var driveAndDeployCard: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 12) {
-                HStack {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "externaldrive.fill")
+                        .font(.title2)
+                        .foregroundStyle(.blue)
+
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Active Imaging Drive")
-                            .font(.headline)
-                        Text(controller.activeDrivePath)
-                            .font(.system(.body, design: .monospaced))
+                        HStack(spacing: 8) {
+                            Text("Active Library & External Imaging Drive")
+                                .font(.headline)
+                            Text(controller.activeWorkspaceMode == .hostMac ? "USING HOST MAC" : "USING EXTERNAL DRIVE")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background((controller.activeWorkspaceMode == .hostMac ? Color.indigo : Color.blue).opacity(0.15))
+                                .foregroundStyle(controller.activeWorkspaceMode == .hostMac ? .indigo : .blue)
+                                .clipShape(Capsule())
+                        }
+                        Text("Active: \(controller.activeDrivePath)  |  External Target: \(controller.externalDrivePath)")
+                            .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
                     Spacer()
                     Button("Choose Drive…") {
                         controller.pickDriveFolder()
                     }
-                    .disabled(controller.hasRunningJob)
+                    .disabled(controller.hasRunningJob || controller.isSyncingImages)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await controller.beginDeployAndSyncFlow() }
+                    } label: {
+                        Label(
+                            controller.isSyncingImages ? "Syncing…" : "Deploy & Sync (Host ↔ Drive)",
+                            systemImage: "arrow.triangle.2.circlepath.circle.fill"
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(controller.hasRunningJob || controller.isDeploying || controller.isSyncingImages)
+
+                    Button {
+                        controller.showMasterDriveBuilderSheet = true
+                        Task { await controller.prepareMasterDriveBuilder() }
+                    } label: {
+                        Label("Master Drive Builder", systemImage: "externaldrive.fill.badge.plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.purple)
+                    .disabled(controller.hasRunningJob || controller.isSyncingImages)
+
+                    Button {
+                        controller.showBatchInstallersSheet = true
+                        Task { await controller.prepareMasterDriveBuilder() }
+                    } label: {
+                        Label("Batch Installers", systemImage: "square.stack.3d.up")
+                    }
+                    .disabled(controller.hasRunningJob || controller.isSyncingImages)
+
+                    Spacer()
+
                     Button {
                         Task { await controller.deployEngineToDrive() }
                     } label: {
                         Label(
-                            controller.isDeploying ? "Deploying…" : "Deploy App & Recovery CLI to Drive",
+                            controller.isDeploying ? "Deploying…" : "Deploy App & CLI Only",
                             systemImage: "square.and.arrow.down.on.square"
                         )
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(controller.hasRunningJob || controller.isDeploying)
+                    .disabled(controller.hasRunningJob || controller.isDeploying || controller.isSyncingImages)
                 }
 
                 if let breakdown = controller.storageBreakdown, breakdown.isMounted, breakdown.totalBytes > 0 {
@@ -154,7 +307,7 @@ struct DashboardView: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Imaging Drive Storage Breakdown")
+                Text("Active Workspace Storage Breakdown")
                     .font(.caption.bold())
                     .foregroundStyle(.secondary)
                 Spacer()

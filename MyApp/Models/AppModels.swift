@@ -10,7 +10,7 @@ import Foundation
 nonisolated enum AppMetadata {
     static let appName = "Yes Restore & Backup"
     static let author = "Muhammad Muzammal Ashraf"
-    static let baseVersion = "2.3.2"
+    static let baseVersion = "2.4.0"
     static var version: String {
         if let bundleVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !bundleVer.isEmpty,
@@ -807,4 +807,271 @@ nonisolated enum UpdateStatus: Equatable, Sendable {
     case installing(version: String)
     case readyToRelaunch(version: String)
     case failed(String)
+}
+
+
+// MARK: - Dual Workspace, Two-Way Image Sync & Master Bench Drive Builder Models (v2.4.0)
+
+nonisolated enum WorkspaceMode: String, CaseIterable, Identifiable, Sendable {
+    case hostMac = "Host Mac"
+    case externalDrive = "External Drive"
+
+    var id: String { rawValue }
+}
+
+nonisolated struct HostWorkspaceStatus: Equatable, Sendable {
+    let path: String
+    let isInitialized: Bool
+    let isAppInApplications: Bool
+    let runningFromApplications: Bool
+    let dmgCount: Int
+    let ipswCount: Int
+    let installerCount: Int
+    let availableBytes: Int64
+    let totalBytes: Int64
+
+    var formattedAvailable: String {
+        ByteCountFormatter.string(fromByteCount: max(0, availableBytes), countStyle: .file)
+    }
+
+    var formattedTotal: String {
+        ByteCountFormatter.string(fromByteCount: max(0, totalBytes), countStyle: .file)
+    }
+}
+
+nonisolated struct MountedExternalVolumeOption: Identifiable, Hashable, Sendable {
+    var id: String { path }
+    let name: String
+    let path: String
+    let availableBytes: Int64
+    let totalBytes: Int64
+    let hasExistingWorkspace: Bool
+    let existingDMGCount: Int
+    let existingIPSWCount: Int
+
+    var formattedFree: String {
+        ByteCountFormatter.string(fromByteCount: max(0, availableBytes), countStyle: .file)
+    }
+
+    var formattedTotal: String {
+        ByteCountFormatter.string(fromByteCount: max(0, totalBytes), countStyle: .file)
+    }
+}
+
+nonisolated enum SyncDirection: String, CaseIterable, Identifiable, Sendable {
+    case twoWay = "Two-Way (Host ↔ Drive)"
+    case hostToDrive = "Host → External Drive Only"
+    case driveToHost = "External Drive → Host Only"
+
+    var id: String { rawValue }
+}
+
+nonisolated enum SyncCategory: String, CaseIterable, Identifiable, Sendable {
+    case intelDMGs = "Intel macOS DMGs (imgs/)"
+    case appleSiliconIPSWs = "Apple Silicon IPSWs (ipsw/)"
+    case installers = "Local Installers (installers/)"
+
+    var id: String { rawValue }
+
+    var subfolderName: String {
+        switch self {
+        case .intelDMGs: return "imgs"
+        case .appleSiliconIPSWs: return "ipsw"
+        case .installers: return "installers"
+        }
+    }
+}
+
+nonisolated enum SyncActionKind: String, Equatable, Sendable {
+    case copyHostToDrive
+    case copyDriveToHost
+    case conflict
+    case alreadyInSync
+}
+
+nonisolated enum ConflictResolutionChoice: String, CaseIterable, Identifiable, Sendable {
+    case keepNewer = "Keep Newer"
+    case keepHost = "Keep Host"
+    case keepDrive = "Keep Drive"
+    case keepBoth = "Keep Both"
+    case skip = "Skip"
+
+    var id: String { rawValue }
+}
+
+nonisolated struct SyncPlanItem: Identifiable, Equatable, Sendable {
+    let id: String
+    let category: SyncCategory
+    let fileName: String
+    let relativePath: String
+    let isDirectory: Bool
+    let action: SyncActionKind
+    let hostURL: URL?
+    let driveURL: URL?
+    let hostSizeBytes: Int64
+    let driveSizeBytes: Int64
+    let hostModified: Date?
+    let driveModified: Date?
+    let companionJSONRelativePath: String?
+    var isSelected: Bool
+    var conflictChoice: ConflictResolutionChoice
+
+    var transferBytesToDrive: Int64 {
+        guard isSelected else { return 0 }
+        switch action {
+        case .copyHostToDrive:
+            return hostSizeBytes
+        case .conflict:
+            switch conflictChoice {
+            case .keepHost: return hostSizeBytes
+            case .keepBoth: return hostSizeBytes
+            case .keepNewer:
+                let h = hostModified ?? .distantPast
+                let d = driveModified ?? .distantPast
+                return h >= d ? hostSizeBytes : 0
+            case .keepDrive, .skip: return 0
+            }
+        case .copyDriveToHost, .alreadyInSync:
+            return 0
+        }
+    }
+
+    var transferBytesToHost: Int64 {
+        guard isSelected else { return 0 }
+        switch action {
+        case .copyDriveToHost:
+            return driveSizeBytes
+        case .conflict:
+            switch conflictChoice {
+            case .keepDrive: return driveSizeBytes
+            case .keepBoth: return driveSizeBytes
+            case .keepNewer:
+                let h = hostModified ?? .distantPast
+                let d = driveModified ?? .distantPast
+                return d > h ? driveSizeBytes : 0
+            case .keepHost, .skip: return 0
+            }
+        case .copyHostToDrive, .alreadyInSync:
+            return 0
+        }
+    }
+}
+
+nonisolated struct SyncPlan: Equatable, Sendable {
+    let hostPath: String
+    let drivePath: String
+    let direction: SyncDirection
+    var items: [SyncPlanItem]
+    let hostAvailableBytes: Int64
+    let driveAvailableBytes: Int64
+    let hostReserveBytes: Int64
+    let driveReserveBytes: Int64
+    let selfSyncBlockedReason: String?
+
+    var totalBytesToDrive: Int64 {
+        items.reduce(0) { $0 + $1.transferBytesToDrive }
+    }
+
+    var totalBytesToHost: Int64 {
+        items.reduce(0) { $0 + $1.transferBytesToHost }
+    }
+
+    var hostToDriveCount: Int {
+        items.filter { $0.transferBytesToDrive > 0 }.count
+    }
+
+    var driveToHostCount: Int {
+        items.filter { $0.transferBytesToHost > 0 }.count
+    }
+
+    var conflictCount: Int {
+        items.filter { $0.action == .conflict }.count
+    }
+
+    var alreadyInSyncCount: Int {
+        items.filter { $0.action == .alreadyInSync }.count
+    }
+
+    var hasEnoughHostSpace: Bool {
+        totalBytesToHost == 0 || (hostAvailableBytes - totalBytesToHost) >= hostReserveBytes
+    }
+
+    var hasEnoughDriveSpace: Bool {
+        totalBytesToDrive == 0 || (driveAvailableBytes - totalBytesToDrive) >= driveReserveBytes
+    }
+
+    var canExecute: Bool {
+        selfSyncBlockedReason == nil && hasEnoughHostSpace && hasEnoughDriveSpace
+    }
+}
+
+nonisolated struct SyncProgressUpdate: Equatable, Sendable {
+    let fraction: Double
+    let currentFileName: String
+    let directionLabel: String
+    let bytesCopied: Int64
+    let totalBytes: Int64
+    let bytesPerSecond: Double
+    let completedFiles: Int
+    let totalFiles: Int
+}
+
+nonisolated struct SyncExecutionReport: Equatable, Sendable {
+    let copiedToDriveCount: Int
+    let copiedToHostCount: Int
+    let bytesTransferred: Int64
+    let mergedAuditRows: Int
+    let skippedCount: Int
+    let errors: [String]
+    let wasCancelled: Bool
+}
+
+nonisolated enum MasterMainFSFormat: String, CaseIterable, Identifiable, Sendable {
+    case jhfsPlus = "JHFS+"
+    case apfs = "APFS"
+
+    var id: String { rawValue }
+
+    var displayLabel: String {
+        switch self {
+        case .jhfsPlus: return "Mac OS Extended (JHFS+) — 100% Intel Recovery Compatible (Recommended)"
+        case .apfs: return "APFS — Modern macOS 11+ Hosts"
+        }
+    }
+}
+
+nonisolated struct MasterInstallerSlot: Identifiable, Equatable, Sendable {
+    let id: String
+    let displayName: String
+    let partitionName: String
+    let sourcePath: String
+    let sourceSizeBytes: Int64
+    let recommendedGB: Int
+    var allocatedGB: Int
+    let requiresRosettaOnArm64: Bool
+    var isSelected: Bool
+}
+
+nonisolated struct MasterLiveOSSlot: Identifiable, Equatable, Sendable {
+    let id: String
+    let displayName: String
+    let partitionName: String
+    let bootLabel: String
+    let dmgPath: String
+    let dmgFileSizeBytes: Int64
+    let estimatedRestoredBytes: Int64
+    let recommendedGB: Int
+    var allocatedGB: Int
+    var isSelected: Bool
+}
+
+nonisolated struct MasterDriveSpaceSummary: Equatable, Sendable {
+    let physicalDiskGB: Int
+    let usableBudgetGB: Int
+    let installersTotalGB: Int
+    let liveOSTotalGB: Int
+    let remainingMainOSGB: Int
+    let requiredSyncGB: Int
+    let isValid: Bool
+    let validationMessage: String
 }

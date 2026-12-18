@@ -13,7 +13,7 @@ setopt NULL_GLOB
 
 ROOT_DIR="${0:A:h:h}"
 DEFAULT_VERSION="$(/usr/bin/grep -E 'static let baseVersion[[:space:]]*=' "$ROOT_DIR/MyApp/Models/AppModels.swift" | /usr/bin/sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/' | /usr/bin/head -n 1 || true)"
-VERSION="${DEFAULT_VERSION:-2.3.2}"
+VERSION="${DEFAULT_VERSION:-2.4.0}"
 BUILD_NUM="1"
 REPO_SLUG="mpabutt2014/Yes-Restore-and-Backup"
 OUTPUT_DIR="dist"
@@ -160,8 +160,8 @@ if [[ -d "$ROOT_DIR/MyApp/Assets.xcassets" ]]; then
     fi
 fi
 
-# 4. Copy bundled standalone CLI, catalogs, and compile Universal native USB-PD VDM helper
-echo "[4/7] Bundling standalone CLI engine, Intel + M-Series catalogs & yes-vdm-helper..."
+# 4. Copy bundled standalone CLI, catalogs, and compile Universal native C helpers
+echo "[4/7] Bundling standalone CLI engine, Intel + M-Series catalogs & native Universal C helpers..."
 /bin/cp -R "$ROOT_DIR/MyApp/Resources/"* "$RESOURCES_DIR/"
 /usr/bin/sed -i "" "s/^ENGINE_VERSION=.*/ENGINE_VERSION=\"${VERSION}\"/" "$RESOURCES_DIR/macdeploy.sh"
 /usr/bin/sed -i "" "s/^ENGINE_VERSION=.*/ENGINE_VERSION=\"${VERSION}\"/" "$RESOURCES_DIR/recovery_restore.sh"
@@ -185,6 +185,24 @@ if [[ -f "$ROOT_DIR/Helpers/yes_vdm_helper.c" ]]; then
         -output "$RESOURCES_DIR/yes-vdm-helper"
     /bin/chmod 755 "$RESOURCES_DIR/yes-vdm-helper"
     /usr/bin/lipo -info "$RESOURCES_DIR/yes-vdm-helper"
+fi
+
+if [[ -f "$ROOT_DIR/Helpers/yes_apfs_efi_embed.c" ]]; then
+    echo "  -> Compiling Universal native yes-apfs-efi-embed (arm64 + x86_64)..."
+    /usr/bin/xcrun clang -Wall -Wextra -Werror -O2 \
+        -isysroot "$SDK_PATH" -mmacosx-version-min="${MIN_MACOS}" -arch arm64 \
+        "$ROOT_DIR/Helpers/yes_apfs_efi_embed.c" \
+        -o "$WORK_DIR/yes-apfs-efi-embed_arm64"
+    /usr/bin/xcrun clang -Wall -Wextra -Werror -O2 \
+        -isysroot "$SDK_PATH" -mmacosx-version-min="${MIN_MACOS}" -arch x86_64 \
+        "$ROOT_DIR/Helpers/yes_apfs_efi_embed.c" \
+        -o "$WORK_DIR/yes-apfs-efi-embed_x86_64"
+    /usr/bin/lipo -create \
+        "$WORK_DIR/yes-apfs-efi-embed_arm64" \
+        "$WORK_DIR/yes-apfs-efi-embed_x86_64" \
+        -output "$RESOURCES_DIR/yes-apfs-efi-embed"
+    /bin/chmod 755 "$RESOURCES_DIR/yes-apfs-efi-embed"
+    /usr/bin/lipo -info "$RESOURCES_DIR/yes-apfs-efi-embed"
 fi
 
 # 5. Write Info.plist & PkgInfo
@@ -231,7 +249,7 @@ cat << PLIST > "$CONTENTS_DIR/Info.plist"
     <key>NSRemovableVolumesUsageDescription</key>
     <string>Yes Restore &amp; Backup needs access to external drives and Target Disk Mode Macs to inspect, backup, and restore macOS images.</string>
     <key>NSSystemAdministrationUsageDescription</key>
-    <string>Yes Restore &amp; Backup requires administrator privileges to erase Target Disk Mode volumes, run Apple Software Restore (asr), trigger Apple Silicon DFU/Restart signals, and manage Host Content Caching.</string>
+    <string>Yes Restore &amp; Backup requires administrator privileges to erase Target Disk Mode volumes, run Apple Software Restore (asr), embed Intel APFS EFI Jumpstart drivers, trigger Apple Silicon DFU/Restart signals, and manage Host Content Caching.</string>
 </dict>
 </plist>
 PLIST
@@ -243,6 +261,9 @@ echo "[6/7] Signing and verifying app bundle..."
 /usr/bin/xattr -cr "$APP_BUNDLE" 2>/dev/null || true
 if [[ -x "$RESOURCES_DIR/yes-vdm-helper" ]]; then
     /usr/bin/codesign --force --sign - "$RESOURCES_DIR/yes-vdm-helper"
+fi
+if [[ -x "$RESOURCES_DIR/yes-apfs-efi-embed" ]]; then
+    /usr/bin/codesign --force --sign - "$RESOURCES_DIR/yes-apfs-efi-embed"
 fi
 /usr/bin/codesign --force --deep --sign - "$APP_BUNDLE"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"

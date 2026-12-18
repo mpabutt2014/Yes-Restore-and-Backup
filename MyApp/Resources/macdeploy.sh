@@ -15,7 +15,7 @@ SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.3.0"
+ENGINE_VERSION="2.4.0"
 
 # Resolve bundled data & helper paths
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
@@ -734,6 +734,143 @@ run_asr_attempt_with_efi_guard() {
         return 0
     fi
     return 1
+}
+
+# Ensures an Intel APFS container is 100% bootable on ALL Intel Macs (2013-2017 Non-T2 AND 2018-2020 T2):
+# 1. Locates the exact synthesized APFS container and its physical GPT store slice (safe on multi-partition disks).
+# 2. Extracts Apple's official signed /usr/standalone/i386/apfs.efi from the restored Intel System volume itself.
+# 3. Runs `bless --noapfsdriver --bootefi` on Preboot (<UUID>/System/Library/CoreServices) & System so EFI Startup Manager (Option) lists the OS cleanly.
+# 4. Unmounts the container and embeds apfs.efi into nx_efi_jumpstart via bundled `yes-apfs-efi-embed` (with automatic fsck_apfs -n verification & rollback).
+ensure_intel_apfs_efi_and_bless() {
+    local target_ref="$1"
+    local boot_label="${2:-}"
+    [[ "$DRY_RUN" -eq 1 ]] && {
+        emit_info "[DRY-RUN] Would verify/embed Intel apfs.efi Jumpstart driver and bless EFI boot entry on $target_ref"
+        return 0
+    }
+
+    local synth_id
+    synth_id="$(resolve_synthesized_apfs_container "$target_ref" || true)"
+    if [[ -z "$synth_id" ]]; then
+        emit_warn "Could not resolve synthesized APFS container for $target_ref; skipping apfs.efi/bless step."
+        return 0
+    fi
+
+    local phys_store
+    phys_store="$(/usr/sbin/diskutil apfs list "/dev/$synth_id" 2>/dev/null         | /usr/bin/awk '/Physical Store/ { print $NF; exit }' || true)"
+    if [[ -z "$phys_store" ]]; then
+        emit_warn "Could not resolve physical APFS store slice for /dev/$synth_id; skipping apfs.efi embed."
+        return 0
+    fi
+
+    # Locate System and Preboot volumes inside this specific synthesized container
+    local sys_vol preboot_vol
+    sys_vol="$(find_apfs_system_volume_in_container "$synth_id" || true)"
+    preboot_vol="$(/usr/sbin/diskutil list "/dev/$synth_id" 2>/dev/null | /usr/bin/awk '!f && /Preboot/{print $NF; f=1}' || true)"
+
+    # Step A: Extract official Apple apfs.efi from the restored Intel System volume
+    local tmp_efi="/tmp/yes_apfs_efi_$$_${RANDOM}.efi"
+    CLEANUP_PATHS+=("$tmp_efi")
+    local has_efi_bin=0
+    local sys_mnt="" sys_was_mounted=1
+    if [[ -n "$sys_vol" ]]; then
+        sys_mnt="$(/usr/sbin/diskutil info "/dev/$sys_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        if [[ -z "$sys_mnt" ]]; then
+            sys_was_mounted=0
+            /usr/sbin/diskutil mount readOnly "/dev/$sys_vol" >/dev/null 2>&1 || true
+            sys_mnt="$(/usr/sbin/diskutil info "/dev/$sys_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        fi
+        if [[ -n "$sys_mnt" && -f "$sys_mnt/usr/standalone/i386/apfs.efi" ]]; then
+            if /bin/cp -f "$sys_mnt/usr/standalone/i386/apfs.efi" "$tmp_efi" 2>/dev/null; then
+                has_efi_bin=1
+            fi
+        fi
+    fi
+    if [[ "$has_efi_bin" -eq 0 && -f "/usr/standalone/i386/apfs.efi" ]]; then
+        if /bin/cp -f "/usr/standalone/i386/apfs.efi" "$tmp_efi" 2>/dev/null; then
+            has_efi_bin=1
+        fi
+    fi
+
+    # Step B: Bless EFI boot entry using --noapfsdriver (succeeds even on Apple Silicon macOS 26/27 Hosts)
+    local pb_mnt="" pb_was_mounted=1
+    if [[ -n "$preboot_vol" ]]; then
+        pb_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        if [[ -z "$pb_mnt" ]]; then
+            pb_was_mounted=0
+            /usr/sbin/diskutil mount "/dev/$preboot_vol" >/dev/null 2>&1 || true
+            pb_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        fi
+        if [[ -n "$pb_mnt" && -d "$pb_mnt" ]]; then
+            local boot_efi_path pb_boot_dir
+            boot_efi_path="$(/usr/bin/find "$pb_mnt" -maxdepth 5 -name "boot.efi" 2>/dev/null | /usr/bin/head -n 1 || true)"
+            if [[ -n "$boot_efi_path" ]]; then
+                pb_boot_dir="${boot_efi_path:h}"
+                local -a bless_args
+                bless_args=(--folder "$pb_boot_dir" --file "$boot_efi_path" --bootefi --noapfsdriver)
+                if [[ -n "$boot_label" ]]; then
+                    bless_args+=(--label "$boot_label")
+                fi
+                if /usr/sbin/bless "${bless_args[@]}" >/dev/null 2>&1; then
+                    emit_info "Blessed Intel EFI Preboot loader: $boot_efi_path${boot_label:+ (label: $boot_label)}"
+                else
+                    # Fallback without --noapfsdriver on older macOS hosts
+                    local -a bless_fb
+                    bless_fb=(--folder "$pb_boot_dir" --file "$boot_efi_path" --bootefi)
+                    [[ -n "$boot_label" ]] && bless_fb+=(--label "$boot_label")
+                    if /usr/sbin/bless "${bless_fb[@]}" >/dev/null 2>&1; then
+                        emit_info "Blessed Intel EFI Preboot loader: $boot_efi_path"
+                    else
+                        emit_warn "Non-fatal: bless returned non-zero for $pb_boot_dir (Preboot boot.efi still intact)."
+                    fi
+                fi
+            fi
+        fi
+        if [[ "$pb_was_mounted" -eq 0 ]]; then
+            /usr/sbin/diskutil unmount "/dev/$preboot_vol" >/dev/null 2>&1 || true
+        fi
+    elif [[ -n "$sys_mnt" && -f "$sys_mnt/System/Library/CoreServices/boot.efi" ]]; then
+        local -a sys_bless
+        sys_bless=(--folder "$sys_mnt/System/Library/CoreServices" --bootefi --noapfsdriver)
+        [[ -n "$boot_label" ]] && sys_bless+=(--label "$boot_label")
+        /usr/sbin/bless "${sys_bless[@]}" >/dev/null 2>&1 || true
+    fi
+
+    if [[ "$sys_was_mounted" -eq 0 && -n "$sys_vol" ]]; then
+        /usr/sbin/diskutil unmount "/dev/$sys_vol" >/dev/null 2>&1 || true
+    fi
+
+    # Step C: Embed official Apple apfs.efi into APFS Container Superblock (nx_efi_jumpstart)
+    # Needed so 2013-2017 Non-T2 Intel Macs (e.g. MacBookPro14,2) see and boot the APFS container in EFI Startup Manager (Option).
+    local embed_tool="$SCRIPT_DIR/yes-apfs-efi-embed"
+    if [[ ! -x "$embed_tool" ]]; then
+        emit_warn "Bundled yes-apfs-efi-embed helper not found at $embed_tool; skipping native APFS Jumpstart embed."
+        return 0
+    fi
+
+    # Unmount synthesized container cleanly so apfs.kext flushes its final checkpoint before raw block write
+    /usr/sbin/diskutil unmountDisk force "/dev/$synth_id" >/dev/null 2>&1 || true
+    /bin/sleep 1
+
+    if "$embed_tool" --check "/dev/$phys_store" >/dev/null 2>&1; then
+        emit_info "Verified APFS EFI Jumpstart driver (apfs.efi) is already embedded on /dev/$phys_store."
+        return 0
+    fi
+
+    if [[ "$has_efi_bin" -eq 0 || ! -f "$tmp_efi" ]]; then
+        emit_warn "Could not locate /usr/standalone/i386/apfs.efi in restored Intel volume; 2013-2017 Non-T2 Macs may require Recovery bless."
+        return 0
+    fi
+
+    emit_info "Embedding official Intel apfs.efi Jumpstart driver into /dev/$phys_store (for 2013-2020 Intel EFI BootROM)..."
+    local embed_out
+    if embed_out="$("$embed_tool" --device "/dev/$phys_store" --efi "$tmp_efi" 2>&1)"; then
+        emit_info "$embed_out"
+        return 0
+    else
+        emit_warn "APFS EFI Jumpstart embed reported an issue on /dev/$phys_store (auto-rolled back safely): $embed_out"
+        return 1
+    fi
 }
 
 # Streams `/usr/bin/hdiutil convert ... -puppetstrings` and maps PERCENT:xx.x into [start_pct..end_pct]
@@ -1520,6 +1657,10 @@ perform_asr_restore() {
             emit_progress "93" "Ensuring volume named Macintosh HD..."
             rename_restored_system_volume "$target_disk" "Macintosh HD"
         fi
+        emit_progress "96" "Verifying Intel EFI boot bless & apfs.efi Jumpstart..."
+        local efi_label=""
+        [[ "$rename_to_machd" -eq 1 ]] && efi_label="Macintosh HD"
+        ensure_intel_apfs_efi_and_bless "$target_disk" "$efi_label" || true
     elif [[ "$rename_to_machd" -eq 1 ]]; then
         emit_info "[DRY-RUN] Would ensure restored APFS volume is named 'Macintosh HD'"
     fi
@@ -2080,8 +2221,9 @@ cmd_backup() {
     else
         local create_out synth_vol
         create_out="$(/usr/bin/hdiutil create -size "${used_gb}g" -fs APFS -layout GPTSPUD -type SPARSEBUNDLE -nospotlight -volname "$stage_vol_name" -attach "$stage_bundle")"
-        # Always capture the FIRST attached whole disk (physical sparsebundle backing device)
-        phys_stage_dev="$(echo "$create_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+/{print $1; f=1}')"
+        # Prefer the GUID_partition_scheme backing disk (macOS 27 prints synthesized APFS before GUID_partition_scheme)
+        phys_stage_dev="$(echo "$create_out" | /usr/bin/awk '/GUID_partition_scheme/{print $1; exit}')"
+        [[ -z "$phys_stage_dev" ]] && phys_stage_dev="$(echo "$create_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+/{print $1; f=1}')"
         phys_stage_dev="$(whole_disk_node "$phys_stage_dev")"
         stage_dev="$(echo "$create_out" | /usr/bin/awk '/^\/dev\/disk[0-9]+/{dev=$1} !f && /Apple_APFS/{print $1; f=1} END{if (!f) print dev}')"
         # Prefer the synthesized APFS container / volume for asr target
@@ -2195,9 +2337,9 @@ cmd_backup() {
             done < <(/usr/sbin/diskutil list "$stage_list_target" 2>/dev/null | /usr/bin/awk '/APFS Volume/ && !/Preboot|Recovery|VM|Update/{print}')
         fi
 
-        # Unmount synthesized APFS volumes and detach the physical sparsebundle backing device
-        # cleanly so `hdiutil convert` never races diskarbitrationd or hits Resource Busy
+        # Embed official Intel apfs.efi Jumpstart + bless into staged APFS container so restored copies boot on 2013-2017 Intel Macs too
         if [[ -n "$stage_synth" ]]; then
+            ensure_intel_apfs_efi_and_bless "/dev/$stage_synth" "" || true
             /usr/sbin/diskutil unmountDisk force "/dev/$stage_synth" >/dev/null 2>&1 || true
         fi
         /usr/bin/hdiutil detach "$phys_stage_dev" -force >/dev/null 2>&1 || true
@@ -3670,6 +3812,456 @@ cmd_sysprep_target() {
 # Interactive Menu (Ideal for macOS Recovery Terminal)
 # ------------------------------------------------------------------------------
 
+# ------------------------------------------------------------------------------
+# Subcommand: repair-intel-boot (5-Second Intel apfs.efi Jumpstart + EFI Bless)
+# ------------------------------------------------------------------------------
+
+cmd_repair_intel_boot() {
+    local target_disk=""
+    local boot_label=""
+    local auto_eject=1
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --disk|--target) require_opt_arg "$1" "$#"; target_disk="$2"; shift 2 ;;
+            --label) require_opt_arg "$1" "$#"; boot_label="$2"; shift 2 ;;
+            --no-eject) auto_eject=0; shift ;;
+            --yes|-y) AUTO_YES=1; shift ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            *) emit_error "Unknown repair-intel-boot option: $1"; exit 1 ;;
+        esac
+    done
+
+    banner
+    if [[ -z "$target_disk" ]]; then
+        emit_error "repair-intel-boot requires --disk /dev/diskN."
+        exit 1
+    fi
+    target_disk="$(whole_disk_node "$target_disk")"
+
+    local boot_disks
+    boot_disks="$(get_root_boot_disks || true)"
+    if disk_matches_any "$target_disk" "$boot_disks"; then
+        emit_error "SAFETY BLOCK: Refusing to modify Host Mac boot disk ($target_disk)."
+        exit 1
+    fi
+    if disk_is_internal_anywhere "$target_disk"; then
+        emit_error "SAFETY BLOCK: $target_disk is an INTERNAL Host disk. Select a Target Disk Mode / external Intel disk."
+        exit 1
+    fi
+
+    if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+        emit_error "Repairing Intel APFS EFI boot requires root privileges."
+        exit 1
+    fi
+
+    emit_step "1/2" "Verifying APFS container, EFI Preboot bless & apfs.efi Jumpstart on $target_disk..."
+    emit_progress "30" "Blessing Preboot & embedding apfs.efi..."
+    if ! ensure_intel_apfs_efi_and_bless "$target_disk" "$boot_label"; then
+        emit_error "Failed to embed apfs.efi Jumpstart driver on $target_disk."
+        exit 1
+    fi
+
+    emit_step "2/2" "Finalizing target disk..."
+    emit_progress "90" "Finalizing..."
+    if [[ "$DRY_RUN" -eq 0 && "$auto_eject" -eq 1 ]]; then
+        /usr/sbin/diskutil eject "$target_disk" >/dev/null 2>&1 || true
+        emit_info "Ejected $target_disk cleanly."
+    fi
+    emit_progress "100" "Intel EFI boot repair complete"
+    emit_done "Intel APFS EFI Jumpstart (apfs.efi) & Preboot bless verified on $target_disk."
+}
+
+# ------------------------------------------------------------------------------
+# Helper & Subcommand: build-master-drive (Automated Whole-Disk Master Bench SSD)
+# ------------------------------------------------------------------------------
+
+# Restores a Golden Master Intel .dmg into an ISOLATED single GPT APFS slice (never touches neighboring partitions!)
+restore_live_os_partition() {
+    local gpt_slice="$1"      # e.g. disk4s5 (physical Apple_APFS partition slice)
+    local dmg_path="$2"       # e.g. /Users/.../imgs/Sonoma.dmg
+    local live_label="$3"     # e.g. LiveOS Sonoma
+    local pct_start="$4"
+    local pct_end="$5"
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        emit_info "[DRY-RUN] Would restore Live OS '${dmg_path:t}' into isolated APFS slice /dev/$gpt_slice (label: $live_label)"
+        emit_progress "$pct_end" "[DRY-RUN] Live OS $live_label"
+        return 0
+    fi
+
+    # Resolve the exact synthesized APFS container backed by this specific GPT slice
+    local live_synth=""
+    live_synth="$(/usr/sbin/diskutil apfs list 2>/dev/null | /usr/bin/awk -v sl="$gpt_slice" '
+        /^\+-- Container / { cur=$3 }
+        /APFS Container Reference:/ { cur=$NF }
+        /Physical Store/ && index($0, sl) > 0 { print cur; exit }
+    ' || true)"
+    if [[ -z "$live_synth" ]]; then
+        live_synth="$(/usr/sbin/diskutil info "/dev/$gpt_slice" 2>/dev/null | /usr/bin/awk -F': *' '/APFS Container:/{print $2; exit}' || true)"
+    fi
+    if [[ -z "$live_synth" ]]; then
+        emit_error "Could not resolve synthesized APFS container for Live OS slice /dev/$gpt_slice."
+        return 1
+    fi
+
+    emit_info "Live OS target slice: /dev/$gpt_slice -> APFS container /dev/$live_synth (label: $live_label)"
+
+    # Prepare empty unmounted APFS container for this slice ONLY
+    /usr/sbin/diskutil unmountDisk force "/dev/$live_synth" >/dev/null 2>&1 || true
+    local ph_vol
+    while IFS= read -r ph_vol; do
+        [[ -z "$ph_vol" ]] && continue
+        /usr/sbin/diskutil apfs deleteVolume "/dev/$ph_vol" >/dev/null 2>&1 || true
+    done < <(/usr/sbin/diskutil list "/dev/$live_synth" 2>/dev/null | /usr/bin/awk '/APFS Volume/ { print $NF }')
+    /bin/sleep 1
+
+    # Read optional SSV snapshot UUID from sidecar manifest
+    local manifest="${dmg_path%.dmg}.json"
+    local snap_uuid=""
+    if [[ -f "$manifest" ]]; then
+        snap_uuid="$(read_manifest_field "$manifest" "sealedSnapshotUUID" || true)"
+    fi
+
+    # Non-destructive -shadow attach of Golden Master DMG
+    local shadow_file="/tmp/yes_live_shadow_$$_${RANDOM}.shadow"
+    CLEANUP_PATHS+=("$shadow_file")
+    local attach_out=""
+    attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -shadow "$shadow_file" -nomount -nobrowse -noverify 2>&1 || true)"
+    if [[ -z "$attach_out" ]] || ! echo "$attach_out" | /usr/bin/grep -q '^/dev/disk'; then
+        attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -readonly -nomount -nobrowse -noverify 2>&1 || true)"
+    fi
+    local dmg_phys dmg_synth dmg_sys_vol
+    dmg_phys="$(echo "$attach_out" | /usr/bin/awk '/GUID_partition_scheme/{print $1; exit}')"
+    [[ -z "$dmg_phys" ]] && dmg_phys="$(echo "$attach_out" | /usr/bin/awk '/^\/dev\/disk[0-9]+/{print $1; exit}')"
+    dmg_phys="$(whole_disk_node "$dmg_phys")"
+    if [[ -z "$dmg_phys" ]]; then
+        emit_error "Failed to attach Live OS source DMG: ${dmg_path:t}"
+        return 1
+    fi
+    CLEANUP_ATTACHED_DISKS+=("$dmg_phys")
+
+    dmg_synth="$(resolve_synthesized_apfs_container "$dmg_phys" || true)"
+    dmg_sys_vol=""
+    if [[ -n "$dmg_synth" ]]; then
+        dmg_sys_vol="$(find_apfs_system_volume_in_container "$dmg_synth" || true)"
+        if [[ -z "$snap_uuid" && -n "$dmg_sys_vol" ]]; then
+            snap_uuid="$(/usr/sbin/diskutil apfs listSnapshots "/dev/$dmg_sys_vol" 2>/dev/null | /usr/bin/awk '/\+--/{u=$2} !f && /com\.apple\.os\.update/{print u; f=1}' || true)"
+        fi
+    fi
+
+    local src_arg="/dev/${dmg_sys_vol:-$dmg_synth}"
+    local -a live_asr_args
+    live_asr_args=(restore --source "$src_arg" --target "/dev/$live_synth" --erase --noprompt --noverify)
+    if [[ "$(get_host_arch)" != "x86_64" ]]; then
+        live_asr_args+=(--no-personalization)
+    fi
+    [[ -n "$snap_uuid" ]] && live_asr_args+=(--toSnapshot "$snap_uuid")
+
+    local restored_ok=0
+    # Pass "/dev/$live_synth" (NEVER whole disk!) so error 49197 guard checks ONLY this partition's container
+    if run_asr_attempt_with_efi_guard "/dev/$live_synth" "$pct_start" "$pct_end" "Restoring Live OS $live_label" "${live_asr_args[@]}"; then
+        restored_ok=1
+    elif [[ -n "$dmg_synth" && "$src_arg" != "/dev/$dmg_synth" ]]; then
+        local -a fb_args
+        fb_args=(restore --source "/dev/$dmg_synth" --target "/dev/$live_synth" --erase --noprompt --noverify)
+        [[ "$(get_host_arch)" != "x86_64" ]] && fb_args+=(--no-personalization)
+        [[ -n "$snap_uuid" ]] && fb_args+=(--toSnapshot "$snap_uuid")
+        if run_asr_attempt_with_efi_guard "/dev/$live_synth" "$pct_start" "$pct_end" "Restoring Live OS $live_label (container)" "${fb_args[@]}"; then
+            restored_ok=1
+        fi
+    fi
+
+    /usr/bin/hdiutil detach "$dmg_phys" -force >/dev/null 2>&1 || true
+
+    if [[ "$restored_ok" -ne 1 ]]; then
+        emit_error "Live OS restore failed for $live_label (${dmg_path:t}) on /dev/$gpt_slice."
+        return 1
+    fi
+
+    # Rename restored System/Data volumes cleanly for Startup Manager (Option)
+    rename_restored_system_volume "/dev/$live_synth" "$live_label"
+    # Embed Intel apfs.efi Jumpstart + bless Preboot with custom label so 2013-2020 Intel Macs see it in Option boot menu
+    ensure_intel_apfs_efi_and_bless "/dev/$live_synth" "$live_label" || true
+    /usr/sbin/diskutil mountDisk "/dev/$live_synth" >/dev/null 2>&1 || true
+    return 0
+}
+
+cmd_build_master_drive() {
+    local target_disk=""
+    local plan_file=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --disk|--target) require_opt_arg "$1" "$#"; target_disk="$2"; shift 2 ;;
+            --plan) require_opt_arg "$1" "$#"; plan_file="$2"; shift 2 ;;
+            --yes|-y) AUTO_YES=1; shift ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            *) emit_error "Unknown build-master-drive option: $1"; exit 1 ;;
+        esac
+    done
+
+    banner
+    if [[ -z "$target_disk" || -z "$plan_file" || ! -f "$plan_file" ]]; then
+        emit_error "build-master-drive requires --disk /dev/diskN and --plan <plan.tsv>."
+        exit 1
+    fi
+    target_disk="$(whole_disk_node "$target_disk")"
+
+    # HARD SAFETY LOCKS: never allow wiping boot disk or any internal Host disk
+    local boot_disks
+    boot_disks="$(get_root_boot_disks || true)"
+    if disk_matches_any "$target_disk" "$boot_disks"; then
+        emit_error "SAFETY BLOCK: $target_disk is the Host Mac's boot disk!"
+        exit 1
+    fi
+    if disk_is_internal_anywhere "$target_disk"; then
+        emit_error "SAFETY BLOCK: $target_disk is an INTERNAL disk! Select an external USB / Thunderbolt hard drive."
+        exit 1
+    fi
+
+    if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+        emit_error "Building a Master Bench Drive requires root privileges."
+        exit 1
+    fi
+
+    # Parse TSV plan file:
+    # MAIN_OS	<volName>	<JHFS+|APFS>	<R|sizeG>	<appBundlePath>
+    # INSTALLER	<partName>	<sizeGB>	<installerPath>
+    # LIVE_OS	<partName>	<sizeGB>	<dmgPath>	<bootLabel>
+    # SYNC_FILE	<relDestPath>	<srcPath>
+    local main_name="os" main_fs="JHFS+" main_size="R" app_bundle_src=""
+    local -a inst_names inst_sizes inst_paths
+    local -a live_names live_sizes live_paths live_labels
+    local -a sync_rels sync_srcs
+
+    local rtype c1 c2 c3 c4
+    while IFS=$'\t' read -r rtype c1 c2 c3 c4; do
+        [[ -z "$rtype" || "$rtype" == \#* ]] && continue
+        case "$rtype" in
+            MAIN_OS)
+                main_name="${c1:-os}"
+                main_fs="${c2:-JHFS+}"
+                main_size="${c3:-R}"
+                app_bundle_src="$c4"
+                ;;
+            INSTALLER)
+                inst_names+=("$c1")
+                inst_sizes+=("$c2")
+                inst_paths+=("$c3")
+                ;;
+            LIVE_OS)
+                live_names+=("$c1")
+                live_sizes+=("$c2")
+                live_paths+=("$c3")
+                live_labels+=("${c4:-$c1}")
+                ;;
+            SYNC_FILE)
+                sync_rels+=("$c1")
+                sync_srcs+=("$c2")
+                ;;
+        esac
+    done < "$plan_file"
+
+    # HARD SOURCE-VS-TARGET COLLISION GUARD:
+    # Refuse to erase target_disk if ANY source installer, Live OS DMG, or Sync file lives on target_disk!
+    local check_path backing_list
+    for check_path in "${inst_paths[@]}" "${live_paths[@]}" "${sync_srcs[@]}"; do
+        [[ -z "$check_path" || ! -e "$check_path" ]] && continue
+        backing_list="$(get_backing_whole_disks "$check_path" || true)"
+        if disk_matches_any "$target_disk" "$backing_list"; then
+            emit_error "SAFETY BLOCK: Source file '$check_path' resides on target disk $target_disk! Sync images to your Host Mac Workspace first before rebuilding $target_disk."
+            exit 1
+        fi
+    done
+
+    # Build partitionDisk spec array: Installers (JHFS+) -> Live OSes (APFS) -> Main os (R or explicit GB)
+    local -a part_args
+    local -a part_roles part_expected_names
+    local i
+    for (( i=1; i<=${#inst_names[@]}; i++ )); do
+        part_args+=(JHFS+ "${inst_names[$i]}" "${inst_sizes[$i]}G")
+        part_roles+=(INSTALLER)
+        part_expected_names+=("${inst_names[$i]}")
+    done
+    for (( i=1; i<=${#live_names[@]}; i++ )); do
+        part_args+=(APFS "${live_names[$i]}" "${live_sizes[$i]}G")
+        part_roles+=(LIVE_OS)
+        part_expected_names+=("${live_names[$i]}")
+    done
+    part_args+=("$main_fs" "$main_name" "$main_size")
+    part_roles+=(MAIN_OS)
+    part_expected_names+=("$main_name")
+
+    local total_parts=$(( ${#inst_names[@]} + ${#live_names[@]} + 1 ))
+    emit_info "Target Disk     : $target_disk"
+    emit_info "Total Partitions: $total_parts (${#inst_names[@]} Installer(s), ${#live_names[@]} Live OS(es), 1 Main '$main_name' [$main_fs, $main_size])"
+    emit_info "Images to Sync  : ${#sync_srcs[@]} file(s)"
+
+    # Phase 1: Partition whole disk as GPT
+    emit_step "1/5" "Partitioning $target_disk (GPT: $total_parts partitions)..."
+    emit_progress "5" "Partitioning $target_disk..."
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        emit_info "[DRY-RUN] /usr/sbin/diskutil unmountDisk force $target_disk"
+        emit_info "[DRY-RUN] /usr/sbin/diskutil partitionDisk $target_disk GPT ${part_args[*]}"
+    else
+        /usr/sbin/diskutil unmountDisk force "$target_disk" >/dev/null 2>&1 || true
+        run_cmd /usr/sbin/diskutil partitionDisk "$target_disk" GPT "${part_args[@]}"
+        /bin/sleep 2
+    fi
+
+    # Map GPT slices on target_disk (slice 1 is EFI; data partitions start at slice 2 in exact creation order)
+    local target_id="${target_disk:t}"
+    local main_slice_idx=$(( 1 + ${#inst_names[@]} + ${#live_names[@]} + 1 ))
+    local main_slice="${target_id}s${main_slice_idx}"
+    local main_mount="/Volumes/$main_name"
+
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        # Resolve actual mount point of the Main os partition (handles both JHFS+ direct slice and APFS synthesized volume)
+        local resolved_mnt=""
+        if [[ "$main_fs" == "APFS" ]]; then
+            local main_synth
+            main_synth="$(/usr/sbin/diskutil apfs list 2>/dev/null | /usr/bin/awk -v sl="$main_slice" '
+                /^\+-- Container / { cur=$3 }
+                /APFS Container Reference:/ { cur=$NF }
+                /Physical Store/ && index($0, sl) > 0 { print cur; exit }
+            ' || true)"
+            if [[ -n "$main_synth" ]]; then
+                /usr/sbin/diskutil mountDisk "/dev/$main_synth" >/dev/null 2>&1 || true
+                resolved_mnt="$(/usr/sbin/diskutil info "/dev/${main_synth}s1" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+            fi
+        else
+            /usr/sbin/diskutil mount "/dev/$main_slice" >/dev/null 2>&1 || true
+            resolved_mnt="$(/usr/sbin/diskutil info "/dev/$main_slice" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        fi
+        [[ -n "$resolved_mnt" ]] && main_mount="$resolved_mnt"
+        if [[ ! -d "$main_mount" ]]; then
+            emit_error "Main imaging partition '$main_name' did not mount at $main_mount."
+            exit 1
+        fi
+    fi
+
+    # Phase 2: Deploy Yes Restore & Backup.app + Recovery CLI launcher onto Main os partition
+    emit_step "2/5" "Deploying Yes Restore & Backup.app & Recovery CLI onto $main_mount..."
+    emit_progress "12" "Deploying App & CLI to $main_name..."
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        emit_info "[DRY-RUN] Would create $main_mount/{imgs,ipsw,installers,logs/jobs}, copy .app, and write $main_mount/macdeploy"
+    else
+        /bin/mkdir -p "$main_mount/imgs" "$main_mount/ipsw" "$main_mount/installers" "$main_mount/logs/jobs"
+        if [[ -n "$app_bundle_src" && -d "$app_bundle_src" ]]; then
+            local dest_app="$main_mount/Yes Restore & Backup.app"
+            /bin/rm -rf "$dest_app"
+            /usr/bin/ditto "$app_bundle_src" "$dest_app"
+            /bin/chmod 755 "$dest_app/Contents/Resources/macdeploy.sh"                            "$dest_app/Contents/Resources/recovery_restore.sh"                            "$dest_app/Contents/Resources/sysprep.sh" 2>/dev/null || true
+            [[ -f "$dest_app/Contents/Resources/yes-vdm-helper" ]] && /bin/chmod 755 "$dest_app/Contents/Resources/yes-vdm-helper" || true
+            [[ -f "$dest_app/Contents/Resources/yes-apfs-efi-embed" ]] && /bin/chmod 755 "$dest_app/Contents/Resources/yes-apfs-efi-embed" || true
+        fi
+        cat > "$main_mount/macdeploy" <<'LAUNCHEREOF'
+#!/bin/bash
+# Yes Restore & Backup — Recovery & macOS CLI Launcher
+# Developed by Muhammad Muzammal Ashraf
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+RES_DIR="$SCRIPT_DIR/Yes Restore & Backup.app/Contents/Resources"
+if [ -x /bin/zsh ] && [ -f "$RES_DIR/macdeploy.sh" ]; then
+    exec /bin/zsh -f "$RES_DIR/macdeploy.sh" "$@"
+elif [ -f "$RES_DIR/recovery_restore.sh" ]; then
+    exec /bin/bash "$RES_DIR/recovery_restore.sh" "$@"
+else
+    echo "ERROR: Engine scripts not found in $RES_DIR" >&2
+    exit 1
+fi
+LAUNCHEREOF
+        /bin/chmod 755 "$main_mount/macdeploy"
+        emit_info "Deployed standalone App & Recovery CLI launcher to $main_mount."
+    fi
+
+    # Phase 3: Atomically sync selected Host images into Main os partition
+    emit_step "3/5" "Syncing ${#sync_srcs[@]} Host image file(s) to $main_mount..."
+    emit_progress "18" "Syncing images to $main_name..."
+    if (( ${#sync_srcs[@]} > 0 )); then
+        for (( i=1; i<=${#sync_srcs[@]}; i++ )); do
+            local s_rel="${sync_rels[$i]}"
+            local s_src="${sync_srcs[$i]}"
+            local pct=$(( 18 + (i * 22 / ${#sync_srcs[@]}) ))
+            emit_progress "$pct" "Syncing ${s_rel:t} ($i/${#sync_srcs[@]})..."
+            if [[ "$DRY_RUN" -eq 1 ]]; then
+                emit_info "[DRY-RUN] Would copy $s_src -> $main_mount/$s_rel"
+            elif [[ -e "$s_src" ]]; then
+                local dst="$main_mount/$s_rel"
+                local dst_dir="${dst:h}"
+                local tmp_part="$dst_dir/.${dst:t}.yes_sync_part"
+                /bin/mkdir -p "$dst_dir"
+                /bin/rm -rf "$tmp_part"
+                /usr/bin/ditto "$s_src" "$tmp_part"
+                /bin/rm -rf "$dst"
+                /bin/mv "$tmp_part" "$dst"
+                emit_info "Synced $s_rel"
+            fi
+        done
+    else
+        emit_info "No extra images queued for sync in this plan."
+    fi
+
+    # Phase 4: Automated Bootable USB Installers (createinstallmedia)
+    emit_step "4/5" "Creating ${#inst_names[@]} bootable macOS installer partition(s)..."
+    emit_progress "42" "Flashing macOS installers..."
+    if (( ${#inst_names[@]} > 0 )); then
+        for (( i=1; i<=${#inst_names[@]}; i++ )); do
+            local sl="${target_id}s$(( i + 1 ))"
+            local iname="${inst_names[$i]}"
+            local ipath="${inst_paths[$i]}"
+            local pct=$(( 42 + (i * 26 / ${#inst_names[@]}) ))
+            emit_progress "$pct" "Flashing installer $iname ($i/${#inst_names[@]})..."
+            if [[ "$DRY_RUN" -eq 1 ]]; then
+                emit_info "[DRY-RUN] Would flash installer '${ipath:t}' onto /dev/$sl ($iname)"
+                continue
+            fi
+            /usr/sbin/diskutil mount "/dev/$sl" >/dev/null 2>&1 || true
+            local imnt
+            imnt="$(/usr/sbin/diskutil info "/dev/$sl" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+            if [[ -z "$imnt" || ! -d "$imnt" ]]; then
+                emit_error "Installer partition /dev/$sl ($iname) is not mounted."
+                exit 1
+            fi
+            prepare_target_for_asr "$imnt"
+            resolve_installer_app_from_input "$ipath"
+            local cim="$RESOLVED_INSTALLER_APP/Contents/Resources/createinstallmedia"
+            if [[ ! -x "$cim" ]]; then
+                emit_error "Invalid macOS installer (missing createinstallmedia): $RESOLVED_INSTALLER_APP"
+                exit 1
+            fi
+            emit_info "Running createinstallmedia for '${ipath:t}' -> $imnt (/dev/$sl)..."
+            run_cmd "$cim" --volume "$imnt" --nointeraction
+            emit_info "Bootable installer ready on /dev/$sl."
+        done
+    else
+        emit_info "No bootable installer partitions selected."
+    fi
+
+    # Phase 5: Automated Bootable Live OS Partitions (isolated APFS slice asr + apfs.efi + bless)
+    emit_step "5/5" "Restoring ${#live_names[@]} bootable Live OS partition(s)..."
+    emit_progress "70" "Restoring Live OS partitions..."
+    if (( ${#live_names[@]} > 0 )); then
+        local live_base_slice=$(( 1 + ${#inst_names[@]} ))
+        for (( i=1; i<=${#live_names[@]}; i++ )); do
+            local sl="${target_id}s$(( live_base_slice + i ))"
+            local ldmg="${live_paths[$i]}"
+            local llabel="${live_labels[$i]}"
+            local p0=$(( 70 + ((i - 1) * 28 / ${#live_names[@]}) ))
+            local p1=$(( 70 + (i * 28 / ${#live_names[@]}) ))
+            emit_info "Building Live OS partition $i/${#live_names[@]}: '$llabel' from '${ldmg:t}' -> /dev/$sl"
+            if ! restore_live_os_partition "$sl" "$ldmg" "$llabel" "$p0" "$p1"; then
+                exit 1
+            fi
+        done
+    else
+        emit_info "No Live OS partitions selected."
+    fi
+
+    emit_progress "100" "Master Bench Drive completed"
+    emit_done "Master Multi-Boot Bench Drive built on $target_disk (${#inst_names[@]} installer(s), ${#live_names[@]} Live OS(es), Main '$main_name' ready)."
+}
+
 interactive_menu() {
     while true; do
         banner
@@ -3733,6 +4325,8 @@ Usage:
   macdeploy sysprep-target (--disk </dev/diskN> | --volume </Volumes/Target>) [--drive <path>] [--no-eject] [--yes] [--dry-run]
   macdeploy verify [--drive <path>] [--all | --image <file.dmg>] [--generate-manifests]
   macdeploy logs [--drive <path>] [--limit <N>]
+  macdeploy repair-intel-boot --disk </dev/diskN> [--label <name>] [--no-eject] [--yes] [--dry-run]
+  macdeploy build-master-drive --disk </dev/diskN> --plan <plan.tsv> [--yes] [--dry-run]
 EOF
 }
 
@@ -3760,6 +4354,8 @@ case "$SUBCMD" in
     sysprep-target) cmd_sysprep_target "$@" ;;
     verify) cmd_verify "$@" ;;
     logs) cmd_logs "$@" ;;
+    repair-intel-boot) cmd_repair_intel_boot "$@" ;;
+    build-master-drive) cmd_build_master_drive "$@" ;;
     -h|--help|help) usage ;;
     *) emit_error "Unknown command: $SUBCMD"; usage; exit 1 ;;
 esac

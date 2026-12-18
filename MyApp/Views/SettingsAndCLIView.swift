@@ -30,21 +30,55 @@ struct SettingsAndCLIView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                GroupBox("General Configuration") {
+                GroupBox("General Configuration & Dual Workspace") {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
-                            Text("Active Imaging Drive:")
-                                .frame(width: 150, alignment: .trailing)
-                            Text(controller.activeDrivePath)
+                            Text("Host Mac Workspace:")
+                                .frame(width: 165, alignment: .trailing)
+                            Text(controller.hostWorkspacePath)
                                 .font(.system(.body, design: .monospaced))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                             Spacer()
-                            Button("Change…") { controller.pickDriveFolder() }
-                                .disabled(controller.hasRunningJob)
+                            Button("Change…") { controller.pickHostWorkspaceFolder() }
+                                .disabled(controller.hasRunningJob || controller.isSyncingImages)
                         }
 
                         HStack {
+                            Text("External Imaging Drive:")
+                                .frame(width: 165, alignment: .trailing)
+                            Text(controller.externalDrivePath)
+                                .font(.system(.body, design: .monospaced))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Button("Change…") { controller.pickDriveFolder() }
+                                .disabled(controller.hasRunningJob || controller.isSyncingImages)
+                        }
+
+                        HStack {
+                            Text("Active Library:")
+                                .frame(width: 165, alignment: .trailing)
+                            Picker("Active Library", selection: Binding(
+                                get: { controller.activeWorkspaceMode },
+                                set: { mode in Task { await controller.switchActiveWorkspace(to: mode) } }
+                            )) {
+                                ForEach(WorkspaceMode.allCases) { mode in
+                                    Text(mode.rawValue).tag(mode)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .frame(width: 240)
+                            .disabled(controller.hasRunningJob || controller.isSyncingImages)
+                            Spacer()
+                        }
+
+                        Divider()
+
+                        HStack {
                             Text("Default DMG Format:")
-                                .frame(width: 150, alignment: .trailing)
+                                .frame(width: 165, alignment: .trailing)
                             Picker("Default Format", selection: $controller.defaultFormat) {
                                 ForEach(DMGCompressionFormat.allCases) { fmt in
                                     Text(fmt.displayLabel).tag(fmt)
@@ -55,7 +89,7 @@ struct SettingsAndCLIView: View {
 
                         HStack {
                             Text("Saved Job Logs:")
-                                .frame(width: 150, alignment: .trailing)
+                                .frame(width: 165, alignment: .trailing)
                             Text("\(controller.savedJobLogs.count) archived run(s)")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
@@ -74,13 +108,15 @@ struct SettingsAndCLIView: View {
 
                 GroupBox("macOS Recovery & Host Terminal Quick Reference (Intel Macs)") {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("After clicking 'Deploy App & Recovery CLI to Drive' on the Dashboard, boot any Intel Mac (2013–2020) into macOS Recovery (Command + R), open Terminal, and run:")
+                        Text("After deploying to your External Drive, boot any Intel Mac (2013–2020) into macOS Recovery (Command + R), open Terminal, and run:")
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
                         commandRow(label: "Interactive Recovery Menu", command: driveCLI)
                         commandRow(label: "Auto-Restore Latest OS", command: "\(driveCLI) restore --yes")
                         commandRow(label: "TDM Restore + Locked Erase & Strict Verify", command: "sudo \(driveCLI) tdm --disk /dev/diskN --model MacBookPro16,1 --force-erase-locked --verify --yes")
+                        commandRow(label: "Repair Intel Boot (5s apfs.efi Jumpstart + Bless — Fixes '?' Folder)", command: "sudo \(driveCLI) repair-intel-boot --disk /dev/diskN --yes")
+                        commandRow(label: "Automated Master Multi-Boot Bench Drive Builder", command: "sudo \(driveCLI) build-master-drive --disk /dev/diskN --plan /path/to/plan.tsv --yes")
                         commandRow(label: "ASR Backup Capture (Clean OOBE in Image)", command: "sudo \(driveCLI) backup --drive \(driveQuoted) --source \"/Volumes/Macintosh HD\" --out \(quoted("\(controller.activeDrivePath)/imgs/Sequoia_Master.dmg")) --format ULFO --clean-oobe --yes")
                         commandRow(label: "Hardware & OS Diagnostics", command: "\(driveCLI) info")
                         commandRow(label: "Safe 'Hello' Screen Sysprep (On Target Mac)", command: "sudo \(driveCLI) sysprep --shutdown")
@@ -112,7 +148,7 @@ struct SettingsAndCLIView: View {
                                 .font(.headline)
                             Text("Developed by \(AppMetadata.author)")
                                 .font(.subheadline.weight(.semibold))
-                            Text("Standalone Intel Mac (x86_64) Mixed-Model Parallel Target Disk Mode Restore, Parallel ASR Backup Capture, Resumable Master DMG Downloader, Local .app/.pkg/.dmg Installer & Bootable USB Builder, Locked SSD Security Erase & Batch PDF QC Reporting Engine. Zero third-party dependencies.")
+                            Text("Standalone Intel Mac (x86_64) & Apple Silicon (M-Series) Deployment Workbench: Mixed-Model Parallel Target Disk Mode Restore with Native Intel apfs.efi Jumpstart Embedding, Host↔Drive Two-Way Image Sync, Automated Master Multi-Boot Bench Drive Builder, Parallel ASR Backup Capture, Apple Silicon DFU/VDM & Host Cache, Locked SSD Security Erase & Batch PDF QC Reporting Engine. Zero third-party dependencies.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

@@ -17,12 +17,43 @@ final class AppController {
     var selectedSection: AppSection = .dashboard
     var selectedBackupTab: BackupImagesTab = .library
 
-    // Configuration
+    // Configuration (Dual Workspace: Host Mac + External Drive)
     var activeDrivePath: String {
         didSet {
             UserDefaults.standard.set(activeDrivePath, forKey: "YesRestoreBackup.ActiveDrivePath")
         }
     }
+    var hostWorkspacePath: String {
+        didSet {
+            UserDefaults.standard.set(hostWorkspacePath, forKey: "YesRestoreBackup.HostWorkspacePath")
+        }
+    }
+    var externalDrivePath: String {
+        didSet {
+            UserDefaults.standard.set(externalDrivePath, forKey: "YesRestoreBackup.ExternalDrivePath")
+        }
+    }
+    var hostWorkspaceStatus: HostWorkspaceStatus?
+    var mountedExternalVolumes: [MountedExternalVolumeOption] = []
+    var isSettingUpHost = false
+
+    // Two-Way Sync & Master Drive Builder UI State
+    var showExternalPickerSheet = false
+    var showDeploySyncSheet = false
+    var showMasterDriveBuilderSheet = false
+    var showBatchInstallersSheet = false
+    var syncDirection: SyncDirection = .twoWay
+    var syncCategories: Set<SyncCategory> = [.intelDMGs, .appleSiliconIPSWs]
+    var syncMergeAuditCSV: Bool = true
+    var syncPlan: SyncPlan?
+    var isPlanningSync = false
+    var isSyncingImages = false
+    var syncProgress: SyncProgressUpdate?
+    var syncReport: SyncExecutionReport?
+    var masterInstallers: [MasterInstallerSlot] = []
+    var masterLiveOSes: [MasterLiveOSSlot] = []
+    var isScanningMasterSources = false
+    @ObservationIgnored private let syncCancellationFlag = SyncCancellationBox()
     var defaultFormat: DMGCompressionFormat {
         didSet {
             UserDefaults.standard.set(defaultFormat.rawValue, forKey: "YesRestoreBackup.DefaultDMGFormat")
@@ -102,6 +133,7 @@ final class AppController {
     private let diskService = DiskDiscoveryService()
     private let libraryService = ImageLibraryAndDownloaderService()
     private let auditSyncService = AuditAndSyncService()
+    private let librarySyncService = LibrarySyncService()
     private let permissionService = PermissionManagerService()
     private let updateService = AppUpdateService()
     private let executor = CommandExecutionService()
@@ -109,18 +141,33 @@ final class AppController {
     private let sleepManager = SleepPreventionManager()
 
     init() {
+        let savedHost = UserDefaults.standard.string(forKey: "YesRestoreBackup.HostWorkspacePath")
+        let resolvedHost = (savedHost != nil && !(savedHost ?? "").isEmpty)
+            ? savedHost!
+            : LibrarySyncService.defaultHostWorkspacePath
+        self.hostWorkspacePath = resolvedHost
+
+        let savedExt = UserDefaults.standard.string(forKey: "YesRestoreBackup.ExternalDrivePath")
+        let resolvedExt: String
+        if let savedExt, !savedExt.isEmpty {
+            resolvedExt = savedExt
+        } else if Bundle.main.bundlePath.hasPrefix("/Volumes/") {
+            let comps = Bundle.main.bundlePath.split(separator: "/")
+            resolvedExt = comps.count >= 2 ? "/Volumes/\(comps[1])" : "/Volumes/os"
+        } else {
+            resolvedExt = "/Volumes/os"
+        }
+        self.externalDrivePath = resolvedExt
+
         let savedPath = UserDefaults.standard.string(forKey: "YesRestoreBackup.ActiveDrivePath")
         if let savedPath, !savedPath.isEmpty {
             self.activeDrivePath = savedPath
-        } else if Bundle.main.bundlePath.hasPrefix("/Volumes/") {
-            let comps = Bundle.main.bundlePath.split(separator: "/")
-            if comps.count >= 2 {
-                self.activeDrivePath = "/Volumes/\(comps[1])"
-            } else {
-                self.activeDrivePath = "/Volumes/os"
-            }
+        } else if FileManager.default.fileExists(atPath: resolvedExt) {
+            self.activeDrivePath = resolvedExt
+        } else if LibrarySyncService.hasExistingWorkspace(at: resolvedHost) {
+            self.activeDrivePath = resolvedHost
         } else {
-            self.activeDrivePath = "/Volumes/os"
+            self.activeDrivePath = resolvedExt
         }
 
         if let savedFmt = UserDefaults.standard.string(forKey: "YesRestoreBackup.DefaultDMGFormat"),
@@ -298,7 +345,8 @@ final class AppController {
         async let permissionsTask: Void = refreshPermissions()
         async let disksTask: Void = refreshDisks()
         async let sipTask: Void = refreshSIPStatus()
-        _ = await (preflightTask, imagesTask, localInstallersTask, auditTask, savedLogsTask, permissionsTask, disksTask, sipTask)
+        async let hostExtTask: Void = refreshHostAndExternalState()
+        _ = await (preflightTask, imagesTask, localInstallersTask, auditTask, savedLogsTask, permissionsTask, disksTask, sipTask, hostExtTask)
         await checkForUpdatesIfScheduled()
     }
 
@@ -1994,4 +2042,392 @@ final class AppController {
             }
         }
     }
+
+    // MARK: - Dual Workspace, Host Mac Setup, Two-Way Sync, Master Drive Builder & Intel Boot Repair (v2.4.0)
+
+    var activeWorkspaceMode: WorkspaceMode {
+        let activeNorm = URL(fileURLWithPath: activeDrivePath).standardizedFileURL.path
+        let hostNorm = URL(fileURLWithPath: hostWorkspacePath).standardizedFileURL.path
+        return activeNorm == hostNorm ? .hostMac : .externalDrive
+    }
+
+    func refreshHostAndExternalState() async {
+        async let statusTask = librarySyncService.inspectHostWorkspace(at: hostWorkspacePath)
+        async let volsTask = librarySyncService.listMountedExternalVolumes()
+        let (st, vols) = await (statusTask, volsTask)
+        hostWorkspaceStatus = st
+        mountedExternalVolumes = vols
+    }
+
+    func switchActiveWorkspace(to mode: WorkspaceMode) async {
+        guard !hasRunningJob && !isSyncingImages else { return }
+        switch mode {
+        case .hostMac:
+            if !(hostWorkspaceStatus?.isInitialized ?? false) {
+                await setupOnHostMac(installToApplications: false, switchToHost: true)
+            } else {
+                activeDrivePath = hostWorkspacePath
+                await refreshAll()
+            }
+        case .externalDrive:
+            if FileManager.default.fileExists(atPath: externalDrivePath) {
+                activeDrivePath = externalDrivePath
+                await refreshAll()
+            } else if let first = mountedExternalVolumes.first {
+                externalDrivePath = first.path
+                activeDrivePath = first.path
+                await refreshAll()
+            } else {
+                statusBanner = "No external imaging drive is currently mounted. Connect an external drive or stay in Host Mac Workspace."
+            }
+        }
+    }
+
+    func pickHostWorkspaceFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Select Host Mac Workspace"
+        panel.directoryURL = URL(fileURLWithPath: hostWorkspacePath).deletingLastPathComponent()
+        if panel.runModal() == .OK, let url = panel.url {
+            let wasHostActive = (activeWorkspaceMode == .hostMac)
+            hostWorkspacePath = url.path
+            if wasHostActive {
+                activeDrivePath = url.path
+            }
+            Task {
+                await refreshHostAndExternalState()
+                if wasHostActive { await refreshAll() }
+            }
+        }
+    }
+
+    func openHostWorkspaceInFinder() {
+        let url = URL(fileURLWithPath: hostWorkspacePath, isDirectory: true)
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    func setupOnHostMac(installToApplications: Bool = true, switchToHost: Bool = true) async {
+        guard !isSettingUpHost else { return }
+        isSettingUpHost = true
+        defer { isSettingUpHost = false }
+        do {
+            let msg = try await librarySyncService.setupHostWorkspace(
+                at: hostWorkspacePath,
+                installToApplications: installToApplications
+            )
+            if switchToHost {
+                activeDrivePath = hostWorkspacePath
+            }
+            statusBanner = msg
+            appendConsoleLine("[HOST SETUP] \(msg)", toJobID: selectedJobID)
+            await refreshAll()
+        } catch {
+            statusBanner = "Host Mac setup failed: \(error.localizedDescription)"
+        }
+    }
+
+    func pickExternalDriveFolderForSync() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Select External Drive or Folder"
+        panel.directoryURL = URL(fileURLWithPath: "/Volumes")
+        if panel.runModal() == .OK, let url = panel.url {
+            Task { await selectExternalDestinationAndOpenSync(path: url.path) }
+        }
+    }
+
+    /// Smart Deploy & Sync entry point:
+    /// - Ensures Host Mac Workspace exists.
+    /// - If External Drive isn't mounted or does NOT yet have a Yes Restore & Backup workspace/folder,
+    ///   prompts the user to pick a mounted external volume, specific folder, or Whole-Disk Master Builder.
+    /// - Otherwise builds the live Two-Way Sync Plan and opens the Deploy & Sync Preview Sheet.
+    func beginDeployAndSyncFlow() async {
+        guard !hasRunningJob && !isSyncingImages else {
+            statusBanner = "Wait for active jobs to finish before deploying or syncing."
+            return
+        }
+        if !(hostWorkspaceStatus?.isInitialized ?? false) {
+            await setupOnHostMac(installToApplications: false, switchToHost: false)
+        }
+        await refreshHostAndExternalState()
+
+        let extMounted = FileManager.default.fileExists(atPath: externalDrivePath)
+        let extHasWorkspace = extMounted && LibrarySyncService.hasExistingWorkspace(at: externalDrivePath)
+        let extMatchesHost = URL(fileURLWithPath: externalDrivePath).standardizedFileURL.path
+            == URL(fileURLWithPath: hostWorkspacePath).standardizedFileURL.path
+
+        if !extMounted || !extHasWorkspace || extMatchesHost {
+            showExternalPickerSheet = true
+            return
+        }
+
+        showDeploySyncSheet = true
+        await refreshSyncPlan()
+    }
+
+    func selectExternalDestinationAndOpenSync(path: String) async {
+        externalDrivePath = path
+        showExternalPickerSheet = false
+        showDeploySyncSheet = true
+        await refreshSyncPlan()
+    }
+
+    func refreshSyncPlan() async {
+        guard !isPlanningSync else { return }
+        isPlanningSync = true
+        syncReport = nil
+        defer { isPlanningSync = false }
+        syncPlan = await librarySyncService.buildSyncPlan(
+            hostPath: hostWorkspacePath,
+            drivePath: externalDrivePath,
+            direction: syncDirection,
+            categories: syncCategories
+        )
+    }
+
+    func cancelSync() {
+        syncCancellationFlag.cancel()
+    }
+
+    func runDeployAndSync(deployAppAndCLI: Bool, runImageSync: Bool) async {
+        guard !isSyncingImages && !isDeploying && !hasRunningJob else { return }
+        isSyncingImages = true
+        syncCancellationFlag.reset()
+        syncReport = nil
+        syncProgress = nil
+        sleepManager.beginActivity(reason: "Deploy & Two-Way Image Sync")
+        isPreventingSleep = sleepManager.isPreventingSleep
+        defer {
+            isSyncingImages = false
+            sleepManager.endActivity()
+            isPreventingSleep = sleepManager.isPreventingSleep
+        }
+
+        do {
+            if !(hostWorkspaceStatus?.isInitialized ?? false) {
+                _ = try await librarySyncService.setupHostWorkspace(at: hostWorkspacePath, installToApplications: false)
+            }
+            if deployAppAndCLI {
+                let deployMsg = try await auditSyncService.deployToDrive(targetDrivePath: externalDrivePath)
+                appendConsoleLine("[DEPLOY] \(deployMsg)", toJobID: selectedJobID)
+            }
+        } catch {
+            statusBanner = "Deploy failed: \(error.localizedDescription)"
+            appendConsoleLine("[DEPLOY ERROR] \(error.localizedDescription)", toJobID: selectedJobID)
+            return
+        }
+
+        if runImageSync {
+            if syncPlan == nil {
+                await refreshSyncPlan()
+            }
+            guard let plan = syncPlan else { return }
+            let cancelBox = syncCancellationFlag
+            let report = await librarySyncService.executeSyncPlan(
+                plan,
+                mergeAuditCSV: syncMergeAuditCSV,
+                isCancelled: { cancelBox.isCancelled },
+                onProgress: { [weak self] update in
+                    guard let self else { return }
+                    Task { @MainActor in
+                        self.syncProgress = update
+                    }
+                },
+                onLog: { [weak self] line in
+                    guard let self else { return }
+                    Task { @MainActor in
+                        self.appendConsoleLine(line, toJobID: self.selectedJobID)
+                    }
+                }
+            )
+            syncReport = report
+            let bytesText = ByteCountFormatter.string(fromByteCount: report.bytesTransferred, countStyle: .file)
+            if report.wasCancelled {
+                statusBanner = "Two-way sync cancelled (temporary staging files cleaned)."
+            } else if !report.errors.isEmpty {
+                statusBanner = "Sync completed with \(report.errors.count) warning(s): \(report.copiedToDriveCount) → Drive, \(report.copiedToHostCount) → Host (\(bytesText))."
+            } else {
+                statusBanner = "Deploy & Sync complete: \(report.copiedToDriveCount) image(s) → External Drive, \(report.copiedToHostCount) image(s) → Host Mac (\(bytesText))."
+            }
+            auditSyncService.postNotification(
+                title: AppMetadata.appName,
+                body: statusBanner ?? "Deploy & Two-Way Sync finished."
+            )
+        } else {
+            statusBanner = "Deployed standalone App & Recovery CLI to \(externalDrivePath)."
+        }
+
+        await refreshAll()
+        await appleSilicon.refreshAll(drivePath: activeDrivePath)
+        await refreshSyncPlan()
+    }
+
+    // MARK: - Master Bench Drive Builder & Batch Existing-Partition Installers
+
+    func prepareMasterDriveBuilder() async {
+        isScanningMasterSources = true
+        defer { isScanningMasterSources = false }
+        if !(hostWorkspaceStatus?.isInitialized ?? false) {
+            await setupOnHostMac(installToApplications: false, switchToHost: false)
+        }
+        async let disksTask: Void = refreshDisks()
+        let altRoot = URL(fileURLWithPath: activeDrivePath).standardizedFileURL.path != URL(fileURLWithPath: hostWorkspacePath).standardizedFileURL.path ? activeDrivePath : nil
+        async let instTask = librarySyncService.scanInstallersForMasterDrive(
+            hostWorkspacePath: hostWorkspacePath,
+            extraSearchRoot: altRoot,
+            extraURLs: savedLocalInstallerPaths.map { URL(fileURLWithPath: $0) }
+        )
+        async let liveTask = librarySyncService.scanLiveOSImagesForMasterDrive(
+            hostWorkspacePath: hostWorkspacePath,
+            extraSearchRoot: altRoot
+        )
+        let (_, insts, lives) = await (disksTask, instTask, liveTask)
+        masterInstallers = insts
+        masterLiveOSes = lives
+    }
+
+    func addCustomInstallerToMasterBuilder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        var types: [UTType] = [.applicationBundle, .diskImage]
+        if let pkgType = UTType(filenameExtension: "pkg") { types.append(pkgType) }
+        panel.allowedContentTypes = types
+        panel.prompt = "Add macOS Installer(s)"
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            Task {
+                await addLocalInstallerURLs(panel.urls)
+                await prepareMasterDriveBuilder()
+            }
+        }
+    }
+
+    func startMasterDriveBuild(
+        targetDisk: ConnectedDiskInfo,
+        mainVolumeName: String,
+        mainFS: MasterMainFSFormat,
+        useRemainderForMain: Bool,
+        mainExplicitGB: Int,
+        installers: [MasterInstallerSlot],
+        liveOSes: [MasterLiveOSSlot],
+        syncIntelDMGs: Bool,
+        syncAppleSiliconIPSWs: Bool,
+        syncLocalInstallers: Bool
+    ) async {
+        // Gather sync file pairs from Host Workspace
+        var syncPairs: [(relativePath: String, sourcePath: String)] = []
+        let fm = FileManager.default
+        let hostRoot = URL(fileURLWithPath: hostWorkspacePath, isDirectory: true)
+
+        func collect(_ sub: String, exts: Set<String>, includeJSON: Bool) {
+            let dir = hostRoot.appendingPathComponent(sub, isDirectory: true)
+            guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return }
+            for u in urls {
+                let name = u.lastPathComponent
+                if name.hasPrefix(".") || name.hasSuffix(".yes_sync_part") { continue }
+                let ext = u.pathExtension.lowercased()
+                if exts.contains(ext) {
+                    syncPairs.append(("\(sub)/\(name)", u.path))
+                    if includeJSON && ext == "dmg" {
+                        let jsonURL = u.deletingPathExtension().appendingPathExtension("json")
+                        if fm.fileExists(atPath: jsonURL.path) {
+                            syncPairs.append(("\(sub)/\(jsonURL.lastPathComponent)", jsonURL.path))
+                        }
+                    }
+                }
+            }
+        }
+
+        if syncIntelDMGs { collect("imgs", exts: ["dmg"], includeJSON: true) }
+        if syncAppleSiliconIPSWs { collect("ipsw", exts: ["ipsw"], includeJSON: false) }
+        if syncLocalInstallers { collect("installers", exts: ["app", "pkg", "dmg"], includeJSON: false) }
+
+        do {
+            let planURL = try LibrarySyncService.writeMasterDrivePlanTSV(
+                mainVolumeName: mainVolumeName,
+                mainFS: mainFS,
+                useRemainderForMain: useRemainderForMain,
+                mainExplicitGB: mainExplicitGB,
+                appBundlePath: Bundle.main.bundleURL.path,
+                installers: installers,
+                liveOSes: liveOSes,
+                syncPairs: syncPairs
+            )
+            showMasterDriveBuilderSheet = false
+            await executeEngineJob(
+                title: "Master Bench Drive -> \(targetDisk.id)",
+                arguments: ["build-master-drive", "--disk", targetDisk.deviceNode, "--plan", planURL.path, "--yes"],
+                requiresAdmin: !dryRunMode,
+                category: .maintenance,
+                resourceKey: "disk:\(targetDisk.id)",
+                targetDiskID: targetDisk.id,
+                allowConcurrent: false
+            )
+            try? fm.removeItem(at: planURL)
+        } catch {
+            statusBanner = "Failed to generate Master Drive plan: \(error.localizedDescription)"
+        }
+    }
+
+    func runBatchExistingPartitionInstallers(pairs: [(installerPath: String, volumePath: String, label: String)]) async {
+        guard !pairs.isEmpty else { return }
+        showBatchInstallersSheet = false
+        for pair in pairs {
+            await executeEngineJob(
+                title: "Installer -> \(pair.label)",
+                arguments: [
+                    "create-usb",
+                    "--installer", pair.installerPath,
+                    "--volume", pair.volumePath,
+                    "--drive", activeDrivePath,
+                    "--yes"
+                ],
+                requiresAdmin: !dryRunMode,
+                category: .maintenance,
+                resourceKey: "vol:\(pair.volumePath)",
+                targetDiskID: nil,
+                allowConcurrent: false
+            )
+        }
+    }
+
+    /// 5-second standalone Intel APFS EFI Jumpstart (apfs.efi) embed + Preboot bless repair
+    /// Fixes 2013-2017 Non-T2 Intel Macs (e.g. MacBookPro14,2) showing '?' folder / empty Option boot menu.
+    func repairIntelBoot(disk: ConnectedDiskInfo, label: String = "Macintosh HD", autoEject: Bool = true) async {
+        var args = ["repair-intel-boot", "--disk", disk.deviceNode, "--yes"]
+        if !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args.append(contentsOf: ["--label", label])
+        }
+        if !autoEject {
+            args.append("--no-eject")
+        }
+        await executeEngineJob(
+            title: "Repair Intel Boot (apfs.efi) -> \(disk.id)",
+            arguments: args,
+            requiresAdmin: !dryRunMode,
+            category: .maintenance,
+            resourceKey: "disk:\(disk.id)",
+            targetDiskID: disk.id,
+            allowConcurrent: true
+        )
+    }
+
+}
+
+private nonisolated final class SyncCancellationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+    func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+    func reset() { lock.lock(); cancelled = false; lock.unlock() }
 }

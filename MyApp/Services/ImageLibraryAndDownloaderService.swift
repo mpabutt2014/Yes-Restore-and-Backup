@@ -150,29 +150,32 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
     /// skipping any staging file whose owning process PID is still alive.
     nonisolated static func findStaleStagingItems(inDrive drivePath: String) -> (urls: [URL], totalBytes: Int64) {
         let fm = FileManager.default
-        let imgsURL = URL(fileURLWithPath: drivePath, isDirectory: true).appendingPathComponent("imgs", isDirectory: true)
-        guard let entries = try? fm.contentsOfDirectory(
-            at: imgsURL,
-            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
-            options: []
-        ) else {
-            return ([], 0)
-        }
+        let rootURL = URL(fileURLWithPath: drivePath, isDirectory: true)
+        let subDirs = ["imgs", "ipsw", "installers"].map { rootURL.appendingPathComponent($0, isDirectory: true) }
 
         var matched: [URL] = []
         var totalSize: Int64 = 0
 
-        for url in entries {
-            let name = url.lastPathComponent
-            let isStaleTemp = name.hasPrefix(".yes_stage_")
-                || name.hasPrefix(".yes_installer_stage_")
-                || name.hasPrefix(".yes_pkg_stage_")
-                || name.hasPrefix(".yes_master_dl_")
-                || (name.hasPrefix(".") && name.contains("_recompress_") && name.hasSuffix(".dmg"))
-            guard isStaleTemp else { continue }
-            if stagingItemHasLiveOwnerProcess(name) { continue }
-            matched.append(url)
-            totalSize += directoryOrFileSize(at: url)
+        for dirURL in subDirs {
+            guard let entries = try? fm.contentsOfDirectory(
+                at: dirURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
+                options: []
+            ) else { continue }
+
+            for url in entries {
+                let name = url.lastPathComponent
+                let isStaleTemp = name.hasPrefix(".yes_stage_")
+                    || name.hasPrefix(".yes_installer_stage_")
+                    || name.hasPrefix(".yes_pkg_stage_")
+                    || name.hasPrefix(".yes_master_dl_")
+                    || name.hasSuffix(".yes_sync_part")
+                    || (name.hasPrefix(".") && name.contains("_recompress_") && name.hasSuffix(".dmg"))
+                guard isStaleTemp else { continue }
+                if stagingItemHasLiveOwnerProcess(name) { continue }
+                matched.append(url)
+                totalSize += directoryOrFileSize(at: url)
+            }
         }
         return (matched, totalSize)
     }

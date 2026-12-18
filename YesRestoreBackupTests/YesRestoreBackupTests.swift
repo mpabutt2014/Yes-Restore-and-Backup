@@ -938,7 +938,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.3.0\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.4.0\""))
         #expect(scriptSource.contains("whole_disk_node()"))
         #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
@@ -1011,7 +1011,7 @@ struct YesRestoreBackupTests {
         let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         #expect(recoverySource.hasPrefix("#!/bin/bash"))
-        #expect(recoverySource.contains("ENGINE_VERSION=\"2.3.0\""))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"2.4.0\""))
         #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
         #expect(!recoverySource.contains("exec /bin/zsh"))
         #expect(!recoverySource.contains("${0:A"))
@@ -1314,7 +1314,7 @@ struct YesRestoreBackupTests {
         #expect(rc == 0)
         let lines = outLock.withLock { $0 }
         #expect(lines.contains(where: { $0.contains("44 models mapped") }))
-        #expect(lines.contains(where: { $0.contains("v2.3.0") }))
+        #expect(lines.contains(where: { $0.contains("v2.4.0") }))
     }
 
     @Test func imageLibrarySelfImportSafetyRenameTraversalAndSHA256() async throws {
@@ -1589,7 +1589,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.3.0\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.4.0\""))
         #expect(macdeploySrc.contains("block_clone_apfs_gpt_fallback()"))
         #expect(macdeploySrc.contains("find_apfs_system_volume_in_container()"))
         #expect(macdeploySrc.contains("find_apfs_data_volume_in_container()"))
@@ -1598,7 +1598,7 @@ struct YesRestoreBackupTests {
         #expect(macdeploySrc.contains("dmg_is_udrw"))
         #expect(!macdeploySrc.contains("${synth_dev:+/dev/$synth_dev}${synth_dev:-none}"))
 
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.3.0\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.4.0\""))
         #expect(recoverySrc.contains("/bin/dd if=\"/dev/r${phys_id}\" of=\"/dev/r${target_id}\" bs=4m"))
         #expect(recoverySrc.contains("diskutil apfs resizeContainer"))
         #expect(recoverySrc.contains("GUID_partition_scheme"))
@@ -1621,8 +1621,8 @@ struct YesRestoreBackupTests {
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         // 1. Both scripts are bumped to 2.2.9 and prefer non-destructive -shadow attach before -readonly
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.3.0\""))
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.3.0\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.4.0\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.4.0\""))
         let shadowIdx = try #require(macdeploySrc.range(of: "-shadow \"$shadow_file\" -nomount")?.lowerBound)
         let readonlyIdx = try #require(macdeploySrc.range(of: "-readonly -nomount", range: shadowIdx..<macdeploySrc.endIndex)?.lowerBound)
         #expect(shadowIdx < readonlyIdx)
@@ -1674,7 +1674,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
 
         // 1. Verify subcommand & version exist
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.3.0\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.4.0\""))
         #expect(macdeploySrc.contains("cmd_sysprep_target()"))
         #expect(macdeploySrc.contains("sysprep-target) cmd_sysprep_target"))
 
@@ -2236,5 +2236,301 @@ struct YesRestoreBackupTests {
             arguments: ["-f", "-c", harness, "--", macdeployURL.path]
         ) { _ in }
         #expect(rc == 0)
+    }
+
+    // MARK: - v2.4.0 Intel apfs.efi Jumpstart Embed, Dual Workspace Two-Way Sync & Master Drive Builder Tests
+
+    @Test func v240ApfsEfiJumpstartEmbedFsckAndRepairBootPass() async throws {
+        let appBundle = Bundle(for: AppController.self)
+        let macdeployURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
+        let helperURL = try #require(appBundle.url(forResource: "yes-apfs-efi-embed", withExtension: nil))
+        let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
+
+        // 1. Verify bundled yes-apfs-efi-embed is executable and Universal (arm64 + x86_64)
+        #expect(FileManager.default.isExecutableFile(atPath: helperURL.path))
+        let executor = CommandExecutionService()
+        let archLock = OSAllocatedUnfairLock(initialState: "")
+        let lipoRC = await executor.runUnprivileged(
+            executable: "/usr/bin/lipo",
+            arguments: ["-info", helperURL.path]
+        ) { ev in
+            if case .rawLine(let line) = ev { archLock.withLock { $0 += line + "\n" } }
+        }
+        #expect(lipoRC == 0)
+        let archStr = archLock.withLock { $0 }
+        #expect(archStr.contains("arm64") && archStr.contains("x86_64"))
+
+        // 2. Verify macdeploy.sh wires ensure_intel_apfs_efi_and_bless into perform_asr_restore, cmd_backup, and cmd_repair_intel_boot
+        #expect(macdeploySrc.contains("ensure_intel_apfs_efi_and_bless()"))
+        #expect(macdeploySrc.contains("cmd_repair_intel_boot()"))
+        #expect(macdeploySrc.contains("repair-intel-boot) cmd_repair_intel_boot"))
+        #expect(macdeploySrc.contains("--noapfsdriver"))
+
+        // 3. Live isolated /tmp APFS sparseimage test: embed synthetic MZ PE/COFF EFI payload -> fsck_apfs -n MUST pass with 0 errors and check EFI jumpstart record
+        let harness = #"""
+        set -euo pipefail
+        WORK="$(/usr/bin/mktemp -d /tmp/yes_v240_efi_test_XXXXXX)"
+        ATTACHED_DEV=""
+        cleanup() {
+            if [[ -n "$ATTACHED_DEV" ]]; then
+                /usr/bin/hdiutil detach "$ATTACHED_DEV" -force >/dev/null 2>&1 || true
+            fi
+            /bin/rm -rf "$WORK"
+        }
+        trap cleanup EXIT
+
+        IMG="$WORK/apfs_test.dmg"
+        EFI="$WORK/apfs.efi"
+        /usr/bin/python3 -c 'import sys; d=bytearray(690680); d[0:2]=b"MZ"; d[60:64]=(128).to_bytes(4,"little"); d[128:132]=b"PE\0\0"; open(sys.argv[1],"wb").write(d)' "$EFI"
+        /usr/bin/hdiutil create -size 128m -fs APFS -volname TestAPFS -layout GPTSPUD -type UDIF "$IMG" >/dev/null
+        ATTACH_OUT="$(/usr/bin/hdiutil attach -nomount "$IMG")"
+        ATTACHED_DEV="$(printf "%s\n" "$ATTACH_OUT" | /usr/bin/awk '/GUID_partition_scheme/{print $1; exit}')"
+        APFS_SLICE="$(printf "%s\n" "$ATTACH_OUT" | /usr/bin/awk '/Apple_APFS/{print $1; exit}')"
+        [[ -n "$ATTACHED_DEV" && -n "$APFS_SLICE" ]]
+
+        # Pre-check reports NOT_EMBEDDED (returns exit 1 when not embedded)
+        PRE="$("$1" --check "$APFS_SLICE" || true)"
+        [[ "$PRE" == *"STATUS=MISSING"* ]]
+
+        # Embed apfs.efi into APFS container superblock + spaceman bitmap
+        "$1" --device "$APFS_SLICE" --efi "$EFI" >/dev/null
+
+        # Post-check reports EMBEDDED (exit 0)
+        POST="$("$1" --check "$APFS_SLICE")"
+        [[ "$POST" == *"STATUS=EMBEDDED"* ]]
+
+        # Apple's own fsck_apfs MUST validate the EFI jumpstart record with zero errors/overallocation
+        FSCK_OUT="$(/sbin/fsck_apfs -n "$APFS_SLICE" 2>&1)"
+        [[ "$FSCK_OUT" == *"Checking the EFI jumpstart record"* ]]
+        [[ "$FSCK_OUT" == *"appears to be OK"* ]]
+        [[ "$FSCK_OUT" != *"overallocation"* ]]
+
+        # Negative safety check: repair-intel-boot MUST refuse Host root disk (/dev/disk0)
+        if /bin/zsh -f "$2" repair-intel-boot --disk /dev/disk0 --yes --dry-run >/dev/null 2>&1; then
+            exit 97
+        fi
+        """#
+        let liveRC = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", "-c", harness, "--", helperURL.path, macdeployURL.path]
+        ) { _ in }
+        #expect(liveRC == 0)
+    }
+
+    @Test func v240HostSetupTwoWaySyncConflictAtomicAndCSVMerge() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("YesV240Sync-\(UUID().uuidString)", isDirectory: true)
+        let hostDir = tempRoot.appendingPathComponent("HostWorkspace", isDirectory: true)
+        let driveDir = tempRoot.appendingPathComponent("ExternalDrive", isDirectory: true)
+        try fm.createDirectory(at: driveDir.appendingPathComponent("imgs", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: driveDir.appendingPathComponent("logs", isDirectory: true), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let syncService = LibrarySyncService()
+
+        // 1. Initialize Host Mac Workspace (without touching /Applications during unit test)
+        _ = try await syncService.setupHostWorkspace(at: hostDir.path, installToApplications: false)
+        #expect(LibrarySyncService.hasExistingWorkspace(at: hostDir.path))
+        #expect(fm.isExecutableFile(atPath: hostDir.appendingPathComponent("macdeploy").path))
+
+        // 2. Populate test images: Host-only (+json), Drive-only, Identical, and Conflict
+        let hostImgs = hostDir.appendingPathComponent("imgs", isDirectory: true)
+        let driveImgs = driveDir.appendingPathComponent("imgs", isDirectory: true)
+
+        try Data("SEQUOIA_HOST_DATA".utf8).write(to: hostImgs.appendingPathComponent("Sequoia.dmg"))
+        try Data("{\"osName\":\"Sequoia\"}".utf8).write(to: hostImgs.appendingPathComponent("Sequoia.json"))
+
+        try Data("VENTURA_DRIVE_DATA".utf8).write(to: driveImgs.appendingPathComponent("Ventura.dmg"))
+
+        let samePayload = Data(repeating: 0x5A, count: 4096)
+        try samePayload.write(to: hostImgs.appendingPathComponent("Monterey.dmg"))
+        try samePayload.write(to: driveImgs.appendingPathComponent("Monterey.dmg"))
+
+        try Data("SONOMA_HOST_VERSION_A".utf8).write(to: hostImgs.appendingPathComponent("Sonoma.dmg"))
+        try Data("SONOMA_DRIVE_VERSION_B_DIFFERENT".utf8).write(to: driveImgs.appendingPathComponent("Sonoma.dmg"))
+
+        // Populate overlapping Audit CSVs on both sides
+        let header = "Timestamp,Mode,Serial,ModelID,ModelName,CPU,RAM_GB,SSD,SMART,BatteryCycles,Image,OSLabel,DurationSeconds,Status,Notes\n"
+        let sharedRow = "2026-12-01T10:00:00Z,TDM,C02SHARED,MacBookPro16,1,MBP16,i9,16,512,Verified,50,Sequoia.dmg,Sequoia,180,SUCCESS,OK\n"
+        let hostOnlyRow = "2026-12-02T11:00:00Z,TDM,C02HOST01,MacBookPro15,1,MBP15,i7,16,512,Verified,60,Sequoia.dmg,Sequoia,190,SUCCESS,Host\n"
+        let driveOnlyRow = "2026-12-03T12:00:00Z,Recovery,C02DRIVE1,MacBookPro14,2,MBP14,i5,8,256,Verified,80,Ventura.dmg,Ventura,170,SUCCESS,Drive\n"
+        try (header + sharedRow + hostOnlyRow).write(to: hostDir.appendingPathComponent("logs/restore_history.csv"), atomically: true, encoding: .utf8)
+        try (header + sharedRow + driveOnlyRow).write(to: driveDir.appendingPathComponent("logs/restore_history.csv"), atomically: true, encoding: .utf8)
+
+        // 3. Self-sync guard blocks identical paths
+        let selfPlan = await syncService.buildSyncPlan(
+            hostPath: hostDir.path,
+            drivePath: hostDir.path,
+            direction: .twoWay,
+            categories: [.intelDMGs]
+        )
+        #expect(selfPlan.selfSyncBlockedReason != nil)
+        #expect(selfPlan.canExecute == false)
+
+        // 4. Build genuine Two-Way Sync plan & verify classification
+        var plan = await syncService.buildSyncPlan(
+            hostPath: hostDir.path,
+            drivePath: driveDir.path,
+            direction: .twoWay,
+            categories: [.intelDMGs]
+        )
+        #expect(plan.selfSyncBlockedReason == nil)
+        #expect(plan.items.first(where: { $0.fileName == "Sequoia.dmg" })?.action == .copyHostToDrive)
+        #expect(plan.items.first(where: { $0.fileName == "Ventura.dmg" })?.action == .copyDriveToHost)
+        #expect(plan.items.first(where: { $0.fileName == "Monterey.dmg" })?.action == .alreadyInSync)
+        let conflictIdx = try #require(plan.items.firstIndex(where: { $0.fileName == "Sonoma.dmg" }))
+        #expect(plan.items[conflictIdx].action == .conflict)
+        plan.items[conflictIdx].conflictChoice = .keepBoth
+
+        // 5. Execute Two-Way Sync + CSV Merge
+        let report = await syncService.executeSyncPlan(
+            plan,
+            mergeAuditCSV: true,
+            isCancelled: { false },
+            onProgress: { _ in },
+            onLog: { _ in }
+        )
+        #expect(report.wasCancelled == false)
+        #expect(report.errors.isEmpty)
+        #expect(report.copiedToDriveCount == 2) // Sequoia.dmg + Sonoma (from Host).dmg
+        #expect(report.copiedToHostCount == 2)  // Ventura.dmg + Sonoma (from Drive).dmg
+        #expect(report.mergedAuditRows == 2)    // 1 new row for Host + 1 new row for Drive
+
+        // Verify files, companion JSON, Keep Both copies, zero auto-deletes, and zero .yes_sync_part files
+        #expect(fm.fileExists(atPath: driveImgs.appendingPathComponent("Sequoia.dmg").path))
+        #expect(fm.fileExists(atPath: driveImgs.appendingPathComponent("Sequoia.json").path))
+        #expect(fm.fileExists(atPath: hostImgs.appendingPathComponent("Ventura.dmg").path))
+        #expect(fm.fileExists(atPath: driveImgs.appendingPathComponent("Sonoma (from Host).dmg").path))
+        #expect(fm.fileExists(atPath: hostImgs.appendingPathComponent("Sonoma (from Drive).dmg").path))
+        #expect(fm.fileExists(atPath: hostImgs.appendingPathComponent("Sonoma.dmg").path))
+        #expect(fm.fileExists(atPath: driveImgs.appendingPathComponent("Sonoma.dmg").path))
+
+        let mergedHostEntries = AuditAndSyncService.parseAuditCSV(try String(contentsOf: hostDir.appendingPathComponent("logs/restore_history.csv"), encoding: .utf8))
+        let mergedDriveEntries = AuditAndSyncService.parseAuditCSV(try String(contentsOf: driveDir.appendingPathComponent("logs/restore_history.csv"), encoding: .utf8))
+        #expect(mergedHostEntries.count == 3)
+        #expect(mergedDriveEntries.count == 3)
+
+        // 6. Verify cancellation leaves zero .yes_sync_part temp files & free-space guard blocks oversubscribed plans
+        try Data("CANCEL_ME".utf8).write(to: hostImgs.appendingPathComponent("CancelTest.dmg"))
+        let cancelPlan = await syncService.buildSyncPlan(hostPath: hostDir.path, drivePath: driveDir.path, direction: .hostToDrive, categories: [.intelDMGs])
+        let cancelRep = await syncService.executeSyncPlan(cancelPlan, mergeAuditCSV: false, isCancelled: { true }, onProgress: { _ in }, onLog: { _ in })
+        #expect(cancelRep.wasCancelled == true)
+        let driveContents = (try? fm.contentsOfDirectory(atPath: driveImgs.path)) ?? []
+        #expect(!driveContents.contains(where: { $0.hasSuffix(".yes_sync_part") }))
+
+        let tightPlan = SyncPlan(
+            hostPath: hostDir.path,
+            drivePath: driveDir.path,
+            direction: .hostToDrive,
+            items: cancelPlan.items,
+            hostAvailableBytes: 100_000_000_000,
+            driveAvailableBytes: 1_000_000_000,
+            hostReserveBytes: 25_000_000_000,
+            driveReserveBytes: 5_000_000_000,
+            selfSyncBlockedReason: nil
+        )
+        #expect(tightPlan.hasEnoughDriveSpace == false)
+        #expect(tightPlan.canExecute == false)
+    }
+
+    @Test func v240MasterDriveAutoSizingCollisionGuardAndDryRun() async throws {
+        let installers = [
+            MasterInstallerSlot(
+                id: "inst1", displayName: "Install macOS Ventura", partitionName: "Inst_Ventura",
+                sourcePath: "/Applications/Install macOS Ventura.app", sourceSizeBytes: 12_500_000_000,
+                recommendedGB: 18, allocatedGB: 18, requiresRosettaOnArm64: false, isSelected: true
+            ),
+            MasterInstallerSlot(
+                id: "inst2", displayName: "Install macOS Sequoia", partitionName: "Inst_Sequoia",
+                sourcePath: "/Applications/Install macOS Sequoia.app", sourceSizeBytes: 15_000_000_000,
+                recommendedGB: 18, allocatedGB: 18, requiresRosettaOnArm64: false, isSelected: true
+            )
+        ]
+        let liveOSes = [
+            MasterLiveOSSlot(
+                id: "live1", displayName: "Ventura.dmg", partitionName: "Live_Ventura",
+                bootLabel: "LiveOS Ventura", dmgPath: "/tmp/Ventura.dmg", dmgFileSizeBytes: 16_000_000_000,
+                estimatedRestoredBytes: 28_000_000_000, recommendedGB: 45, allocatedGB: 45, isSelected: true
+            ),
+            MasterLiveOSSlot(
+                id: "live2", displayName: "Monterey.dmg", partitionName: "Live_Monterey",
+                bootLabel: "LiveOS Monterey", dmgPath: "/tmp/Monterey.dmg", dmgFileSizeBytes: 15_000_000_000,
+                estimatedRestoredBytes: 26_000_000_000, recommendedGB: 45, allocatedGB: 45, isSelected: true
+            )
+        ]
+
+        // 1. Auto-detect 500 GB physical disk fits cleanly (usable 498 - 36 - 90 = 372 GB main 'os')
+        let autoFit = LibrarySyncService.computeMasterDriveSpaceSummary(
+            physicalDiskBytes: 500_000_000_000,
+            customBudgetGB: nil,
+            installers: installers,
+            liveOSes: liveOSes,
+            syncBytes: 50_000_000_000
+        )
+        #expect(autoFit.isValid == true)
+        #expect(autoFit.physicalDiskGB == 498)
+        #expect(autoFit.installersTotalGB == 36)
+        #expect(autoFit.liveOSTotalGB == 90)
+        #expect(autoFit.remainingMainOSGB == 372)
+
+        // 2. Oversubscribed custom budget rejected cleanly
+        let tooTight = LibrarySyncService.computeMasterDriveSpaceSummary(
+            physicalDiskBytes: 500_000_000_000,
+            customBudgetGB: 150,
+            installers: installers,
+            liveOSes: liveOSes,
+            syncBytes: 50_000_000_000
+        )
+        #expect(tooTight.isValid == false)
+        #expect(tooTight.validationMessage.contains("Short by"))
+
+        // 3. Custom budget exceeding physical disk rejected
+        let overPhys = LibrarySyncService.computeMasterDriveSpaceSummary(
+            physicalDiskBytes: 500_000_000_000,
+            customBudgetGB: 900,
+            installers: installers,
+            liveOSes: liveOSes,
+            syncBytes: 10_000_000_000
+        )
+        #expect(overPhys.isValid == false)
+        #expect(overPhys.validationMessage.contains("exceeds usable disk capacity"))
+
+        // 4. TSV plan generator produces valid MAIN_OS, INSTALLER, LIVE_OS, and SYNC_FILE rows
+        let planURL = try LibrarySyncService.writeMasterDrivePlanTSV(
+            mainVolumeName: "os",
+            mainFS: .jhfsPlus,
+            useRemainderForMain: true,
+            mainExplicitGB: 372,
+            appBundlePath: "/Applications/Yes Restore & Backup.app",
+            installers: installers,
+            liveOSes: liveOSes,
+            syncPairs: [("imgs/Ventura.dmg", "/tmp/Ventura.dmg")]
+        )
+        defer { try? FileManager.default.removeItem(at: planURL) }
+        let planText = try String(contentsOf: planURL, encoding: .utf8)
+        #expect(planText.contains("MAIN_OS\tos\tJHFS+\tR\t"))
+        #expect(planText.contains("INSTALLER\tInst_Ventura\t18\t"))
+        #expect(planText.contains("LIVE_OS\tLive_Ventura\t45\t/tmp/Ventura.dmg\tLiveOS Ventura"))
+        #expect(planText.contains("SYNC_FILE\timgs/Ventura.dmg\t/tmp/Ventura.dmg"))
+
+        // 5. Verify macdeploy.sh build-master-drive & restore_live_os_partition safety locks (no whole-disk dd, calls ensure_intel_apfs_efi_and_bless, refuses /dev/disk0)
+        let appBundle = Bundle(for: AppController.self)
+        let macdeployURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
+        let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
+
+        let liveStart = try #require(macdeploySrc.range(of: "restore_live_os_partition() {")?.lowerBound)
+        let liveEnd = try #require(macdeploySrc.range(of: "cmd_build_master_drive() {", range: liveStart..<macdeploySrc.endIndex)?.lowerBound)
+        let liveFn = String(macdeploySrc[liveStart..<liveEnd])
+        #expect(liveFn.contains("run_asr_attempt_with_efi_guard"))
+        #expect(liveFn.contains("ensure_intel_apfs_efi_and_bless"))
+        #expect(!liveFn.contains("block_clone_apfs_gpt_fallback"))
+        #expect(!liveFn.contains("/bin/dd"))
+
+        let executor = CommandExecutionService()
+        let bootBlockRC = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", macdeployURL.path, "build-master-drive", "--disk", "/dev/disk0", "--plan", planURL.path, "--yes", "--dry-run"]
+        ) { _ in }
+        #expect(bootBlockRC != 0)
     }
 }

@@ -2,8 +2,8 @@
 
 **Standalone Intel Mac (`x86_64`) & Apple Silicon (`M1`–`M4`) macOS Restore, 1-Click DFU / Restart VDM Control, `!` iBoot Recovery Rescue, Parallel Target Disk Mode, Target Disk Sysprep ("Hello" Screen), APFS SSV Backup & Recovery CLI Workbench**
 
-> **Version:** `2.3.2`  
-> **Latest Release:** [GitHub Releases (`v2.3.2`)](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/latest)  
+> **Version:** `2.4.0`  
+> **Latest Release:** [GitHub Releases (`v2.4.0`)](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/latest)  
 > **Intel-Only Archive Release:** [`v2.2.10 — Intel Only`](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/tag/v2.2.10) (preserved permanently on GitHub Releases)  
 > **Author:** Muhammad Muzammal Ashraf  
 > **Target Hardware:** **Intel Mac Series (`x86_64`)** (44 models, 2013–2020, TDM / Recovery / APFS `.dmg`) **+ Dedicated Isolated Apple Silicon (`M1`–`M4`) Section** (47-model official Apple `120694` DFU port guide, built-in 1-Click `Put Mac into DFU` & `Restart Target Mac` USB-PD VDM engine, 4-Layer `!` iBoot Recovery Rescue, parallel ECID DFU `.ipsw` Restore/Revive, and Zero-USB / Zero-`.app` Host OS Cache Accelerator for Without-DFU restores). **Both Apple Silicon (`arm64`) and Intel (`x86_64`) Macs can run the Host Desktop App**.  
@@ -12,7 +12,23 @@
 
 ---
 
-## What's New in `v2.3.2`
+## What's New in `v2.4.0`
+
+- **CRITICAL Intel Boot Fix (`MacBookPro14,2` & All 2013–2017 Non-T2 Intel Macs — Native `yes-apfs-efi-embed` + `bless --noapfsdriver`):**
+  - **Root Cause Solved:** On macOS 26/27 Apple Silicon hosts, Apple stubbed `APFSContainerEFIEmbed` inside `APFS.framework` to unconditionally return `49197` (`ENOTSUP`), causing `asr` to leave `nx_efi_jumpstart == 0` and skip post-replication Preboot blessing—resulting in a flashing `?` folder and an empty Option (`⌥`) Boot Picker on 2013–2017 Non-T2 Intel Macs.
+  - **Bundled Pure-C Universal `yes-apfs-efi-embed` (`Helpers/yes_apfs_efi_embed.c`):** Zero-dependency `arm64 + x86_64` helper that extracts Apple's own signed `/usr/standalone/i386/apfs.efi` from the restored Intel macOS volume, allocates blocks safely in APFS `spaceman` (64 MB to 16 TB+ containers, CAB+CIB aware), writes the official `nx_efi_jumpstart_t` (`JSDR` v1) record at superblock offset `0x4F8` with Fletcher-64 checksums, runs `/usr/sbin/bless --noapfsdriver --bootefi` on Preboot, and validates the container with `/sbin/fsck_apfs -n` (**zero warnings**). Wired automatically into both `tdm`/`restore` AND `backup`!
+  - **1-Click 5-Second `Repair Intel Boot (apfs.efi + Bless)` Button (`macdeploy repair-intel-boot`):** Non-destructively fixes already-restored Intel Macs stuck on the flashing `?` folder without re-copying macOS.
+- **Host Mac Setup & Dual Workspace (`~/YesRestoreBackup` + `Change…`):**
+  - 1-click **Setup on Host Mac** card on the Dashboard installs the app into `/Applications` (if needed), initializes your local Host Mac Workspace (`~/YesRestoreBackup` by default, changeable via `Change…`), and adds an instant **Host Mac ↔ External Drive** active workspace switcher.
+- **Smart External Drive Picker & Two-Way Image Sync (`Host ↔ Drive`):**
+  - Clicking **Deploy & Sync (Host ↔ Drive)** checks whether your connected external device already has a workspace; if not, it automatically prompts you to select a mounted external volume, choose a folder, or launch the Master Drive Builder.
+  - Pure Swift streamed 4 MB atomic `.yes_sync_part` Two-Way Sync with `< 2 ms` 3-point 64 KB fingerprint conflict detection (`Keep Newer` / `Keep Host` / `Keep Drive` / `Keep Both` / `Skip`), sidecar `.json` manifest pairing, real unallocated free-space reserve guards (`25 GB` Host / `5 GB` Drive), deduplicated append-only `restore_history.csv` merge, live MB/s progress + clean Cancel, and **zero auto-delete**.
+- **Automated Whole-Disk Master Multi-Boot Bench Drive Builder (`macdeploy build-master-drive`) & Non-Destructive Batch Installers:**
+  - Automatically detects your physical external SSD/HDD size (or accepts a custom total GB budget) and dynamically sizes & partitions the drive into **Bootable macOS USB Installers (`JHFS+` via `createinstallmedia`)**, **Bootable Live macOS Systems (`APFS` restored from your own Golden Master `.dmg` images via isolated slice `asr` + `yes-apfs-efi-embed` + `bless --noapfsdriver`)**, and your **Main `os` Imaging Partition (`JHFS+` default or `APFS`, `R` remainder)** with automated App/CLI deployment and image sync in a single-password pipeline.
+  - Includes hard source-vs-target disk collision protection, Rosetta 2 check for older `x86_64`-only `createinstallmedia` binaries, and a non-destructive **Batch Installers** sheet for pre-existing external partitions.
+- **55 Automated Swift Testing Unit & Live Integration Tests:** Including live `/tmp` APFS sparseimage `yes-apfs-efi-embed` + `fsck_apfs -n` validation, full Two-Way Sync + Conflict + Atomic Rollback + CSV Merge tests, and Master Drive Auto-Sizing + Collision Guard tests (**0 errors, 0 compiler warnings**).
+
+### `v2.3.2` Highlights
 
 - **Intel ASR Backup APFS EFI Embed `error 49197` Fix (`v2.3.2`):**
   - **Strict `error 49197` Verification Guard in `cmd_backup`:** Fixes Intel Golden Master `.dmg` backups failing at Step `[4/6]` with `Couldn't embed the APFS EFI driver - error 49197` on Apple Silicon macOS 26/27 Host Macs (Catalina 10.15, Monterey 12, Ventura 13, Sonoma 14, Sequoia 15). When Apple `asr` finishes 100% APFS volume group replication before returning benign `ENOTSUP` (`49197`) on legacy Intel `apfs.efi` embedding, `macdeploy.sh` strictly verifies the staged `System`, `Data`, `Preboot` (`boot.efi`), and `Recovery` volumes and proceeds seamlessly to `hdiutil convert` + `asr imagescan`.
@@ -73,9 +89,10 @@
 | :--- | :--- | :--- | :--- |
 | **`Yes Restore & Backup.app`** | SwiftUI (`arm64` + `x86_64`) | Full macOS 14.0+ (Apple Silicon & Intel Hosts) | Full GUI workbench: Parallel Intel TDM Restore, 1-Click Target Disk Clean Sysprep ("Hello" Screen), Isolated Apple Silicon (M-Series) DFU & No-DFU Host Cache Workbench, 4-Tab Backup/Images/Installers Hub, Combined Intel & M-Series Model Rules, Audit History & PDF QC Certificates, Permissions, Auto Updater |
 | **`yes-vdm-helper`** | Pure C + `IOKit` (`arm64` + `x86_64`) | Apple Silicon Host Macs (macOS 14.0+, SIP ON) | Native zero-dependency AppleHPM USB-PD VDM controller powering 1-Click **`Put Mac into DFU (1-Click)`**, **`Restart Target Mac`**, and read-only Host USB-C port (`RID`) enumeration |
+| **`yes-apfs-efi-embed`** | Pure C (`arm64` + `x86_64`) | Apple Silicon & Intel Host Macs (macOS 14.0+) | Native zero-dependency APFS EFI Jumpstart (`nx_efi_jumpstart` / `JSDR`) embedder that embeds Apple-signed `apfs.efi` + validates with `fsck_apfs` so 2013–2017 Intel Macs boot cleanly from macOS 26/27 Apple Silicon restores |
 | **`/Volumes/<drive>/macdeploy`** | `/bin/bash` smart launcher | Full macOS Terminal & **every** Intel macOS Recovery | Auto-selects `macdeploy.sh` when `/bin/zsh` exists, or transparently falls back to `recovery_restore.sh` (Pure Bash 3.2) on older Recovery images lacking `/bin/zsh` |
-| **`macdeploy.sh`** | `/bin/zsh -f` | Full macOS Terminal & modern macOS Recovery (Catalina 10.15+) | Full **16-command** Intel CLI engine (`v2.3.0`) powering both the GUI and terminal automation |
-| **`recovery_restore.sh`** | `/bin/bash` (Bash 3.2) | **All** Intel macOS Recovery environments (High Sierra 10.13 – Tahoe 26+) | Lightweight Pure Bash 3.2 Intel Recovery fallback (`v2.3.0`) for `menu`, `info`, `restore`, and `logs` |
+| **`macdeploy.sh`** | `/bin/zsh -f` | Full macOS Terminal & modern macOS Recovery (Catalina 10.15+) | Full **18-command** Intel CLI engine (`v2.4.0`) powering both the GUI and terminal automation |
+| **`recovery_restore.sh`** | `/bin/bash` (Bash 3.2) | **All** Intel macOS Recovery environments (High Sierra 10.13 – Tahoe 26+) | Lightweight Pure Bash 3.2 Intel Recovery fallback (`v2.4.0`) for `menu`, `info`, `restore`, and `logs` |
 | **`sysprep.sh`** | `/bin/zsh` | Full macOS (on a freshly prepared Intel master Mac) | Safe OOBE / *"Hello"* screen reset (removes temp user, `.AppleSetupDone`, NVRAM `boot-args`, local snapshots, Trash) without breaking SIP |
 
 ---
@@ -240,14 +257,16 @@ You can invoke the CLI engine from **Terminal.app** on any macOS host in two way
 
 ## Complete CLI Command Reference (`macdeploy` / `macdeploy.sh`)
 
-### Summary Table of All 16 Subcommands (+ Menu & Help)
+### Summary Table of All 18 Subcommands (+ Menu & Help)
 
 | Command | Full macOS | macOS Recovery | Needs `sudo` (Full macOS) | Purpose |
 | :--- | :---: | :---: | :---: | :--- |
 | `macdeploy` *(no args)* | Yes | Yes (Zsh & Bash) | Optional | Launches the interactive technician menu |
 | `info` | Yes | Yes (Zsh & Bash) | No | Displays hardware diagnostics, SMART status, T2 chip, battery cycles, 44-model catalog match & matched `.dmg` |
 | `restore` | Yes* | **Primary** (Zsh & Bash) | Yes | Restores an Intel Mac's internal SSD (or explicit `--target`) using auto-matched or chosen `.dmg` |
-| `tdm` | **Primary** | Yes (Zsh) | Yes | Restores a Target Disk Mode Intel Mac or external SSD (`/dev/diskN`) with full safety locks & options |
+| `tdm` | **Primary** | Yes (Zsh) | Yes | Restores a Target Disk Mode Intel Mac or external SSD (`/dev/diskN`) with full safety locks, `apfs.efi` Jumpstart embed & Preboot bless |
+| `repair-intel-boot` | **Primary** | Yes (Zsh) | Yes | 5-second non-destructive Intel boot repair: embeds `apfs.efi` Jumpstart + `bless --noapfsdriver` + `fsck_apfs` (fixes `?` folder & empty Option menu) |
+| `build-master-drive` | **Primary** | No | Yes | Automated whole-disk Master Multi-Boot Bench Drive builder (USB Installers + Live OS partitions + Main `os` library + sync) |
 | `backup` | **Primary** | Yes (Zsh) | Yes | Captures an APFS SSV `asr`-scanned master `.dmg` + sidecar `.json` manifest (with optional `--clean-oobe`) |
 | `fetch-master` | **Primary** | No | No | Resumable download (`curl -C -`) of a Golden Master `.dmg` via `https://` or `file://` + SHA-256 + `asr imagescan` |
 | `fetch-installer` | **Primary** | No | Optional | Downloads an official `Install macOS *.app` into `/Applications` using Apple `softwareupdate` |

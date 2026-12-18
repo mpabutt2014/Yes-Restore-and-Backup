@@ -486,6 +486,8 @@ nonisolated struct AuditAndSyncService: Sendable {
             }
 
             try fm.createDirectory(at: driveURL.appendingPathComponent("imgs"), withIntermediateDirectories: true)
+            try fm.createDirectory(at: driveURL.appendingPathComponent("ipsw"), withIntermediateDirectories: true)
+            try fm.createDirectory(at: driveURL.appendingPathComponent("installers"), withIntermediateDirectories: true)
             try fm.createDirectory(at: driveURL.appendingPathComponent("logs/jobs"), withIntermediateDirectories: true)
 
             let sourceBundle = Bundle.main.bundleURL
@@ -507,7 +509,7 @@ nonisolated struct AuditAndSyncService: Sendable {
             }
 
             let resourcesURL = destAppURL.appendingPathComponent("Contents/Resources", isDirectory: true)
-            for scriptName in ["macdeploy.sh", "recovery_restore.sh", "sysprep.sh"] {
+            for scriptName in ["macdeploy.sh", "recovery_restore.sh", "sysprep.sh", "yes-vdm-helper", "yes-apfs-efi-embed"] {
                 let scriptURL = resourcesURL.appendingPathComponent(scriptName)
                 if fm.fileExists(atPath: scriptURL.path) {
                     try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
