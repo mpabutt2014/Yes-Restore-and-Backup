@@ -13,14 +13,15 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
     weak var controller: AppController?
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let controller, controller.hasRunningJob, !controller.isUpdating else {
+        guard let controller, (controller.hasRunningJob || controller.appleSilicon.hasRunningJob), !controller.isUpdating else {
             return .terminateNow
         }
 
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Active Imaging or Backup Jobs Are Running"
-        alert.informativeText = "\(controller.runningJobsCount) job(s) are currently running. Quitting now may leave a target drive or backup image incomplete."
+        let totalActive = controller.runningJobsCount + controller.appleSilicon.runningJobs.count + (controller.appleSilicon.isDownloadingIPSW ? 1 : 0)
+        alert.informativeText = "\(totalActive) job(s) are currently running. Quitting now may leave a target drive, M-Series DFU restore, or image incomplete."
         alert.addButton(withTitle: "Keep Running")
         alert.addButton(withTitle: "Cancel Jobs & Quit")
 
@@ -28,6 +29,7 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
         if response == .alertSecondButtonReturn {
             Task { @MainActor in
                 await controller.cancelAllJobs()
+                controller.appleSilicon.cancelAllActive()
                 sender.reply(toApplicationShouldTerminate: true)
             }
             return .terminateLater

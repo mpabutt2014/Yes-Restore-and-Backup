@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version_override:
-        description: "Optional explicit version (e.g. 2.2.10). Leave empty to auto-increment patch."
+        description: "Optional explicit version (e.g. 2.3.0). Leave empty to auto-increment patch."
         required: false
         default: ""
 
@@ -63,9 +63,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Read base major.minor.patch from AppModels.swift (e.g., baseVersion = "2.2.10")
+          # Read base major.minor.patch from AppModels.swift (e.g., baseVersion = "2.3.0")
           BASE_FULL=$(grep -E 'static let baseVersion\s*=' MyApp/Models/AppModels.swift | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/' | head -n 1)
-          BASE_FULL="${BASE_FULL:-2.2.10}"
+          BASE_FULL="${BASE_FULL:-2.3.0}"
           BASE_MAJOR=$(echo "$BASE_FULL" | cut -d. -f1)
           BASE_MINOR=$(echo "$BASE_FULL" | cut -d. -f2)
           BASE_PATCH=$(echo "$BASE_FULL" | cut -d. -f3)
@@ -123,10 +123,10 @@ jobs:
           RECENT_COMMITS=$(git log -n 8 --pretty=format:"- %s (\`%h\`)" )
 
           cat << EOF > release_notes.md
-          ## Yes Restore & Backup v${RELEASE_VERSION}
+          ## Yes Restore & Backup v${RELEASE_VERSION} (Intel + Apple Silicon M-Series)
 
           **Developed by Muhammad Muzammal Ashraf**
-          Standalone Universal macOS App (\`arm64\` + \`x86_64\`) + Bundled Intel Recovery CLI Engine (Zsh + Pure Bash 3.2).
+          Standalone Universal macOS App (\`arm64\` + \`x86_64\`) with strictly isolated Intel TDM/Recovery Engine + Apple Silicon (M1–M4) DFU/VDM/Host-Cache Engine.
 
           ### Latest Change
           - ${COMMIT_MSG} (\`${COMMIT_SHA}\`)
@@ -139,6 +139,8 @@ jobs:
           - **\`Yes-Restore-and-Backup-v${RELEASE_VERSION}-macOS-Universal.dmg\`** — Drag-to-Applications installer + User Guide PDF
           - **\`Yes_Restore_and_Backup_User_Guide.pdf\`** — Complete macOS App & Recovery Environment User Guide
           - **\`update.json\`** & **\`SHA256SUMS.txt\`** — Verified SHA-256 checksums & custom updater manifest
+
+          > **Note:** Previous release **\`v2.2.10\`** is preserved on GitHub Releases as **\`Yes Restore & Backup v2.2.10 — Intel Only\`**.
           EOF
 
       - name: Build Universal macOS App, ZIP & DMG
@@ -166,12 +168,20 @@ jobs:
           APP_CLI="${APP_BUNDLE}/Contents/Resources/macdeploy.sh"
           APP_RECOVERY="${APP_BUNDLE}/Contents/Resources/recovery_restore.sh"
           APP_SYSPREP="${APP_BUNDLE}/Contents/Resources/sysprep.sh"
+          APP_VDM="${APP_BUNDLE}/Contents/Resources/yes-vdm-helper"
           ZIP_FILE="dist/Yes-Restore-and-Backup-v${RELEASE_VERSION}-macOS-Universal.zip"
 
-          # 1. Universal arm64 + x86_64 + valid code signature
+          # 1. Universal arm64 + x86_64 + valid code signature (main app + yes-vdm-helper)
           ARCHS="$(lipo -archs "$APP_BIN")"
           echo "Binary architectures: ${ARCHS}"
           [[ "$ARCHS" == *"arm64"* && "$ARCHS" == *"x86_64"* ]]
+
+          [[ -x "$APP_VDM" ]]
+          VDM_ARCHS="$(lipo -archs "$APP_VDM")"
+          echo "yes-vdm-helper architectures: ${VDM_ARCHS}"
+          [[ "$VDM_ARCHS" == *"arm64"* && "$VDM_ARCHS" == *"x86_64"* ]]
+          "$APP_VDM" list >/dev/null
+
           codesign --verify --deep --strict "$APP_BUNDLE"
 
           # 2. Bundled scripts executable + syntax + smoke tests
@@ -210,17 +220,29 @@ jobs:
           for mid in json_ids:
               assert not mid.startswith("Mac1"), f"Apple Silicon ID leaked: {mid}"
           print(f"Catalog parity OK: {len(json_ids)} Intel models.")
+
+          with open("MyApp/Resources/apple_silicon_models.json") as f:
+              m = json.load(f)
+          m_models = m["models"]
+          assert len(m_models) >= 47, f"Expected >= 47 M-Series models, got {len(m_models)}"
+          print(f"Apple Silicon catalog OK: {len(m_models)} M-Series models.")
           PY
 
-          echo "All Universal binary, checksum, catalog parity & CLI smoke checks passed."
+          echo "All Universal binary, VDM helper, checksum, catalog parity & CLI smoke checks passed."
 
-      - name: Publish new GitHub Release (before pruning old releases)
+      - name: Publish new GitHub Release (preserving v2.2.10 Intel Only)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
           TAG: ${{ steps.version.outputs.tag }}
         run: |
           set -euo pipefail
+
+          # Ensure preserved Intel-Only v2.2.10 release carries the Intel Only title
+          if gh release view "v2.2.10" >/dev/null 2>&1; then
+            echo "Preserving & titling v2.2.10 as Intel Only..."
+            gh release edit "v2.2.10" --title "Yes Restore & Backup v2.2.10 — Intel Only" || true
+          fi
 
           # If re-running the exact same tag, replace it cleanly
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -244,7 +266,7 @@ jobs:
             --notes-file release_notes.md \
             --latest
 
-      - name: Prune older GitHub releases & tags (keeping new release live)
+      - name: Prune older GitHub releases & tags (preserving latest + v2.2.10 Intel Only)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NEW_TAG: ${{ steps.version.outputs.tag }}
@@ -253,7 +275,7 @@ jobs:
           OLD_TAGS=$(gh release list --limit 100 --json tagName --jq '.[].tagName' || true)
           if [[ -n "$OLD_TAGS" ]]; then
             while IFS= read -r old_tag; do
-              [[ -z "$old_tag" || "$old_tag" == "$NEW_TAG" ]] && continue
+              [[ -z "$old_tag" || "$old_tag" == "$NEW_TAG" || "$old_tag" == "v2.2.10" ]] && continue
               echo "Deleting previous release and tag: ${old_tag}"
               gh release delete "$old_tag" --yes --cleanup-tag || true
             done <<< "$OLD_TAGS"

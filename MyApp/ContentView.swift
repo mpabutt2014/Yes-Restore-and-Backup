@@ -19,6 +19,8 @@ struct ContentView: View {
                         Spacer()
                         if section == .tdmRestore && !controller.tdmCandidateDisks.isEmpty {
                             badge("\(controller.tdmCandidateDisks.count)", color: .blue)
+                        } else if section == .appleSilicon && !controller.appleSilicon.devices.isEmpty {
+                            badge("\(controller.appleSilicon.devices.count)", color: .indigo)
                         } else if section == .permissions && controller.permissionsActionRequiredCount > 0 {
                             badge("\(controller.permissionsActionRequiredCount)", color: .orange)
                         } else if section == .updates && controller.availableUpdateRelease != nil {
@@ -61,6 +63,8 @@ struct ContentView: View {
                     DashboardView(controller: controller)
                 case .tdmRestore:
                     TargetDiskRestoreView(controller: controller)
+                case .appleSilicon:
+                    AppleSiliconRestoreView(controller: controller)
                 case .backupAndImages:
                     BackupAndImagesView(controller: controller)
                 case .modelRules:

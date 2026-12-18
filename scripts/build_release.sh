@@ -13,7 +13,7 @@ setopt NULL_GLOB
 
 ROOT_DIR="${0:A:h:h}"
 DEFAULT_VERSION="$(/usr/bin/grep -E 'static let baseVersion[[:space:]]*=' "$ROOT_DIR/MyApp/Models/AppModels.swift" | /usr/bin/sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/' | /usr/bin/head -n 1 || true)"
-VERSION="${DEFAULT_VERSION:-2.2.10}"
+VERSION="${DEFAULT_VERSION:-2.3.0}"
 BUILD_NUM="1"
 REPO_SLUG="mpabutt2014/Yes-Restore-and-Backup"
 OUTPUT_DIR="dist"
@@ -160,12 +160,32 @@ if [[ -d "$ROOT_DIR/MyApp/Assets.xcassets" ]]; then
     fi
 fi
 
-# 4. Copy bundled standalone CLI & Intel catalog resources
-echo "[4/7] Bundling standalone CLI engine & Intel model catalog..."
+# 4. Copy bundled standalone CLI, catalogs, and compile Universal native USB-PD VDM helper
+echo "[4/7] Bundling standalone CLI engine, Intel + M-Series catalogs & yes-vdm-helper..."
 /bin/cp -R "$ROOT_DIR/MyApp/Resources/"* "$RESOURCES_DIR/"
 /usr/bin/sed -i "" "s/^ENGINE_VERSION=.*/ENGINE_VERSION=\"${VERSION}\"/" "$RESOURCES_DIR/macdeploy.sh"
 /usr/bin/sed -i "" "s/^ENGINE_VERSION=.*/ENGINE_VERSION=\"${VERSION}\"/" "$RESOURCES_DIR/recovery_restore.sh"
 /bin/chmod 755 "$RESOURCES_DIR/macdeploy.sh" "$RESOURCES_DIR/recovery_restore.sh" "$RESOURCES_DIR/sysprep.sh"
+
+if [[ -f "$ROOT_DIR/Helpers/yes_vdm_helper.c" ]]; then
+    echo "  -> Compiling Universal native yes-vdm-helper (arm64 + x86_64)..."
+    /usr/bin/xcrun clang -Wall -Wextra -Werror -O2 \
+        -isysroot "$SDK_PATH" -mmacosx-version-min="${MIN_MACOS}" -arch arm64 \
+        "$ROOT_DIR/Helpers/yes_vdm_helper.c" \
+        -framework IOKit -framework CoreFoundation \
+        -o "$WORK_DIR/yes-vdm-helper_arm64"
+    /usr/bin/xcrun clang -Wall -Wextra -Werror -O2 \
+        -isysroot "$SDK_PATH" -mmacosx-version-min="${MIN_MACOS}" -arch x86_64 \
+        "$ROOT_DIR/Helpers/yes_vdm_helper.c" \
+        -framework IOKit -framework CoreFoundation \
+        -o "$WORK_DIR/yes-vdm-helper_x86_64"
+    /usr/bin/lipo -create \
+        "$WORK_DIR/yes-vdm-helper_arm64" \
+        "$WORK_DIR/yes-vdm-helper_x86_64" \
+        -output "$RESOURCES_DIR/yes-vdm-helper"
+    /bin/chmod 755 "$RESOURCES_DIR/yes-vdm-helper"
+    /usr/bin/lipo -info "$RESOURCES_DIR/yes-vdm-helper"
+fi
 
 # 5. Write Info.plist & PkgInfo
 echo "[5/7] Generating & validating Info.plist (v${VERSION} build ${BUILD_NUM})..."
@@ -211,7 +231,7 @@ cat << PLIST > "$CONTENTS_DIR/Info.plist"
     <key>NSRemovableVolumesUsageDescription</key>
     <string>Yes Restore &amp; Backup needs access to external drives and Target Disk Mode Macs to inspect, backup, and restore macOS images.</string>
     <key>NSSystemAdministrationUsageDescription</key>
-    <string>Yes Restore &amp; Backup requires administrator privileges to erase Target Disk Mode volumes and run Apple Software Restore (asr).</string>
+    <string>Yes Restore &amp; Backup requires administrator privileges to erase Target Disk Mode volumes, run Apple Software Restore (asr), trigger Apple Silicon DFU/Restart signals, and manage Host Content Caching.</string>
 </dict>
 </plist>
 PLIST
@@ -221,6 +241,9 @@ PLIST
 # 6. Strip Finder/quarantine xattrs, ad-hoc sign, and verify bundle integrity
 echo "[6/7] Signing and verifying app bundle..."
 /usr/bin/xattr -cr "$APP_BUNDLE" 2>/dev/null || true
+if [[ -x "$RESOURCES_DIR/yes-vdm-helper" ]]; then
+    /usr/bin/codesign --force --sign - "$RESOURCES_DIR/yes-vdm-helper"
+fi
 /usr/bin/codesign --force --deep --sign - "$APP_BUNDLE"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 

@@ -94,6 +94,9 @@ final class AppController {
     @ObservationIgnored private var pendingAuditTasks: [Task<Void, Never>] = []
     @ObservationIgnored private var pendingFinalizeTasks: [UUID: Task<Void, Never>] = [:]
 
+    // Isolated Apple Silicon (M-Series) Workbench Controller
+    let appleSilicon = AppleSiliconController()
+
     // Services
     private let catalogService = ModelCatalogService()
     private let diskService = DiskDiscoveryService()

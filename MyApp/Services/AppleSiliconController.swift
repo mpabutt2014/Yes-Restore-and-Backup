@@ -1,0 +1,641 @@
+//
+//  AppleSiliconController.swift
+//  Yes Restore & Backup
+//
+//  Developed by Muhammad Muzammal Ashraf
+//
+
+import AppKit
+import Foundation
+import Observation
+
+@Observable
+@MainActor
+final class AppleSiliconController {
+    var selectedTab: AppleSiliconTab = .dfuRestore
+    var models: [AppleSiliconMacModel] = []
+    var readiness: AppleSiliconReadinessStatus?
+    var devices: [AppleSiliconDevice] = []
+    var ignoredNonMSeriesCount: Int = 0
+    var lastScanError: String?
+    var isScanningDevices: Bool = false
+
+    // Built-In 1-Click USB-PD VDM DFU & Restart State
+    var hostPortInventory: HostVDMPortInventory?
+    var selectedVDMPortRID: Int = 0
+    var isRunningVDMAction: Bool = false
+    var isPollingPostVDM: Bool = false
+    var vdmStatusBanner: String?
+    var vdmStatusIsError: Bool = false
+    @ObservationIgnored private var postVDMPollTask: Task<Void, Never>?
+
+    // Interactive 10-Second Keyboard DFU Rescue Countdown State
+    var dfuCountdownPhase: DFUCountdownPhase = .idle
+    var dfuCountdownSeconds: Int = 10
+    @ObservationIgnored private var dfuCountdownTask: Task<Void, Never>?
+
+    // Without-DFU Host OS Content Cache State
+    var contentCacheStatus: ContentCacheStatus?
+    var isUpdatingContentCache: Bool = false
+
+    var localIPSWs: [IPSWImageInfo] = []
+    var isScanningIPSWs: Bool = false
+    var officialFeedEntries: [OfficialIPSWFeedEntry] = []
+    var isFetchingOfficialFeed: Bool = false
+    var officialFeedError: String?
+
+    var isDownloadingIPSW: Bool = false
+    var ipswDownloadProgress: Double = 0
+    var ipswDownloadStep: String = ""
+    var ipswDownloadLog: [ConsoleLine] = []
+    @ObservationIgnored private var activeDownloadJobID: UUID?
+
+    var jobs: [AppleSiliconJobState] = []
+    var selectedJobID: UUID?
+    var statusMessage: String?
+
+    @ObservationIgnored private var nextLineID: Int = 1
+    @ObservationIgnored private let service = AppleSiliconService()
+    @ObservationIgnored private let auditService = AuditAndSyncService()
+    @ObservationIgnored private let sleepManager = SleepPreventionManager()
+
+    init() {
+        self.models = service.loadCatalog()
+    }
+
+    var runningJobs: [AppleSiliconJobState] {
+        jobs.filter(\.isRunning)
+    }
+
+    var hasRunningJob: Bool {
+        !runningJobs.isEmpty || isDownloadingIPSW
+    }
+
+    var runningDeviceECIDs: Set<String> {
+        Set(runningJobs.map(\.ecid))
+    }
+
+    var selectedJob: AppleSiliconJobState? {
+        if let selectedJobID, let found = jobs.first(where: { $0.id == selectedJobID }) {
+            return found
+        }
+        return jobs.first
+    }
+
+    var hasAnyDeviceInIBootRecovery: Bool {
+        devices.contains(where: \.isStuckInIBootRecovery) || (readiness?.nativeUSBRecoveryCount ?? 0) > 0
+    }
+
+    var hasAnyDeviceInTrueDFU: Bool {
+        devices.contains(where: { $0.bootState == .dfu }) || (readiness?.nativeUSBDFUCount ?? 0) > 0
+    }
+
+    var usbCPorts: [AppleSiliconHostPortInfo] {
+        hostPortInventory?.usbCPorts ?? []
+    }
+
+    func refreshAll(drivePath: String) async {
+        async let readinessTask = service.checkReadiness()
+        async let devicesTask = service.scanConnectedMSeriesDevices(catalog: models)
+        async let ipswTask = service.scanLocalIPSWLibrary(drivePath: drivePath)
+        async let portsTask = service.listHostUSBPorts()
+        async let cacheTask = service.fetchContentCacheStatus()
+
+        isScanningDevices = true
+        isScanningIPSWs = true
+
+        let (newReadiness, scanResult, ipsws, portInv, cacheStatus) = await (
+            readinessTask, devicesTask, ipswTask, portsTask, cacheTask
+        )
+        self.readiness = newReadiness
+        self.devices = scanResult.devices
+        self.ignoredNonMSeriesCount = scanResult.ignoredNonMSeriesCount
+        self.lastScanError = scanResult.errorMessage
+        self.localIPSWs = ipsws
+        self.hostPortInventory = portInv
+        self.contentCacheStatus = cacheStatus
+        syncSelectedVDMPort(from: portInv)
+        self.isScanningDevices = false
+        self.isScanningIPSWs = false
+    }
+
+    func refreshDevicesAndReadiness() async {
+        isScanningDevices = true
+        async let r = service.checkReadiness()
+        async let d = service.scanConnectedMSeriesDevices(catalog: models)
+        async let p = service.listHostUSBPorts()
+        let (newReadiness, scanResult, portInv) = await (r, d, p)
+        self.readiness = newReadiness
+        self.devices = scanResult.devices
+        self.ignoredNonMSeriesCount = scanResult.ignoredNonMSeriesCount
+        self.lastScanError = scanResult.errorMessage
+        self.hostPortInventory = portInv
+        syncSelectedVDMPort(from: portInv)
+        self.isScanningDevices = false
+    }
+
+    private func syncSelectedVDMPort(from inv: HostVDMPortInventory) {
+        let ports = inv.usbCPorts
+        guard !ports.isEmpty else { return }
+        if ports.contains(where: { $0.rid == selectedVDMPortRID }) {
+            return
+        }
+        if let ridZero = ports.first(where: { $0.rid == 0 && $0.isConnected }) {
+            selectedVDMPortRID = ridZero.rid
+        } else if let firstConnected = ports.first(where: \.isConnected) {
+            selectedVDMPortRID = firstConnected.rid
+        } else if let ridZero = ports.first(where: { $0.rid == 0 }) {
+            selectedVDMPortRID = ridZero.rid
+        } else if let first = ports.first {
+            selectedVDMPortRID = first.rid
+        }
+    }
+
+    // MARK: - Built-In 1-Click Put Mac into DFU & Restart Target Mac (VDM)
+
+    func runVDMAction(_ action: VDMActionKind) async {
+        guard !isRunningVDMAction else { return }
+        postVDMPollTask?.cancel()
+        isPollingPostVDM = false
+        isRunningVDMAction = true
+        vdmStatusIsError = false
+        vdmStatusBanner = action == .enterDFU
+            ? "Sending Apple USB-PD DFU trigger on Host Port RID \(selectedVDMPortRID)..."
+            : "Sending Apple USB-PD Restart trigger on Host Port RID \(selectedVDMPortRID)..."
+
+        let result = await service.runVDMAction(action, rid: selectedVDMPortRID)
+        isRunningVDMAction = false
+
+        if !result.success {
+            vdmStatusIsError = true
+            vdmStatusBanner = result.output
+            statusMessage = result.output
+            return
+        }
+
+        if action == .rebootTarget {
+            vdmStatusIsError = false
+            vdmStatusBanner = "Restart signal sent on Port RID \(selectedVDMPortRID). Target Mac is rebooting cleanly."
+            statusMessage = vdmStatusBanner
+            try? await Task.sleep(for: .seconds(2))
+            await refreshDevicesAndReadiness()
+            return
+        }
+
+        // For DFU entry: immediately poll for up to 20s to catch fast-reboot M3/M4 targets
+        vdmStatusIsError = false
+        vdmStatusBanner = "DFU signal sent! Waiting for target Mac to enumerate in True DFU (approve 'Allow accessory to connect?' if macOS prompts)..."
+        isPollingPostVDM = true
+
+        postVDMPollTask = Task { [weak self] in
+            guard let self else { return }
+            for attempt in 1...12 {
+                if Task.isCancelled { break }
+                try? await Task.sleep(for: .milliseconds(1600))
+                if Task.isCancelled { break }
+                await self.refreshDevicesAndReadiness()
+                if self.hasAnyDeviceInTrueDFU {
+                    self.isPollingPostVDM = false
+                    self.vdmStatusIsError = false
+                    self.vdmStatusBanner = "TRUE DFU READY — Target Apple Silicon Mac detected in True DFU mode."
+                    self.statusMessage = self.vdmStatusBanner
+                    return
+                }
+                if attempt == 4 {
+                    self.vdmStatusBanner = "Still waiting for DFU enumeration... Click 'Allow' if macOS popped up 'Allow accessory to connect?', and confirm cable is in the Target's exact DFU port."
+                }
+            }
+            if !Task.isCancelled {
+                self.isPollingPostVDM = false
+                self.vdmStatusIsError = true
+                self.vdmStatusBanner = "DFU signal transmitted, but no True DFU Mac enumerated within 20s. Verify direct USB-C cable (no hub), exact Target DFU port (Apple 120694), or try another Host Port RID."
+            }
+        }
+    }
+
+    // MARK: - Interactive 10-Second Keyboard DFU Countdown Rescue
+
+    func startDFUCountdownRescue() {
+        stopDFUCountdownRescue()
+        dfuCountdownPhase = .holdAllFourKeys
+        dfuCountdownSeconds = 10
+
+        dfuCountdownTask = Task { [weak self] in
+            guard let self else { return }
+            for remaining in stride(from: 10, through: 1, by: -1) {
+                if Task.isCancelled { return }
+                self.dfuCountdownSeconds = remaining
+                try? await Task.sleep(for: .seconds(1))
+            }
+            if Task.isCancelled { return }
+
+            self.dfuCountdownPhase = .releaseThreeKeepPower
+            self.dfuCountdownSeconds = 0
+
+            // Auto-poll every 2 seconds for up to 20 seconds while user keeps holding Power
+            for _ in 0..<10 {
+                if Task.isCancelled { return }
+                await self.refreshDevicesAndReadiness()
+                if self.hasAnyDeviceInTrueDFU {
+                    self.dfuCountdownPhase = .detectedTrueDFU
+                    self.statusMessage = "TRUE DFU READY — Target Mac switched cleanly into True DFU mode."
+                    return
+                }
+                try? await Task.sleep(for: .seconds(2))
+            }
+            if !Task.isCancelled && self.dfuCountdownPhase != .detectedTrueDFU {
+                self.dfuCountdownPhase = .idle
+            }
+        }
+    }
+
+    func stopDFUCountdownRescue() {
+        dfuCountdownTask?.cancel()
+        dfuCountdownTask = nil
+        dfuCountdownPhase = .idle
+        dfuCountdownSeconds = 10
+    }
+
+    // MARK: - Without-DFU Host OS Content Cache Controls
+
+    func refreshContentCacheStatus() async {
+        contentCacheStatus = await service.fetchContentCacheStatus()
+    }
+
+    func toggleContentCache() async {
+        guard !isUpdatingContentCache else { return }
+        isUpdatingContentCache = true
+        let currentlyActivated = contentCacheStatus?.activated ?? false
+        let res = currentlyActivated
+            ? await service.deactivateContentCache()
+            : await service.activateContentCache()
+        statusMessage = res.message
+        try? await Task.sleep(for: .milliseconds(800))
+        contentCacheStatus = await service.fetchContentCacheStatus()
+        isUpdatingContentCache = false
+    }
+
+    func fixThunderboltBridgeCaching() async {
+        guard !isUpdatingContentCache else { return }
+        isUpdatingContentCache = true
+        let res = await service.configureThunderboltBridgeCaching()
+        statusMessage = res.message
+        try? await Task.sleep(for: .milliseconds(600))
+        contentCacheStatus = await service.fetchContentCacheStatus()
+        isUpdatingContentCache = false
+    }
+
+    func moveContentCacheToDrive(_ drivePath: String) async {
+        guard !isUpdatingContentCache else { return }
+        isUpdatingContentCache = true
+        let res = await service.moveContentCache(toDrive: drivePath)
+        statusMessage = res.message
+        try? await Task.sleep(for: .milliseconds(800))
+        contentCacheStatus = await service.fetchContentCacheStatus()
+        isUpdatingContentCache = false
+    }
+
+    func flushSharedContentCache() async {
+        guard !isUpdatingContentCache else { return }
+        isUpdatingContentCache = true
+        let res = await service.flushSharedContentCache()
+        statusMessage = res.message
+        try? await Task.sleep(for: .milliseconds(600))
+        contentCacheStatus = await service.fetchContentCacheStatus()
+        isUpdatingContentCache = false
+    }
+
+    func openInternetSharingSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Sharing-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - Local IPSW Library & Official Apple Feed
+
+    func refreshLocalIPSWs(drivePath: String) async {
+        isScanningIPSWs = true
+        self.localIPSWs = await service.scanLocalIPSWLibrary(drivePath: drivePath)
+        self.isScanningIPSWs = false
+    }
+
+    func fetchOfficialAppleIPSWs() async {
+        isFetchingOfficialFeed = true
+        officialFeedError = nil
+        do {
+            let entries = try await service.fetchOfficialIPSWCatalog()
+            self.officialFeedEntries = entries
+            if entries.isEmpty {
+                self.officialFeedError = "Apple's IPSW feed returned no UniversalMac entries."
+            }
+        } catch {
+            self.officialFeedError = error.localizedDescription
+        }
+        isFetchingOfficialFeed = false
+    }
+
+    func downloadOfficialIPSW(entry: OfficialIPSWFeedEntry, toDrive drivePath: String) async {
+        guard !isDownloadingIPSW else { return }
+        let jobID = UUID()
+        activeDownloadJobID = jobID
+        isDownloadingIPSW = true
+        ipswDownloadProgress = 0.01
+        ipswDownloadStep = "Preparing IPSW download..."
+        ipswDownloadLog = []
+        updateSleepProtection()
+
+        let result = await service.downloadOfficialIPSW(
+            entry: entry,
+            toDrive: drivePath,
+            jobID: jobID,
+            onLine: { [weak self] line in
+                Task { @MainActor [weak self] in
+                    self?.appendDownloadLine(line)
+                }
+            },
+            onProgress: { [weak self] pct, step in
+                Task { @MainActor [weak self] in
+                    self?.ipswDownloadProgress = pct
+                    self?.ipswDownloadStep = step
+                }
+            }
+        )
+
+        isDownloadingIPSW = false
+        activeDownloadJobID = nil
+        statusMessage = result.message
+        updateSleepProtection()
+        await refreshLocalIPSWs(drivePath: drivePath)
+    }
+
+    func cancelIPSWDownload() {
+        if let id = activeDownloadJobID {
+            _ = service.processRegistry.cancel(id: id)
+            ipswDownloadStep = "Cancelling download..."
+        }
+    }
+
+    func importIPSWs(urls: [URL], toDrive drivePath: String) async {
+        var imported = 0
+        var lastError: String?
+        for url in urls {
+            do {
+                _ = try await service.importLocalIPSW(from: url, toDrive: drivePath)
+                imported += 1
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+        await refreshLocalIPSWs(drivePath: drivePath)
+        if imported > 0 {
+            statusMessage = "Imported \(imported) .ipsw file(s) into \(drivePath)/ipsw."
+        } else if let lastError {
+            statusMessage = lastError
+        }
+    }
+
+    func deleteIPSW(_ ipsw: IPSWImageInfo, drivePath: String) async {
+        do {
+            try await service.deleteLocalIPSW(ipsw, drivePath: drivePath)
+            statusMessage = "Deleted \(ipsw.fileName)."
+            await refreshLocalIPSWs(drivePath: drivePath)
+        } catch {
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    func quitAppleConfiguratorGUIAndRefresh() async {
+        _ = AppleSiliconService.quitAppleConfiguratorGUI()
+        try? await Task.sleep(for: .milliseconds(500))
+        await refreshDevicesAndReadiness()
+    }
+
+    func openAppleConfiguratorInAppStore() {
+        if let url = URL(string: AppleSiliconService.appleConfiguratorAppStoreURL) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openFinderForDFU() {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: "/")])
+    }
+
+    // MARK: - Parallel ECID-Targeted DFU Restore / Revive
+
+    func runDFUBatch(
+        devices targetDevices: [AppleSiliconDevice],
+        operation: AppleSiliconOperationKind,
+        ipsw: IPSWImageInfo?,
+        drivePath: String,
+        dryRun: Bool,
+        onAuditUpdated: @escaping @MainActor () async -> Void
+    ) async {
+        let eligible = targetDevices.filter { !runningDeviceECIDs.contains($0.ecid) }
+        guard !eligible.isEmpty else {
+            statusMessage = "Select at least one connected Apple Silicon Mac in DFU/Recovery mode first."
+            return
+        }
+
+        if !dryRun && AppleSiliconService.isAppleConfiguratorGUIRunning() {
+            statusMessage = "Quit Apple Configurator GUI first so it does not conflict with cfgutil over USB DFU."
+            return
+        }
+
+        var launched: [(UUID, AppleSiliconDevice)] = []
+        for device in eligible {
+            let jobID = UUID()
+            let job = AppleSiliconJobState(
+                id: jobID,
+                ecid: device.ecid,
+                deviceLabel: device.displayName,
+                operation: operation,
+                ipswName: ipsw?.fileName ?? "Latest Signed macOS (Apple)",
+                currentStep: dryRun ? "[Dry-Run] Preparing..." : "Starting \(operation.displayTitle)...",
+                progress: 0.02,
+                isRunning: true,
+                isDryRun: dryRun,
+                didFail: false,
+                lastResultMessage: nil,
+                startedAt: Date(),
+                completedAt: nil,
+                consoleLines: [],
+                diagnosis: nil
+            )
+            jobs.insert(job, at: 0)
+            if selectedJobID == nil {
+                selectedJobID = jobID
+            }
+            launched.append((jobID, device))
+        }
+        selectedJobID = launched.first?.0
+        updateSleepProtection()
+
+        await withTaskGroup(of: Void.self) { group in
+            for (jobID, device) in launched {
+                group.addTask { [weak self] in
+                    guard let self else { return }
+                    let startedAt = Date()
+                    let outcome = await self.service.runDFUOperation(
+                        device: device,
+                        operation: operation,
+                        ipsw: ipsw,
+                        dryRun: dryRun,
+                        jobID: jobID,
+                        onLine: { [weak self] line in
+                            Task { @MainActor [weak self] in
+                                self?.appendJobLine(jobID: jobID, text: line)
+                            }
+                        },
+                        onProgress: { [weak self] pct, step in
+                            Task { @MainActor [weak self] in
+                                self?.updateJobProgress(jobID: jobID, progress: pct, step: step)
+                            }
+                        }
+                    )
+
+                    let elapsed = max(1, Int(Date().timeIntervalSince(startedAt)))
+                    await self.finishJob(
+                        jobID: jobID,
+                        device: device,
+                        operation: operation,
+                        ipsw: ipsw,
+                        drivePath: drivePath,
+                        dryRun: dryRun,
+                        exitCode: outcome.exitCode,
+                        summary: outcome.summary,
+                        diagnosis: outcome.diagnosis,
+                        durationSeconds: elapsed
+                    )
+                }
+            }
+        }
+
+        updateSleepProtection()
+        await onAuditUpdated()
+        await refreshDevicesAndReadiness()
+    }
+
+    func cancelJob(id: UUID) {
+        if service.processRegistry.cancel(id: id) {
+            updateJobProgress(jobID: id, progress: 0, step: "Cancelling cfgutil operation...")
+        }
+    }
+
+    func cancelAllActive() {
+        postVDMPollTask?.cancel()
+        dfuCountdownTask?.cancel()
+        service.processRegistry.cancelAll()
+    }
+
+    func clearFinishedJobs() {
+        jobs.removeAll { !$0.isRunning }
+        if let selectedJobID, !jobs.contains(where: { $0.id == selectedJobID }) {
+            self.selectedJobID = jobs.first?.id
+        }
+    }
+
+    // MARK: - Internal State Updates & Audit Logging
+
+    private func appendDownloadLine(_ text: String) {
+        let id = nextLineID
+        nextLineID += 1
+        ipswDownloadLog.append(ConsoleLine(id: id, text: text))
+        if ipswDownloadLog.count > 400 {
+            ipswDownloadLog.removeFirst(ipswDownloadLog.count - 400)
+        }
+    }
+
+    private func appendJobLine(jobID: UUID, text: String) {
+        guard let idx = jobs.firstIndex(where: { $0.id == jobID }) else { return }
+        let id = nextLineID
+        nextLineID += 1
+        jobs[idx].consoleLines.append(ConsoleLine(id: id, text: text))
+        if jobs[idx].consoleLines.count > 1200 {
+            jobs[idx].consoleLines.removeFirst(jobs[idx].consoleLines.count - 1200)
+        }
+    }
+
+    private func updateJobProgress(jobID: UUID, progress: Double, step: String) {
+        guard let idx = jobs.firstIndex(where: { $0.id == jobID }) else { return }
+        if progress > 0 {
+            jobs[idx].progress = progress
+        }
+        jobs[idx].currentStep = step
+    }
+
+    private func finishJob(
+        jobID: UUID,
+        device: AppleSiliconDevice,
+        operation: AppleSiliconOperationKind,
+        ipsw: IPSWImageInfo?,
+        drivePath: String,
+        dryRun: Bool,
+        exitCode: Int32,
+        summary: String,
+        diagnosis: DFUErrorDiagnosis?,
+        durationSeconds: Int
+    ) async {
+        if let idx = jobs.firstIndex(where: { $0.id == jobID }) {
+            jobs[idx].isRunning = false
+            jobs[idx].didFail = (exitCode != 0)
+            jobs[idx].progress = (exitCode == 0) ? 1.0 : jobs[idx].progress
+            jobs[idx].completedAt = Date()
+            jobs[idx].lastResultMessage = summary
+            jobs[idx].currentStep = (exitCode == 0) ? "Completed" : "Failed (exit \(exitCode))"
+            jobs[idx].diagnosis = diagnosis
+        }
+        statusMessage = summary
+
+        guard !dryRun else { return }
+
+        let df = ISO8601DateFormatter()
+        df.formatOptions = [.withInternetDateTime]
+        let ts = df.string(from: Date())
+        let status = (exitCode == 0) ? "SUCCESS" : "FAILED"
+        let chip = device.matchedModel?.chipFamily ?? "Apple Silicon"
+        let modelID = device.deviceType.isEmpty ? "AppleSilicon" : device.deviceType
+        let modelName = device.displayName
+        let serial = device.serialNumber.isEmpty ? "ECID:\(device.ecid)" : device.serialNumber
+        let imageLabel = ipsw?.fileName ?? "Apple-Latest-IPSW"
+        let osLabel = ipsw?.displayLabel ?? "Latest Signed macOS"
+        let notes = "ECID=\(device.ecid); State=\(device.bootState.rawValue)"
+
+        let csvFields = [
+            ts,
+            operation.rawValue,
+            serial,
+            modelID,
+            modelName,
+            chip,
+            "Unified",
+            "Internal Apple SSD",
+            "N/A",
+            "N/A",
+            imageLabel,
+            osLabel,
+            "\(durationSeconds)",
+            status,
+            notes
+        ]
+        let csvRow = csvFields.map(Self.escapeCSV).joined(separator: ",")
+        _ = await auditService.appendRawAuditCSVRow(csvRow, toDrive: drivePath)
+    }
+
+    private func updateSleepProtection() {
+        if hasRunningJob {
+            if !sleepManager.isPreventingSleep {
+                sleepManager.beginActivity(reason: "Yes Restore & Backup — Apple Silicon DFU / IPSW operation in progress")
+            }
+        } else {
+            sleepManager.releaseAll()
+        }
+    }
+
+    private static func escapeCSV(_ value: String) -> String {
+        let escaped = value.replacingOccurrences(of: "\"", with: "\"\"")
+        if escaped.contains(",") || escaped.contains("\"") || escaped.contains("\n") {
+            return "\"\(escaped)\""
+        }
+        return escaped
+    }
+}

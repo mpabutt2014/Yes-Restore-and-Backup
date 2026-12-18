@@ -938,7 +938,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.2.10\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.3.0\""))
         #expect(scriptSource.contains("whole_disk_node()"))
         #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
@@ -1011,7 +1011,7 @@ struct YesRestoreBackupTests {
         let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         #expect(recoverySource.hasPrefix("#!/bin/bash"))
-        #expect(recoverySource.contains("ENGINE_VERSION=\"2.2.10\""))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"2.3.0\""))
         #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
         #expect(!recoverySource.contains("exec /bin/zsh"))
         #expect(!recoverySource.contains("${0:A"))
@@ -1314,7 +1314,7 @@ struct YesRestoreBackupTests {
         #expect(rc == 0)
         let lines = outLock.withLock { $0 }
         #expect(lines.contains(where: { $0.contains("44 models mapped") }))
-        #expect(lines.contains(where: { $0.contains("v2.2.10") }))
+        #expect(lines.contains(where: { $0.contains("v2.3.0") }))
     }
 
     @Test func imageLibrarySelfImportSafetyRenameTraversalAndSHA256() async throws {
@@ -1589,7 +1589,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.2.10\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.3.0\""))
         #expect(macdeploySrc.contains("block_clone_apfs_gpt_fallback()"))
         #expect(macdeploySrc.contains("find_apfs_system_volume_in_container()"))
         #expect(macdeploySrc.contains("find_apfs_data_volume_in_container()"))
@@ -1598,7 +1598,7 @@ struct YesRestoreBackupTests {
         #expect(macdeploySrc.contains("dmg_is_udrw"))
         #expect(!macdeploySrc.contains("${synth_dev:+/dev/$synth_dev}${synth_dev:-none}"))
 
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.2.10\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.3.0\""))
         #expect(recoverySrc.contains("/bin/dd if=\"/dev/r${phys_id}\" of=\"/dev/r${target_id}\" bs=4m"))
         #expect(recoverySrc.contains("diskutil apfs resizeContainer"))
         #expect(recoverySrc.contains("GUID_partition_scheme"))
@@ -1621,8 +1621,8 @@ struct YesRestoreBackupTests {
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         // 1. Both scripts are bumped to 2.2.9 and prefer non-destructive -shadow attach before -readonly
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.2.10\""))
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.2.10\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.3.0\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.3.0\""))
         let shadowIdx = try #require(macdeploySrc.range(of: "-shadow \"$shadow_file\" -nomount")?.lowerBound)
         let readonlyIdx = try #require(macdeploySrc.range(of: "-readonly -nomount", range: shadowIdx..<macdeploySrc.endIndex)?.lowerBound)
         #expect(shadowIdx < readonlyIdx)
@@ -1674,7 +1674,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
 
         // 1. Verify subcommand & version exist
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.2.10\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.3.0\""))
         #expect(macdeploySrc.contains("cmd_sysprep_target()"))
         #expect(macdeploySrc.contains("sysprep-target) cmd_sysprep_target"))
 
@@ -1741,5 +1741,375 @@ struct YesRestoreBackupTests {
             arguments: ["-f", "-c", harness, "--", macdeployURL.path]
         ) { _ in }
         #expect(rc == 0)
+    }
+
+    // MARK: - v2.3.0 Separate Apple Silicon (M-Series) DFU & OS-Only Tests
+
+    @Test func v230AppleSiliconCatalogIntegrityAndDFUPortGuide() throws {
+        let service = AppleSiliconService()
+        let catalog = service.loadCatalog()
+        #expect(catalog.count >= 40)
+
+        for model in catalog {
+            #expect(!model.modelIdentifier.isEmpty)
+            #expect(!model.marketingName.isEmpty)
+            #expect(!model.chipFamily.isEmpty)
+            #expect(model.minOSMajor >= 11)
+            #expect(!model.dfuPortLocation.isEmpty)
+            #expect(!model.dfuEntrySteps.isEmpty)
+            // Must never contain Intel Mac identifiers
+            #expect(!model.modelIdentifier.hasPrefix("MacBookPro16,"))
+            #expect(!model.modelIdentifier.hasPrefix("MacBookAir8,"))
+        }
+
+        // Verify official Apple Support Article 120694 DFU port locations across M1-M4
+        let m1Pro14 = try #require(catalog.first(where: { $0.modelIdentifier == "MacBookPro18,3" }))
+        #expect(m1Pro14.dfuPortLocation.localizedCaseInsensitiveContains("back"))
+        let m3Pro14 = try #require(catalog.first(where: { $0.modelIdentifier == "Mac15,6" }))
+        #expect(m3Pro14.dfuPortLocation.localizedCaseInsensitiveContains("back"))
+        let m4Base14 = try #require(catalog.first(where: { $0.modelIdentifier == "Mac16,1" }))
+        #expect(m4Base14.dfuPortLocation.localizedCaseInsensitiveContains("front"))
+        let m4Pro14 = try #require(catalog.first(where: { $0.modelIdentifier == "Mac16,6" }))
+        #expect(m4Pro14.dfuPortLocation.localizedCaseInsensitiveContains("back"))
+        let m4Air13 = try #require(catalog.first(where: { $0.modelIdentifier == "Mac16,12" }))
+        #expect(m4Air13.dfuPortLocation.localizedCaseInsensitiveContains("front"))
+        let m4Mini = try #require(catalog.first(where: { $0.modelIdentifier == "Mac16,10" }))
+        #expect(m4Mini.dfuPortLocation.localizedCaseInsensitiveContains("middle"))
+        let m1iMac = try #require(catalog.first(where: { $0.modelIdentifier == "iMac21,1" }))
+        #expect(m1iMac.dfuPortLocation.localizedCaseInsensitiveContains("rightmost"))
+        let m1Studio = try #require(catalog.first(where: { $0.modelIdentifier == "Mac13,1" }))
+        #expect(m1Studio.dfuPortLocation.localizedCaseInsensitiveContains("rightmost"))
+    }
+
+    @Test func v230AppleSiliconStrictDeviceFilterBlocksNonMacAndIntelT2() {
+        let service = AppleSiliconService()
+        let catalogIDs = Set(service.loadCatalog().map(\.modelIdentifier))
+
+        // Allowed Apple Silicon Macs (including future M5/M6 Mac17,* and deep-DFU Mac class)
+        let allowed: [(String, String)] = [
+            ("MacBookAir10,1", "Mac"),
+            ("MacBookPro18,3", "Mac"),
+            ("Mac14,9", "Mac"),
+            ("Mac15,12", "Mac"),
+            ("Mac16,10", "Mac"),
+            ("Mac17,1", "Mac"),
+            ("iMac21,1", "Mac"),
+            ("Macmini9,1", "Mac"),
+            ("", "Mac")
+        ]
+        for (devType, devClass) in allowed {
+            #expect(AppleSiliconDevice.isAllowedAppleSiliconMac(deviceType: devType, deviceClass: devClass, catalogModelIDs: catalogIDs) == true)
+        }
+
+        // Hard-blocked devices: iPhones, iPads, Watches, TVs, Vision, HomePod, Intel T2, VMs, Intel Macs
+        let blocked: [(String, String)] = [
+            ("iPhone16,2", "iPhone"),
+            ("iPad14,5", "iPad"),
+            ("iPod9,1", "iPod"),
+            ("AppleTV14,1", "AppleTV"),
+            ("Watch7,5", "Watch"),
+            ("RealityDevice14,1", "RealityDevice"),
+            ("AudioAccessory6,1", "AudioAccessory"),
+            ("iBridge2,14", "iBridge"),
+            ("iBridge2,1", "Mac"),
+            ("VirtualMac2,1", "Mac"),
+            ("MacBookPro16,1", "Mac"),
+            ("MacBookAir8,2", "Mac"),
+            ("iMac20,1", "Mac"),
+            ("", "iPhone"),
+            ("", "")
+        ]
+        for (devType, devClass) in blocked {
+            #expect(AppleSiliconDevice.isAllowedAppleSiliconMac(deviceType: devType, deviceClass: devClass, catalogModelIDs: catalogIDs) == false)
+        }
+    }
+
+    @Test func v230CfgutilArgumentsOrderParsersAndUSBDFUDetection() throws {
+        // Global flags (--ecid, --progress) MUST precede subcommand (restore / revive); -I follows subcommand
+        let restoreArgs = AppleSiliconService.buildCfgutilArguments(
+            ecid: "0x1234ABCD",
+            operation: .dfuRestore,
+            ipswPath: "/Volumes/os/ipsw/UniversalMac_15.4_Restore.ipsw"
+        )
+        #expect(restoreArgs == ["--ecid", "0x1234ABCD", "--progress", "restore", "-I", "/Volumes/os/ipsw/UniversalMac_15.4_Restore.ipsw"])
+
+        let reviveArgs = AppleSiliconService.buildCfgutilArguments(
+            ecid: "0x1234ABCD",
+            operation: .dfuRevive,
+            ipswPath: nil
+        )
+        #expect(reviveArgs == ["--ecid", "0x1234ABCD", "--progress", "revive"])
+
+        // Parse cfgutil --format JSON list & get outputs
+        let listJSON = """
+        {
+          "Command": "list",
+          "Type": "CommandOutput",
+          "Output": {
+            "0x0001A2B3C4D5E6F7": {
+              "ECID": "0x0001A2B3C4D5E6F7",
+              "Type": "Mac15,12",
+              "Name": "MacBook Air",
+              "locationID": "0x01100000"
+            }
+          }
+        }
+        """
+        let listEntries = AppleSiliconService.parseCfgutilListJSON(listJSON)
+        #expect(listEntries.count == 1)
+        #expect(listEntries[0].ecid == "0x0001A2B3C4D5E6F7")
+        #expect(listEntries[0].deviceType == "Mac15,12")
+
+        let getJSON = """
+        {
+          "Command": "get",
+          "Output": {
+            "0x0001A2B3C4D5E6F7": {
+              "deviceType": "Mac15,12",
+              "deviceClass": "Mac",
+              "bootedState": "DFU",
+              "isRestorable": true
+            }
+          }
+        }
+        """
+        let props = try #require(AppleSiliconService.parseCfgutilGetJSON(getJSON, ecid: "0x0001A2B3C4D5E6F7"))
+        #expect(props["bootedState"] == "DFU")
+        #expect(props["deviceClass"] == "Mac")
+
+        // Native USB DFU & Recovery detection via system_profiler JSON
+        let usbJSON = """
+        {
+          "SPUSBDataType": [
+            {
+              "_name": "USB31Bus",
+              "_items": [
+                { "_name": "Apple Mobile Device (DFU Mode)", "vendor_id": "0x05ac (Apple Inc.)", "product_id": "0x1227" },
+                { "_name": "Apple Mobile Device (Recovery Mode)", "vendor_id": "0x05ac", "product_id": "0x1281" },
+                { "_name": "External SSD", "vendor_id": "0x1234", "product_id": "0x5678" }
+              ]
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let counts = AppleSiliconService.parseNativeUSBDFUCounts(fromJSONData: usbJSON)
+        #expect(counts.dfu == 1)
+        #expect(counts.recovery == 1)
+
+        // Progress parser
+        let p = AppleSiliconService.parseCfgutilProgressLine("Installing macOS firmware: 64.5%")
+        #expect(p.progress != nil && abs((p.progress ?? 0) - 0.645) < 0.001)
+        #expect(p.step != nil)
+    }
+
+    @Test func v230IPSWManifestFeedXMLSHA1AndOSOnlyCommandBuilder() async throws {
+        // 1. BuildManifest.plist parser + model compatibility check
+        let manifestXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>ProductVersion</key>
+            <string>15.4.1</string>
+            <key>ProductBuildVersion</key>
+            <string>24E263</string>
+            <key>SupportedProductTypes</key>
+            <array>
+                <string>MacBookAir10,1</string>
+                <string>Mac15,12</string>
+            </array>
+        </dict>
+        </plist>
+        """.data(using: .utf8)!
+        let summary = try #require(AppleSiliconService.parseBuildManifestPlistData(manifestXML))
+        #expect(summary.productVersion == "15.4.1")
+        #expect(summary.buildVersion == "24E263")
+        #expect(summary.supportedProductTypes.contains("Mac15,12"))
+
+        let ipswInfo = IPSWImageInfo(
+            id: "/tmp/test.ipsw",
+            fileURL: URL(fileURLWithPath: "/tmp/test.ipsw"),
+            fileName: "UniversalMac_15.4.1_24E263_Restore.ipsw",
+            sizeBytes: 15_000_000_000,
+            modifiedDate: nil,
+            productVersion: summary.productVersion,
+            buildVersion: summary.buildVersion,
+            supportedProductTypes: summary.supportedProductTypes,
+            isValidManifest: true
+        )
+        #expect(ipswInfo.supports(deviceType: "Mac15,12") == true)
+        #expect(ipswInfo.supports(deviceType: "Mac16,10") == false)
+
+        // 2. Official Apple IPSW XML feed parser deduplicates UniversalMac & skips protected URLs
+        let feedXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+          <key>MobileDeviceSoftwareVersionsByVersion</key>
+          <dict>
+            <key>1</key>
+            <dict>
+              <key>MobileDeviceSoftwareVersions</key>
+              <dict>
+                <key>Mac15,12</key>
+                <dict>
+                  <key>24E263</key>
+                  <dict>
+                    <key>Restore</key>
+                    <dict>
+                      <key>ProductVersion</key><string>15.4.1</string>
+                      <key>BuildVersion</key><string>24E263</string>
+                      <key>FirmwareURL</key><string>https://updates.cdn-apple.com/2025/UniversalMac_15.4.1_24E263_Restore.ipsw</string>
+                      <key>FirmwareSHA1</key><string>0123456789abcdef0123456789abcdef01234567</string>
+                    </dict>
+                  </dict>
+                </dict>
+                <key>Mac16,1</key>
+                <dict>
+                  <key>24E263</key>
+                  <dict>
+                    <key>Restore</key>
+                    <dict>
+                      <key>ProductVersion</key><string>15.4.1</string>
+                      <key>BuildVersion</key><string>24E263</string>
+                      <key>FirmwareURL</key><string>https://updates.cdn-apple.com/2025/UniversalMac_15.4.1_24E263_Restore.ipsw</string>
+                      <key>FirmwareSHA1</key><string>0123456789abcdef0123456789abcdef01234567</string>
+                    </dict>
+                  </dict>
+                  <key>protected</key>
+                  <dict>
+                    <key>Restore</key>
+                    <dict>
+                      <key>ProductVersion</key><string>15.4.1</string>
+                      <key>BuildVersion</key><string>24E263</string>
+                      <key>FirmwareURL</key><string>https://updates.cdn-apple.com/protected/UniversalMac_15.4.1_24E263_Restore.ipsw</string>
+                      <key>FirmwareSHA1</key><string>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</string>
+                    </dict>
+                  </dict>
+                </dict>
+              </dict>
+            </dict>
+          </dict>
+        </dict>
+        </plist>
+        """.data(using: .utf8)!
+        let feed = AppleSiliconService.parseOfficialIPSWFeedXML(feedXML)
+        #expect(feed.count == 1)
+        #expect(feed[0].productVersion == "15.4.1")
+        #expect(feed[0].supportedModels == ["Mac15,12", "Mac16,1"])
+
+        // 3. Stream SHA-1 checksum verification on a temp file ("abc" -> a9993e364706816aba3e25717850c26c9cd0d89d)
+        let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent("yes_sha1_\(UUID().uuidString).bin")
+        try Data("abc".utf8).write(to: tmpFile)
+        defer { try? FileManager.default.removeItem(at: tmpFile) }
+        #expect(AppleSiliconService.streamSHA1Hex(of: tmpFile) == "a9993e364706816aba3e25717850c26c9cd0d89d")
+
+        // 4. Built-in VDM Host Port JSON parser filters MagSafe & sorts USB-C ports by RID
+        let portsJSON = """
+        {
+          "isAppleSiliconHost": true,
+          "hostBoard": "J314sAP",
+          "ports": [
+            { "rid": 1, "ioClass": "AppleHPMARMI2C", "address": 63, "connected": true, "description": "Port-USB-C@2" },
+            { "rid": 5, "ioClass": "AppleHPMARMI2C", "address": 58, "connected": false, "description": "Port-MagSafe 3@1" },
+            { "rid": 0, "ioClass": "AppleHPMARMI2C", "address": 56, "connected": true, "description": "Port-USB-C@1" }
+          ]
+        }
+        """.data(using: .utf8)!
+        let inv = try #require(AppleSiliconService.parseHostPortsJSON(portsJSON))
+        #expect(inv.isAppleSiliconHost == true)
+        #expect(inv.hostBoard == "J314sAP")
+        #expect(inv.usbCPorts.count == 2)
+        #expect(inv.usbCPorts[0].rid == 0)
+        #expect(inv.usbCPorts[1].rid == 1)
+
+        // 5. AssetCacheManagerUtil status JSON parser & Thunderbolt Bridge NAT detection
+        let cacheJSON = """
+        {
+          "name": "status",
+          "result": {
+            "Activated": true,
+            "Active": true,
+            "Port": 54321,
+            "CacheUsed": 16000000000,
+            "CacheFree": 90000000000,
+            "TotalBytesReturnedToClients": 48000000000,
+            "TotalBytesStoredFromOrigin": 16000000000
+          }
+        }
+        """.data(using: .utf8)!
+        let cacheBlocked = AppleSiliconService.parseAssetCacheStatusJSON(
+            cacheJSON,
+            cachePath: "/Volumes/os/AssetCache",
+            localSubnetsOnly: true,
+            thunderboltBridgeActive: true
+        )
+        #expect(cacheBlocked.activated == true)
+        #expect(cacheBlocked.active == true)
+        #expect(cacheBlocked.port == 54321)
+        #expect(cacheBlocked.bytesReturnedToClients == 48_000_000_000)
+        #expect(cacheBlocked.needsThunderboltBridgeFix == true)
+
+        let cacheFixed = AppleSiliconService.parseAssetCacheStatusJSON(
+            cacheJSON,
+            cachePath: "/Volumes/os/AssetCache",
+            localSubnetsOnly: false,
+            thunderboltBridgeActive: true
+        )
+        #expect(cacheFixed.needsThunderboltBridgeFix == false)
+
+        // 6. Smart Error 4042 / 21 / 4013 / Disk Space diagnostics & ! iBoot Recovery flag
+        let diag4042 = try #require(AppleSiliconService.diagnoseCfgutilError(exitCode: 1, logText: "AMRestoreErrorDomain error 4042 - Gave up waiting for device to transition"))
+        #expect(diag4042.code == "Error 4042")
+        let diag21 = try #require(AppleSiliconService.diagnoseCfgutilError(exitCode: 1, logText: "AMRestoreErrorDomain error 21 (0x15)"))
+        #expect(diag21.code.contains("21"))
+        let diag4013 = try #require(AppleSiliconService.diagnoseCfgutilError(exitCode: 1, logText: "Failed with error 4013"))
+        #expect(diag4013.code == "Error 4013")
+        #expect(AppleSiliconService.diagnoseCfgutilError(exitCode: 0, logText: "OK") == nil)
+
+        let recoveryMock = AppleSiliconDevice(
+            ecid: "0x1111",
+            deviceType: "Mac15,12",
+            deviceClass: "Mac",
+            locationID: "0x01100000",
+            bootState: .recovery,
+            rawBootedState: "Recovery",
+            name: "MacBook Air",
+            serialNumber: "",
+            firmwareVersion: "",
+            buildVersion: "",
+            isRestorable: true,
+            matchedModel: nil
+        )
+        #expect(recoveryMock.isStuckInIBootRecovery == true)
+
+        // 5. Dry-run DFU Restore completes cleanly with exit 0 and zero hardware writes
+        let service = AppleSiliconService()
+        let mockDevice = AppleSiliconDevice(
+            ecid: "0xDEADBEEF",
+            deviceType: "Mac15,12",
+            deviceClass: "Mac",
+            locationID: "0x01100000",
+            bootState: .dfu,
+            rawBootedState: "DFU",
+            name: "MacBook Air",
+            serialNumber: "",
+            firmwareVersion: "",
+            buildVersion: "",
+            isRestorable: true,
+            matchedModel: nil
+        )
+        let dryResult = await service.runDFUOperation(
+            device: mockDevice,
+            operation: .dfuRestore,
+            ipsw: ipswInfo,
+            dryRun: true,
+            jobID: UUID(),
+            onLine: { _ in },
+            onProgress: { _, _ in }
+        )
+        #expect(dryResult.exitCode == 0)
+        #expect(dryResult.summary.contains("Dry-Run"))
     }
 }

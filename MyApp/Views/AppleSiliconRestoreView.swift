@@ -1,0 +1,1382 @@
+//
+//  AppleSiliconRestoreView.swift
+//  Yes Restore & Backup
+//
+//  Developed by Muhammad Muzammal Ashraf
+//
+
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct AppleSiliconRestoreView: View {
+    @Bindable var controller: AppController
+
+    private var mSeries: AppleSiliconController {
+        controller.appleSilicon
+    }
+
+    @State private var selectedECIDs: Set<String> = []
+    @State private var selectedIPSWID: String = "__APPLE_LATEST__"
+    @State private var isRescueGuideExpanded: Bool = false
+    @State private var guideModelID: String = "MacBookAir10,1"
+    @State private var guideSearchText: String = ""
+    @State private var showingRestoreConfirm: Bool = false
+    @State private var showingReviveConfirm: Bool = false
+    @State private var pendingDeleteIPSW: IPSWImageInfo?
+    @State private var isDropTargeted: Bool = false
+
+    private var selectedDevices: [AppleSiliconDevice] {
+        mSeries.devices.filter { selectedECIDs.contains($0.ecid) && !mSeries.runningDeviceECIDs.contains($0.ecid) }
+    }
+
+    private var selectedHasIBootRecovery: Bool {
+        selectedDevices.contains(where: \.isStuckInIBootRecovery)
+    }
+
+    private var selectedLocalIPSW: IPSWImageInfo? {
+        guard selectedIPSWID != "__APPLE_LATEST__" else { return nil }
+        return mSeries.localIPSWs.first(where: { $0.id == selectedIPSWID })
+    }
+
+    private var filteredGuideModels: [AppleSiliconMacModel] {
+        let q = guideSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return mSeries.models }
+        return mSeries.models.filter {
+            $0.marketingName.localizedCaseInsensitiveContains(q)
+                || $0.modelIdentifier.localizedCaseInsensitiveContains(q)
+                || $0.chipFamily.localizedCaseInsensitiveContains(q)
+                || $0.family.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    private var activeGuideModel: AppleSiliconMacModel? {
+        mSeries.models.first(where: { $0.id == guideModelID }) ?? mSeries.models.first
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                headerBanner
+
+                Picker("M-Series Mode", selection: Binding(
+                    get: { mSeries.selectedTab },
+                    set: { mSeries.selectedTab = $0 }
+                )) {
+                    ForEach(AppleSiliconTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if let msg = mSeries.statusMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(.blue)
+                        Text(msg)
+                            .font(.callout)
+                            .textSelection(.enabled)
+                        Spacer()
+                        Button("Dismiss") {
+                            mSeries.statusMessage = nil
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                    }
+                    .padding(10)
+                    .background(Color.blue.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
+                switch mSeries.selectedTab {
+                case .dfuRestore:
+                    dfuRestoreSection
+                case .noDFUHostCache:
+                    noDFUHostCacheSection
+                }
+            }
+            .padding(20)
+        }
+        .navigationTitle("Apple Silicon (M-Series)")
+        .task {
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+                await mSeries.refreshAll(drivePath: controller.activeDrivePath)
+                if let firstIPSW = mSeries.localIPSWs.first, selectedIPSWID == "__APPLE_LATEST__" {
+                    selectedIPSWID = firstIPSW.id
+                }
+                if mSeries.hasAnyDeviceInIBootRecovery {
+                    isRescueGuideExpanded = true
+                }
+            }
+        }
+        .onChange(of: mSeries.devices) { _, newDevices in
+            let validECIDs = Set(newDevices.map(\.ecid))
+            selectedECIDs = selectedECIDs.intersection(validECIDs)
+            if selectedECIDs.isEmpty, newDevices.count == 1, let only = newDevices.first {
+                selectedECIDs.insert(only.ecid)
+            }
+            if newDevices.contains(where: \.isStuckInIBootRecovery) {
+                isRescueGuideExpanded = true
+            }
+        }
+        .alert("DFU Restore — Erase & Install Clean macOS ('Hello' Screen)", isPresented: $showingRestoreConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button(
+                "Erase & DFU Restore (\(selectedDevices.count) Mac\(selectedDevices.count == 1 ? "" : "s"))",
+                role: .destructive
+            ) {
+                let targets = selectedDevices
+                let ipsw = selectedLocalIPSW
+                Task {
+                    await mSeries.runDFUBatch(
+                        devices: targets,
+                        operation: .dfuRestore,
+                        ipsw: ipsw,
+                        drivePath: controller.activeDrivePath,
+                        dryRun: false,
+                        onAuditUpdated: { await controller.refreshAuditLogs() }
+                    )
+                }
+            }
+        } message: {
+            let names = selectedDevices.map { "\($0.displayName) (\($0.bootState.rawValue), ECID \($0.ecid))" }.joined(separator: "\n")
+            let ipswDesc = selectedLocalIPSW?.fileName ?? "Latest Signed macOS IPSW from Apple"
+            let recoveryWarning = selectedHasIBootRecovery
+                ? "\n\n⚠️ WARNING: One or more selected Macs are in ! iBoot Recovery (Not True DFU). If Restore fails with Error 4042, use 'Put Mac into DFU (1-Click)' first!"
+                : ""
+            Text("This will COMPLETELY ERASE all data and reflash firmware + clean macOS ('Hello' screen) on:\n\n\(names)\n\nImage: \(ipswDesc)\(recoveryWarning)\n\nDo NOT unplug the USB-C cable during restore.")
+        }
+        .alert("DFU Revive — Repair Firmware & RecoveryOS", isPresented: $showingReviveConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Start DFU Revive (\(selectedDevices.count) Mac\(selectedDevices.count == 1 ? "" : "s"))") {
+                let targets = selectedDevices
+                let ipsw = selectedLocalIPSW
+                Task {
+                    await mSeries.runDFUBatch(
+                        devices: targets,
+                        operation: .dfuRevive,
+                        ipsw: ipsw,
+                        drivePath: controller.activeDrivePath,
+                        dryRun: false,
+                        onAuditUpdated: { await controller.refreshAuditLogs() }
+                    )
+                }
+            }
+        } message: {
+            let names = selectedDevices.map { "\($0.displayName) (ECID \($0.ecid))" }.joined(separator: "\n")
+            Text("Revive repairs Apple Silicon firmware and RecoveryOS while attempting to preserve existing user data on:\n\n\(names)\n\n(Note: Revive does NOT wipe user data to the 'Hello' screen.)")
+        }
+        .alert("Delete Local IPSW?", isPresented: Binding(
+            get: { pendingDeleteIPSW != nil },
+            set: { if !$0 { pendingDeleteIPSW = nil } }
+        )) {
+            Button("Cancel", role: .cancel) { pendingDeleteIPSW = nil }
+            Button("Delete", role: .destructive) {
+                if let ipsw = pendingDeleteIPSW {
+                    pendingDeleteIPSW = nil
+                    Task { await mSeries.deleteIPSW(ipsw, drivePath: controller.activeDrivePath) }
+                }
+            }
+        } message: {
+            Text("Permanently delete \(pendingDeleteIPSW?.fileName ?? "this IPSW") from \(controller.activeDrivePath)/ipsw?")
+        }
+    }
+
+    // MARK: - Header Banner
+
+    private var headerBanner: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "cpu.fill")
+                .font(.system(size: 28))
+                .foregroundStyle(.indigo)
+                .frame(width: 44, height: 44)
+                .background(Color.indigo.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text("Apple Silicon (M-Series) Restore & Rescue")
+                        .font(.title3.bold())
+                    pill("M1 – M4 ONLY", color: .indigo)
+                    if mSeries.hasAnyDeviceInIBootRecovery {
+                        pill("! iBoot Recovery Detected", color: .orange)
+                    }
+                }
+                Text("Strictly isolated M-Series engine: 1-Click USB-PD DFU/Restart, ! Recovery Rescue, Parallel IPSW Restore, and No-DFU Host OS Cache.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Button {
+                Task { await mSeries.refreshAll(drivePath: controller.activeDrivePath) }
+            } label: {
+                Label("Refresh All", systemImage: "arrow.clockwise")
+            }
+            .disabled(mSeries.isScanningDevices)
+        }
+        .padding(14)
+        .background(.regularMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    // MARK: - TAB 1: WITH DFU MODE
+
+    private var dfuRestoreSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            hostReadinessCard
+            vdmHardwareControlCard
+            connectedDevicesCard
+            iBootRecoveryAndDFURescueCard
+            ipswSelectionAndActionCard
+            if !mSeries.jobs.isEmpty {
+                activeJobsAndConsoleCard
+            }
+            ipswLibraryAndDownloaderCard
+        }
+    }
+
+    // MARK: - Host Readiness Card
+
+    private var hostReadinessCard: some View {
+        let r = mSeries.readiness
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    statusPill(
+                        ok: r?.isCfgutilReady ?? false,
+                        okText: r?.cfgutilVersion ?? "cfgutil Ready",
+                        badText: "Apple Configurator (cfgutil) Missing"
+                    )
+                    statusPill(
+                        ok: !(r?.appleConfiguratorAppRunning ?? false),
+                        okText: "Configurator GUI Closed",
+                        badText: "Configurator GUI Running (Conflict!)"
+                    )
+                    statusPill(
+                        ok: r?.tssReachable ?? false,
+                        okText: "Apple TSS (gs.apple.com) Reachable",
+                        badText: "Apple TSS Offline / Blocked"
+                    )
+                    statusPill(
+                        ok: r?.hasRecommendedHostFreeSpace ?? true,
+                        okText: "Host SSD Free: \(r?.formattedHostFreeSpace ?? "…") (≥ 60 GB)",
+                        badText: "Low Host SSD: \(r?.formattedHostFreeSpace ?? "…") (< 60 GB!)"
+                    )
+                    statusPill(
+                        ok: r?.isNativeVDMReady ?? false,
+                        okText: "1-Click VDM Engine Ready",
+                        badText: (r?.isAppleSiliconHost ?? false) ? "VDM Helper Missing" : "Intel Host (Manual DFU Only)"
+                    )
+                }
+                .fixedSize(horizontal: false, vertical: true)
+
+                if r?.isCfgutilReady == false {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("Install Apple Configurator (free from Apple) to enable automated ECID-targeted DFU Restore & Revive.")
+                            .font(.caption)
+                        Spacer()
+                        Button("Open Mac App Store") {
+                            mSeries.openAppleConfiguratorInAppStore()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    .padding(8)
+                    .background(Color.orange.opacity(0.1))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
+                if r?.appleConfiguratorAppRunning == true {
+                    HStack(spacing: 10) {
+                        Image(systemName: "bolt.slash.fill")
+                            .foregroundStyle(.orange)
+                        Text("Apple Configurator GUI is open and can lock USB DFU devices (Error 21 / 4042). Quit it before restoring.")
+                            .font(.caption)
+                        Spacer()
+                        Button("Quit Apple Configurator") {
+                            Task { await mSeries.quitAppleConfiguratorGUIAndRefresh() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                    }
+                    .padding(8)
+                    .background(Color.orange.opacity(0.1))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
+                if let r, !r.hasRecommendedHostFreeSpace {
+                    HStack(spacing: 10) {
+                        Image(systemName: "internaldrive.fill")
+                            .foregroundStyle(.orange)
+                        Text("Host Mac boot SSD has only \(r.formattedHostFreeSpace) free. Apple's restore daemon needs ≥ 60 GB free to unpack a 15–18 GB IPSW cleanly.")
+                            .font(.caption)
+                    }
+                    .padding(8)
+                    .background(Color.orange.opacity(0.1))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            .padding(4)
+        } label: {
+            Label("Host Mac Pre-Flight Readiness", systemImage: "checkmark.shield")
+                .font(.headline)
+        }
+    }
+
+    // MARK: - 1-Click Put Mac into DFU & Restart Target Mac (Native VDM)
+
+    private var vdmHardwareControlCard: some View {
+        let canUseVDM = mSeries.readiness?.isNativeVDMReady ?? false
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 10) {
+                    if !mSeries.usbCPorts.isEmpty {
+                        Picker("Host USB-C Port", selection: Binding(
+                            get: { mSeries.selectedVDMPortRID },
+                            set: { mSeries.selectedVDMPortRID = $0 }
+                        )) {
+                            ForEach(mSeries.usbCPorts) { port in
+                                Text(port.displayLabel).tag(port.rid)
+                            }
+                        }
+                        .frame(maxWidth: 330)
+                    } else {
+                        Text(canUseVDM ? "Host USB-C Port: RID 0 (Default)" : "Intel Host Mac detected — 1-Click USB-PD VDM requires an Apple Silicon Host")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Button {
+                        Task { await mSeries.runVDMAction(.enterDFU) }
+                    } label: {
+                        if mSeries.isRunningVDMAction {
+                            Label("Sending Signal…", systemImage: "bolt.circle")
+                        } else {
+                            Label("Put Mac into DFU (1-Click)", systemImage: "bolt.circle.fill")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.indigo)
+                    .disabled(!canUseVDM || mSeries.isRunningVDMAction || mSeries.hasRunningJob)
+
+                    Button {
+                        Task { await mSeries.runVDMAction(.rebootTarget) }
+                    } label: {
+                        Label("Restart Target Mac", systemImage: "restart.circle.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.orange)
+                    .disabled(!canUseVDM || mSeries.isRunningVDMAction || mSeries.hasRunningJob)
+                }
+
+                if let banner = mSeries.vdmStatusBanner {
+                    HStack(spacing: 8) {
+                        if mSeries.isPollingPostVDM {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: mSeries.vdmStatusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                .foregroundStyle(mSeries.vdmStatusIsError ? .orange : .green)
+                        }
+                        Text(banner)
+                            .font(.caption)
+                            .textSelection(.enabled)
+                        Spacer()
+                        Button("Dismiss") {
+                            mSeries.vdmStatusBanner = nil
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption2)
+                    }
+                    .padding(8)
+                    .background((mSeries.vdmStatusIsError ? Color.orange : Color.green).opacity(0.1))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
+                Text("Requires a direct USB-C to USB-C cable (no hubs/docks) plugged into the Target Mac's exact Apple 120694 DFU port. Works with SIP enabled — triggers DFU or Restart even from macOS, Login Screen, or ! iBoot Recovery.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(4)
+        } label: {
+            HStack(spacing: 8) {
+                Label("1-Click Target Mac DFU & Restart Control (Built-In AppleHPM VDM)", systemImage: "cable.connector.horizontal")
+                    .font(.headline)
+                pill("ZERO 3RD-PARTY TOOLS", color: .indigo)
+            }
+        }
+    }
+
+    // MARK: - Connected Apple Silicon Macs Card
+
+    private var connectedDevicesCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                if let err = mSeries.lastScanError {
+                    Label(err, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                if mSeries.ignoredNonMSeriesCount > 0 {
+                    Label(
+                        "Safety Filter active: Ignored \(mSeries.ignoredNonMSeriesCount) non-M-Series device(s) (Intel T2 / iPhone / iPad / Watch / TV).",
+                        systemImage: "shield.lefthalf.filled"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+
+                if mSeries.devices.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "laptopcomputer.slash")
+                                .foregroundStyle(.secondary)
+                            Text("No Apple Silicon (M-Series) Macs detected in DFU or Recovery mode.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        if let r = mSeries.readiness, (r.nativeUSBDFUCount > 0 || r.nativeUSBRecoveryCount > 0) {
+                            Label(
+                                "macOS USB Bus detected \(r.nativeUSBDFUCount) DFU / \(r.nativeUSBRecoveryCount) Recovery Apple device(s), but cfgutil did not enumerate an M-Series Mac yet. Click 'Allow' on any macOS accessory prompt or install Apple Configurator.",
+                                systemImage: "exclamationmark.circle.fill"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        } else {
+                            Text("Connect a direct USB-C cable to the target Mac's DFU port and click 'Put Mac into DFU (1-Click)' above — or expand the DFU & ! Recovery Rescue Assistant below.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 6)
+                } else {
+                    ForEach(mSeries.devices) { device in
+                        deviceRow(device)
+                        if device.id != mSeries.devices.last?.id {
+                            Divider()
+                        }
+                    }
+                }
+            }
+            .padding(4)
+        } label: {
+            HStack {
+                Label("Connected Apple Silicon Macs (\(mSeries.devices.count))", systemImage: "laptopcomputer")
+                    .font(.headline)
+                Spacer()
+                if mSeries.devices.count > 1 {
+                    Button("Select All") {
+                        selectedECIDs = Set(mSeries.devices.map(\.ecid))
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                }
+                Button {
+                    Task { await mSeries.refreshDevicesAndReadiness() }
+                } label: {
+                    Label("Scan USB", systemImage: "magnifyingglass")
+                }
+                .controlSize(.small)
+                .disabled(mSeries.isScanningDevices)
+            }
+        }
+    }
+
+    private func deviceRow(_ device: AppleSiliconDevice) -> some View {
+        let isRunning = mSeries.runningDeviceECIDs.contains(device.ecid)
+        let isSelected = selectedECIDs.contains(device.ecid)
+        let compat = selectedLocalIPSW?.supports(deviceType: device.deviceType)
+
+        return HStack(alignment: .center, spacing: 12) {
+            Toggle("", isOn: Binding(
+                get: { isSelected },
+                set: { checked in
+                    if checked { selectedECIDs.insert(device.ecid) }
+                    else { selectedECIDs.remove(device.ecid) }
+                }
+            ))
+            .labelsHidden()
+            .disabled(isRunning)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(device.displayName)
+                        .font(.subheadline.bold())
+
+                    if device.bootState == .dfu {
+                        pill("TRUE DFU READY", color: .green)
+                    } else if device.isStuckInIBootRecovery {
+                        pill("! iBoot Recovery (Not True DFU)", color: .orange)
+                    } else {
+                        pill(device.bootState.rawValue.uppercased(), color: .blue)
+                    }
+
+                    if let compat {
+                        pill(compat ? "IPSW Compatible" : "IPSW Model Mismatch", color: compat ? .green : .red)
+                    }
+                    if isRunning {
+                        pill("RUNNING", color: .indigo)
+                    }
+                }
+
+                Text(device.displaySubtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if device.isStuckInIBootRecovery {
+                    Text("⚠️ Stuck at '!' (support.apple.com/mac/restore). Click 'Put Mac into DFU (1-Click)' or use the Rescue Assistant below to enter True DFU.")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            Spacer()
+
+            if device.isStuckInIBootRecovery {
+                Button {
+                    isRescueGuideExpanded = true
+                    if let matched = device.matchedModel {
+                        guideModelID = matched.id
+                    }
+                } label: {
+                    Label("Fix ! Recovery", systemImage: "wrench.and.screwdriver.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.small)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    // MARK: - 4-Layer ! iBoot Recovery Rescue & Interactive 10s DFU Countdown Card
+
+    private var iBootRecoveryAndDFURescueCard: some View {
+        let hasRecovery = mSeries.hasAnyDeviceInIBootRecovery
+        return GroupBox {
+            DisclosureGroup(isExpanded: $isRescueGuideExpanded) {
+                VStack(alignment: .leading, spacing: 12) {
+                    if hasRecovery {
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.title3)
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Mac Detected in ! iBoot Recovery Mode (Not True DFU)")
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(.orange)
+                                Text("The exclamation mark (!) screen means macOS failed to boot or the DFU key combo was released too early. True DFU has a 100% BLACK screen.")
+                                    .font(.caption)
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    // Method A: Fastest 1-Click VDM Force DFU
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Method A (Fastest — Zero Keys): Force True DFU via USB-C Cable")
+                                .font(.subheadline.bold())
+                            Text("Sends Apple's hardware USB-PD DFU trigger straight over the cable to kick a ! Recovery Mac directly into True DFU.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button {
+                            Task { await mSeries.runVDMAction(.enterDFU) }
+                        } label: {
+                            Label("Force True DFU via Cable", systemImage: "bolt.circle.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.indigo)
+                        .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction)
+                    }
+                    .padding(10)
+                    .background(Color.indigo.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                    Divider()
+
+                    // Method B: Exact Apple 120694 Port Finder + Interactive 10s Countdown Ring
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Method B (Keyboard Fallback): Exact Apple 120694 DFU Port + Interactive 10-Second Countdown")
+                            .font(.subheadline.bold())
+
+                        HStack(spacing: 10) {
+                            TextField("Search M1–M4 model (e.g. M4 Air, Mac16,1, M1 Pro, Mac mini)...", text: $guideSearchText)
+                                .textFieldStyle(.roundedBorder)
+
+                            Picker("Model", selection: $guideModelID) {
+                                ForEach(filteredGuideModels) { model in
+                                    Text("\(model.marketingName) (\(model.modelIdentifier))").tag(model.id)
+                                }
+                            }
+                            .frame(maxWidth: 340)
+                        }
+
+                        if let model = activeGuideModel {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    pill(model.chipFamily, color: .indigo)
+                                    pill(model.modelIdentifier, color: .secondary)
+                                    pill(model.isLaptop ? "Laptop" : "Desktop", color: .blue)
+                                    pill("Apple 120694 Verified", color: .green)
+                                }
+                                HStack(alignment: .top, spacing: 6) {
+                                    Text("Exact DFU Port:")
+                                        .font(.caption.bold())
+                                    Text(model.dfuPortLocation)
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.indigo)
+                                        .textSelection(.enabled)
+                                }
+                                Text("Step 0 (if stuck at !): Hold Power button for 10 seconds until the Mac is 100% powered off.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(model.dfuEntrySteps)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.secondary.opacity(0.06))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+
+                        // Visual 10-Second Countdown Ring + Auto-Poll
+                        HStack(spacing: 16) {
+                            countdownBadge
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                switch mSeries.dfuCountdownPhase {
+                                case .idle:
+                                    Text("Interactive 10-Second DFU Key Timer")
+                                        .font(.subheadline.bold())
+                                    Text("Tap Power once on the target Mac, click Start 10s Timer, and immediately hold Power + Left ⌃ + Left ⌥ + Right ⇧.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                case .holdAllFourKeys:
+                                    Text("HOLD ALL 4 KEYS NOW (\(mSeries.dfuCountdownSeconds)s left)")
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(.indigo)
+                                    Text("Keep holding: Power + Left Control (⌃) + Left Option (⌥) + Right Shift (⇧) — do NOT release yet!")
+                                        .font(.caption)
+                                case .releaseThreeKeepPower:
+                                    Text("RELEASE THE 3 KEYBOARD KEYS NOW — KEEP HOLDING POWER!")
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(.orange)
+                                    Text("Auto-scanning USB every 2 seconds until screen stays black & TRUE DFU READY appears...")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                case .detectedTrueDFU:
+                                    Text("TRUE DFU READY — Release Power Button Now!")
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(.green)
+                                    Text("Target Apple Silicon Mac is in True DFU mode and ready for IPSW Restore.")
+                                        .font(.caption)
+                                }
+                            }
+
+                            Spacer()
+
+                            if mSeries.dfuCountdownPhase == .idle || mSeries.dfuCountdownPhase == .detectedTrueDFU {
+                                Button {
+                                    mSeries.startDFUCountdownRescue()
+                                } label: {
+                                    Label("Start 10s Timer", systemImage: "timer")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.indigo)
+                            } else {
+                                Button("Stop Timer") {
+                                    mSeries.stopDFUCountdownRescue()
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                        .padding(10)
+                        .background(Color.indigo.opacity(0.05))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+                .padding(.top, 8)
+            } label: {
+                HStack(spacing: 8) {
+                    Label("DFU Entry & ! iBoot Recovery Rescue Assistant (47 M1–M4 Models — Apple 120694)", systemImage: "lifepreserver.fill")
+                        .font(.headline)
+                    if hasRecovery {
+                        pill("ACTION RECOMMENDED", color: .orange)
+                    }
+                }
+            }
+            .padding(4)
+        }
+    }
+
+    private var countdownBadge: some View {
+        let ringProgress: Double = {
+            switch mSeries.dfuCountdownPhase {
+            case .idle: return 0
+            case .holdAllFourKeys: return Double(10 - mSeries.dfuCountdownSeconds) / 10.0
+            case .releaseThreeKeepPower, .detectedTrueDFU: return 1.0
+            }
+        }()
+        let ringColor: Color = {
+            switch mSeries.dfuCountdownPhase {
+            case .idle: return .secondary
+            case .holdAllFourKeys: return .indigo
+            case .releaseThreeKeepPower: return .orange
+            case .detectedTrueDFU: return .green
+            }
+        }()
+
+        return ZStack {
+            Circle()
+                .stroke(ringColor.opacity(0.2), lineWidth: 5)
+            Circle()
+                .trim(from: 0, to: ringProgress)
+                .stroke(ringColor, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+                .animation(.easeInOut(duration: 0.35), value: ringProgress)
+
+            switch mSeries.dfuCountdownPhase {
+            case .idle:
+                Text("10s")
+                    .font(.system(.caption, design: .monospaced).bold())
+            case .holdAllFourKeys:
+                Text("\(mSeries.dfuCountdownSeconds)")
+                    .font(.system(.title3, design: .monospaced).bold())
+                    .foregroundStyle(.indigo)
+            case .releaseThreeKeepPower:
+                Image(systemName: "power")
+                    .font(.headline)
+                    .foregroundStyle(.orange)
+            case .detectedTrueDFU:
+                Image(systemName: "checkmark")
+                    .font(.headline.bold())
+                    .foregroundStyle(.green)
+            }
+        }
+        .frame(width: 48, height: 48)
+    }
+
+    // MARK: - IPSW Selection & Restore/Revive Action Bar
+
+    private var ipswSelectionAndActionCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    Text("Restore Image (.ipsw):")
+                        .font(.subheadline.bold())
+
+                    Picker("IPSW Source", selection: $selectedIPSWID) {
+                        Text("Apple Latest Signed macOS (Auto-Download via cfgutil)").tag("__APPLE_LATEST__")
+                        ForEach(mSeries.localIPSWs) { ipsw in
+                            Text("\(ipsw.displayLabel) — \(ipsw.formattedSize) [\(ipsw.fileName)]").tag(ipsw.id)
+                        }
+                    }
+                    .labelsHidden()
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        showingRestoreConfirm = true
+                    } label: {
+                        Label("DFU Restore (Clean OS + Hello Screen)", systemImage: "arrow.triangle.2.circlepath.circle.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .disabled(selectedDevices.isEmpty || mSeries.readiness?.isCfgutilReady != true)
+
+                    Button {
+                        showingReviveConfirm = true
+                    } label: {
+                        Label("DFU Revive (Repair Firmware Only)", systemImage: "wand.and.stars")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.indigo)
+                    .disabled(selectedDevices.isEmpty || mSeries.readiness?.isCfgutilReady != true)
+
+                    Button {
+                        let targets = selectedDevices
+                        let ipsw = selectedLocalIPSW
+                        Task {
+                            await mSeries.runDFUBatch(
+                                devices: targets,
+                                operation: .dfuRestore,
+                                ipsw: ipsw,
+                                drivePath: controller.activeDrivePath,
+                                dryRun: true,
+                                onAuditUpdated: {}
+                            )
+                        }
+                    } label: {
+                        Label("Dry-Run Preview", systemImage: "play.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(selectedDevices.isEmpty)
+
+                    Spacer()
+
+                    if !mSeries.runningJobs.isEmpty {
+                        Button("Cancel All", role: .destructive) {
+                            mSeries.cancelAllActive()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+            .padding(4)
+        } label: {
+            Label("Execute DFU Restore / Revive (Parallel Multi-Mac ECID Queue)", systemImage: "bolt.horizontal.circle.fill")
+                .font(.headline)
+        }
+    }
+
+    // MARK: - Active Jobs, Live Console & Smart Error Diagnostic Card
+
+    private var activeJobsAndConsoleCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(mSeries.jobs) { job in
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(job.deviceLabel)
+                                    .font(.subheadline.bold())
+                                pill(job.operation == .dfuRestore ? "RESTORE" : "REVIVE", color: job.operation == .dfuRestore ? .red : .indigo)
+                                if job.isDryRun { pill("DRY-RUN", color: .secondary) }
+                                if job.didFail { pill("FAILED", color: .red) }
+                                else if !job.isRunning { pill("SUCCESS", color: .green) }
+                            }
+                            Text("\(job.currentStep) • \(job.ipswName)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            ProgressView(value: job.progress)
+                                .tint(job.didFail ? .red : (job.isRunning ? .indigo : .green))
+                        }
+
+                        Button(mSeries.selectedJobID == job.id ? "Viewing Log" : "View Log") {
+                            mSeries.selectedJobID = job.id
+                        }
+                        .controlSize(.small)
+
+                        if job.isRunning {
+                            Button("Cancel", role: .destructive) {
+                                mSeries.cancelJob(id: job.id)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(8)
+                    .background(mSeries.selectedJobID == job.id ? Color.indigo.opacity(0.08) : Color.secondary.opacity(0.04))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
+                if let activeJob = mSeries.selectedJob {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Live Console — \(activeJob.deviceLabel) (ECID \(activeJob.ecid))")
+                                .font(.caption.bold())
+                            Spacer()
+                            if !mSeries.runningJobs.isEmpty {
+                                Text("\(mSeries.runningJobs.count) active")
+                                    .font(.caption2)
+                                    .foregroundStyle(.indigo)
+                            } else {
+                                Button("Clear Finished") {
+                                    mSeries.clearFinishedJobs()
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
+                            }
+                        }
+
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 2) {
+                                ForEach(activeJob.consoleLines) { line in
+                                    Text(line.text)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                            .padding(8)
+                        }
+                        .frame(minHeight: 140, maxHeight: 220)
+                        .background(Color.black.opacity(0.06))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                        // Layer 3: Smart Error 21 / 4013 / 4042 Diagnostic Card
+                        if let diag = activeJob.diagnosis {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "stethoscope")
+                                        .foregroundStyle(.red)
+                                    Text("\(diag.code) — \(diag.title)")
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(.red)
+                                    Spacer()
+                                }
+                                Text(diag.cause)
+                                    .font(.caption)
+                                ForEach(Array(diag.recommendedSteps.enumerated()), id: \.offset) { idx, step in
+                                    Text("\(idx + 1). \(step)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                HStack(spacing: 8) {
+                                    Button {
+                                        Task { await mSeries.runVDMAction(.enterDFU) }
+                                    } label: {
+                                        Label("Put Mac into DFU (1-Click)", systemImage: "bolt.circle.fill")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.indigo)
+                                    .controlSize(.small)
+                                    .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction)
+
+                                    Button {
+                                        Task { await mSeries.runVDMAction(.rebootTarget) }
+                                    } label: {
+                                        Label("Restart Target Mac", systemImage: "restart.circle")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(.orange)
+                                    .controlSize(.small)
+                                    .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction)
+                                }
+                            }
+                            .padding(10)
+                            .background(Color.red.opacity(0.08))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+            }
+            .padding(4)
+        } label: {
+            Label("DFU Job Queue & Live Output", systemImage: "terminal")
+                .font(.headline)
+        }
+    }
+
+    // MARK: - Local IPSW Library & Official Apple IPSW Downloader
+
+    private var ipswLibraryAndDownloaderCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("Local Folder: \(controller.activeDrivePath)/ipsw")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        chooseLocalIPSWFiles()
+                    } label: {
+                        Label("Import .ipsw", systemImage: "plus.circle")
+                    }
+                    .controlSize(.small)
+
+                    Button {
+                        Task { await mSeries.refreshLocalIPSWs(drivePath: controller.activeDrivePath) }
+                    } label: {
+                        Label("Rescan", systemImage: "arrow.clockwise")
+                    }
+                    .controlSize(.small)
+                    .disabled(mSeries.isScanningIPSWs)
+                }
+
+                if mSeries.localIPSWs.isEmpty {
+                    Text("Drop UniversalMac_*.ipsw files here, click 'Import .ipsw', or download an official signed Apple IPSW below.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(14)
+                        .background(isDropTargeted ? Color.indigo.opacity(0.14) : Color.secondary.opacity(0.05))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                } else {
+                    ForEach(mSeries.localIPSWs) { ipsw in
+                        HStack(spacing: 10) {
+                            Image(systemName: "doc.zipper")
+                                .foregroundStyle(.indigo)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(ipsw.displayLabel)
+                                        .font(.subheadline.bold())
+                                    pill(ipsw.formattedSize, color: .secondary)
+                                    pill(
+                                        ipsw.isValidManifest ? "\(ipsw.supportedProductTypes.count) models" : "Manifest Unverified",
+                                        color: ipsw.isValidManifest ? .green : .orange
+                                    )
+                                }
+                                Text(ipsw.fileName)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Use") {
+                                selectedIPSWID = ipsw.id
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.bordered)
+                            .disabled(selectedIPSWID == ipsw.id)
+
+                            Button(role: .destructive) {
+                                pendingDeleteIPSW = ipsw
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+
+                Divider()
+
+                // Official Apple IPSW Catalog (mesu.apple.com)
+                HStack {
+                    Label("Official Apple UniversalMac IPSW Feed (mesu.apple.com)", systemImage: "arrow.down.circle")
+                        .font(.subheadline.bold())
+                    Spacer()
+                    Button {
+                        Task { await mSeries.fetchOfficialAppleIPSWs() }
+                    } label: {
+                        Label(mSeries.isFetchingOfficialFeed ? "Checking Apple…" : "Check Signed IPSWs", systemImage: "icloud.and.arrow.down")
+                    }
+                    .controlSize(.small)
+                    .disabled(mSeries.isFetchingOfficialFeed)
+                }
+
+                if let feedErr = mSeries.officialFeedError {
+                    Text(feedErr)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                if mSeries.isDownloadingIPSW {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(mSeries.ipswDownloadStep)
+                                .font(.caption.bold())
+                            Spacer()
+                            Button("Cancel Download", role: .destructive) {
+                                mSeries.cancelIPSWDownload()
+                            }
+                            .controlSize(.small)
+                        }
+                        ProgressView(value: mSeries.ipswDownloadProgress)
+                            .tint(.indigo)
+                    }
+                    .padding(8)
+                    .background(Color.indigo.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
+                if !mSeries.officialFeedEntries.isEmpty {
+                    ForEach(mSeries.officialFeedEntries.prefix(6)) { entry in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.displayLabel)
+                                    .font(.subheadline.weight(.medium))
+                                Text("\(entry.fileName) • \(entry.supportedModels.count) Apple Silicon models • SHA-1 verified")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                Task {
+                                    await mSeries.downloadOfficialIPSW(entry: entry, toDrive: controller.activeDrivePath)
+                                }
+                            } label: {
+                                Label("Download to Drive", systemImage: "arrow.down.to.line")
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.borderedProminent)
+                            .tint(.indigo)
+                            .disabled(mSeries.isDownloadingIPSW)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+            .padding(4)
+        } label: {
+            Label("Apple Silicon IPSW Library & Official Downloader", systemImage: "externaldrive.badge.icloud")
+                .font(.headline)
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDroppedIPSWs(providers)
+        }
+    }
+
+    // MARK: - TAB 2: WITHOUT DFU MODE (ZERO USB, ZERO .APP — HOST OS CACHE & RECOVERY)
+
+    private var noDFUHostCacheSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            hostContentCacheCard
+            withoutDFUWorkflowACard
+            withoutDFUWorkflowBCard
+        }
+    }
+
+    private var hostContentCacheCard: some View {
+        let cache = mSeries.contentCacheStatus
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Turn this Host Mac into a local Apple macOS Recovery Cache Server (built-in Apple AssetCacheManagerUtil). When you reinstall macOS without DFU over Thunderbolt/USB-C or Ethernet, the target Mac downloads the ~15 GB macOS OS directly from this Host at local Gigabit/Thunderbolt speed — zero USB installer and zero .app installer needed.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if let err = cache?.errorMessage {
+                    Label(err, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                // Live Status Pills
+                HStack(spacing: 10) {
+                    statusPill(
+                        ok: (cache?.activated ?? false) && (cache?.active ?? false),
+                        okText: "Cache Active (Port \(cache?.port ?? 0))",
+                        badText: (cache?.activated ?? false) ? "Cache Starting…" : "Content Cache Inactive"
+                    )
+                    statusPill(
+                        ok: cache?.localSubnetsOnly == false,
+                        okText: "Thunderbolt Bridge NAT Fixed",
+                        badText: "LocalSubnetsOnly = true (Blocks Thunderbolt Bridge!)"
+                    )
+                    statusPill(
+                        ok: cache?.thunderboltBridgeActive ?? false,
+                        okText: "Internet Sharing Bridge (bridge100) Active",
+                        badText: "bridge100 Idle (Enable Internet Sharing)"
+                    )
+                }
+
+                // Metrics Row
+                if let cache {
+                    HStack(spacing: 16) {
+                        metricTile(title: "Cache Used", value: cache.formattedCacheUsed)
+                        metricTile(title: "Cache Free", value: cache.formattedCacheFree)
+                        metricTile(title: "Served to Macs", value: cache.formattedBytesReturned)
+                        metricTile(title: "Downloaded Once", value: cache.formattedBytesFromOrigin)
+                    }
+
+                    Text("Cache Storage Path: \(cache.cachePath)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+
+                // Action Buttons
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await mSeries.toggleContentCache() }
+                    } label: {
+                        Label(
+                            (cache?.activated ?? false) ? "Stop Content Caching" : "Start Content Caching",
+                            systemImage: (cache?.activated ?? false) ? "stop.circle.fill" : "play.circle.fill"
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint((cache?.activated ?? false) ? .orange : .green)
+                    .disabled(mSeries.isUpdatingContentCache)
+
+                    Button {
+                        Task { await mSeries.fixThunderboltBridgeCaching() }
+                    } label: {
+                        Label("Fix Thunderbolt Bridge NAT", systemImage: "network")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.indigo)
+                    .disabled(mSeries.isUpdatingContentCache)
+
+                    Button {
+                        Task { await mSeries.moveContentCacheToDrive(controller.activeDrivePath) }
+                    } label: {
+                        Label("Move Cache to Drive", systemImage: "externaldrive.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(mSeries.isUpdatingContentCache)
+
+                    Button {
+                        Task { await mSeries.flushSharedContentCache() }
+                    } label: {
+                        Label("Flush Shared Cache", systemImage: "trash")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(mSeries.isUpdatingContentCache)
+
+                    Spacer()
+
+                    Button {
+                        mSeries.openInternetSharingSettings()
+                    } label: {
+                        Label("Internet Sharing Settings", systemImage: "gear")
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        Task { await mSeries.refreshContentCacheStatus() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled(mSeries.isUpdatingContentCache)
+                }
+            }
+            .padding(4)
+        } label: {
+            HStack(spacing: 8) {
+                Label("Host OS Cache Accelerator (Apple Built-In AssetCacheManagerUtil)", systemImage: "bolt.shield.fill")
+                    .font(.headline)
+                pill("ZERO USB • ZERO .APP", color: .green)
+            }
+        }
+    }
+
+    private var withoutDFUWorkflowACard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Use this when the M-Series Mac already boots into macOS and you want a 100% clean factory 'Hello' screen in ~2 minutes without reinstalling the OS.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                stepLine("1", "On the target M-Series Mac, open System Settings → General → Transfer or Reset.")
+                stepLine("2", "Click 'Erase All Content and Settings' and authenticate with the admin password.")
+                stepLine("3", "Apple's hardware Secure Enclave destroys the APFS encryption keys, keeps the Sealed System Volume intact, and reboots cleanly straight to the 'Hello' Setup Assistant.")
+            }
+            .padding(4)
+        } label: {
+            Label("Workflow A — Instant Clean Wipe to 'Hello' Screen (Bootable M-Series Mac)", systemImage: "sparkles")
+                .font(.headline)
+        }
+    }
+
+    private var withoutDFUWorkflowBCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Use this when you want a fresh clean macOS installation without DFU mode, without a USB stick, and without a .app installer — accelerated by the Host OS Cache Accelerator above.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                stepLine("1", "On THIS Host Mac: Click 'Start Content Caching' and 'Fix Thunderbolt Bridge NAT' above, then open Internet Sharing Settings and share your internet connection to 'Thunderbolt Bridge'.")
+                stepLine("2", "Connect a USB-C / Thunderbolt cable between this Host Mac and the Target M-Series Mac.")
+                stepLine("3", "Power off the Target Mac, then press & HOLD the Power button until 'Loading startup options' appears → click Options → Continue.")
+                stepLine("4", "To wipe a locked/previous-owner Mac cleanly: In the menu bar click Recovery Assistant → Erase Mac… → Erase Mac (reboots cleanly to Recovery).")
+                stepLine("5", "Click 'Reinstall macOS' — the Target Mac automatically discovers this Host's Content Cache over Thunderbolt Bridge and downloads macOS locally at high speed, finishing at the clean 'Hello' screen.")
+            }
+            .padding(4)
+        } label: {
+            Label("Workflow B — Clean macOS Reinstall via Recovery + Host OS Cache (No DFU)", systemImage: "arrow.down.circle.fill")
+                .font(.headline)
+        }
+    }
+
+    // MARK: - Helper Subviews & File Import
+
+    private func metricTile(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.subheadline.bold().monospacedDigit())
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.secondary.opacity(0.07))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func stepLine(_ num: String, _ text: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(num)
+                .font(.caption2.bold())
+                .foregroundStyle(.white)
+                .frame(width: 18, height: 18)
+                .background(Color.indigo)
+                .clipShape(Circle())
+            Text(text)
+                .font(.caption)
+                .textSelection(.enabled)
+        }
+    }
+
+    private func pill(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.bold())
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.16))
+            .foregroundStyle(color)
+            .clipShape(Capsule())
+    }
+
+    private func statusPill(ok: Bool, okText: String, badText: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(ok ? .green : .orange)
+            Text(ok ? okText : badText)
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background((ok ? Color.green : Color.orange).opacity(0.1))
+        .clipShape(Capsule())
+    }
+
+    private func chooseLocalIPSWFiles() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Apple Silicon .ipsw Restore Images"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        if let ipswType = UTType(filenameExtension: "ipsw") {
+            panel.allowedContentTypes = [ipswType]
+        }
+        if panel.runModal() == .OK {
+            let urls = panel.urls
+            Task {
+                await mSeries.importIPSWs(urls: urls, toDrive: controller.activeDrivePath)
+            }
+        }
+    }
+
+    private func handleDroppedIPSWs(_ providers: [NSItemProvider]) -> Bool {
+        let urlProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !urlProviders.isEmpty else { return false }
+
+        for provider in urlProviders {
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let droppedURL: URL?
+                if let data = item as? Data {
+                    droppedURL = URL(dataRepresentation: data, relativeTo: nil)
+                } else if let url = item as? URL {
+                    droppedURL = url
+                } else {
+                    droppedURL = nil
+                }
+                guard let url = droppedURL, url.pathExtension.lowercased() == "ipsw" else { return }
+                Task { @MainActor in
+                    await mSeries.importIPSWs(urls: [url], toDrive: controller.activeDrivePath)
+                }
+            }
+        }
+        return true
+    }
+}
