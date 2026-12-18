@@ -25,6 +25,10 @@ struct AppleSiliconRestoreView: View {
     @State private var showingReviveConfirm: Bool = false
     @State private var pendingDeleteIPSW: IPSWImageInfo?
     @State private var isDropTargeted: Bool = false
+    @State private var showingSavedLogsSheet: Bool = false
+    @State private var remoteSSHHost: String = ""
+    @State private var remoteSSHUser: String = ""
+    @State private var pendingDeleteLocalUser: AppleSiliconLocalUserInfo?
 
     private var selectedDevices: [AppleSiliconDevice] {
         mSeries.devices.filter { selectedECIDs.contains($0.ecid) && !mSeries.runningDeviceECIDs.contains($0.ecid) }
@@ -91,6 +95,8 @@ struct AppleSiliconRestoreView: View {
                 switch mSeries.selectedTab {
                 case .dfuRestore:
                     dfuRestoreSection
+                case .oobeDataClear:
+                    oobeDataClearSection
                 case .noDFUHostCache:
                     noDFUHostCacheSection
                 }
@@ -98,6 +104,29 @@ struct AppleSiliconRestoreView: View {
             .padding(20)
         }
         .navigationTitle("Apple Silicon (M-Series)")
+        .sheet(isPresented: $showingSavedLogsSheet) {
+            SavedJobLogsSheet(controller: controller)
+        }
+        .alert(
+            "Remove Secondary User Account?",
+            isPresented: Binding(
+                get: { pendingDeleteLocalUser != nil },
+                set: { if !$0 { pendingDeleteLocalUser = nil } }
+            ),
+            presenting: pendingDeleteLocalUser
+        ) { user in
+            Button("Cancel", role: .cancel) { pendingDeleteLocalUser = nil }
+            Button("Delete '\(user.username)' & Home Folder", role: .destructive) {
+                let target = user
+                pendingDeleteLocalUser = nil
+                Task {
+                    await mSeries.deleteExtraLocalUser(target, drivePath: controller.activeDrivePath)
+                    await controller.refreshSavedJobLogs()
+                }
+            }
+        } message: { user in
+            Text("This runs Apple's native sysadminctl -deleteUser to remove '\(user.username)' and its home folder (\(user.homePath)) while preserving Apple Silicon Secure Enclave Volume Ownership.")
+        }
         .task {
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                 await mSeries.refreshAll(drivePath: controller.activeDrivePath)
@@ -941,38 +970,35 @@ struct AppleSiliconRestoreView: View {
                 }
 
                 if let activeJob = mSeries.selectedJob {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Live Console — \(activeJob.deviceLabel) (ECID \(activeJob.ecid))")
-                                .font(.caption.bold())
-                            Spacer()
-                            if !mSeries.runningJobs.isEmpty {
-                                Text("\(mSeries.runningJobs.count) active")
-                                    .font(.caption2)
-                                    .foregroundStyle(.indigo)
-                            } else {
-                                Button("Clear Finished") {
-                                    mSeries.clearFinishedJobs()
-                                }
-                                .buttonStyle(.borderless)
-                                .font(.caption)
-                            }
-                        }
-
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 2) {
-                                ForEach(activeJob.consoleLines) { line in
-                                    Text(line.text)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .textSelection(.enabled)
-                                }
-                            }
-                            .padding(8)
-                        }
-                        .frame(minHeight: 140, maxHeight: 220)
-                        .background(Color.black.opacity(0.06))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    VStack(alignment: .leading, spacing: 10) {
+                        ConsoleTerminalView(
+                            title: "Live DFU Console — \(activeJob.deviceLabel)",
+                            subtitle: "ECID \(activeJob.ecid)",
+                            lines: activeJob.consoleLines,
+                            rawLines: activeJob.rawConsoleLines.isEmpty ? nil : activeJob.rawConsoleLines,
+                            emptyPlaceholder: "Waiting for Apple cfgutil output...",
+                            isRunning: activeJob.isRunning,
+                            isDryRun: activeJob.isDryRun,
+                            didFail: activeJob.didFail,
+                            progress: activeJob.progress,
+                            currentStep: activeJob.currentStep,
+                            resultMessage: activeJob.lastResultMessage,
+                            startedAt: activeJob.startedAt,
+                            completedAt: activeJob.completedAt,
+                            accentColor: .indigo,
+                            showAwakeBadge: mSeries.hasRunningJob,
+                            savedLogsCount: controller.savedJobLogs.count,
+                            onOpenSavedLogs: {
+                                Task { await controller.refreshSavedJobLogs() }
+                                showingSavedLogsSheet = true
+                            },
+                            onCancel: activeJob.isRunning ? {
+                                mSeries.cancelJob(id: activeJob.id)
+                            } : nil,
+                            onClear: mSeries.runningJobs.isEmpty ? {
+                                mSeries.clearFinishedJobs()
+                            } : nil
+                        )
 
                         // Layer 3: Smart Error 21 / 4013 / 4042 / Post-Flash Timeout Diagnostic Card
                         if let diag = activeJob.diagnosis {
@@ -1134,23 +1160,34 @@ struct AppleSiliconRestoreView: View {
                         .foregroundStyle(.orange)
                 }
 
-                if mSeries.isDownloadingIPSW {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(mSeries.ipswDownloadStep)
-                                .font(.caption.bold())
-                            Spacer()
-                            Button("Cancel Download", role: .destructive) {
-                                mSeries.cancelIPSWDownload()
-                            }
-                            .controlSize(.small)
-                        }
-                        ProgressView(value: mSeries.ipswDownloadProgress)
-                            .tint(.indigo)
-                    }
-                    .padding(8)
-                    .background(Color.indigo.opacity(0.06))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                if mSeries.isDownloadingIPSW || !mSeries.ipswDownloadLog.isEmpty {
+                    ConsoleTerminalView(
+                        title: "Official Apple IPSW Download Console",
+                        lines: mSeries.ipswDownloadLog,
+                        emptyPlaceholder: "Preparing official Apple UniversalMac IPSW download...",
+                        isRunning: mSeries.isDownloadingIPSW,
+                        didFail: mSeries.ipswDownloadDidFail,
+                        progress: mSeries.ipswDownloadProgress,
+                        currentStep: mSeries.ipswDownloadStep,
+                        resultMessage: mSeries.ipswDownloadResult,
+                        startedAt: mSeries.ipswDownloadStartedAt,
+                        completedAt: mSeries.ipswDownloadCompletedAt,
+                        accentColor: .indigo,
+                        showAwakeBadge: mSeries.isDownloadingIPSW,
+                        savedLogsCount: controller.savedJobLogs.count,
+                        onOpenSavedLogs: {
+                            Task { await controller.refreshSavedJobLogs() }
+                            showingSavedLogsSheet = true
+                        },
+                        onCancel: mSeries.isDownloadingIPSW ? {
+                            mSeries.cancelIPSWDownload()
+                        } : nil,
+                        onClear: !mSeries.isDownloadingIPSW ? {
+                            mSeries.ipswDownloadLog.removeAll()
+                            mSeries.ipswDownloadResult = nil
+                            mSeries.ipswDownloadProgress = 0
+                        } : nil
+                    )
                 }
 
                 if !mSeries.officialFeedEntries.isEmpty {
@@ -1190,13 +1227,318 @@ struct AppleSiliconRestoreView: View {
         }
     }
 
-    // MARK: - TAB 2: WITHOUT DFU MODE (ZERO USB, ZERO .APP — HOST OS CACHE & RECOVERY)
+    // MARK: - TAB 2: CLEAN USER DATA & OOBE ("HELLO" SCREEN) ON APPLE SILICON (M-SERIES)
+
+    private var oobeDataClearSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            oobeHardwareSafetyBanner
+            oobeMode1LocalAndBenchCard
+            oobeMode2DFUZeroPasswordCard
+            oobeMode3RemoteSSHAndRecoveryCard
+
+            ConsoleTerminalView(
+                title: "Apple Silicon Clean User Data & OOBE Console",
+                lines: mSeries.oobeConsoleLines,
+                emptyPlaceholder: "Run Pre-Flight Check, Erase Assistant, Secondary User Cleanup, Drive Helper Deploy, or Remote SSH OOBE — live output streams here in clear large font.",
+                isRunning: mSeries.isRunningOOBE,
+                didFail: mSeries.oobeDidFail,
+                progress: mSeries.oobeProgress,
+                currentStep: mSeries.oobeCurrentStep,
+                resultMessage: mSeries.oobeLastResult,
+                startedAt: mSeries.oobeStartedAt,
+                completedAt: mSeries.oobeCompletedAt,
+                accentColor: .purple,
+                savedLogsCount: controller.savedJobLogs.count,
+                onOpenSavedLogs: {
+                    Task { await controller.refreshSavedJobLogs() }
+                    showingSavedLogsSheet = true
+                },
+                onClear: !mSeries.isRunningOOBE ? {
+                    mSeries.clearOOBEConsole()
+                } : nil
+            )
+            .padding(12)
+            .background(.quaternary.opacity(0.35))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
+    private var oobeHardwareSafetyBanner: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "checkmark.shield.fill")
+                .font(.title2)
+                .foregroundStyle(.purple)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Apple Silicon (M1–M4) Secure Enclave-Safe OOBE & Clean User Data")
+                    .font(.headline)
+                Text("Unlike Intel Target Disk Mode, Apple Silicon binds accounts to Secure Enclave Volume Ownership (LocalPolicy) and hardware APFS keybags. Never delete the sole Volume Owner's dslocal plist manually — use Mode 1 (2-min hardware Erase Assistant) when booted, Mode 2 (USB-C DFU) when locked / no password, or Mode 3 (Remote Thunderbolt Bridge / Recovery).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.purple.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var oobeMode1LocalAndBenchCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Best when the M-Series Mac boots into macOS. Cryptographically wipes all user data & encryption keys in ~2 minutes while keeping macOS intact and rebooting cleanly to the factory 'Hello' screen.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await mSeries.runLocalOOBEPreflight() }
+                    } label: {
+                        Label(
+                            mSeries.isRunningOOBE ? "Checking…" : "Run Pre-Flight Check",
+                            systemImage: "stethoscope"
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.indigo)
+                    .disabled(mSeries.isRunningOOBE)
+
+                    Button {
+                        Task {
+                            await mSeries.launchLocalEraseAssistant(drivePath: controller.activeDrivePath)
+                            await controller.refreshSavedJobLogs()
+                        }
+                    } label: {
+                        Label("Erase This Mac → 'Hello' Screen (~2 min)", systemImage: "sparkles")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .disabled(mSeries.isRunningOOBE || (mSeries.oobePreflight != nil && mSeries.oobePreflight?.canLaunchEraseAssistant == false))
+
+                    Button {
+                        Task { await mSeries.deployMOOBEHelpers(toDrive: controller.activeDrivePath) }
+                    } label: {
+                        Label("Deploy m-oobe Bench Helper to Drive", systemImage: "externaldrive.badge.plus")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(mSeries.isRunningOOBE)
+                }
+
+                Text("Tip: After clicking 'Deploy m-oobe Bench Helper to Drive', plug \(controller.activeDrivePath) into ANY booted M-Series Mac and double-click 'M-Series OOBE Reset.command' to run pre-flight + launch Factory 'Hello' Reset in 1 click.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                if let pre = mSeries.oobePreflight {
+                    Divider()
+                    HStack(spacing: 12) {
+                        metricTile(title: "Chip / Model", value: pre.modelIdentifier.isEmpty ? pre.chipName : pre.modelIdentifier)
+                        metricTile(title: "macOS", value: "\(pre.osVersion) (\(pre.osBuild))")
+                        metricTile(title: "Volume Owners", value: "\(pre.volumeOwnerCount)")
+                        metricTile(title: "FileVault", value: pre.fileVaultEnabled ? "ON" : "Off")
+                        metricTile(title: "Find My", value: pre.findMyActive ? "ACTIVE" : "Clear")
+                    }
+
+                    if !pre.warnings.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(pre.warnings, id: \.self) { warn in
+                                Label(warn, systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                    }
+
+                    if !pre.localUsers.isEmpty {
+                        Divider()
+                        Text("Safe Extra-User Cleanup (Preserves Volume Ownership & Apps)")
+                            .font(.subheadline.bold())
+
+                        ForEach(pre.localUsers, id: \.username) { (user: AppleSiliconLocalUserInfo) in
+                            let guardResult = AppleSiliconOOBEService.canSafelyDeleteUser(user, allUsers: pre.localUsers)
+                            HStack(spacing: 10) {
+                                Image(systemName: user.isVolumeOwner ? "person.badge.key.fill" : "person.fill")
+                                    .foregroundStyle(user.isVolumeOwner ? Color.purple : Color.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text("\(user.realName) (\(user.username))")
+                                            .font(.subheadline.weight(.medium))
+                                        pill("UID \(user.uid)", color: .secondary)
+                                        if user.isVolumeOwner {
+                                            pill("VOLUME OWNER", color: .purple)
+                                        }
+                                        if user.isCurrentUser {
+                                            pill("ACTIVE SESSION", color: .blue)
+                                        }
+                                    }
+                                    Text(guardResult.allowed ? user.homePath : guardResult.reason)
+                                        .font(.caption2)
+                                        .foregroundStyle(guardResult.allowed ? Color.secondary : Color.orange)
+                                }
+                                Spacer()
+                                Button(role: .destructive) {
+                                    pendingDeleteLocalUser = user
+                                } label: {
+                                    Label("Remove User", systemImage: "trash")
+                                }
+                                .controlSize(.small)
+                                .disabled(!guardResult.allowed || mSeries.isRunningOOBE)
+                            }
+                            .padding(8)
+                            .background(Color.secondary.opacity(0.05))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+            }
+            .padding(4)
+        } label: {
+            HStack(spacing: 8) {
+                Label("Mode 1 — Instant Factory OOBE (Booted M-Series Mac) & Bench Helper", systemImage: "sparkles")
+                    .font(.headline)
+                pill("2 MIN • KEEPS OS", color: .green)
+            }
+        }
+    }
+
+    private var oobeMode2DFUZeroPasswordCard: some View {
+        GroupBox {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Target M-Series Mac is locked, has an unknown password, or won't boot?")
+                        .font(.subheadline.bold())
+                    Text("Apple Silicon hardware security requires USB-C DFU Restore (with a local cached .ipsw = ~5–8 min, zero internet download) to wipe all user data and flash a fresh factory 'Hello' screen with zero password required.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    if let firstIPSW = mSeries.localIPSWs.first {
+                        selectedIPSWID = firstIPSW.id
+                    }
+                    mSeries.selectedTab = .dfuRestore
+                } label: {
+                    Label("Open Zero-Password DFU Restore", systemImage: "bolt.horizontal.circle.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+            }
+            .padding(4)
+        } label: {
+            HStack(spacing: 8) {
+                Label("Mode 2 — Zero-Password Clean Wipe → 'Hello' Screen (USB-C DFU)", systemImage: "lock.open.trianglebadge.exclamationmark.fill")
+                    .font(.headline)
+                pill("NO PASSWORD NEEDED", color: .red)
+            }
+        }
+    }
+
+    private var oobeMode3RemoteSSHAndRecoveryCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Connect from this Host Mac to a booted target M-Series Mac over Thunderbolt Bridge or LAN (requires System Settings → General → Sharing → Remote Login ON on the target Mac).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 10) {
+                    TextField("Target Hostname or IP (e.g. MacBook-Pro.local)", text: $remoteSSHHost)
+                        .textFieldStyle(.roundedBorder)
+                    TextField("Admin Username", text: $remoteSSHUser)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 170)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        Task {
+                            await mSeries.runRemoteSSHInspect(host: remoteSSHHost, adminUser: remoteSSHUser)
+                        }
+                    } label: {
+                        Label("Inspect Target via SSH", systemImage: "network")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.indigo)
+                    .disabled(remoteSSHHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || mSeries.isRunningOOBE)
+
+                    Button {
+                        Task {
+                            await mSeries.runRemoteSSHLaunchEraseAssistant(
+                                host: remoteSSHHost,
+                                adminUser: remoteSSHUser,
+                                drivePath: controller.activeDrivePath
+                            )
+                            await controller.refreshSavedJobLogs()
+                        }
+                    } label: {
+                        Label("Open Erase Assistant on Target", systemImage: "arrow.uturn.backward.circle.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .disabled(remoteSSHHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || mSeries.isRunningOOBE)
+
+                    Button {
+                        AppleSiliconOOBEService.openInteractiveSSHTerminal(
+                            host: remoteSSHHost,
+                            adminUser: remoteSSHUser,
+                            launchEraseAssistant: true
+                        )
+                    } label: {
+                        Label("Interactive SSH Terminal (Password)", systemImage: "terminal")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(remoteSSHHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Spacer()
+
+                    Button {
+                        mSeries.selectedTab = .noDFUHostCache
+                    } label: {
+                        Label("Recovery + Host Cache Guide", systemImage: "bolt.shield")
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                Divider()
+                Text("Locked Mac Without DFU (Recovery Mode): Power off → Hold Power until 'Loading startup options' → Options → Menu bar: Recovery Assistant → Erase Mac… → Reinstall macOS via Tab 3 Host OS Cache Accelerator.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            .padding(4)
+        } label: {
+            Label("Mode 3 — Remote Host → Target OOBE (Thunderbolt Bridge / LAN SSH) & Recovery", systemImage: "cable.connector.horizontal")
+                .font(.headline)
+        }
+    }
+
+    // MARK: - TAB 3: WITHOUT DFU MODE (ZERO USB, ZERO .APP — HOST OS CACHE & RECOVERY)
 
     private var noDFUHostCacheSection: some View {
         VStack(alignment: .leading, spacing: 16) {
             hostContentCacheCard
             withoutDFUWorkflowACard
             withoutDFUWorkflowBCard
+
+            ConsoleTerminalView(
+                title: "Host OS Content Cache & Thunderbolt Bridge Console",
+                lines: mSeries.cacheConsoleLines,
+                emptyPlaceholder: "Start Content Caching, Fix Thunderbolt Bridge NAT, Move Cache to Drive, or Flush Shared Cache — live output streams here in clear large font.",
+                isRunning: mSeries.isUpdatingContentCache,
+                didFail: mSeries.cacheDidFail,
+                progress: mSeries.isUpdatingContentCache ? 0.5 : (mSeries.cacheLastResult != nil ? 1.0 : 0),
+                currentStep: mSeries.cacheCurrentStep,
+                resultMessage: mSeries.cacheLastResult,
+                accentColor: .green,
+                savedLogsCount: controller.savedJobLogs.count,
+                onOpenSavedLogs: {
+                    Task { await controller.refreshSavedJobLogs() }
+                    showingSavedLogsSheet = true
+                },
+                onClear: !mSeries.isUpdatingContentCache ? {
+                    mSeries.clearCacheConsole()
+                } : nil
+            )
+            .padding(12)
+            .background(.quaternary.opacity(0.35))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
         }
     }
 

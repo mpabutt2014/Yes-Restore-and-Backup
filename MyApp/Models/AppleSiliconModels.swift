@@ -9,6 +9,7 @@ import Foundation
 
 nonisolated enum AppleSiliconTab: String, CaseIterable, Identifiable, Sendable {
     case dfuRestore = "With DFU Mode (Restore & ! Rescue)"
+    case oobeDataClear = "Clean User Data (OOBE)"
     case noDFUHostCache = "Without DFU (Host OS Cache & Recovery)"
 
     var id: String { rawValue }
@@ -471,5 +472,6 @@ nonisolated struct AppleSiliconJobState: Identifiable, Sendable {
     var startedAt: Date
     var completedAt: Date?
     var consoleLines: [ConsoleLine]
+    var rawConsoleLines: [ConsoleLine] = []
     var diagnosis: DFUErrorDiagnosis?
 }

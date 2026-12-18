@@ -15,7 +15,7 @@ SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.4.0"
+ENGINE_VERSION="2.5.0"
 
 # Resolve bundled data & helper paths
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
@@ -4304,6 +4304,64 @@ interactive_menu() {
     done
 }
 
+cmd_m_oobe() {
+    local preflight_only=0
+    local dry_run=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --preflight-only) preflight_only=1; shift ;;
+            --dry-run) dry_run=1; shift ;;
+            *) emit_error "Unknown option for m-oobe: $1"; exit 1 ;;
+        esac
+    done
+
+    banner
+    local arch model chip os_ver os_build
+    arch="$(uname -m)"
+    model="$(sysctl -n hw.model 2>/dev/null || echo Unknown)"
+    chip="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo Unknown)"
+    os_ver="$(sw_vers -productVersion 2>/dev/null || echo Unknown)"
+    os_build="$(sw_vers -buildVersion 2>/dev/null || echo Unknown)"
+
+    emit_info "Apple Silicon OOBE Reset Helper (v${ENGINE_VERSION})"
+    emit_info "Architecture : ${arch}"
+    emit_info "Model / Chip : ${model} (${chip})"
+    emit_info "macOS Build  : macOS ${os_ver} (${os_build})"
+
+    if [[ "$arch" != "arm64" ]]; then
+        emit_error "m-oobe is for Apple Silicon (M1-M4) Macs. Detected: ${arch}. For Intel Macs use 'macdeploy sysprep' or 'macdeploy sysprep-target'."
+        exit 1
+    fi
+
+    if nvram -p 2>/dev/null | grep -q "fmm-mobileme-token-FMM"; then
+        emit_warn "Find My Mac / Activation Lock token detected in NVRAM — ensure Apple Account password is ready."
+    else
+        emit_info "Find My Mac  : Not active in NVRAM."
+    fi
+
+    emit_info "APFS Volume Owners:"
+    diskutil apfs listUsers / 2>/dev/null | grep -E "User |Volume Owner|Type:" || true
+
+    if [[ "$preflight_only" -eq 1 ]]; then
+        emit_done "Apple Silicon OOBE pre-flight check complete."
+        return 0
+    fi
+
+    local erase_app="/System/Library/CoreServices/Erase Assistant.app"
+    if [[ ! -d "$erase_app" ]]; then
+        emit_error "Erase Assistant.app not found (requires macOS 12 Monterey or newer on Apple Silicon)."
+        exit 1
+    fi
+
+    if [[ "$dry_run" -eq 1 ]]; then
+        emit_done "[DRY-RUN] Would launch Apple Erase Assistant (${erase_app}) for 2-minute Secure Enclave factory 'Hello' reset."
+        return 0
+    fi
+
+    emit_done "Launching Apple Erase All Content & Settings -> Factory 'Hello' Screen..."
+    open "$erase_app" || open -b com.apple.Erase-Assistant
+}
+
 usage() {
     banner
     cat <<EOF
@@ -4327,6 +4385,7 @@ Usage:
   macdeploy logs [--drive <path>] [--limit <N>]
   macdeploy repair-intel-boot --disk </dev/diskN> [--label <name>] [--no-eject] [--yes] [--dry-run]
   macdeploy build-master-drive --disk </dev/diskN> --plan <plan.tsv> [--yes] [--dry-run]
+  macdeploy m-oobe [--preflight-only] [--dry-run]
 EOF
 }
 
@@ -4356,6 +4415,7 @@ case "$SUBCMD" in
     logs) cmd_logs "$@" ;;
     repair-intel-boot) cmd_repair_intel_boot "$@" ;;
     build-master-drive) cmd_build_master_drive "$@" ;;
+    m-oobe) cmd_m_oobe "$@" ;;
     -h|--help|help) usage ;;
     *) emit_error "Unknown command: $SUBCMD"; usage; exit 1 ;;
 esac

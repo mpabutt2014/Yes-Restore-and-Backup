@@ -1221,6 +1221,121 @@ nonisolated struct AppleSiliconService: Sendable {
         )
     }
 
+    /// Collapses noisy multi-line `cfgutil --progress` OpenStep plist blocks
+    /// (`}{ Progress = "0.09375"; Step = "Step 4 of 4: Installing System"; Type = Progress; }`)
+    /// into crisp, deduplicated single-line bench milestones while keeping all errors,
+    /// warnings, and headers verbatim.
+    nonisolated struct CfgutilLogFormatter: Sendable {
+        private var pendingProgress: Double?
+        private var pendingStep: String?
+        private var lastEmittedStep: String = ""
+        private var lastEmittedPercent: Int = -1
+
+        init() {}
+
+        mutating func consume(_ rawLine: String, timestamp: String? = nil) -> String? {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+
+            // Strip leading/trailing OpenStep plist braces (`}{`, `{`, `}`)
+            if trimmed == "{" || trimmed == "}" || trimmed == "}{" {
+                return flushPending(timestamp: timestamp)
+            }
+
+            let cleaned = trimmed
+                .replacingOccurrences(of: #"^[{}]+\s*"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"\s*[{}]+$"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else {
+                return flushPending(timestamp: timestamp)
+            }
+
+            // Detect OpenStep plist fields emitted by cfgutil --progress
+            if cleaned.range(of: #"^Type\s*=\s*Progress\s*;?$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                return flushPending(timestamp: timestamp)
+            }
+            if cleaned.range(of: #"^Progress\s*="#, options: [.regularExpression, .caseInsensitive]) != nil,
+               let pct = AppleSiliconService.parseCfgutilPlistProgress(from: cleaned) {
+                pendingProgress = pct
+                return nil
+            }
+            if let stepMatch = cleaned.range(of: #"^Step\s*=\s*"?([^";]+)"?\s*;?$"#, options: [.regularExpression, .caseInsensitive]) {
+                let rawVal = String(cleaned[stepMatch])
+                if let eqIdx = rawVal.firstIndex(of: "=") {
+                    let val = rawVal[rawVal.index(after: eqIdx)...]
+                        .trimmingCharacters(in: CharacterSet(charactersIn: " \";"))
+                    if !val.isEmpty {
+                        pendingStep = val
+                    }
+                }
+                return nil
+            }
+
+            // Inline compact `Step 4 of 4: Installing System [4/4] 33%` lines
+            if let frac = AppleSiliconService.parseCfgutilStepFraction(from: cleaned),
+               let pct = AppleSiliconService.parseProgressPercent(from: cleaned) {
+                let pctInt = Int((pct * 100.0).rounded())
+                let stepKey = "Step \(frac.current)/\(frac.total)"
+                if stepKey == lastEmittedStep && abs(pctInt - lastEmittedPercent) < 1 {
+                    return nil
+                }
+                lastEmittedStep = stepKey
+                lastEmittedPercent = pctInt
+                let ts = timestamp ?? Self.nowTimestamp()
+                return "[\(ts)] [STEP \(frac.current)/\(frac.total) • \(pctInt)%] \(cleaned)"
+            }
+
+            // Pass through all real logs, banners, errors, and warnings verbatim
+            return cleaned
+        }
+
+        private mutating func flushPending(timestamp: String?) -> String? {
+            guard pendingProgress != nil || pendingStep != nil else { return nil }
+            let pct = pendingProgress ?? 0.0
+            let stepText = pendingStep ?? lastEmittedStep
+            pendingProgress = nil
+            pendingStep = nil
+
+            let pctInt = Int((pct * 100.0).rounded())
+            let displayStep = stepText.isEmpty ? "Working..." : stepText
+            let stepChanged = displayStep != lastEmittedStep
+            let pctChangedEnough = abs(pctInt - lastEmittedPercent) >= 2 || pctInt == 0 || pctInt == 100 || (pctInt == 33 && lastEmittedPercent != 33)
+            guard stepChanged || pctChangedEnough else { return nil }
+
+            lastEmittedStep = displayStep
+            lastEmittedPercent = pctInt
+            let ts = timestamp ?? Self.nowTimestamp()
+            if let frac = AppleSiliconService.parseCfgutilStepFraction(from: displayStep) {
+                let cleanedTitle = displayStep
+                    .replacingOccurrences(of: #"^Step\s+[0-9]+\s+of\s+[0-9]+\s*:\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
+                return "[\(ts)] [STEP \(frac.current)/\(frac.total) • \(pctInt)%] \(cleanedTitle)"
+            }
+            return "[\(ts)] [STEP • \(pctInt)%] \(displayStep)"
+        }
+
+        private static func nowTimestamp() -> String {
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.dateFormat = "HH:mm:ss"
+            return df.string(from: Date())
+        }
+
+        /// Pure batch formatter for unit testing.
+        static func formatLines(_ lines: [String], fixedTimestamp: String? = nil) -> [String] {
+            var formatter = CfgutilLogFormatter()
+            var out: [String] = []
+            for line in lines {
+                if let formatted = formatter.consume(line, timestamp: fixedTimestamp) {
+                    out.append(formatted)
+                }
+            }
+            if let tail = formatter.flushPending(timestamp: fixedTimestamp) {
+                out.append(tail)
+            }
+            return out
+        }
+    }
+
     nonisolated func runDFUOperation(
         device: AppleSiliconDevice,
         operation: AppleSiliconOperationKind,
@@ -1228,6 +1343,7 @@ nonisolated struct AppleSiliconService: Sendable {
         dryRun: Bool,
         jobID: UUID,
         onLine: @escaping @Sendable (String) -> Void,
+        onRawLine: (@Sendable (String) -> Void)? = nil,
         onProgress: @escaping @Sendable (Double, String) -> Void
     ) async -> (exitCode: Int32, summary: String, diagnosis: DFUErrorDiagnosis?) {
         let cfgPath = Self.findCfgutilPath()
@@ -1288,7 +1404,8 @@ nonisolated struct AppleSiliconService: Sendable {
                     stepTotal: 4,
                     lastStepLabel: "Connecting to Apple Silicon Mac...",
                     lastError: "",
-                    allLogs: [String]()
+                    allLogs: [String](),
+                    formatter: CfgutilLogFormatter()
                 )
             )
 
@@ -1298,10 +1415,17 @@ nonisolated struct AppleSiliconService: Sendable {
                 for raw in lines {
                     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { continue }
-                    onLine(trimmed)
+                    onRawLine?(trimmed)
 
                     let parsed = Self.parseCfgutilProgressLine(trimmed)
                     let stepMeta = Self.parseCfgutilStepFraction(from: trimmed)
+                    let formattedLine: String? = progressLock.withLock { state in
+                        state.formatter.consume(trimmed)
+                    }
+                    if let formattedLine {
+                        onLine(formattedLine)
+                    }
+
                     let updated: (Double, String)? = progressLock.withLock { state in
                         state.allLogs.append(trimmed)
                         if state.allLogs.count > 200 {
@@ -1697,7 +1821,7 @@ nonisolated struct AppleSiliconService: Sendable {
         return err.isEmpty ? fallback : err
     }
 
-    nonisolated private static func runPrivilegedShellCommand(
+    nonisolated static func runPrivilegedShellCommand(
         _ shellCommand: String,
         prompt: String
     ) async -> SyncCommandOutput {
@@ -1713,7 +1837,7 @@ nonisolated struct AppleSiliconService: Sendable {
         }.value
     }
 
-    nonisolated private struct SyncCommandOutput: Sendable {
+    nonisolated struct SyncCommandOutput: Sendable {
         let exitCode: Int32
         let stdout: String
         let stderr: String

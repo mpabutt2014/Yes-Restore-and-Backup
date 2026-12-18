@@ -2,8 +2,8 @@
 
 **Standalone Intel Mac (`x86_64`) & Apple Silicon (`M1`–`M4`) macOS Restore, 1-Click DFU / Restart VDM Control, `!` iBoot Recovery Rescue, Parallel Target Disk Mode, Target Disk Sysprep ("Hello" Screen), APFS SSV Backup & Recovery CLI Workbench**
 
-> **Version:** `2.4.0`  
-> **Latest Release:** [GitHub Releases (`v2.4.0`)](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/latest)  
+> **Version:** `2.5.0`  
+> **Latest Release:** [GitHub Releases (`v2.5.0`)](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/latest)  
 > **Intel-Only Archive Release:** [`v2.2.10 — Intel Only`](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/tag/v2.2.10) (preserved permanently on GitHub Releases)  
 > **Author:** Muhammad Muzammal Ashraf  
 > **Target Hardware:** **Intel Mac Series (`x86_64`)** (44 models, 2013–2020, TDM / Recovery / APFS `.dmg`) **+ Dedicated Isolated Apple Silicon (`M1`–`M4`) Section** (47-model official Apple `120694` DFU port guide, built-in 1-Click `Put Mac into DFU` & `Restart Target Mac` USB-PD VDM engine, 4-Layer `!` iBoot Recovery Rescue, parallel ECID DFU `.ipsw` Restore/Revive, and Zero-USB / Zero-`.app` Host OS Cache Accelerator for Without-DFU restores). **Both Apple Silicon (`arm64`) and Intel (`x86_64`) Macs can run the Host Desktop App**.  
@@ -12,7 +12,21 @@
 
 ---
 
-## What's New in `v2.4.0`
+## What's New in `v2.5.0`
+
+- **Unified High-Readability Large-Font Live Console (`ConsoleTerminalView` — Intel + Apple Silicon):**
+  - **Bench-Readable Typography:** Upgrades Intel (`LiveConsoleView`), Apple Silicon (`AppleSiliconRestoreView`), and `SavedJobLogsSheet` from tiny 10–11 pt boxes to a crisp **14 pt default monospace terminal** with `4 pt` line spacing, persistent **`A−` / `A+` zoom (`12 pt` → `22 pt`)**, high-contrast **Dark Pro Terminal / System theme toggle**, **Standard (`300 pt`) ↔ Tall (`520 pt`) ↔ Pop-Out Full-Screen Console Sheet**, **Auto-Scroll Lock + Jump to Latest**, **`All / Milestones / Errors & Warns`** filter + inline search, **Copy**, **Export `.log`**, and a large bench-readable **Active-Step Hero Banner** with live `Elapsed` & `ETA`.
+  - **Clean Apple Silicon `cfgutil` Milestone Formatter & Auto-Archived Logs:** Collapses noisy multi-line OpenStep plist progress dumps (`}{ Progress = ...; Step = ...; Type = Progress; }`) into clean timestamped milestones (`[HH:mm:ss] [STEP 4/4 • 33%] Installing System`) with a **Raw Output** toggle for debugging. Wires live large-font consoles into **all** M-Series surfaces (DFU Queue, Official IPSW Downloader, Clean User Data/OOBE, and Host Content Cache) and automatically archives M-Series logs to `logs/jobs/`.
+- **Intel Target Disk Mode — 4-Layer Automatic Model Detection & Latest Available Compatible OS Auto-Selection:**
+  - **4-Layer `IntelTDMModelDetector`:** Automatically identifies connected Intel TDM Macs using (1) Thunderbolt/USB IORegistry hardware bus descriptors, (2) unencrypted APFS **`Preboot` Apple EFI Board-ID** lookup covering all 44 Intel Macs (works **even when FileVault is locked!**), and (3) deep mounted macOS volume probing (`DiagnosticReports/*.ips/.diag`, `/Users/*/Library/Preferences/com.apple.SystemProfiler.plist` `CPU Names`, MDM activation records, and `install.log`).
+  - **Zero-Click Auto-Bind & True Latest Available OS Resolution:** Newly connected Thunderbolt TDM Macs automatically bind their detected model and resolve the **highest compatible Intel `.dmg` actually present on your drive** (across both manifest-backed and legacy `.dmg` images, breaking ties by verified manifest and numeric point version like `13.7.8 > 13.6.9`) with transparent detection-source and match-quality badges.
+- **Apple Silicon (`M1`–`M4`) Clean User Data & Factory OOBE (`"Hello"` Screen) Engine (`AppleSiliconOOBEService`):**
+  - **Mode 1 — Instant Hardware-Clean Factory OOBE (~2 min, Keeps OS):** Pre-flight inspector (`chip/model`, `macOS`, `FileVault`, `Find My`, `AC Power`, and APFS **Volume Owners** via `diskutil apfs listUsers /`), 1-click **Erase This Mac → `'Hello'` Screen** (`Erase Assistant.app`), bench-deployable **`/Volumes/os/m-oobe` + clickable `M-Series OOBE Reset.command`** (plus `macdeploy m-oobe` CLI), and **Safe Extra-User Cleanup** (`sysadminctl -deleteUser`) with a **hard Secure Enclave guard** that blocks deleting the sole Volume Owner.
+  - **Mode 2 — Zero-Password Clean Wipe (`USB-C DFU`):** 1-click jump to DFU Restore with local cached `.ipsw` for locked/unknown-password Macs.
+  - **Mode 3 — Remote Host → Target OOBE (`Thunderbolt Bridge / LAN SSH`) & Recovery Guide:** Remote inspection, remote `Erase Assistant` launch, interactive SSH Terminal handoff, and Recovery `Erase Mac` + Host Cache workflow.
+- **63 Automated Swift Testing Unit & Integration Tests:** All 55 existing tests + 8 new `v2.5.0` tests passing with **0 errors and 0 compiler warnings**.
+
+### `v2.4.0` Highlights
 
 - **CRITICAL Intel Boot Fix (`MacBookPro14,2` & All 2013–2017 Non-T2 Intel Macs — Native `yes-apfs-efi-embed` + `bless --noapfsdriver`):**
   - **Root Cause Solved:** On macOS 26/27 Apple Silicon hosts, Apple stubbed `APFSContainerEFIEmbed` inside `APFS.framework` to unconditionally return `49197` (`ENOTSUP`), causing `asr` to leave `nx_efi_jumpstart == 0` and skip post-replication Preboot blessing—resulting in a flashing `?` folder and an empty Option (`⌥`) Boot Picker on 2013–2017 Non-T2 Intel Macs.

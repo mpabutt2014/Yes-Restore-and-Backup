@@ -28,48 +28,80 @@ nonisolated struct ModelCatalogService: Sendable {
     }
 
     /// Resolves the best matching Intel `.dmg` image for a given Intel Mac model.
-    /// Priority:
-    /// 1. User custom override
-    /// 2. Highest compatible verified x86_64 manifest with `osMajor <= model.latestOSMajor`
-    /// 3. Legacy filename hints (supports existing `/Volumes/os/imgs/*.dmg` files)
-    /// 4. Case-insensitive OS name match
+    /// Always selects the **latest available compatible macOS image** (`effectiveOSMajor <= model.latestOSMajor`)
+    /// across both manifest-backed and legacy Intel-verified `.dmg` files on the active drive.
     nonisolated func resolveBestImage(
         for model: IntelMacModel,
         in images: [OSImageItem],
         overrides: [String: String] = [:]
     ) -> OSImageItem? {
+        resolveBestImageMatch(for: model, in: images, overrides: overrides)?.image
+    }
+
+    /// Resolves the best matching Intel `.dmg` image along with rich match quality metadata
+    /// so the UI can clearly distinguish an exact latest-OS ceiling match from a highest-available
+    /// compatible fallback image on the drive.
+    ///
+    /// Priority:
+    /// 1. Explicit technician custom override
+    /// 2. Highest compatible Intel-verified image (`effectiveOSMajor > 0 && effectiveOSMajor <= model.latestOSMajor`),
+    ///    preferring highest OS major, then verified manifest over unmanifested legacy DMG, then highest numeric OS version
+    /// 3. Legacy filename hints (exact match for Intel-verified DMG without parsed OS major)
+    /// 4. Case-insensitive OS name match
+    nonisolated func resolveBestImageMatch(
+        for model: IntelMacModel,
+        in images: [OSImageItem],
+        overrides: [String: String] = [:]
+    ) -> ResolvedImageMatch? {
         // 1. Explicit technician override
         if let customName = overrides[model.modelIdentifier],
            !customName.isEmpty,
            let matched = images.first(where: { $0.fileName == customName }) {
-            return matched
+            return ResolvedImageMatch(image: matched, quality: .customOverride)
         }
 
-        // 2. Highest compatible Intel manifest <= latestOSMajor
-        let manifestMatches = images
+        // 2. Highest available compatible Intel-verified image (manifest OR inferred OS major <= latestOSMajor)
+        let compatible = images
             .filter { item in
-                guard let manifest = item.manifest else { return false }
-                return manifest.architecture == "x86_64" && manifest.osMajor > 0 && manifest.osMajor <= model.latestOSMajor
+                item.isIntelVerified
+                    && item.effectiveOSMajor > 0
+                    && item.effectiveOSMajor <= model.latestOSMajor
             }
             .sorted { lhs, rhs in
-                let lMajor = lhs.manifest?.osMajor ?? 0
-                let rMajor = rhs.manifest?.osMajor ?? 0
-                if lMajor != rMajor { return lMajor > rMajor }
-                let lVer = lhs.manifest?.osVersion ?? ""
-                let rVer = rhs.manifest?.osVersion ?? ""
-                return lVer.compare(rVer, options: .numeric) == .orderedDescending
+                if lhs.effectiveOSMajor != rhs.effectiveOSMajor {
+                    return lhs.effectiveOSMajor > rhs.effectiveOSMajor
+                }
+                let lhsHasManifest = lhs.manifest != nil
+                let rhsHasManifest = rhs.manifest != nil
+                if lhsHasManifest != rhsHasManifest {
+                    return lhsHasManifest && !rhsHasManifest
+                }
+                let lVer = Self.comparableVersionString(for: lhs)
+                let rVer = Self.comparableVersionString(for: rhs)
+                if lVer != rVer {
+                    return lVer.compare(rVer, options: .numeric) == .orderedDescending
+                }
+                let lDate = lhs.modifiedDate ?? .distantPast
+                let rDate = rhs.modifiedDate ?? .distantPast
+                if lDate != rDate {
+                    return lDate > rDate
+                }
+                return lhs.fileName.localizedCaseInsensitiveCompare(rhs.fileName) == .orderedAscending
             }
 
-        if let best = manifestMatches.first {
-            return best
+        if let best = compatible.first {
+            let quality: ImageMatchQuality = (best.effectiveOSMajor == model.latestOSMajor)
+                ? .exactCeiling
+                : .latestAvailableFallback
+            return ResolvedImageMatch(image: best, quality: quality)
         }
 
-        // 3. Legacy filename hints (Intel-verified only)
+        // 3. Legacy filename hints (Intel-verified only, for custom-named DMGs without version tokens)
         for hint in model.legacyImageHints {
             if let match = images.first(where: {
                 $0.isIntelVerified && $0.fileName.caseInsensitiveCompare(hint) == .orderedSame
             }) {
-                return match
+                return ResolvedImageMatch(image: match, quality: .legacyHint)
             }
         }
 
@@ -79,10 +111,24 @@ nonisolated struct ModelCatalogService: Sendable {
            let match = images.first(where: {
                $0.isIntelVerified && Self.compactToken($0.fileName).contains(compactOS)
            }) {
-            return match
+            return ResolvedImageMatch(image: match, quality: .osNameMatch)
         }
 
         return nil
+    }
+
+    private nonisolated static func comparableVersionString(for item: OSImageItem) -> String {
+        if let ver = item.manifest?.osVersion, !ver.isEmpty {
+            return ver
+        }
+        // Extract dotted version from filename if present (e.g., Ventura_13.7.8.dmg or Intel_macOS_15_15.4.1.dmg)
+        if let regex = try? NSRegularExpression(pattern: #"(?:^|[^0-9])((?:26|15|14|13|12|11)\.[0-9]+(?:\.[0-9]+)?)(?:[^0-9]|$)"#),
+           let match = regex.firstMatch(in: item.fileName, range: NSRange(item.fileName.startIndex..., in: item.fileName)),
+           match.numberOfRanges > 1,
+           let range = Range(match.range(at: 1), in: item.fileName) {
+            return String(item.fileName[range])
+        }
+        return "\(item.effectiveOSMajor).0"
     }
 
     private nonisolated static func compactToken(_ raw: String) -> String {

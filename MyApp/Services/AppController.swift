@@ -994,6 +994,10 @@ final class AppController {
         catalogService.resolveBestImage(for: model, in: images, overrides: modelOverrides)
     }
 
+    func bestImageMatch(for model: IntelMacModel) -> ResolvedImageMatch? {
+        catalogService.resolveBestImageMatch(for: model, in: images, overrides: modelOverrides)
+    }
+
     func setOverride(imageName: String?, forModelID modelID: String) async {
         if let imageName, !imageName.isEmpty {
             modelOverrides[modelID] = imageName

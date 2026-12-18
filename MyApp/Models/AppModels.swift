@@ -10,7 +10,7 @@ import Foundation
 nonisolated enum AppMetadata {
     static let appName = "Yes Restore & Backup"
     static let author = "Muhammad Muzammal Ashraf"
-    static let baseVersion = "2.4.0"
+    static let baseVersion = "2.5.0"
     static var version: String {
         if let bundleVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !bundleVer.isEmpty,
@@ -155,6 +155,19 @@ nonisolated struct OSImageItem: Identifiable, Hashable, Sendable {
     }
 }
 
+nonisolated enum ImageMatchQuality: Equatable, Sendable {
+    case customOverride
+    case exactCeiling
+    case latestAvailableFallback
+    case legacyHint
+    case osNameMatch
+}
+
+nonisolated struct ResolvedImageMatch: Equatable, Sendable {
+    let image: OSImageItem
+    let quality: ImageMatchQuality
+}
+
 // MARK: - Disk & Volume Models
 
 nonisolated struct MountedVolumeInfo: Identifiable, Hashable, Sendable {
@@ -172,6 +185,7 @@ nonisolated struct MountedVolumeInfo: Identifiable, Hashable, Sendable {
     let isOOBEReady: Bool
     let hasMDMProfile: Bool
     let detectedModelHint: String?
+    let detectedModelSource: String?
     let detectedSerialHint: String?
 
     init(
@@ -189,6 +203,7 @@ nonisolated struct MountedVolumeInfo: Identifiable, Hashable, Sendable {
         isOOBEReady: Bool = true,
         hasMDMProfile: Bool = false,
         detectedModelHint: String? = nil,
+        detectedModelSource: String? = nil,
         detectedSerialHint: String? = nil
     ) {
         self.id = id
@@ -205,6 +220,7 @@ nonisolated struct MountedVolumeInfo: Identifiable, Hashable, Sendable {
         self.isOOBEReady = isOOBEReady
         self.hasMDMProfile = hasMDMProfile
         self.detectedModelHint = detectedModelHint
+        self.detectedModelSource = detectedModelSource
         self.detectedSerialHint = detectedSerialHint
     }
 
@@ -237,6 +253,9 @@ nonisolated struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
     let volumes: [MountedVolumeInfo]
     let isFileVaultLocked: Bool
     let encryptedVolumeCount: Int
+    let hardwareDetectedModelHint: String?
+    let hardwareDetectedModelSource: String?
+    let hardwareDetectedSerialHint: String?
 
     init(
         id: String,
@@ -253,7 +272,10 @@ nonisolated struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
         smartStatus: String,
         volumes: [MountedVolumeInfo],
         isFileVaultLocked: Bool = false,
-        encryptedVolumeCount: Int = 0
+        encryptedVolumeCount: Int = 0,
+        hardwareDetectedModelHint: String? = nil,
+        hardwareDetectedModelSource: String? = nil,
+        hardwareDetectedSerialHint: String? = nil
     ) {
         self.id = id
         self.deviceIdentifier = deviceIdentifier
@@ -270,6 +292,9 @@ nonisolated struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
         self.volumes = volumes
         self.isFileVaultLocked = isFileVaultLocked
         self.encryptedVolumeCount = encryptedVolumeCount
+        self.hardwareDetectedModelHint = hardwareDetectedModelHint
+        self.hardwareDetectedModelSource = hardwareDetectedModelSource
+        self.hardwareDetectedSerialHint = hardwareDetectedSerialHint
     }
 
     var formattedSize: String {
@@ -289,11 +314,24 @@ nonisolated struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
     }
 
     var detectedModelHint: String? {
-        volumes.compactMap(\.detectedModelHint).first
+        if let volHint = volumes.compactMap(\.detectedModelHint).first {
+            return volHint
+        }
+        return hardwareDetectedModelHint
+    }
+
+    var detectedModelSource: String? {
+        if let vol = volumes.first(where: { $0.detectedModelHint != nil }) {
+            return vol.detectedModelSource ?? "macOS Volume"
+        }
+        return hardwareDetectedModelSource
     }
 
     var detectedSerialHint: String? {
-        volumes.compactMap(\.detectedSerialHint).first
+        if let volSN = volumes.compactMap(\.detectedSerialHint).first {
+            return volSN
+        }
+        return hardwareDetectedSerialHint
     }
 
     var detectedOSDescription: String? {

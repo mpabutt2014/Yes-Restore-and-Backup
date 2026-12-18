@@ -938,7 +938,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.4.0\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.5.0\""))
         #expect(scriptSource.contains("whole_disk_node()"))
         #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
@@ -1011,7 +1011,7 @@ struct YesRestoreBackupTests {
         let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         #expect(recoverySource.hasPrefix("#!/bin/bash"))
-        #expect(recoverySource.contains("ENGINE_VERSION=\"2.4.0\""))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"2.5.0\""))
         #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
         #expect(!recoverySource.contains("exec /bin/zsh"))
         #expect(!recoverySource.contains("${0:A"))
@@ -1314,7 +1314,7 @@ struct YesRestoreBackupTests {
         #expect(rc == 0)
         let lines = outLock.withLock { $0 }
         #expect(lines.contains(where: { $0.contains("44 models mapped") }))
-        #expect(lines.contains(where: { $0.contains("v2.4.0") }))
+        #expect(lines.contains(where: { $0.contains("v2.5.0") }))
     }
 
     @Test func imageLibrarySelfImportSafetyRenameTraversalAndSHA256() async throws {
@@ -1589,7 +1589,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.4.0\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.5.0\""))
         #expect(macdeploySrc.contains("block_clone_apfs_gpt_fallback()"))
         #expect(macdeploySrc.contains("find_apfs_system_volume_in_container()"))
         #expect(macdeploySrc.contains("find_apfs_data_volume_in_container()"))
@@ -1598,7 +1598,7 @@ struct YesRestoreBackupTests {
         #expect(macdeploySrc.contains("dmg_is_udrw"))
         #expect(!macdeploySrc.contains("${synth_dev:+/dev/$synth_dev}${synth_dev:-none}"))
 
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.4.0\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.5.0\""))
         #expect(recoverySrc.contains("/bin/dd if=\"/dev/r${phys_id}\" of=\"/dev/r${target_id}\" bs=4m"))
         #expect(recoverySrc.contains("diskutil apfs resizeContainer"))
         #expect(recoverySrc.contains("GUID_partition_scheme"))
@@ -1621,8 +1621,8 @@ struct YesRestoreBackupTests {
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         // 1. Both scripts are bumped to 2.2.9 and prefer non-destructive -shadow attach before -readonly
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.4.0\""))
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.4.0\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.5.0\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.5.0\""))
         let shadowIdx = try #require(macdeploySrc.range(of: "-shadow \"$shadow_file\" -nomount")?.lowerBound)
         let readonlyIdx = try #require(macdeploySrc.range(of: "-readonly -nomount", range: shadowIdx..<macdeploySrc.endIndex)?.lowerBound)
         #expect(shadowIdx < readonlyIdx)
@@ -1674,7 +1674,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
 
         // 1. Verify subcommand & version exist
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.4.0\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.5.0\""))
         #expect(macdeploySrc.contains("cmd_sysprep_target()"))
         #expect(macdeploySrc.contains("sysprep-target) cmd_sysprep_target"))
 
@@ -2532,5 +2532,263 @@ struct YesRestoreBackupTests {
             arguments: ["-f", macdeployURL.path, "build-master-drive", "--disk", "/dev/disk0", "--plan", planURL.path, "--yes", "--dry-run"]
         ) { _ in }
         #expect(bootBlockRC != 0)
+    }
+
+
+    // MARK: - v2.5.0 Large-Font Unified Console, Intel TDM Auto-Model & Latest OS, and Apple Silicon OOBE Tests
+
+    @Test func v250ConsoleFontZoomClampingAndFilterMatching() {
+        #expect(ConsoleFormatting.clampedFontSize(8) == 12)
+        #expect(ConsoleFormatting.clampedFontSize(14) == 14)
+        #expect(ConsoleFormatting.clampedFontSize(18.4) == 18)
+        #expect(ConsoleFormatting.clampedFontSize(40) == 22)
+
+        #expect(ConsoleFormatting.severity(for: "[ERROR] AMRestoreErrorDomain error 21") == .error)
+        #expect(ConsoleFormatting.severity(for: "[WARN] Find My token detected") == .warning)
+        #expect(ConsoleFormatting.severity(for: "[DONE] Restore completed successfully") == .success)
+        #expect(ConsoleFormatting.severity(for: "[14:22:10] [STEP 4/4 • 33%] Installing System") == .milestone)
+        #expect(ConsoleFormatting.severity(for: "Validating target...done") == .info)
+
+        let sample = [
+            ConsoleLine(id: 1, text: "=== TDM Restore -> disk9 ==="),
+            ConsoleLine(id: 2, text: "Validating target...done"),
+            ConsoleLine(id: 3, text: "[WARN] Low disk free space"),
+            ConsoleLine(id: 4, text: "[ERROR] Restore failed"),
+            ConsoleLine(id: 5, text: "[DONE] Finished")
+        ]
+        #expect(ConsoleFormatting.filteredLines(sample, filter: .all, searchText: "").count == 5)
+        #expect(ConsoleFormatting.filteredLines(sample, filter: .milestones, searchText: "").count == 4)
+        #expect(ConsoleFormatting.filteredLines(sample, filter: .warningsAndErrors, searchText: "").count == 2)
+        #expect(ConsoleFormatting.filteredLines(sample, filter: .all, searchText: "disk9").count == 1)
+    }
+
+    @Test func v250CfgutilLogFormatterCollapsesOpenStepPlistSpam() {
+        let rawLines = [
+            "======================================================================",
+            "}{",
+            "Progress = \"0.09027777777777778\";",
+            "Step = \"Step 4 of 4: Installing System\";",
+            "Type = Progress;",
+            "}{",
+            "Progress = \"0.09375\";",
+            "Step = \"Step 4 of 4: Installing System\";",
+            "Type = Progress;",
+            "}{",
+            "Progress = \"0.33\";",
+            "Step = \"Step 4 of 4: Installing System\";",
+            "Type = Progress;",
+            "}",
+            "[ERROR] cfgutil: AMRestoreErrorDomain error 4042"
+        ]
+
+        let formatted = AppleSiliconService.CfgutilLogFormatter.formatLines(rawLines, fixedTimestamp: "14:22:10")
+        // 0.09027 (9%) and 0.09375 (9%) deduplicate into a single 9% milestone, followed by 33% milestone
+        #expect(formatted.contains("[14:22:10] [STEP 4/4 • 9%] Installing System"))
+        #expect(formatted.contains("[14:22:10] [STEP 4/4 • 33%] Installing System"))
+        #expect(formatted.filter { $0.contains("9%]") }.count == 1)
+        #expect(!formatted.contains(where: { $0.contains("Type = Progress") || $0 == "}{" }))
+        #expect(formatted.contains("[ERROR] cfgutil: AMRestoreErrorDomain error 4042"))
+    }
+
+    @Test func v250IntelBoardIDTableCoversEntireCatalogAndExtractsModels() throws {
+        let appBundle = Bundle(for: AppController.self)
+        let catalog = ModelCatalogService().loadCatalog(from: appBundle)
+        #expect(!catalog.isEmpty)
+
+        // Every Intel model in intel_models.json must be reachable via Board-ID lookup
+        let mappedModels = Set(IntelTDMModelDetector.boardIDToModel.values)
+        for model in catalog {
+            #expect(mappedModels.contains(model.modelIdentifier), "Missing Board-ID mapping for \(model.modelIdentifier)")
+        }
+
+        #expect(IntelTDMModelDetector.modelIdentifier(forBoardID: "Mac-CAD6701F7CEA0921") == "MacBookPro14,2")
+        #expect(IntelTDMModelDetector.modelIdentifier(forBoardID: "mac-e1008331fdc96864") == "MacBookPro16,1")
+        #expect(IntelTDMModelDetector.extractModelFromBoardID(in: "BootManifest BoardID=Mac-53FDB3D8DB8CA971 verified") == "MacBookPro15,4")
+
+        // About This Mac CPU Names marketing string matching (and M-series exclusion)
+        #expect(IntelTDMModelDetector.matchModelFromMarketingString("MacBook Pro (13-inch, 2017, Four Thunderbolt 3 Ports)") == "MacBookPro14,2")
+        #expect(IntelTDMModelDetector.matchModelFromMarketingString("MacBook Pro (16-inch, 2019)") == "MacBookPro16,1")
+        #expect(IntelTDMModelDetector.matchModelFromMarketingString("MacBook Air (13-inch, 2017)") == "MacBookAir7,2")
+        #expect(IntelTDMModelDetector.matchModelFromMarketingString("MacBook Pro (14-inch, M3 Pro, 2023)") == nil)
+    }
+
+    @Test func v250IntelTDMDeepVolumeInspectionFindsDiagnosticAndAboutThisMacModels() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("YesTDMDetect_\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        // Case 1: DiagnosticReports .ips header detection
+        let diagDir = tempRoot.appendingPathComponent("Library/Logs/DiagnosticReports", isDirectory: true)
+        try fm.createDirectory(at: diagDir, withIntermediateDirectories: true)
+        let ipsFile = diagDir.appendingPathComponent("sample.ips")
+        try "{\"model\":\"MacBookPro14,2\",\"os_version\":\"macOS 13.7.8\"}".write(to: ipsFile, atomically: true, encoding: .utf8)
+
+        let diagHit = IntelTDMModelDetector.inspectMountedVolume(at: tempRoot.path)
+        #expect(diagHit.modelIdentifier == "MacBookPro14,2")
+        #expect(diagHit.source == "macOS Diagnostic Reports")
+
+        // Case 2: Users/<user>/Library/Preferences/com.apple.SystemProfiler.plist CPU Names fallback
+        try fm.removeItem(at: diagDir)
+        let userPrefDir = tempRoot.appendingPathComponent("Users/benchuser/Library/Preferences", isDirectory: true)
+        try fm.createDirectory(at: userPrefDir, withIntermediateDirectories: true)
+        let plistObj: [String: Any] = [
+            "CPU Names": [
+                "ABCD-en-US_US": "MacBook Pro (16-inch, 2019)"
+            ]
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plistObj, format: .binary, options: 0)
+        try plistData.write(to: userPrefDir.appendingPathComponent("com.apple.SystemProfiler.plist"))
+
+        let profileHit = IntelTDMModelDetector.inspectMountedVolume(at: tempRoot.path)
+        #expect(profileHit.modelIdentifier == "MacBookPro16,1")
+        #expect(profileHit.source == "About This Mac Profile")
+    }
+
+    @Test func v250ModelCatalogAutoSelectsLatestAvailableCompatibleOSImage() throws {
+        let service = ModelCatalogService()
+        let mbp2019 = IntelMacModel(
+            modelIdentifier: "MacBookPro16,1",
+            marketingName: "MacBook Pro (16-inch, 2019)",
+            family: "MacBook Pro",
+            year: 2019,
+            latestOSName: "Tahoe",
+            latestOSMajor: 26,
+            hasT2: true,
+            legacyImageHints: ["Tahoe.dmg", "Sequoia.dmg"]
+        )
+        let mbp2017 = IntelMacModel(
+            modelIdentifier: "MacBookPro14,2",
+            marketingName: "MacBook Pro (13-inch, 2017)",
+            family: "MacBook Pro",
+            year: 2017,
+            latestOSName: "Ventura",
+            latestOSMajor: 13,
+            hasT2: false,
+            legacyImageHints: ["Ventura.dmg"]
+        )
+
+        let legacySequoia = OSImageItem(
+            id: "seq", fileURL: URL(fileURLWithPath: "/tmp/Sequoia_15.4.dmg"),
+            fileName: "Sequoia_15.4.dmg", sizeBytes: 15_000_000_000, modifiedDate: nil,
+            manifest: nil, inferredOSName: "Sequoia", inferredOSMajor: 15, isUnusedByCatalog: false
+        )
+        let legacyVenturaOld = OSImageItem(
+            id: "venOld", fileURL: URL(fileURLWithPath: "/tmp/Ventura_13.6.9.dmg"),
+            fileName: "Ventura_13.6.9.dmg", sizeBytes: 13_000_000_000, modifiedDate: nil,
+            manifest: nil, inferredOSName: "Ventura", inferredOSMajor: 13, isUnusedByCatalog: false
+        )
+        let legacyVenturaNew = OSImageItem(
+            id: "venNew", fileURL: URL(fileURLWithPath: "/tmp/Ventura_13.7.8.dmg"),
+            fileName: "Ventura_13.7.8.dmg", sizeBytes: 13_500_000_000, modifiedDate: nil,
+            manifest: nil, inferredOSName: "Ventura", inferredOSMajor: 13, isUnusedByCatalog: false
+        )
+
+        // When Tahoe (26) is not on the drive yet, MacBookPro16,1 automatically picks Sequoia 15.4 as latest available compatible OS
+        let fallbackMatch = try #require(service.resolveBestImageMatch(for: mbp2019, in: [legacyVenturaNew, legacySequoia]))
+        #expect(fallbackMatch.image.fileName == "Sequoia_15.4.dmg")
+        #expect(fallbackMatch.quality == .latestAvailableFallback)
+
+        // MacBookPro14,2 (max Ventura 13) ignores Sequoia 15 and selects highest point version Ventura 13.7.8 over 13.6.9
+        let exactMatch = try #require(service.resolveBestImageMatch(for: mbp2017, in: [legacySequoia, legacyVenturaOld, legacyVenturaNew]))
+        #expect(exactMatch.image.fileName == "Ventura_13.7.8.dmg")
+        #expect(exactMatch.quality == .exactCeiling)
+    }
+
+    @Test func v250AppleSiliconVolumeOwnerParserAndSoleOwnerDeleteGuard() {
+        let sampleDiskutil = """
+        Cryptographic users for disk3s5 (2 found)
+        |
+        +-- 11111111-2222-3333-4444-555555555555
+        |   Type: Local Open Directory User
+        |   Volume Owner: Yes
+        |
+        +-- AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE
+            Type: Local Open Directory User
+            Volume Owner: No
+        """
+
+        let owners = AppleSiliconOOBEService.parseAPFSVolumeOwnerUUIDs(from: sampleDiskutil)
+        #expect(owners == Set(["11111111-2222-3333-4444-555555555555"]))
+
+        let soleOwner = AppleSiliconLocalUserInfo(
+            username: "admin", realName: "Admin", uid: 501,
+            generatedUUID: "11111111-2222-3333-4444-555555555555",
+            homePath: "/Users/admin", isVolumeOwner: true, isCurrentUser: false
+        )
+        let secondary = AppleSiliconLocalUserInfo(
+            username: "customer", realName: "Customer", uid: 502,
+            generatedUUID: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+            homePath: "/Users/customer", isVolumeOwner: false, isCurrentUser: false
+        )
+        let activeAdmin = AppleSiliconLocalUserInfo(
+            username: "tech", realName: "Tech", uid: 503,
+            generatedUUID: "BBBBBBBB-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+            homePath: "/Users/tech", isVolumeOwner: true, isCurrentUser: true
+        )
+
+        // Sole Volume Owner must be hard-blocked from non-erase deletion
+        let blockSole = AppleSiliconOOBEService.canSafelyDeleteUser(soleOwner, allUsers: [soleOwner, secondary])
+        #expect(blockSole.allowed == false)
+        #expect(blockSole.reason.contains("ONLY Apple Silicon Volume Owner"))
+
+        // Secondary non-owner user is safe to remove
+        let allowSecondary = AppleSiliconOOBEService.canSafelyDeleteUser(secondary, allUsers: [soleOwner, secondary])
+        #expect(allowSecondary.allowed == true)
+
+        // Active logged-in user is always blocked
+        let blockActive = AppleSiliconOOBEService.canSafelyDeleteUser(activeAdmin, allUsers: [soleOwner, activeAdmin])
+        #expect(blockActive.allowed == false)
+    }
+
+    @Test func v250AppleSiliconOOBEHelpersAndRemoteSSHBuilders() async throws {
+        let cmd = AppleSiliconOOBEService.buildSysadminctlDeleteShellCommand(username: "customer01")
+        #expect(cmd == "/usr/sbin/sysadminctl -deleteUser 'customer01'")
+
+        let sshArgs = AppleSiliconOOBEService.buildRemoteSSHArguments(
+            host: "MacBook-Pro.local",
+            adminUser: "tech",
+            remoteCommand: "sw_vers"
+        )
+        #expect(sshArgs.contains("tech@MacBook-Pro.local"))
+        #expect(sshArgs.contains("BatchMode=yes"))
+
+        let fm = FileManager.default
+        let tempDrive = fm.temporaryDirectory.appendingPathComponent("YesMOOBE_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDrive, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDrive) }
+
+        let service = AppleSiliconOOBEService()
+        let deployRes = await service.deployMOOBEHelpers(toDrive: tempDrive.path) { _ in }
+        #expect(deployRes.success == true)
+        #expect(fm.isExecutableFile(atPath: tempDrive.appendingPathComponent("m-oobe").path))
+        #expect(fm.isExecutableFile(atPath: tempDrive.appendingPathComponent("M-Series OOBE Reset.command").path))
+
+        // Verify macdeploy.sh includes additive m-oobe subcommand
+        let appBundle = Bundle(for: AppController.self)
+        let macdeployURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
+        let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
+        #expect(macdeploySrc.contains("cmd_m_oobe() {"))
+        #expect(macdeploySrc.contains("m-oobe) cmd_m_oobe"))
+    }
+
+    @Test func v250AppleSiliconSavedJobLogArchiving() async throws {
+        let fm = FileManager.default
+        let tempDrive = fm.temporaryDirectory.appendingPathComponent("YesMLogs_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDrive, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDrive) }
+
+        let audit = AuditAndSyncService()
+        let savedURL = await audit.saveJobLog(
+            title: "M_SERIES_DFU_RESTORE_MacBookPro_0x1234",
+            lines: ["=== DFU Restore ===", "[14:22:10] [STEP 4/4 • 33%] Installing System", "[OK] Restored to Hello screen"],
+            toDrive: tempDrive.path
+        )
+        let fileURL = try #require(savedURL)
+        #expect(fm.fileExists(atPath: fileURL.path))
+
+        let listed = await audit.listSavedJobLogs(inDrive: tempDrive.path)
+        #expect(listed.contains(where: { $0.fileURL.resolvingSymlinksInPath() == fileURL.resolvingSymlinksInPath() }))
+        let text = await audit.readJobLog(at: fileURL)
+        #expect(text.contains("[STEP 4/4 • 33%] Installing System"))
     }
 }

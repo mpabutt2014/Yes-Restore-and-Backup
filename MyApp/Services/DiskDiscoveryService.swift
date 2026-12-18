@@ -208,11 +208,17 @@ nonisolated struct DiskDiscoveryService: Sendable {
             var isFileVaultLocked = false
             var encryptedVolumeCount = 0
             let isExternalPhysical = !isInternal && !isBootDisk && !isImagingDrive && !isDiskImage
+            var prebootCandidates: [(volID: String, mountPoint: String)] = []
 
             var mountedVolumes: [MountedVolumeInfo] = []
             for child in candidateChildren {
                 guard let volID = child["DeviceIdentifier"] as? String else { continue }
                 let mountPoint = (child["MountPoint"] as? String) ?? ""
+                let rawVolName = child["VolumeName"] as? String
+
+                if isExternalPhysical, rawVolName == "Preboot" {
+                    prebootCandidates.append((volID: volID, mountPoint: mountPoint))
+                }
 
                 // Inspect FileVault / encryption lock state for external TDM target volumes
                 if isExternalPhysical {
@@ -221,8 +227,7 @@ nonisolated struct DiskDiscoveryService: Sendable {
                     if directLock.isLocked { isFileVaultLocked = true }
 
                     // Unmounted APFS volumes (including nameless FileVault-locked volumes) often hide lock state in diskutil info
-                    let volName = child["VolumeName"] as? String
-                    let isSystemAux = volName.map { ["Preboot", "Recovery", "VM", "Update"].contains($0) } ?? false
+                    let isSystemAux = rawVolName.map { ["Preboot", "Recovery", "VM", "Update"].contains($0) } ?? false
                     if mountPoint.isEmpty,
                        !isSystemAux,
                        let volInfo = Self.diskInfo(for: volID) {
@@ -238,7 +243,7 @@ nonisolated struct DiskDiscoveryService: Sendable {
 
                 guard !mountPoint.isEmpty else { continue }
 
-                let volName = (child["VolumeName"] as? String) ?? volID
+                let volName = rawVolName ?? volID
                 let fs = (child["Content"] as? String) ?? "APFS"
                 let vSize = (child["Size"] as? Int64)
                     ?? Int64((child["Size"] as? NSNumber)?.int64Value ?? 0)
@@ -266,9 +271,43 @@ nonisolated struct DiskDiscoveryService: Sendable {
                         isOOBEReady: inspection.isOOBEReady,
                         hasMDMProfile: inspection.hasMDM,
                         detectedModelHint: inspection.modelHint,
+                        detectedModelSource: inspection.modelSource,
                         detectedSerialHint: inspection.serialHint
                     )
                 )
+            }
+
+            // Multi-layer Intel TDM Auto-Model Detection for eligible external/TDM disks when mounted volumes did not yield a model
+            var hwModelHint: String?
+            var hwModelSource: String?
+            var hwSerialHint: String?
+            let volumeAlreadyFoundModel = mountedVolumes.contains(where: { $0.detectedModelHint != nil })
+
+            if isExternalPhysical && !volumeAlreadyFoundModel {
+                // Layer 2: Unencrypted APFS Preboot Board-ID probe (works even when FileVault is locked!)
+                for preboot in prebootCandidates {
+                    let prebootHit = IntelTDMModelDetector.inspectUnencryptedPrebootVolume(
+                        prebootDeviceID: preboot.volID,
+                        existingMountPoint: preboot.mountPoint
+                    )
+                    if let m = prebootHit.modelIdentifier {
+                        hwModelHint = m
+                        hwModelSource = prebootHit.source
+                        if hwSerialHint == nil { hwSerialHint = prebootHit.serialNumber }
+                        break
+                    }
+                }
+
+                // Layer 1: Thunderbolt & USB IORegistry hardware bus probe (works on wiped / '?' disks when advertised)
+                if hwModelHint == nil {
+                    let busHit = IntelTDMModelDetector.inspectHardwareBus(
+                        forWholeDisk: wholeID,
+                        busProtocol: busProtocol
+                    )
+                    hwModelHint = busHit.modelIdentifier
+                    hwModelSource = busHit.source
+                    if hwSerialHint == nil { hwSerialHint = busHit.serialNumber }
+                }
             }
 
             results.append(
@@ -287,7 +326,10 @@ nonisolated struct DiskDiscoveryService: Sendable {
                     smartStatus: smartStatus,
                     volumes: mountedVolumes,
                     isFileVaultLocked: isFileVaultLocked,
-                    encryptedVolumeCount: encryptedVolumeCount
+                    encryptedVolumeCount: encryptedVolumeCount,
+                    hardwareDetectedModelHint: hwModelHint,
+                    hardwareDetectedModelSource: hwModelSource,
+                    hardwareDetectedSerialHint: hwSerialHint
                 )
             )
         }
@@ -462,6 +504,7 @@ nonisolated struct DiskDiscoveryService: Sendable {
         let isOOBEReady: Bool
         let hasMDM: Bool
         let modelHint: String?
+        let modelSource: String?
         let serialHint: String?
     }
 
@@ -498,25 +541,10 @@ nonisolated struct DiskDiscoveryService: Sendable {
             }
         }
 
-        var modelHint: String?
-        var serialHint: String?
-        for root in dataRoots {
-            let profilerPath = "\(root)/Library/Preferences/SystemConfiguration/com.apple.SystemProfiler.plist"
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: profilerPath)),
-               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
-                let dumped = String(describing: plist)
-                if modelHint == nil {
-                    modelHint = extractIntelModelIdentifier(from: dumped)
-                }
-            }
-            let activationPlist = "\(root)/private/var/db/ConfigurationProfiles/Settings/.cloudConfigRecordFound"
-            if serialHint == nil,
-               let data = try? Data(contentsOf: URL(fileURLWithPath: activationPlist)),
-               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-               let sn = plist["SerialNumber"] as? String, !sn.isEmpty {
-                serialHint = sn
-            }
-        }
+        let deepHit = IntelTDMModelDetector.inspectMountedVolume(at: mountPoint)
+        let modelHint = deepHit.modelIdentifier
+        let modelSource = deepHit.source
+        let serialHint = deepHit.serialNumber
 
         let sysVerURL = mountURL.appendingPathComponent("System/Library/CoreServices/SystemVersion.plist")
         guard let data = try? Data(contentsOf: sysVerURL),
@@ -528,6 +556,7 @@ nonisolated struct DiskDiscoveryService: Sendable {
                 isOOBEReady: !setupDoneExists,
                 hasMDM: hasMDM,
                 modelHint: modelHint,
+                modelSource: modelSource,
                 serialHint: serialHint
             )
         }
@@ -544,6 +573,7 @@ nonisolated struct DiskDiscoveryService: Sendable {
             isOOBEReady: !setupDoneExists,
             hasMDM: hasMDM,
             modelHint: modelHint,
+            modelSource: modelSource,
             serialHint: serialHint
         )
     }

@@ -14,6 +14,9 @@ struct TargetDiskRestoreView: View {
     @State private var selectedDiskIDs: Set<String> = []
     @State private var perDiskModelIDs: [String: String] = [:]
     @State private var perDiskOverrideImageIDs: [String: String] = [:]
+    @State private var manuallyEditedModelDiskIDs: Set<String> = []
+    @State private var knownAutoHandledDiskIDs: Set<String> = []
+    @AppStorage("YesRestoreBackup.AutoSelectTDMDisks") private var autoSelectNewTDMDisks: Bool = true
 
     // Default model / fallback image selection
     @State private var selectedModelID: String = "MacBookPro16,1"
@@ -78,18 +81,22 @@ struct TargetDiskRestoreView: View {
         return controller.intelModels.first { $0.modelIdentifier == modelID } ?? selectedModel
     }
 
-    private func resolvedImage(for disk: ConnectedDiskInfo) -> OSImageItem? {
+    private func resolvedImageMatch(for disk: ConnectedDiskInfo) -> ResolvedImageMatch? {
         if let perDiskImgID = perDiskOverrideImageIDs[disk.id],
            !perDiskImgID.isEmpty,
            let perDiskImg = controller.images.first(where: { $0.id == perDiskImgID }) {
-            return perDiskImg
+            return ResolvedImageMatch(image: perDiskImg, quality: .customOverride)
         }
         if useManualImageOverride, let manualImageID,
            let globalManual = controller.images.first(where: { $0.id == manualImageID }) {
-            return globalManual
+            return ResolvedImageMatch(image: globalManual, quality: .customOverride)
         }
         guard let model = assignedModel(for: disk) else { return nil }
-        return controller.bestImage(for: model)
+        return controller.bestImageMatch(for: model)
+    }
+
+    private func resolvedImage(for disk: ConnectedDiskInfo) -> OSImageItem? {
+        resolvedImageMatch(for: disk)?.image
     }
 
     private func isCapacityTooSmall(disk: ConnectedDiskInfo, image: OSImageItem?) -> Bool {
@@ -148,12 +155,16 @@ struct TargetDiskRestoreView: View {
                 didInitializeGuideState = true
                 isTDMGuideExpanded = controller.tdmCandidateDisks.isEmpty
             }
+            applyAutomaticTDMDetection(for: controller.connectedDisks)
         }
         .onChange(of: controller.connectedDisks) { _, newDisks in
             let validIDs = Set(newDisks.filter { $0.isTDMTargetAllowed && !controller.runningTargetDiskIDs.contains($0.id) }.map(\.id))
             selectedDiskIDs.formIntersection(validIDs)
             perDiskModelIDs = perDiskModelIDs.filter { validIDs.contains($0.key) }
             perDiskOverrideImageIDs = perDiskOverrideImageIDs.filter { validIDs.contains($0.key) }
+            manuallyEditedModelDiskIDs.formIntersection(validIDs)
+            knownAutoHandledDiskIDs.formIntersection(validIDs)
+            applyAutomaticTDMDetection(for: newDisks)
         }
         .onChange(of: controller.images) { _, newImages in
             let validImageIDs = Set(newImages.map(\.id))
@@ -505,10 +516,14 @@ struct TargetDiskRestoreView: View {
     private var diskSelectionSection: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("1. Select Target Disk(s) — Mixed-Model Parallel Queue")
+                HStack(spacing: 10) {
+                    Text("1. Select Target Disk(s) — Auto-Detect TDM Model & Latest OS")
                         .font(.headline)
                     Spacer()
+                    Toggle("Auto-Select Thunderbolt TDM", isOn: $autoSelectNewTDMDisks)
+                        .toggleStyle(.checkbox)
+                        .controlSize(.small)
+                        .help("Automatically selects newly connected Intel Macs in Thunderbolt Target Disk Mode, detects their model, and picks the latest compatible macOS .dmg on your drive.")
                     if eligibleIdleDisks.count > 1 {
                         Button("Select All (\(eligibleIdleDisks.count))") {
                             for disk in eligibleIdleDisks {
@@ -576,7 +591,10 @@ struct TargetDiskRestoreView: View {
                                                 badge("MDM / DEP", color: .orange)
                                             }
                                             if let hint = disk.detectedModelHint {
-                                                badge(hint, color: .purple)
+                                                let srcSuffix = disk.detectedModelSource.map { " • \($0)" } ?? ""
+                                                badge("Auto: \(hint)\(srcSuffix)", color: .purple)
+                                            } else if disk.isTDMTargetAllowed && disk.isThunderbolt {
+                                                badge("Model Not Broadcast — Select Below", color: .orange)
                                             }
                                             if let sn = disk.detectedSerialHint {
                                                 badge("SN: \(sn)", color: .teal)
@@ -623,7 +641,10 @@ struct TargetDiskRestoreView: View {
                                         .foregroundStyle(.secondary)
                                     Picker("Disk Model", selection: Binding(
                                         get: { perDiskModelIDs[disk.id] ?? selectedModelID },
-                                        set: { perDiskModelIDs[disk.id] = $0 }
+                                        set: {
+                                            perDiskModelIDs[disk.id] = $0
+                                            manuallyEditedModelDiskIDs.insert(disk.id)
+                                        }
                                     )) {
                                         ForEach(controller.intelModels) { model in
                                             Text("\(model.modelIdentifier) — \(model.marketingName) (\(model.latestOSLabel))")
@@ -641,7 +662,7 @@ struct TargetDiskRestoreView: View {
                                         get: { perDiskOverrideImageIDs[disk.id] ?? "" },
                                         set: { perDiskOverrideImageIDs[disk.id] = $0 }
                                     )) {
-                                        Text("Auto (Best OS)").tag("")
+                                        Text("Auto (Latest Compatible OS)").tag("")
                                         ForEach(controller.images) { img in
                                             Text("\(img.fileName) (\(img.formattedSize))").tag(img.id)
                                         }
@@ -652,14 +673,17 @@ struct TargetDiskRestoreView: View {
 
                                     Spacer()
 
-                                    if let img = diskImage {
+                                    if let match = resolvedImageMatch(for: disk) {
+                                        let img = match.image
                                         if tooSmall {
                                             badge("Image \(img.formattedSize) > Disk \(disk.formattedSize)", color: .red)
+                                        } else if match.quality == .latestAvailableFallback, let model = assignedModel(for: disk) {
+                                            badge("✓ Latest on Drive: \(img.displayOS) (Max: \(model.latestOSName))", color: .blue)
                                         } else {
-                                            badge("✓ \(img.fileName) (\(img.formattedSize))", color: .green)
+                                            badge("✓ Latest OS: \(img.fileName) (\(img.formattedSize))", color: .green)
                                         }
                                     } else {
-                                        badge("Missing OS Image", color: .orange)
+                                        badge("Missing Compatible OS Image", color: .orange)
                                     }
                                 }
                                 .padding(.leading, 26)
@@ -696,8 +720,39 @@ struct TargetDiskRestoreView: View {
     private func toggleDiskSelection(_ disk: ConnectedDiskInfo) {
         if selectedDiskIDs.contains(disk.id) {
             selectedDiskIDs.remove(disk.id)
+            knownAutoHandledDiskIDs.insert(disk.id)
         } else {
             selectDisk(disk)
+        }
+    }
+
+    private func applyAutomaticTDMDetection(for disks: [ConnectedDiskInfo]) {
+        let eligible = disks.filter { $0.isTDMTargetAllowed && !controller.runningTargetDiskIDs.contains($0.id) }
+        for disk in eligible {
+            // Auto-assign detected Intel model unless technician manually edited this disk's model
+            if !manuallyEditedModelDiskIDs.contains(disk.id),
+               let hint = disk.detectedModelHint,
+               controller.intelModels.contains(where: { $0.modelIdentifier == hint }) {
+                perDiskModelIDs[disk.id] = hint
+            }
+
+            // Auto-select newly plugged Thunderbolt TDM Macs when Auto-Select is enabled
+            if autoSelectNewTDMDisks && disk.isThunderbolt && !knownAutoHandledDiskIDs.contains(disk.id) {
+                knownAutoHandledDiskIDs.insert(disk.id)
+                selectDisk(disk)
+                isTDMGuideExpanded = false
+            }
+        }
+
+        // Keep default model picker & serial synced when a single auto-detected TDM disk is selected
+        if selectedDisks.count == 1, let only = selectedDisks.first {
+            if let assigned = perDiskModelIDs[only.id],
+               controller.intelModels.contains(where: { $0.modelIdentifier == assigned }) {
+                selectedModelID = assigned
+            }
+            if serialInput.isEmpty, let sn = only.detectedSerialHint, !sn.isEmpty {
+                serialInput = sn
+            }
         }
     }
 
