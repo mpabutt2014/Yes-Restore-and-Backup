@@ -103,16 +103,89 @@ struct MenuBarMonitorView: View {
                 .controlSize(.small)
             }
 
-            if !controller.runningJobs.isEmpty {
+            if !controller.runningJobs.isEmpty
+                || !controller.appleSilicon.runningJobs.isEmpty
+                || !controller.intelT2DFU.runningJobs.isEmpty
+                || controller.internetRecoveryRescue.isActive
+                || controller.isSyncingImages {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 6) {
+                            if controller.internetRecoveryRescue.isActive {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "wand.and.stars.inverse")
+                                        .foregroundStyle(.orange)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text("Internet Recovery Rescue")
+                                            .font(.caption.bold())
+                                        Text(controller.internetRecoveryRescue.stage.title)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(6)
+                                .background(Color.orange.opacity(0.12))
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                            }
                             ForEach(controller.runningJobs) { job in
                                 runningJobRow(job: job, now: context.date)
                             }
+                            ForEach(controller.intelT2DFU.runningJobs) { job in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 4) {
+                                        Text("T2 DFU: \(job.deviceDisplayName)")
+                                            .font(.caption.bold())
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text("\(Int(job.progress * 100))%")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    ProgressView(value: job.progress).tint(.orange)
+                                    Text(job.currentStep)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                .padding(6)
+                                .background(Color.orange.opacity(0.08))
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                            }
+                            ForEach(controller.appleSilicon.runningJobs) { job in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 4) {
+                                        Text("M-Series DFU: \(job.deviceLabel)")
+                                            .font(.caption.bold())
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text("\(Int(job.progress * 100))%")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    ProgressView(value: job.progress).tint(.indigo)
+                                    Text(job.currentStep)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                .padding(6)
+                                .background(Color.indigo.opacity(0.08))
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                            }
+                            if controller.isSyncingImages, let prog = controller.syncProgress {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Library Sync (\(prog.completedFiles)/\(max(1, prog.totalFiles)))")
+                                        .font(.caption.bold())
+                                    ProgressView(value: prog.fraction)
+                                }
+                                .padding(6)
+                                .background(Color.teal.opacity(0.08))
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                            }
                         }
                     }
-                    .frame(maxHeight: 165)
+                    .frame(maxHeight: 190)
                 }
             }
 
@@ -144,7 +217,7 @@ struct MenuBarMonitorView: View {
 
             Divider()
 
-            Button(controller.hasRunningJob ? "Quit (Jobs Running)…" : "Quit") {
+            Button(controller.hasAnyActiveOperation ? "Quit (Operations Running)…" : "Quit") {
                 NSApp.terminate(nil)
             }
         }

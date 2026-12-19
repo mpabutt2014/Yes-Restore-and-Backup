@@ -938,7 +938,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.6.4\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.7.0\""))
         #expect(scriptSource.contains("whole_disk_node()"))
         #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
@@ -1011,7 +1011,7 @@ struct YesRestoreBackupTests {
         let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         #expect(recoverySource.hasPrefix("#!/bin/bash"))
-        #expect(recoverySource.contains("ENGINE_VERSION=\"2.6.4\""))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"2.7.0\""))
         #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
         #expect(!recoverySource.contains("exec /bin/zsh"))
         #expect(!recoverySource.contains("${0:A"))
@@ -1064,7 +1064,7 @@ struct YesRestoreBackupTests {
         let appBundle = Bundle(for: AppController.self)
         let service = ModelCatalogService()
         let jsonModels = service.loadCatalog(from: appBundle)
-        #expect(jsonModels.count == 44)
+        #expect(jsonModels.count == 47)
 
         let tsvURL = try #require(appBundle.url(forResource: "intel_models", withExtension: "tsv"))
         let tsvText = try String(contentsOf: tsvURL, encoding: .utf8)
@@ -1313,8 +1313,8 @@ struct YesRestoreBackupTests {
         }
         #expect(rc == 0)
         let lines = outLock.withLock { $0 }
-        #expect(lines.contains(where: { $0.contains("44 models mapped") }))
-        #expect(lines.contains(where: { $0.contains("v2.6.4") }))
+        #expect(lines.contains(where: { $0.contains("47 models mapped") }))
+        #expect(lines.contains(where: { $0.contains("v2.7.0") }))
     }
 
     @Test func imageLibrarySelfImportSafetyRenameTraversalAndSHA256() async throws {
@@ -1589,7 +1589,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.4\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.7.0\""))
         #expect(macdeploySrc.contains("block_clone_apfs_gpt_fallback()"))
         #expect(macdeploySrc.contains("find_apfs_system_volume_in_container()"))
         #expect(macdeploySrc.contains("find_apfs_data_volume_in_container()"))
@@ -1598,7 +1598,7 @@ struct YesRestoreBackupTests {
         #expect(macdeploySrc.contains("dmg_is_udrw"))
         #expect(!macdeploySrc.contains("${synth_dev:+/dev/$synth_dev}${synth_dev:-none}"))
 
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.4\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.7.0\""))
         #expect(recoverySrc.contains("/bin/dd if=\"/dev/r${phys_id}\" of=\"/dev/r${target_id}\" bs=4m"))
         #expect(recoverySrc.contains("diskutil apfs resizeContainer"))
         #expect(recoverySrc.contains("GUID_partition_scheme"))
@@ -1621,8 +1621,8 @@ struct YesRestoreBackupTests {
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         // 1. Both scripts are bumped to 2.2.9 and prefer non-destructive -shadow attach before -readonly
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.4\""))
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.4\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.7.0\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.7.0\""))
         let shadowIdx = try #require(macdeploySrc.range(of: "-shadow \"$shadow_file\" -nomount")?.lowerBound)
         let readonlyIdx = try #require(macdeploySrc.range(of: "-readonly -nomount", range: shadowIdx..<macdeploySrc.endIndex)?.lowerBound)
         #expect(shadowIdx < readonlyIdx)
@@ -1674,7 +1674,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
 
         // 1. Verify subcommand & version exist
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.4\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.7.0\""))
         #expect(macdeploySrc.contains("cmd_sysprep_target()"))
         #expect(macdeploySrc.contains("sysprep-target) cmd_sysprep_target"))
 
@@ -3138,7 +3138,7 @@ struct YesRestoreBackupTests {
     }
 
     @Test func v260T2DFUtoTDMBlankSSDHandoffStoreRoundTripsAndAppMetadataIs260() throws {
-        #expect(AppMetadata.baseVersion == "2.6.4")
+        #expect(AppMetadata.baseVersion == "2.7.0")
 
         RecentT2DFUHandoffStore.shared.clearAll()
         defer { RecentT2DFUHandoffStore.shared.clearAll() }
@@ -3673,5 +3673,346 @@ struct YesRestoreBackupTests {
         // Dry-run and finished jobs must not show the running wait coach
         #expect(OperationStageMapper.mSeriesWaitCoach(startedAt: start, isRunning: true, isDryRun: true, now: start.addingTimeInterval(25 * 60)) == nil)
         #expect(OperationStageMapper.mSeriesWaitCoach(startedAt: start, isRunning: false, isDryRun: false, now: start.addingTimeInterval(25 * 60)) == nil)
+    }
+
+    // MARK: - v2.7.0 Internet Recovery Rescue, Content Cache Code=60/403 & Full Blind-Spot Hardening Tests
+
+    @Test func v270SRTGDFUClassificationAndMSeriesExcludesT2CPID8012() throws {
+        // Intel T2 USB IOReg output with SRTG:[iBoot-...] must classify as .dfu (not .recovery),
+        // while Recovery node (idProduct 0x1281 without SRTG) classifies as .recovery.
+        let ioregText = #"""
+        +-o Apple Mobile Device (DFU Mode)@00110000
+            "idVendor" = 1452
+            "idProduct" = 4647
+            "USB Serial Number" = "CPID:8012 CPRV:10 CPFM:03 SCEP:01 BDID:24 ECID:0011223344556677 IBFL:3C SRTG:[iBoot-3401.0.0.1.16]"
+        +-o Apple Mobile Device (Recovery Mode)@00120000
+            "idVendor" = 1452
+            "idProduct" = 4737
+            "USB Serial Number" = "CPID:8012 CPRV:10 CPFM:03 SCEP:01 BDID:24 ECID:00AABBCCDDEEFF00 IBFL:3C"
+        +-o Apple Mobile Device (DFU Mode)@00130000
+            "idVendor" = 1452
+            "idProduct" = 4647
+            "USB Serial Number" = "CPID:8112 CPRV:12 CPFM:03 SCEP:01 BDID:28 ECID:00261EA3EDBC01E SRTG:[iBoot-7459.101.3]"
+        """#
+
+        let t2Catalog = IntelT2DFUService().loadCatalog(from: Bundle(for: AppController.self))
+        let t2Hits = IntelT2DFUService.parseIORegT2DFUHits(fromText: ioregText, catalog: t2Catalog)
+        #expect(t2Hits.count == 2)
+        let dfuHit = try #require(t2Hits.first(where: { $0.ecidHex.uppercased().contains("11223344556677") }))
+        let recHit = try #require(t2Hits.first(where: { $0.ecidHex.uppercased().contains("AABBCCDDEEFF00") }))
+        #expect(dfuHit.mode == .dfu)
+        #expect(recHit.mode == .recovery)
+
+        // M-Series native USB DFU probe must EXCLUDE Intel T2 (CPID:8012) and only count Apple Silicon (CPID:8112)
+        let usbJSON = #"""
+        {
+          "SPUSBDataType": [
+            {
+              "_name": "USB31Bus",
+              "_items": [
+                {
+                  "_name": "Apple Mobile Device (DFU Mode)",
+                  "vendor_id": "0x05ac",
+                  "product_id": "0x1227",
+                  "serial_num": "CPID:8012 CPRV:10 CPFM:03 SCEP:01 BDID:24 ECID:0011223344556677 IBFL:3C SRTG:[iBoot-3401.0.0.1.16]"
+                },
+                {
+                  "_name": "Apple Mobile Device (DFU Mode)",
+                  "vendor_id": "0x05ac",
+                  "product_id": "0x1227",
+                  "serial_num": "CPID:8112 CPRV:12 CPFM:03 SCEP:01 BDID:28 ECID:00261EA3EDBC01E SRTG:[iBoot-7459.101.3]"
+                }
+              ]
+            }
+          ]
+        }
+        """#.data(using: .utf8)!
+        let mCounts = AppleSiliconService.parseNativeUSBDFUCounts(fromJSONData: usbJSON)
+        #expect(mCounts.dfu == 1)
+        #expect(mCounts.recovery == 0)
+    }
+
+    @Test func v270OneShotT2HandoffConsumptionAndHardwareCrossCheck() {
+        RecentT2DFUHandoffStore.shared.clearAll()
+        defer { RecentT2DFUHandoffStore.shared.clearAll() }
+
+        let rec = RecentT2DFUHandoffRecord(
+            macModelIdentifier: "MacBookPro16,1",
+            iBridgeIdentifier: "iBridge2,14",
+            marketingName: "MacBook Pro (16-inch, 2019)",
+            aNumber: "A2141",
+            ecid: "0x1122334455667788",
+            sourceLabel: "DFU Restore",
+            recordedAt: Date()
+        )
+        RecentT2DFUHandoffStore.shared.record(rec)
+        #expect(RecentT2DFUHandoffStore.shared.latestAvailableRecord() != nil)
+
+        // Marking consumed must prevent a second unrelated blank Mac from inheriting the identity
+        RecentT2DFUHandoffStore.shared.markConsumed(ecid: "0x1122334455667788", diskID: "disk6")
+        #expect(RecentT2DFUHandoffStore.shared.latestAvailableRecord() == nil)
+
+        // Hardware cross-check: T2 model must NOT match a legacy non-T2 G-series SSD, MUST match N-series T2 SSD
+        let catalog = ModelCatalogService().loadCatalog(from: Bundle(for: AppController.self))
+        let legacyNonT2FP = TDMHardwareFingerprint(
+            bsdDiskID: "disk5",
+            ssdModel: "APPLE SSD SM0256G",
+            ssdFirmwareRevision: "BXW1SA0Q",
+            ssdHardwareSerial: "S29ANY0H123456",
+            storageControllerClass: "AppleAHCIDiskDriver",
+            pciVendorID: nil, pciDeviceID: nil, pciSubsystemID: nil,
+            usbVendorID: nil, usbProductID: nil, usbProductName: nil, usbSerialNumber: nil,
+            thunderboltDeviceName: nil, thunderboltVendorName: nil, thunderboltSwitchUID: nil,
+            thunderboltLinkSpeedGbps: 20,
+            directBusIdentifiers: []
+        )
+        let t2FP = TDMHardwareFingerprint(
+            bsdDiskID: "disk6",
+            ssdModel: "APPLE SSD AP0512N",
+            ssdFirmwareRevision: "1552.140.1",
+            ssdHardwareSerial: "C02T2SSD12345",
+            storageControllerClass: "AppleANS2NVMeController",
+            pciVendorID: nil, pciDeviceID: nil, pciSubsystemID: nil,
+            usbVendorID: nil, usbProductID: nil, usbProductName: nil, usbSerialNumber: nil,
+            thunderboltDeviceName: nil, thunderboltVendorName: nil, thunderboltSwitchUID: nil,
+            thunderboltLinkSpeedGbps: 40,
+            directBusIdentifiers: []
+        )
+        #expect(TDMHardwareFingerprintEngine.isModelCompatible("MacBookPro16,1", with: legacyNonT2FP, catalog: catalog) == false)
+        #expect(TDMHardwareFingerprintEngine.isModelCompatible("MacBookPro16,1", with: t2FP, catalog: catalog) == true)
+    }
+
+    @Test func v270MinimumOSFloorGuardIncompatibleOverrideBlockAndUnknownExternalConfirmation() throws {
+        let catalog = ModelCatalogService().loadCatalog(from: Bundle(for: AppController.self))
+        let service = ModelCatalogService()
+        let mbp161 = try #require(catalog.first(where: { $0.modelIdentifier == "MacBookPro16,1" }))
+        let mbp162 = try #require(catalog.first(where: { $0.modelIdentifier == "MacBookPro16,2" }))
+        let air72 = try #require(catalog.first(where: { $0.modelIdentifier == "MacBookAir7,2" }))
+
+        let mojaveImg = OSImageItem(
+            id: "mojave",
+            fileURL: URL(fileURLWithPath: "/tmp/Mojave_10.14.6.dmg"),
+            fileName: "Mojave_10.14.6.dmg",
+            sizeBytes: 12_000_000_000, modifiedDate: nil, manifest: nil,
+            inferredOSName: "Mojave", inferredOSMajor: 10, isUnusedByCatalog: false
+        )
+        let sequoiaImg = OSImageItem(
+            id: "seq",
+            fileURL: URL(fileURLWithPath: "/tmp/Sequoia_15.3.dmg"),
+            fileName: "Sequoia_15.3.dmg",
+            sizeBytes: 16_000_000_000, modifiedDate: nil, manifest: nil,
+            inferredOSName: "Sequoia", inferredOSMajor: 15, isUnusedByCatalog: false
+        )
+        let montereyImg = OSImageItem(
+            id: "mon",
+            fileURL: URL(fileURLWithPath: "/tmp/Monterey_12.7.6.dmg"),
+            fileName: "Monterey_12.7.6.dmg",
+            sizeBytes: 14_000_000_000, modifiedDate: nil, manifest: nil,
+            inferredOSName: "Monterey", inferredOSMajor: 12, isUnusedByCatalog: false
+        )
+
+        // Floor guard: Mojave (10.14) is too old for 2019/2020 MacBook Pro
+        let floor1 = ModelImageCompatibilityStatus.evaluate(image: mojaveImg, model: mbp161)
+        #expect(floor1.isIncompatible == true)
+        if case .tooOldOS = floor1 { } else { Issue.record("Expected .tooOldOS for Mojave on MacBookPro16,1") }
+
+        let floor2 = ModelImageCompatibilityStatus.evaluate(image: mojaveImg, model: mbp162)
+        #expect(floor2.isIncompatible == true)
+
+        // Ceiling guard: Sequoia (15) is incompatible with MacBookAir7,2 (max Monterey 12)
+        let ceil1 = ModelImageCompatibilityStatus.evaluate(image: sequoiaImg, model: air72)
+        #expect(ceil1.isIncompatible == true)
+        if case .incompatibleOS = ceil1 { } else { Issue.record("Expected .incompatibleOS for Sequoia on MacBookAir7,2") }
+
+        // ModelCatalogService must reject incompatible user override and fall back to compatible Monterey image
+        let match = service.resolveBestImageMatch(
+            for: air72,
+            in: [sequoiaImg, montereyImg],
+            overrides: [air72.modelIdentifier: sequoiaImg.fileName]
+        )
+        #expect(match?.image.fileName == montereyImg.fileName)
+
+        // ConnectedDiskInfo.requiresModelConfirmation must be true for .unknownExternal
+        let unknownDisk = ConnectedDiskInfo(
+            id: "disk9", deviceIdentifier: "disk9", deviceNode: "/dev/disk9",
+            mediaName: "Generic USB SSD", sizeBytes: 256_000_000_000,
+            busProtocol: "USB", isInternal: false, isRemovable: true,
+            isDiskImage: false, isBootDisk: false, isImagingDrive: false,
+            smartStatus: "Not Supported", volumes: [],
+            hardwareCandidateResolution: TDMHardwareCandidateResolution(
+                tier: .unknownExternal,
+                exactModelIdentifier: nil,
+                candidateModelIDs: [],
+                quickConfirmBranches: [],
+                safeCommonMaxOSMajor: nil,
+                safeCommonMaxOSName: nil,
+                generationSummary: nil,
+                sourceLabel: nil
+            )
+        )
+        #expect(unknownDisk.requiresModelConfirmation == true)
+    }
+
+    @Test func v270HardwareFingerprintExpandedSSDSeriesAndMultiMacUSBSerialIsolation() throws {
+        // Check expanded SSD series parsing: L-series (2018-2019 non-T2), TS128E/SD256E (2013-2015)
+        func fp(model: String) -> TDMHardwareFingerprint {
+            TDMHardwareFingerprint(
+                bsdDiskID: "disk9", ssdModel: model,
+                ssdFirmwareRevision: nil, ssdHardwareSerial: nil, storageControllerClass: nil,
+                pciVendorID: nil, pciDeviceID: nil, pciSubsystemID: nil,
+                usbVendorID: nil, usbProductID: nil, usbProductName: nil, usbSerialNumber: nil,
+                thunderboltDeviceName: nil, thunderboltVendorName: nil, thunderboltSwitchUID: nil,
+                thunderboltLinkSpeedGbps: nil, directBusIdentifiers: []
+            )
+        }
+        #expect(fp(model: "APPLE SSD AP0256L").appleSSDSeriesLetter == "L")
+        #expect(fp(model: "APPLE SSD TS0128E").appleSSDSeriesLetter == "E")
+        #expect(fp(model: "APPLE SSD SD0256E").appleSSDSeriesLetter == "E")
+
+        // Multi-Mac USB TDM plist: 2 distinct Macs connected simultaneously -> must return nil to prevent serial cross-bleed!
+        let multiUSB: [[String: Any]] = [[
+            "_name": "USB31Bus",
+            "_items": [
+                [
+                    "_name": "Apple Target Disk Mode",
+                    "manufacturer": "Apple Inc.",
+                    "serial_num": "C02AAA111111",
+                    "bcd_device": "MacBookPro15,1"
+                ],
+                [
+                    "_name": "Apple Target Disk Mode",
+                    "manufacturer": "Apple Inc.",
+                    "serial_num": "C02BBB222222",
+                    "bcd_device": "MacBookAir9,1"
+                ]
+            ]
+        ]]
+        let multiData = try PropertyListSerialization.data(fromPropertyList: multiUSB, format: .xml, options: 0)
+        let multiRes = IntelTDMModelDetector.parseUSBTDMHints(plistData: multiData, excludingModels: [])
+        #expect(multiRes == nil)
+    }
+
+    @Test func v270ContentCacheCode60And403DiagnosisIPv4PreflightAndCanonicalPath() throws {
+        // 1. Real AssetCacheManagerUtil JSON when Apple returns HTTP 403 MISMATCHED_PUBLIC_ADDRESSES_NOT_SUPPORTED
+        let status403JSON = #"""
+        {
+          "result": {
+            "Activated": true,
+            "Active": false,
+            "StartupStatus": "FAILED",
+            "RegistrationStatus": -1,
+            "RegistrationError": "HTTP_ERROR 403 MISMATCHED_PUBLIC_ADDRESSES_NOT_SUPPORTED",
+            "RegistrationResponseCode": 403,
+            "CacheLimit": 100000000000,
+            "CacheUsed": 0,
+            "CacheFree": 200000000000,
+            "CacheStatus": "OK",
+            "Port": 0,
+            "PersonalCacheUsed": 0,
+            "TotalBytesReturnedToClients": 0,
+            "TotalBytesStoredFromOrigin": 0,
+            "PublicAddress": "128.0.136.106"
+          }
+        }
+        """#.data(using: .utf8)!
+
+        let parsed = AppleSiliconService.parseAssetCacheStatusJSON(
+            status403JSON,
+            cachePath: "/Volumes/os/ContentCache/Library/Application Support/Apple/AssetCache/Data",
+            localSubnetsOnly: true,
+            thunderboltBridgeActive: true,
+            configuredInterface: "bridge0",
+            activeBridgeInterfaces: ["bridge0"]
+        )
+        #expect(parsed.activated == true)
+        #expect(parsed.active == false)
+        #expect(parsed.lifecycleState == .registrationFailed)
+        #expect(parsed.registrationResponseCode == 403)
+        #expect(parsed.isPublicAddressMismatchError == true)
+        #expect(parsed.humanReadableDiagnosis?.localizedCaseInsensitiveContains("403") == true || parsed.humanReadableDiagnosis?.localizedCaseInsensitiveContains("public") == true)
+
+        // 2. IPv4 classification & subnet math
+        let nonRFC = AppleSiliconService.classifyIPv4Address("128.0.136.106")
+        #expect(nonRFC.isRFC1918 == false)
+        #expect(nonRFC.isCGNAT == false)
+
+        let lan = AppleSiliconService.classifyIPv4Address("192.168.2.1")
+        #expect(lan.isRFC1918 == true)
+
+        let cgnat = AppleSiliconService.classifyIPv4Address("100.64.10.5")
+        #expect(cgnat.isCGNAT == true)
+
+        let range = AppleSiliconService.ipv4SubnetRange(ip: "192.168.2.1", netmask: "255.255.255.0")
+        #expect(range.first == "192.168.2.1")
+        #expect(range.last == "192.168.2.254")
+
+        // 3. Canonical Apple Content Cache DataPath suffix requirement
+        let canonical = AppleSiliconService.canonicalAssetCacheDataPath(forDrive: "/Volumes/os")
+        #expect(canonical.hasSuffix("/Library/Application Support/Apple/AssetCache/Data"))
+    }
+
+    @Test func v270ZeroPromptAuthV2TokenStaleStagingAndAuditFilterParity() throws {
+        // ZeroPromptAuthService v2.7.0 upgraded ping token & new cache subcommands
+        #expect(ZeroPromptAuthService.pingToken == "YES_ROOT_RUNNER_OK_V2")
+        let runnerScript = ZeroPromptAuthService.runnerScriptContent()
+        #expect(runnerScript.contains("YES_ROOT_RUNNER_OK_V2"))
+        #expect(runnerScript.contains("bind-interface)"))
+        #expect(runnerScript.contains("reset-config)"))
+
+        // Stale staging scanner must NEVER flag active .yes_sync_part files or live-PID staging folders
+        let fm = FileManager.default
+        let tmpDrive = fm.temporaryDirectory.appendingPathComponent("YesStaleV270-\(UUID().uuidString)", isDirectory: true)
+        let imgsDir = tmpDrive.appendingPathComponent("imgs", isDirectory: true)
+        try fm.createDirectory(at: imgsDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDrive) }
+
+        let syncPart = imgsDir.appendingPathComponent("Sequoia.dmg.yes_sync_part")
+        try Data(repeating: 0xAA, count: 4096).write(to: syncPart)
+
+        let livePID = ProcessInfo.processInfo.processIdentifier
+        let liveStage = imgsDir.appendingPathComponent(".yes_stage_\(livePID).sparsebundle")
+        try fm.createDirectory(at: liveStage, withIntermediateDirectories: true)
+        try Data(repeating: 0xBB, count: 4096).write(to: liveStage.appendingPathComponent("token"))
+
+        let deadStage = imgsDir.appendingPathComponent(".yes_stage_999999.sparsebundle")
+        try fm.createDirectory(at: deadStage, withIntermediateDirectories: true)
+        try Data(repeating: 0xCC, count: 8192).write(to: deadStage.appendingPathComponent("token"))
+        let oldDate = Date().addingTimeInterval(-3600)
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: deadStage.path)
+
+        let stale = ImageLibraryAndDownloaderService.findStaleStagingItems(inDrive: tmpDrive.path)
+        #expect(!stale.urls.contains(where: { $0.lastPathComponent.hasSuffix(".yes_sync_part") }))
+        #expect(!stale.urls.contains(where: { $0.lastPathComponent.contains("\(livePID)") }))
+        #expect(stale.urls.contains(where: { $0.lastPathComponent == deadStage.lastPathComponent }))
+
+        // Audit filter supports Intel T2 DFU & Apple Silicon M-Series DFU modes
+        let entries = [
+            AuditLogEntry(id: UUID(), timestamp: "2026-12-19T12:00:00Z", mode: "T2_DFU_RESTORE", serial: "0x1122", modelID: "MacBookPro16,1", modelName: "MBP 16", cpu: "", ramGB: "", ssd: "", smart: "", batteryCycles: "", image: "iBridge.ipsw", osLabel: "BridgeOS", durationSeconds: 120, status: "SUCCESS", notes: ""),
+            AuditLogEntry(id: UUID(), timestamp: "2026-12-19T12:05:00Z", mode: "APPLE_SILICON_DFU_RESTORE", serial: "0x3344", modelID: "Mac14,2", modelName: "MBA M2", cpu: "", ramGB: "", ssd: "", smart: "", batteryCycles: "", image: "UniversalMac.ipsw", osLabel: "macOS", durationSeconds: 600, status: "SUCCESS", notes: ""),
+            AuditLogEntry(id: UUID(), timestamp: "2026-12-19T12:10:00Z", mode: "RESTORE_TDM", serial: "C02XYZ", modelID: "MacBookAir9,1", modelName: "MBA 2020", cpu: "", ramGB: "", ssd: "", smart: "", batteryCycles: "", image: "Sequoia.dmg", osLabel: "Sequoia", durationSeconds: 180, status: "SUCCESS", notes: "")
+        ]
+        #expect(AuditAndSyncService.filterEntries(entries, searchText: "", statusFilter: .all, modeFilter: .intelT2DFU, dateFilter: .allTime).count == 1)
+        #expect(AuditAndSyncService.filterEntries(entries, searchText: "", statusFilter: .all, modeFilter: .appleSiliconDFU, dateFilter: .allTime).count == 1)
+    }
+
+    @Test @MainActor func v270InternetRecoveryRescueControllerNonT2SkipAndResetFlow() {
+        let rescue = InternetRecoveryRescueController()
+        #expect(rescue.stage == .preflight)
+        #expect(rescue.isActive == false)
+
+        let app = AppController()
+        rescue.openWizard(origin: .tdmRestore, app: app)
+        #expect(rescue.isSheetPresented == true)
+        #expect(rescue.stage == .preflight)
+
+        rescue.startNonT2SkipDFUWatch(app: app)
+        #expect(rescue.isNonT2DirectMode == true)
+        #expect(rescue.stage == .waitingForTDM)
+        #expect(rescue.isActive == true)
+
+        rescue.cancelRescue(app: app)
+        #expect(rescue.stage == .preflight)
+        #expect(rescue.isActive == false)
+        #expect(rescue.isSheetPresented == false)
     }
 }

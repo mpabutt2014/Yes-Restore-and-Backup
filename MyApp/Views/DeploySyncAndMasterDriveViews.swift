@@ -302,8 +302,8 @@ struct DeployAndTwoWaySyncSheet: View {
                     } else {
                         ScrollView {
                             VStack(spacing: 6) {
-                                ForEach(plan.items.indices, id: \.self) { idx in
-                                    syncItemRow(index: idx)
+                                ForEach(plan.items) { item in
+                                    syncItemRow(item: item)
                                 }
                             }
                             .padding(4)
@@ -379,7 +379,7 @@ struct DeployAndTwoWaySyncSheet: View {
                             isRunning: false,
                             isDryRun: false,
                             didFail: didFail,
-                            isLikelyPostFlashSuccess: report.wasCancelled,
+                            isLikelyPostFlashSuccess: false,
                             startedAt: controller.syncStartedAt,
                             completedAt: controller.syncCompletedAt,
                             accentColor: .blue,
@@ -444,66 +444,80 @@ struct DeployAndTwoWaySyncSheet: View {
     }
 
     @ViewBuilder
-    private func syncItemRow(index: Int) -> some View {
-        if let item = controller.syncPlan?.items[index] {
-            HStack(spacing: 10) {
-                if item.action != .alreadyInSync {
-                    Toggle("", isOn: Binding(
-                        get: { controller.syncPlan?.items[index].isSelected ?? false },
-                        set: { controller.syncPlan?.items[index].isSelected = $0 }
-                    ))
-                    .labelsHidden()
-                    .disabled(controller.isSyncingImages)
-                } else {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                        .frame(width: 18)
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(item.fileName)
-                            .font(.caption.bold())
-                            .lineLimit(1)
-                        Text(item.category.subfolderName + "/")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
+    private func syncItemRow(item: SyncPlanItem) -> some View {
+        HStack(spacing: 10) {
+            if item.action != .alreadyInSync {
+                Toggle("", isOn: Binding(
+                    get: {
+                        guard let idx = controller.syncPlan?.items.firstIndex(where: { $0.id == item.id }) else {
+                            return item.isSelected
+                        }
+                        return controller.syncPlan?.items[idx].isSelected ?? false
+                    },
+                    set: { newVal in
+                        guard let idx = controller.syncPlan?.items.firstIndex(where: { $0.id == item.id }) else { return }
+                        controller.syncPlan?.items[idx].isSelected = newVal
                     }
-                    let sizeVal = item.hostSizeBytes > 0 ? item.hostSizeBytes : item.driveSizeBytes
-                    Text(itemDetailLine(item, displaySize: sizeVal))
-                        .font(.caption2)
+                ))
+                .labelsHidden()
+                .disabled(controller.isSyncingImages)
+            } else {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                    .frame(width: 18)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(item.fileName)
+                        .font(.caption.bold())
+                        .lineLimit(1)
+                    Text(item.category.subfolderName + "/")
+                        .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                 }
-
-                Spacer()
-
-                switch item.action {
-                case .copyHostToDrive:
-                    summaryBadge("Host → Drive", color: .blue)
-                case .copyDriveToHost:
-                    summaryBadge("Drive → Host", color: .purple)
-                case .alreadyInSync:
-                    summaryBadge("Identical", color: .green)
-                case .conflict:
-                    Picker("Resolution", selection: Binding(
-                        get: { controller.syncPlan?.items[index].conflictChoice ?? .keepNewer },
-                        set: { controller.syncPlan?.items[index].conflictChoice = $0 }
-                    )) {
-                        ForEach(ConflictResolutionChoice.allCases) { choice in
-                            Text(choice.rawValue).tag(choice)
-                        }
-                    }
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .frame(width: 120)
-                    .disabled(controller.isSyncingImages)
-                }
+                let sizeVal = item.hostSizeBytes > 0 ? item.hostSizeBytes : item.driveSizeBytes
+                Text(itemDetailLine(item, displaySize: sizeVal))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(item.action == .conflict ? Color.orange.opacity(0.08) : Color.secondary.opacity(0.05))
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+
+            Spacer()
+
+            switch item.action {
+            case .copyHostToDrive:
+                summaryBadge("Host → Drive", color: .blue)
+            case .copyDriveToHost:
+                summaryBadge("Drive → Host", color: .purple)
+            case .alreadyInSync:
+                summaryBadge("Identical", color: .green)
+            case .conflict:
+                Picker("Resolution", selection: Binding(
+                    get: {
+                        guard let idx = controller.syncPlan?.items.firstIndex(where: { $0.id == item.id }) else {
+                            return item.conflictChoice
+                        }
+                        return controller.syncPlan?.items[idx].conflictChoice ?? .keepNewer
+                    },
+                    set: { newVal in
+                        guard let idx = controller.syncPlan?.items.firstIndex(where: { $0.id == item.id }) else { return }
+                        controller.syncPlan?.items[idx].conflictChoice = newVal
+                    }
+                )) {
+                    ForEach(ConflictResolutionChoice.allCases) { choice in
+                        Text(choice.rawValue).tag(choice)
+                    }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 120)
+                .disabled(controller.isSyncingImages)
+            }
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(item.action == .conflict ? Color.orange.opacity(0.08) : Color.secondary.opacity(0.05))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 
     private func itemDetailLine(_ item: SyncPlanItem, displaySize: Int64) -> String {
@@ -629,13 +643,16 @@ struct MasterDriveBuilderSheet: View {
         )
     }
 
-    /// Hard collision guard: ensure neither Host Workspace nor any selected installer/Live OS source resides on the target disk being erased.
+    /// Hard collision guard: ensure Active Imaging Drive, Host Workspace, and all selected installer/Live OS sources do not reside on the target disk being erased.
     private var sourceCollisionError: String? {
         guard let disk = selectedDisk else { return nil }
         let mounts = disk.volumes.map { URL(fileURLWithPath: $0.mountPoint).standardizedFileURL.path }.filter { !$0.isEmpty && $0 != "/" }
         func isOnTarget(_ path: String) -> Bool {
             let std = URL(fileURLWithPath: path).standardizedFileURL.path
             return mounts.contains { mnt in std == mnt || std.hasPrefix(mnt + "/") }
+        }
+        if isOnTarget(controller.activeDrivePath) {
+            return "Active Imaging Workspace (\(controller.activeDrivePath)) resides on target disk \(disk.deviceNode). Switch active workspace to Host Mac first before erasing this drive."
         }
         if isOnTarget(controller.hostWorkspacePath) {
             return "Host Mac Workspace (\(controller.hostWorkspacePath)) resides on target disk \(disk.deviceNode). Move your workspace to internal storage first."
@@ -666,7 +683,7 @@ struct MasterDriveBuilderSheet: View {
         guard selectedDisk != nil else { return false }
         guard sourceCollisionError == nil else { return false }
         guard spaceSummary.isValid else { return false }
-        guard !controller.hasRunningJob && !controller.isScanningMasterSources else { return false }
+        guard !controller.hasAnyActiveOperation && !controller.isScanningMasterSources else { return false }
         return controller.dryRunMode || eraseConfirmText.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "ERASE"
     }
 
@@ -793,11 +810,18 @@ struct MasterDriveBuilderSheet: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             } else {
-                                ForEach(controller.masterInstallers.indices, id: \.self) { idx in
-                                    let slot = controller.masterInstallers[idx]
+                                ForEach(controller.masterInstallers) { slot in
                                     HStack(spacing: 10) {
-                                        Toggle("", isOn: $controller.masterInstallers[idx].isSelected)
-                                            .labelsHidden()
+                                        Toggle("", isOn: Binding(
+                                            get: {
+                                                controller.masterInstallers.first(where: { $0.id == slot.id })?.isSelected ?? slot.isSelected
+                                            },
+                                            set: { newVal in
+                                                guard let idx = controller.masterInstallers.firstIndex(where: { $0.id == slot.id }) else { return }
+                                                controller.masterInstallers[idx].isSelected = newVal
+                                            }
+                                        ))
+                                        .labelsHidden()
                                         VStack(alignment: .leading, spacing: 1) {
                                             HStack(spacing: 6) {
                                                 Text(slot.displayName).font(.caption.bold())
@@ -817,7 +841,15 @@ struct MasterDriveBuilderSheet: View {
                                                 .foregroundStyle(.secondary)
                                         }
                                         Spacer()
-                                        Stepper("\(slot.allocatedGB) GB", value: $controller.masterInstallers[idx].allocatedGB, in: max(8, slot.recommendedGB - 4)...64)
+                                        Stepper("\(slot.allocatedGB) GB", value: Binding(
+                                            get: {
+                                                controller.masterInstallers.first(where: { $0.id == slot.id })?.allocatedGB ?? slot.allocatedGB
+                                            },
+                                            set: { newVal in
+                                                guard let idx = controller.masterInstallers.firstIndex(where: { $0.id == slot.id }) else { return }
+                                                controller.masterInstallers[idx].allocatedGB = newVal
+                                            }
+                                        ), in: max(8, slot.recommendedGB - 4)...64)
                                             .controlSize(.small)
                                             .font(.caption.monospacedDigit())
                                             .frame(width: 115)
@@ -860,11 +892,18 @@ struct MasterDriveBuilderSheet: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             } else {
-                                ForEach(controller.masterLiveOSes.indices, id: \.self) { idx in
-                                    let slot = controller.masterLiveOSes[idx]
+                                ForEach(controller.masterLiveOSes) { slot in
                                     HStack(spacing: 10) {
-                                        Toggle("", isOn: $controller.masterLiveOSes[idx].isSelected)
-                                            .labelsHidden()
+                                        Toggle("", isOn: Binding(
+                                            get: {
+                                                controller.masterLiveOSes.first(where: { $0.id == slot.id })?.isSelected ?? slot.isSelected
+                                            },
+                                            set: { newVal in
+                                                guard let idx = controller.masterLiveOSes.firstIndex(where: { $0.id == slot.id }) else { return }
+                                                controller.masterLiveOSes[idx].isSelected = newVal
+                                            }
+                                        ))
+                                        .labelsHidden()
                                         VStack(alignment: .leading, spacing: 1) {
                                             HStack(spacing: 6) {
                                                 Text(slot.bootLabel).font(.caption.bold())
@@ -875,7 +914,15 @@ struct MasterDriveBuilderSheet: View {
                                                 .foregroundStyle(.secondary)
                                         }
                                         Spacer()
-                                        Stepper("\(slot.allocatedGB) GB", value: $controller.masterLiveOSes[idx].allocatedGB, in: max(25, slot.recommendedGB - 10)...250, step: 5)
+                                        Stepper("\(slot.allocatedGB) GB", value: Binding(
+                                            get: {
+                                                controller.masterLiveOSes.first(where: { $0.id == slot.id })?.allocatedGB ?? slot.allocatedGB
+                                            },
+                                            set: { newVal in
+                                                guard let idx = controller.masterLiveOSes.firstIndex(where: { $0.id == slot.id }) else { return }
+                                                controller.masterLiveOSes[idx].allocatedGB = newVal
+                                            }
+                                        ), in: max(25, slot.recommendedGB - 10)...250, step: 5)
                                             .controlSize(.small)
                                             .font(.caption.monospacedDigit())
                                             .frame(width: 115)
@@ -1068,6 +1115,7 @@ struct BatchExistingPartitionInstallersSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var assignments: [String: String] = [:] // volumeMountPoint -> installerPath
+    @State private var eraseConfirmText: String = ""
 
     private var candidateVolumes: [MountedVolumeInfo] {
         controller.externalPartitionVolumes
@@ -1081,6 +1129,38 @@ struct BatchExistingPartitionInstallersSheet: View {
         }
     }
 
+    private func assignedInstaller(for vol: MountedVolumeInfo) -> MasterInstallerSlot? {
+        guard let instPath = assignments[vol.mountPoint], !instPath.isEmpty else { return nil }
+        return controller.masterInstallers.first(where: { $0.sourcePath == instPath })
+    }
+
+    /// Returns a human-readable capacity error if a partition is too small to hold the assigned installer.
+    private func capacityIssue(for vol: MountedVolumeInfo) -> (isBlocking: Bool, message: String)? {
+        guard let inst = assignedInstaller(for: vol), vol.sizeBytes > 0 else { return nil }
+        let hardMinBytes = max(Int64(14_000_000_000), inst.sourceSizeBytes + 1_500_000_000)
+        let recBytes = Int64(inst.recommendedGB) * 1_000_000_000
+        if vol.sizeBytes < hardMinBytes {
+            return (true, "Partition is \(vol.formattedSize) — too small for \(inst.displayName) (needs ≥ \(ByteCountFormatter.string(fromByteCount: hardMinBytes, countStyle: .file))).")
+        }
+        if vol.sizeBytes < recBytes {
+            return (false, "Tight fit: \(vol.formattedSize) vs \(inst.recommendedGB) GB recommended for \(inst.displayName).")
+        }
+        return nil
+    }
+
+    private var hasBlockingCapacityError: Bool {
+        candidateVolumes.contains { capacityIssue(for: $0)?.isBlocking == true }
+    }
+
+    private var canFlashBatch: Bool {
+        guard !validPairs.isEmpty, !controller.hasAnyActiveOperation else { return false }
+        if !controller.dryRunMode {
+            guard !hasBlockingCapacityError else { return false }
+            guard eraseConfirmText.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "ERASE" else { return false }
+        }
+        return true
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
@@ -1090,7 +1170,7 @@ struct BatchExistingPartitionInstallersSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Batch Bootable Installers on Existing Partitions")
                         .font(.title3.bold())
-                    Text("Non-destructively flashes macOS installers onto pre-existing external drive partitions without touching your main 'os' imaging volume.")
+                    Text("Erases ONLY the selected pre-existing external drive partitions and writes bootable macOS installers without touching your main 'os' imaging volume.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1107,34 +1187,61 @@ struct BatchExistingPartitionInstallersSheet: View {
                 ScrollView {
                     VStack(spacing: 8) {
                         ForEach(candidateVolumes) { vol in
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(vol.volumeName)
-                                        .font(.subheadline.bold())
-                                    Text("\(vol.mountPoint) • \(vol.deviceNode)")
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
+                            let capIssue = capacityIssue(for: vol)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(vol.volumeName)
+                                            .font(.subheadline.bold())
+                                        Text("\(vol.mountPoint) • \(vol.deviceNode) • \(vol.formattedSize)")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Picker("Installer", selection: Binding(
+                                        get: { assignments[vol.mountPoint] ?? "" },
+                                        set: { assignments[vol.mountPoint] = $0 }
+                                    )) {
+                                        Text("— Skip this partition —").tag("")
+                                        ForEach(controller.masterInstallers) { inst in
+                                            Text("\(inst.displayName) (\(inst.recommendedGB) GB rec.)").tag(inst.sourcePath)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(width: 300)
                                 }
-                                Spacer()
-                                Picker("Installer", selection: Binding(
-                                    get: { assignments[vol.mountPoint] ?? "" },
-                                    set: { assignments[vol.mountPoint] = $0 }
-                                )) {
-                                    Text("— Skip this partition —").tag("")
-                                    ForEach(controller.masterInstallers) { inst in
-                                        Text("\(inst.displayName) (\(inst.recommendedGB) GB rec.)").tag(inst.sourcePath)
+                                if let capIssue {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: capIssue.isBlocking ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
+                                            .foregroundStyle(capIssue.isBlocking ? .red : .orange)
+                                        Text(capIssue.message)
+                                            .font(.caption2)
+                                            .foregroundStyle(capIssue.isBlocking ? .red : .orange)
                                     }
                                 }
-                                .labelsHidden()
-                                .frame(width: 300)
                             }
                             .padding(8)
-                            .background(Color.secondary.opacity(0.07))
+                            .background((capIssue?.isBlocking == true ? Color.red : Color.secondary).opacity(0.08))
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                         }
                     }
                 }
                 .frame(maxHeight: 280)
+            }
+
+            if !controller.dryRunMode && !validPairs.isEmpty {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .foregroundStyle(.red)
+                    Text("Destructive Partition Erase: Type ERASE to confirm wiping \(validPairs.count) selected partition(s):")
+                        .font(.caption.bold())
+                    TextField("ERASE", text: $eraseConfirmText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 90)
+                }
+                .padding(8)
+                .background(Color.red.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
             HStack {
@@ -1148,16 +1255,17 @@ struct BatchExistingPartitionInstallersSheet: View {
                 .keyboardShortcut(.cancelAction)
                 Button {
                     let pairs = validPairs
+                    dismiss()
                     Task { await controller.runBatchExistingPartitionInstallers(pairs: pairs) }
                 } label: {
                     Label(
-                        controller.dryRunMode ? "Simulate Batch (\(validPairs.count))" : "Flash \(validPairs.count) Partition(s)",
+                        controller.dryRunMode ? "Simulate Batch (\(validPairs.count))" : "Erase & Flash \(validPairs.count) Partition(s)",
                         systemImage: "bolt.fill"
                     )
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(controller.dryRunMode ? .orange : .teal)
-                .disabled(validPairs.isEmpty || controller.hasRunningJob)
+                .disabled(!canFlashBatch)
             }
         }
         .padding(20)

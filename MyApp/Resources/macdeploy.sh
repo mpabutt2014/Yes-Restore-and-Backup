@@ -15,7 +15,7 @@ SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.6.4"
+ENGINE_VERSION="2.7.0"
 
 # Resolve bundled data & helper paths
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
@@ -356,6 +356,28 @@ is_dmg_intel_compatible() {
     return 0
 }
 
+infer_dmg_os_major() {
+    local dmg="$1"
+    local manifest="${dmg%.dmg}.json"
+    if [[ -f "$manifest" ]]; then
+        local m_major
+        m_major="$(read_manifest_field "$manifest" "osMajor")"
+        if [[ "$m_major" =~ ^[0-9]+$ && "$m_major" -gt 0 ]]; then
+            echo "$m_major"
+            return 0
+        fi
+    fi
+    local lc="${dmg:t:l}"
+    if [[ "$lc" == *"tahoe"* || "$lc" == *"26."* ]]; then echo "26"; return 0; fi
+    if [[ "$lc" == *"sequoia"* || "$lc" == *"15."* ]]; then echo "15"; return 0; fi
+    if [[ "$lc" == *"sonoma"* || "$lc" == *"14."* ]]; then echo "14"; return 0; fi
+    if [[ "$lc" == *"ventura"* || "$lc" == *"13."* ]]; then echo "13"; return 0; fi
+    if [[ "$lc" == *"monterey"* || "$lc" == *"12."* ]]; then echo "12"; return 0; fi
+    if [[ "$lc" == *"bigsur"* || "$lc" == *"big_sur"* || "$lc" == *"big sur"* || "$lc" == *"11."* ]]; then echo "11"; return 0; fi
+    if [[ "$lc" == *"catalina"* || "$lc" == *"10.15"* ]]; then echo "10"; return 0; fi
+    echo "0"
+}
+
 # Resolve best matching .dmg in imgs/ for a given Intel Model ID
 resolve_image_for_model() {
     local model_id="$1"
@@ -400,8 +422,13 @@ resolve_image_for_model() {
     local hint
     local -a hint_list
     IFS=',' read -rA hint_list <<< "$hints"
+    local cand_major
     for hint in "${hint_list[@]}"; do
         if [[ -f "$imgs_dir/$hint" ]] && is_dmg_intel_compatible "$imgs_dir/$hint"; then
+            cand_major="$(infer_dmg_os_major "$imgs_dir/$hint")"
+            if [[ "$cand_major" =~ ^[0-9]+$ && "$cand_major" -gt 0 && "$latest_major" =~ ^[0-9]+$ && "$cand_major" -gt "$latest_major" ]]; then
+                continue
+            fi
             echo "$imgs_dir/$hint"
             return 0
         fi
@@ -416,6 +443,10 @@ resolve_image_for_model() {
     for dmg in "$imgs_dir"/*.dmg; do
         [[ -f "$dmg" ]] || continue
         is_dmg_intel_compatible "$dmg" || continue
+        cand_major="$(infer_dmg_os_major "$dmg")"
+        if [[ "$cand_major" =~ ^[0-9]+$ && "$cand_major" -gt 0 && "$latest_major" =~ ^[0-9]+$ && "$cand_major" -gt "$latest_major" ]]; then
+            continue
+        fi
         base="${dmg:t:l}"
         base_compact="${base// /}"
         base_compact="${base_compact//_/}"
@@ -1818,11 +1849,12 @@ perform_asr_restore() {
         if [[ "$restore_ok" -ne 1 ]]; then
             emit_warn "Using hdiutil attach pathway for ${dmg_path:t}..."
             emit_progress "30" "Attaching ${dmg_path:t} via hdiutil..."
-            local shadow_file="/tmp/yes_restore_shadow_$$.shadow"
+            local shadow_file="/tmp/yes_restore_shadow_$$_${RANDOM}.shadow"
             CLEANUP_PATHS+=("$shadow_file")
 
-            # Detach any stale prior attachment of this DMG before re-attaching cleanly
-            detach_existing_dmg_attachments "$dmg_path"
+            # Parallel-safe: do NOT force-detach other jobs' attachments of the same DMG.
+            # Each job attaches with its own unique -shadow overlay and tracks its own phys_dev
+            # in CLEANUP_ATTACHED_DISKS so concurrent restores sharing one DMG never kill each other.
 
             # Prefer -shadow overlay first: source .dmg stays 100% untouched on the imaging drive while
             # Apple asr can create ephemeral APFS replication snapshots in /tmp without hitting EROFS
@@ -2371,13 +2403,14 @@ cmd_tdm() {
         exit 1
     fi
 
-    local has_t2="0" marketing="Intel Mac (TDM)" latest_os="Custom"
+    local has_t2="0" marketing="Intel Mac (TDM)" latest_os="Custom" latest_major="0"
     if [[ -n "$model_id" ]]; then
         local row
         row="$(lookup_model_row "$model_id" || true)"
         if [[ -n "$row" ]]; then
             marketing="$(echo "$row" | /usr/bin/awk -F'\t' '{print $2}')"
             latest_os="$(echo "$row" | /usr/bin/awk -F'\t' '{print $3}')"
+            latest_major="$(echo "$row" | /usr/bin/awk -F'\t' '{print $4}')"
             has_t2="$(echo "$row" | /usr/bin/awk -F'\t' '{print $5}')"
         fi
     fi
@@ -2391,6 +2424,15 @@ cmd_tdm() {
         else
             emit_error "Image not found: $override_image"
             exit 1
+        fi
+        # Zero-Prohibitory OS ceiling check when both --model and --image are specified
+        if [[ "$latest_major" =~ ^[0-9]+$ && "$latest_major" -gt 0 && "${YES_ALLOW_INCOMPATIBLE:-0}" != "1" ]]; then
+            local ov_major
+            ov_major="$(infer_dmg_os_major "$dmg_path")"
+            if [[ "$ov_major" =~ ^[0-9]+$ && "$ov_major" -gt "$latest_major" ]]; then
+                emit_error "ZERO-PROHIBITORY SAFETY BLOCK: Selected image '${dmg_path:t}' (macOS $ov_major) exceeds maximum supported macOS $latest_major ($latest_os) for $model_id ($marketing). Restoring this image would cause a Prohibitory (⊘) boot screen."
+                exit 1
+            fi
         fi
     elif [[ -n "$model_id" ]]; then
         dmg_path="$(resolve_image_for_model "$model_id" "$drive/imgs" || true)"
@@ -2575,14 +2617,22 @@ cmd_backup() {
         os_major="${match[1]}"
     fi
     if [[ -z "$os_name" ]]; then
-        case "$os_major" in
-            11) os_name="Big Sur" ;;
-            12) os_name="Monterey" ;;
-            13) os_name="Ventura" ;;
-            14) os_name="Sonoma" ;;
-            15) os_name="Sequoia" ;;
-            26) os_name="Tahoe" ;;
-            *) os_name="macOS" ;;
+        case "$os_version" in
+            10.13*) os_name="High Sierra" ;;
+            10.14*) os_name="Mojave" ;;
+            10.15*) os_name="Catalina" ;;
+            *)
+                case "$os_major" in
+                    11) os_name="Big Sur" ;;
+                    12) os_name="Monterey" ;;
+                    13) os_name="Ventura" ;;
+                    14) os_name="Sonoma" ;;
+                    15) os_name="Sequoia" ;;
+                    26) os_name="Tahoe" ;;
+                    [2-9][0-9]) os_name="macOS ${os_major}" ;;
+                    *) os_name="macOS" ;;
+                esac
+                ;;
         esac
     fi
 
@@ -4217,7 +4267,16 @@ cmd_sysprep_target() {
 
     # Step 4: Clean matching deleted user records from APFS Preboot (architecture-safe: never touches boot.efi or cryptex1)
     emit_step "4/5" "Syncing APFS Preboot OpenDirectory user cache..."
-    if [[ -n "$preboot_vol" && -n "$data_uuid" && "$DRY_RUN" -eq 0 ]]; then
+    local vg_uuid=""
+    if [[ -n "$synth_dev" ]]; then
+        vg_uuid="$(resolve_apfs_volume_group_uuid "$synth_dev" || true)"
+    fi
+    local -a pb_uuids=()
+    [[ -n "$vg_uuid" ]] && pb_uuids+=("$vg_uuid")
+    if [[ -n "$data_uuid" && "$data_uuid" != "$vg_uuid" ]]; then
+        pb_uuids+=("$data_uuid")
+    fi
+    if [[ -n "$preboot_vol" && ${#pb_uuids[@]} -gt 0 && "$DRY_RUN" -eq 0 ]]; then
         preboot_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
         if [[ -z "$preboot_mnt" ]]; then
             if /usr/sbin/diskutil mount "/dev/$preboot_vol" >/dev/null 2>&1; then
@@ -4226,8 +4285,10 @@ cmd_sysprep_target() {
                 preboot_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
             fi
         fi
-        if [[ -n "$preboot_mnt" && -d "$preboot_mnt/$data_uuid" ]]; then
-            local pb_dslocal="$preboot_mnt/$data_uuid/var/db/dslocal/nodes/Default"
+        local target_pb_uuid
+        for target_pb_uuid in "${pb_uuids[@]}"; do
+            [[ -n "$preboot_mnt" && -d "$preboot_mnt/$target_pb_uuid" ]] || continue
+            local pb_dslocal="$preboot_mnt/$target_pb_uuid/var/db/dslocal/nodes/Default"
             local pb_admin="$pb_dslocal/groups/admin.plist"
             local pb_uplist pb_base pb_uid pb_uname pb_uguid
             if [[ -d "$pb_dslocal/users" ]]; then
@@ -4242,18 +4303,18 @@ cmd_sysprep_target() {
                         pb_uname="$(/usr/libexec/PlistBuddy -c "Print :name:0" "$pb_uplist" 2>/dev/null || true)"
                         [[ -z "$pb_uname" ]] && pb_uname="${pb_base%.plist}"
                         pb_uguid="$(/usr/libexec/PlistBuddy -c "Print :generateduid:0" "$pb_uplist" 2>/dev/null || true)"
-                        emit_info "Removing cached Preboot user record '$pb_uname' (UID=$pb_uid)..."
+                        emit_info "Removing cached Preboot user record '$pb_uname' (UID=$pb_uid) from Preboot/$target_pb_uuid..."
                         /bin/rm -f "$pb_uplist" || true
                         plist_remove_array_entry "$pb_admin" "users" "$pb_uname"
                         [[ -n "$pb_uguid" ]] && plist_remove_array_entry "$pb_admin" "groupmembers" "$pb_uguid"
                     fi
                 done
             fi
-            if [[ -f "$preboot_mnt/$data_uuid/var/db/AdminUserRecoveryInfo.plist" ]]; then
-                emit_info "Removing stale Preboot AdminUserRecoveryInfo.plist..."
-                /bin/rm -f "$preboot_mnt/$data_uuid/var/db/AdminUserRecoveryInfo.plist" || true
+            if [[ -f "$preboot_mnt/$target_pb_uuid/var/db/AdminUserRecoveryInfo.plist" ]]; then
+                emit_info "Removing stale Preboot AdminUserRecoveryInfo.plist ($target_pb_uuid)..."
+                /bin/rm -f "$preboot_mnt/$target_pb_uuid/var/db/AdminUserRecoveryInfo.plist" || true
             fi
-        fi
+        done
         if [[ "$mounted_preboot_here" -eq 1 ]]; then
             /usr/sbin/diskutil unmount "/dev/$preboot_vol" >/dev/null 2>&1 || true
         fi
@@ -4621,7 +4682,7 @@ cmd_build_master_drive() {
     if [[ "$DRY_RUN" -eq 1 ]]; then
         emit_info "[DRY-RUN] Would create $main_mount/{imgs,ipsw,installers,logs/jobs}, copy .app, and write $main_mount/macdeploy"
     else
-        /bin/mkdir -p "$main_mount/imgs" "$main_mount/ipsw" "$main_mount/installers" "$main_mount/logs/jobs"
+        /bin/mkdir -p "$main_mount/imgs" "$main_mount/ipsw" "$main_mount/ipsw/intel-t2" "$main_mount/installers" "$main_mount/logs/jobs"
         if [[ -n "$app_bundle_src" && -d "$app_bundle_src" ]]; then
             local dest_app="$main_mount/Yes Restore & Backup.app"
             /bin/rm -rf "$dest_app"
@@ -4663,7 +4724,7 @@ LAUNCHEREOF
             elif [[ -e "$s_src" ]]; then
                 local dst="$main_mount/$s_rel"
                 local dst_dir="${dst:h}"
-                local tmp_part="$dst_dir/.${dst:t}.yes_sync_part"
+                local tmp_part="$dst_dir/.${dst:t}.yes_sync_part.$$"
                 /bin/mkdir -p "$dst_dir"
                 /bin/rm -rf "$tmp_part"
                 /usr/bin/ditto "$s_src" "$tmp_part"

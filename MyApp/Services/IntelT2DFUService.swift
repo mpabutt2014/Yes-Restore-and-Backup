@@ -15,10 +15,13 @@ nonisolated final class RecentT2DFUHandoffStore: @unchecked Sendable {
     static let shared = RecentT2DFUHandoffStore()
 
     private let lock = OSAllocatedUnfairLock(initialState: [RecentT2DFUHandoffRecord]())
-    private let defaultsKey = "YesRestore.RecentT2DFUHandoffRecords.v1"
+    private let defaults: UserDefaults
+    private let defaultsKey: String
 
-    private init() {
-        if let data = UserDefaults.standard.data(forKey: defaultsKey),
+    init(defaults: UserDefaults = .standard, defaultsKey: String = "YesRestore.RecentT2DFUHandoffRecords.v1") {
+        self.defaults = defaults
+        self.defaultsKey = defaultsKey
+        if let data = defaults.data(forKey: defaultsKey),
            let decoded = try? JSONDecoder().decode([RecentT2DFUHandoffRecord].self, from: data) {
             let fresh = decoded.filter(\.isFresh)
             lock.withLock { $0 = fresh }
@@ -35,9 +38,7 @@ nonisolated final class RecentT2DFUHandoffStore: @unchecked Sendable {
             records = next
             return next
         }
-        if let data = try? JSONEncoder().encode(updated) {
-            UserDefaults.standard.set(data, forKey: defaultsKey)
-        }
+        persist(updated)
     }
 
     func latestFreshRecord() -> RecentT2DFUHandoffRecord? {
@@ -47,9 +48,46 @@ nonisolated final class RecentT2DFUHandoffStore: @unchecked Sendable {
         }
     }
 
+    /// Returns the most recent fresh AND unconsumed T2 DFU handoff record (one-shot safety against stale reuse).
+    func latestAvailableRecord() -> RecentT2DFUHandoffRecord? {
+        lock.withLock { records in
+            records = records.filter(\.isFresh)
+            return records.first(where: \.isAvailableForHandoff)
+        }
+    }
+
+    func markConsumed(ecid: String, diskID: String) {
+        let normTarget = IntelT2DFUService.normalizeECID(ecid)
+        let updated: [RecentT2DFUHandoffRecord] = lock.withLock { records in
+            let next = records.filter(\.isFresh).map { rec -> RecentT2DFUHandoffRecord in
+                guard IntelT2DFUService.normalizeECID(rec.ecid) == normTarget else { return rec }
+                return RecentT2DFUHandoffRecord(
+                    macModelIdentifier: rec.macModelIdentifier,
+                    iBridgeIdentifier: rec.iBridgeIdentifier,
+                    marketingName: rec.marketingName,
+                    aNumber: rec.aNumber,
+                    ecid: rec.ecid,
+                    sourceLabel: rec.sourceLabel,
+                    recordedAt: rec.recordedAt,
+                    consumedAt: Date(),
+                    consumedByDiskID: diskID
+                )
+            }
+            records = next
+            return next
+        }
+        persist(updated)
+    }
+
     func clearAll() {
         lock.withLock { $0.removeAll() }
-        UserDefaults.standard.removeObject(forKey: defaultsKey)
+        defaults.removeObject(forKey: defaultsKey)
+    }
+
+    private func persist(_ records: [RecentT2DFUHandoffRecord]) {
+        if let data = try? JSONEncoder().encode(records) {
+            defaults.set(data, forKey: defaultsKey)
+        }
     }
 }
 
@@ -113,7 +151,8 @@ nonisolated final class IntelT2DFUService: Sendable {
         guard !text.isEmpty else { return [] }
 
         let byBDID: [String: IntelT2MacModel] = Dictionary(
-            uniqueKeysWithValues: catalog.map { ($0.normalizedBDIDHex, $0) }
+            catalog.map { ($0.normalizedBDIDHex, $0) },
+            uniquingKeysWith: { first, _ in first }
         )
 
         var seenKeys: Set<String> = []
@@ -140,11 +179,13 @@ nonisolated final class IntelT2DFUService: Sendable {
             let ecidRaw = extractHexToken(label: "ECID", from: rawLine) ?? ""
             let ecidFormatted = ecidRaw.isEmpty ? "UNKNOWN" : "0x\(ecidRaw.uppercased())"
 
+            // SecureROM True DFU (0x1227) ALWAYS carries `SRTG:[iBoot-...]` (SecureROM tag)!
+            // Recovery Mode (0x1281) does NOT carry `SRTG:[` and instead reports Recovery / 0x1281.
             let mode: AppleSiliconBootState
-            if lower.contains("srtg:[iboot-") || lower.contains("iboot") || lower.contains("recovery") {
-                mode = .recovery
-            } else if lower.contains("srtg:[") || lower.contains("dfu") {
+            if lower.contains("srtg:[") || lower.contains("apple mobile device (dfu") || lower.contains("0x1227") {
                 mode = .dfu
+            } else if lower.contains("apple mobile device (recovery") || lower.contains("0x1281") || lower.contains("recovery") {
+                mode = .recovery
             } else {
                 mode = lastModeHint
             }
@@ -186,7 +227,7 @@ nonisolated final class IntelT2DFUService: Sendable {
         async let usbProbeTask = probeNativeT2USBDFUDevices(catalog: catalog)
         let cfgPath = AppleSiliconService.findCfgutilPath()
 
-        let byIBridge = Dictionary(uniqueKeysWithValues: catalog.map { ($0.iBridgeIdentifier, $0) })
+        let byIBridge = Dictionary(catalog.map { ($0.iBridgeIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
         let catalogIDs = Set(catalog.map(\.iBridgeIdentifier))
 
         var scannedDevices: [IntelT2Device] = []
@@ -396,20 +437,7 @@ nonisolated final class IntelT2DFUService: Sendable {
             onProgress(0.40, "[Dry-Run] Checking BridgeOS IPSW & Apple TSS...")
             try? await Task.sleep(for: .milliseconds(300))
             onProgress(1.0, "[Dry-Run] Completed")
-            onLine("[DRY-RUN] Complete — zero changes written to \(device.displayName).")
-            if let model = device.matchedModel {
-                RecentT2DFUHandoffStore.shared.record(
-                    RecentT2DFUHandoffRecord(
-                        macModelIdentifier: model.macModelIdentifier,
-                        iBridgeIdentifier: model.iBridgeIdentifier,
-                        marketingName: model.marketingName,
-                        aNumber: model.aNumber,
-                        ecid: device.ecid,
-                        sourceLabel: "Intel T2 DFU (\(operation.cfgutilSubcommand))",
-                        recordedAt: Date()
-                    )
-                )
-            }
+            onLine("[DRY-RUN] Complete — zero changes written to \(device.displayName) (handoff cache untouched).")
             return (0, "[Dry-Run] Simulated \(operation.displayTitle) for \(device.displayName).", nil)
         }
 
@@ -551,6 +579,7 @@ nonisolated final class IntelT2DFUService: Sendable {
             )
 
             let unifiedMonitor = DeviceServiceLiveMonitor(
+                targetECID: device.ecid,
                 startedAt: restoreStartedAt,
                 onLogLine: handleUnifiedLogLine,
                 onInterfaceSample: handleInterfaceSample
@@ -659,6 +688,10 @@ nonisolated final class IntelT2DFUService: Sendable {
 
             stdoutPipe.fileHandleForReading.readabilityHandler = nil
             stderrPipe.fileHandleForReading.readabilityHandler = nil
+            let trailingOut = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            let trailingErr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            if !trailingOut.isEmpty { handleChunk(trailingOut) }
+            if !trailingErr.isEmpty { handleChunk(trailingErr) }
 
             let rc = proc.terminationStatus
             let combinedLogs = stateLock.withLock { $0.allLogs.joined(separator: "\n") }

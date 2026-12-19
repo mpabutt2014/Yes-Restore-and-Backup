@@ -33,9 +33,12 @@
     { "modelIdentifier": "MacBookPro16,4", "marketingName": "MacBook Pro (16-inch, 2019, 5600M)", "family": "MacBook Pro", "year": 2019, "latestOSName": "Tahoe", "latestOSMajor": 26, "hasT2": true, "legacyImageHints": ["Tahoe.dmg", "Sequoia.dmg"] },
     { "modelIdentifier": "MacBookPro16,2", "marketingName": "MacBook Pro (13-inch, 2020, Four TBT3 Ports)", "family": "MacBook Pro", "year": 2020, "latestOSName": "Tahoe", "latestOSMajor": 26, "hasT2": true, "legacyImageHints": ["Tahoe.dmg", "Sequoia.dmg"] },
 
+    { "modelIdentifier": "MacBook8,1", "marketingName": "MacBook (Retina, 12-inch, Early 2015)", "family": "MacBook", "year": 2015, "latestOSName": "Big Sur", "latestOSMajor": 11, "hasT2": false, "legacyImageHints": ["BigSur.dmg"] },
     { "modelIdentifier": "MacBook9,1", "marketingName": "MacBook (Retina, 12-inch, Early 2016)", "family": "MacBook", "year": 2016, "latestOSName": "Monterey", "latestOSMajor": 12, "hasT2": false, "legacyImageHints": ["Monterey.dmg"] },
     { "modelIdentifier": "MacBook10,1", "marketingName": "MacBook (Retina, 12-inch, 2017)", "family": "MacBook", "year": 2017, "latestOSName": "Ventura", "latestOSMajor": 13, "hasT2": false, "legacyImageHints": ["Ventura.dmg"] },
 
+    { "modelIdentifier": "iMac14,4", "marketingName": "iMac (21.5-inch, Mid 2014)", "family": "iMac", "year": 2014, "latestOSName": "Big Sur", "latestOSMajor": 11, "hasT2": false, "legacyImageHints": ["BigSur.dmg"] },
+    { "modelIdentifier": "iMac15,1", "marketingName": "iMac (Retina 5K, 27-inch, Late 2014-Mid 2015)", "family": "iMac", "year": 2014, "latestOSName": "Big Sur", "latestOSMajor": 11, "hasT2": false, "legacyImageHints": ["BigSur.dmg"] },
     { "modelIdentifier": "iMac16,1", "marketingName": "iMac (21.5-inch, Late 2015)", "family": "iMac", "year": 2015, "latestOSName": "Monterey", "latestOSMajor": 12, "hasT2": false, "legacyImageHints": ["Monterey.dmg"] },
     { "modelIdentifier": "iMac16,2", "marketingName": "iMac (Retina 4K, 21.5-inch, Late 2015)", "family": "iMac", "year": 2015, "latestOSName": "Monterey", "latestOSMajor": 12, "hasT2": false, "legacyImageHints": ["Monterey.dmg"] },
     { "modelIdentifier": "iMac17,1", "marketingName": "iMac (Retina 5K, 27-inch, Late 2015)", "family": "iMac", "year": 2015, "latestOSName": "Monterey", "latestOSMajor": 12, "hasT2": false, "legacyImageHints": ["Monterey.dmg"] },

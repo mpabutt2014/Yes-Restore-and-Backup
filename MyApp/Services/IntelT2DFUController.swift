@@ -160,6 +160,23 @@ final class IntelT2DFUController {
         self.hostPortInventory = ports
         self.syncSelectedVDMPort(from: ports)
         self.isScanningDevices = false
+
+        // Record any detected T2 model into the 30-min DFU -> TDM handoff cache automatically
+        for dev in scan.devices {
+            if let m = dev.matchedModel {
+                RecentT2DFUHandoffStore.shared.record(
+                    RecentT2DFUHandoffRecord(
+                        macModelIdentifier: m.macModelIdentifier,
+                        iBridgeIdentifier: m.iBridgeIdentifier,
+                        marketingName: m.marketingName,
+                        aNumber: m.aNumber,
+                        ecid: dev.ecid,
+                        sourceLabel: "Intel T2 DFU Detected",
+                        recordedAt: Date()
+                    )
+                )
+            }
+        }
     }
 
     func autoSelectLatestLocalIPSW() {
@@ -177,7 +194,11 @@ final class IntelT2DFUController {
     private func syncSelectedVDMPort(from inv: HostVDMPortInventory) {
         let ports = inv.usbCPorts
         guard !ports.isEmpty else { return }
-        if ports.contains(where: { $0.rid == selectedVDMPortRID }) { return }
+        // Only stick to current selection if it exists AND is connected (or no other port is connected)
+        if let existing = ports.first(where: { $0.rid == selectedVDMPortRID }),
+           existing.isConnected || !ports.contains(where: \.isConnected) {
+            return
+        }
         if let ridZero = ports.first(where: { $0.rid == 0 && $0.isConnected }) {
             selectedVDMPortRID = ridZero.rid
         } else if let connected = ports.first(where: \.isConnected) {
@@ -320,8 +341,18 @@ final class IntelT2DFUController {
 
     func runVDMAction(_ action: VDMActionKind) async {
         guard !isRunningVDMAction else { return }
+        guard !hasRunningJob else {
+            vdmStatusIsError = true
+            vdmStatusBanner = "Cannot send USB-PD VDM trigger while a T2 DFU job or firmware download is running."
+            return
+        }
         postVDMPollTask?.cancel()
         isPollingPostVDM = false
+        let baselineDFUECIDs = Set(
+            devices
+                .filter { $0.bootState == .dfu }
+                .map { IntelT2DFUService.normalizeECID($0.ecid) }
+        )
         isRunningVDMAction = true
         vdmStatusIsError = false
         vdmStatusBanner = action == .enterDFU
@@ -338,9 +369,13 @@ final class IntelT2DFUController {
             return
         }
 
+        let peerNoAck = result.output.contains("[VDM_NO_ACK]")
+
         if action == .rebootTarget {
-            vdmStatusIsError = false
-            vdmStatusBanner = "Restart signal sent on Port RID \(selectedVDMPortRID). Intel T2 Mac is rebooting."
+            vdmStatusIsError = peerNoAck
+            vdmStatusBanner = peerNoAck
+                ? "Restart VDM transmitted on RID \(selectedVDMPortRID) without peer ACK — verify target USB-C DFU port."
+                : "Restart signal acknowledged on Port RID \(selectedVDMPortRID). Intel T2 Mac is rebooting."
             statusMessage = vdmStatusBanner
             try? await Task.sleep(for: .seconds(2))
             await refreshDevicesAndReadiness()
@@ -348,7 +383,9 @@ final class IntelT2DFUController {
         }
 
         vdmStatusIsError = false
-        vdmStatusBanner = "DFU signal sent! Waiting for Intel T2 Mac (iBridge2 / CPID:8012) to enumerate in DFU..."
+        vdmStatusBanner = peerNoAck
+            ? "DFU VDM sent (no peer ACK yet) — polling 18s for new T2 Mac (CPID:8012)..."
+            : "DFU VDM acknowledged! Waiting for Intel T2 Mac (iBridge2 / CPID:8012) to enumerate in DFU..."
         isPollingPostVDM = true
         postVDMPollTask = Task { [weak self] in
             guard let self else { return }
@@ -357,7 +394,9 @@ final class IntelT2DFUController {
                 try? await Task.sleep(for: .milliseconds(1500))
                 if Task.isCancelled { break }
                 await self.refreshDevicesAndReadiness()
-                if self.hasAnyT2InTrueDFU {
+                let currentDFU = self.devices.filter { $0.bootState == .dfu }
+                let hasNewDFU = currentDFU.contains { !baselineDFUECIDs.contains(IntelT2DFUService.normalizeECID($0.ecid)) }
+                if hasNewDFU || (baselineDFUECIDs.isEmpty && !currentDFU.isEmpty) {
                     self.isPollingPostVDM = false
                     self.vdmStatusIsError = false
                     self.vdmStatusBanner = "TRUE T2 DFU READY — Intel T2 Mac detected and ready for BridgeOS Restore/Revive."
@@ -368,13 +407,18 @@ final class IntelT2DFUController {
             if !Task.isCancelled {
                 self.isPollingPostVDM = false
                 self.vdmStatusIsError = true
-                self.vdmStatusBanner = "DFU trigger sent, but no T2 Mac enumerated in DFU within 18s. Confirm standard USB-C data cable in the front-left USB-C port (or try the 3-second keyboard combo below)."
+                self.vdmStatusBanner = "DFU trigger sent, but no new T2 Mac enumerated in DFU within 18s. Confirm standard USB-C data cable in the front-left USB-C port (or try the 3-second keyboard combo below)."
             }
         }
     }
 
     func startT2LaptopDFUCountdown() {
         stopT2Countdown()
+        let baselineDFUECIDs = Set(
+            devices
+                .filter { $0.bootState == .dfu }
+                .map { IntelT2DFUService.normalizeECID($0.ecid) }
+        )
         dfuCountdownActive = true
         dfuCountdownDetected = false
         dfuCountdownSeconds = 3
@@ -388,7 +432,9 @@ final class IntelT2DFUController {
             for _ in 1...10 {
                 if Task.isCancelled { return }
                 await self.refreshDevicesAndReadiness()
-                if self.hasAnyT2InTrueDFU {
+                let currentDFU = self.devices.filter { $0.bootState == .dfu }
+                let hasNewDFU = currentDFU.contains { !baselineDFUECIDs.contains(IntelT2DFUService.normalizeECID($0.ecid)) }
+                if hasNewDFU || (baselineDFUECIDs.isEmpty && !currentDFU.isEmpty) {
                     self.dfuCountdownDetected = true
                     self.dfuCountdownActive = false
                     return
@@ -434,7 +480,8 @@ final class IntelT2DFUController {
             deviceDisplayName: device.displayName,
             matchedModel: device.matchedModel,
             operation: operation,
-            ipswLabel: ipswLabel
+            ipswLabel: ipswLabel,
+            isDryRun: dryRun
         )
         jobs.insert(job, at: 0)
         selectedJobID = job.id
@@ -512,12 +559,14 @@ final class IntelT2DFUController {
                 statusStr,
                 result.summary
             ]
-            let csvRow = fields.map { field -> String in
-                let escaped = field.replacingOccurrences(of: "\"", with: "\"\"")
-                return "\"\(escaped)\""
-            }.joined(separator: ",")
-            _ = await self.auditService.appendRawAuditCSVRow(csvRow, toDrive: drivePath)
-            await onAuditRecorded()
+            if !dryRun {
+                let csvRow = fields.map { field -> String in
+                    let escaped = field.replacingOccurrences(of: "\"", with: "\"\"")
+                    return "\"\(escaped)\""
+                }.joined(separator: ",")
+                _ = await self.auditService.appendRawAuditCSVRow(csvRow, toDrive: drivePath)
+                await onAuditRecorded()
+            }
             await self.refreshDevicesAndReadiness()
         }
     }
@@ -548,6 +597,17 @@ final class IntelT2DFUController {
 
     func cancelJob(_ job: IntelT2JobState) {
         t2Service.cancelJob(id: job.id)
+    }
+
+    func clearFinishedJobs() {
+        jobs.removeAll { !$0.isRunning }
+        if let sel = selectedJobID, !jobs.contains(where: { $0.id == sel }) {
+            selectedJobID = jobs.first?.id
+        }
+    }
+
+    func dismissHandoffBanner() {
+        lastCompletedT2ModelForTDMHandoff = nil
     }
 
     private func makeLine(_ text: String) -> ConsoleLine {

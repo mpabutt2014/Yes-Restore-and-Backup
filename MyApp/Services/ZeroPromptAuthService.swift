@@ -34,7 +34,8 @@ nonisolated enum ZeroPromptAuthService {
     static let runnerDirectory = "/Library/PrivilegedHelperTools"
     static let runnerPath = "/Library/PrivilegedHelperTools/com.muzammal.yes-restore-backup.runner"
     static let sudoersPath = "/etc/sudoers.d/yes-restore-backup"
-    static let pingToken = "YES_ROOT_RUNNER_OK_V1"
+    static let pingToken = "YES_ROOT_RUNNER_OK_V2"
+    static let whitelistedScriptHeader = "# YES_RESTORE_WHITELISTED_SCRIPT_V2"
 
     /// Validates a POSIX username for safe inclusion in `/etc/sudoers.d/`.
     static func isValidPosixUsername(_ username: String) -> Bool {
@@ -76,6 +77,32 @@ nonisolated enum ZeroPromptAuthService {
             fi
         }
 
+        validate_bundled_resource() {
+            local p="$1"
+            local expected_name="$2"
+            reject_path_traversal "$p"
+            if [[ "$(/usr/bin/basename "$p")" != "$expected_name" || ! -f "$p" || -L "$p" ]]; then
+                echo "ERROR: Only bundled $expected_name is allowed: $p" >&2
+                exit 126
+            fi
+            case "$p" in
+                *.app/Contents/Resources/"$expected_name")
+                    ;;
+                *)
+                    echo "ERROR: Resource must reside inside an .app/Contents/Resources bundle: $p" >&2
+                    exit 126
+                    ;;
+            esac
+            if [[ -n "${SUDO_UID:-}" ]]; then
+                local owner_uid
+                owner_uid="$(/usr/bin/stat -f '%u' "$p" 2>/dev/null || echo "")"
+                if [[ "$owner_uid" != "$SUDO_UID" && "$owner_uid" != "0" ]]; then
+                    echo "ERROR: Bundled resource owner mismatch (expected $SUDO_UID or root, got $owner_uid)." >&2
+                    exit 126
+                fi
+            fi
+        }
+
         validate_temp_script() {
             local p="$1"
             local expected_prefix="$2"
@@ -106,22 +133,28 @@ nonisolated enum ZeroPromptAuthService {
                     exit 126
                 fi
             fi
+            local mode_octal
+            mode_octal="$(/usr/bin/stat -f '%OLp' "$p" 2>/dev/null || echo "777")"
+            case "$mode_octal" in
+                600|700|640|740|644|755)
+                    ;;
+                *)
+                    echo "ERROR: Runner script has unsafe group/world-writable permissions ($mode_octal)." >&2
+                    exit 126
+                    ;;
+            esac
         }
 
         case "$MODE" in
             --ping)
-                echo "YES_ROOT_RUNNER_OK_V1"
+                echo "YES_ROOT_RUNNER_OK_V2"
                 exit 0
                 ;;
 
             --engine)
                 SCRIPT_PATH="${1:-}"
                 shift || true
-                reject_path_traversal "$SCRIPT_PATH"
-                if [[ "$(/usr/bin/basename "$SCRIPT_PATH")" != "macdeploy.sh" || ! -f "$SCRIPT_PATH" || -L "$SCRIPT_PATH" ]]; then
-                    echo "ERROR: Only bundled macdeploy.sh is allowed in --engine mode." >&2
-                    exit 126
-                fi
+                validate_bundled_resource "$SCRIPT_PATH" "macdeploy.sh"
                 exec /bin/zsh -f "$SCRIPT_PATH" "$@"
                 ;;
 
@@ -135,9 +168,9 @@ nonisolated enum ZeroPromptAuthService {
             --vdm)
                 HELPER_PATH="${1:-}"
                 shift || true
-                reject_path_traversal "$HELPER_PATH"
-                if [[ "$(/usr/bin/basename "$HELPER_PATH")" != "yes-vdm-helper" || ! -x "$HELPER_PATH" || -L "$HELPER_PATH" ]]; then
-                    echo "ERROR: Only yes-vdm-helper is allowed in --vdm mode." >&2
+                validate_bundled_resource "$HELPER_PATH" "yes-vdm-helper"
+                if [[ ! -x "$HELPER_PATH" ]]; then
+                    echo "ERROR: Bundled yes-vdm-helper is not executable." >&2
                     exit 126
                 fi
                 exec "$HELPER_PATH" "$@"
@@ -146,9 +179,9 @@ nonisolated enum ZeroPromptAuthService {
             --efi-embed)
                 HELPER_PATH="${1:-}"
                 shift || true
-                reject_path_traversal "$HELPER_PATH"
-                if [[ "$(/usr/bin/basename "$HELPER_PATH")" != "yes-apfs-efi-embed" || ! -x "$HELPER_PATH" || -L "$HELPER_PATH" ]]; then
-                    echo "ERROR: Only yes-apfs-efi-embed is allowed in --efi-embed mode." >&2
+                validate_bundled_resource "$HELPER_PATH" "yes-apfs-efi-embed"
+                if [[ ! -x "$HELPER_PATH" ]]; then
+                    echo "ERROR: Bundled yes-apfs-efi-embed is not executable." >&2
                     exit 126
                 fi
                 exec "$HELPER_PATH" "$@"
@@ -157,17 +190,62 @@ nonisolated enum ZeroPromptAuthService {
             --asset-cache)
                 ACTION="${1:-}"
                 shift || true
+                local ac_plist="/Library/Preferences/com.apple.AssetCache.plist"
                 case "$ACTION" in
                     activate|deactivate|status|settings|isActivated|canActivate|reloadSettings|flushSharedCache)
                         exec /usr/bin/AssetCacheManagerUtil "$ACTION"
                         ;;
                     enable-tb-bridge)
-                        /usr/bin/defaults write /Library/Preferences/com.apple.AssetCache.plist LocalSubnetsOnly -bool false
+                        /usr/bin/defaults write "$ac_plist" LocalSubnetsOnly -bool false
                         exec /usr/bin/AssetCacheManagerUtil reloadSettings
+                        ;;
+                    bind-interface)
+                        IFACE="${1:-}"
+                        RANGE_FIRST="${2:-}"
+                        RANGE_LAST="${3:-}"
+                        if [[ -z "$IFACE" || ! "$IFACE" =~ ^[a-z0-9]+$ ]]; then
+                            echo "ERROR: Invalid interface name: $IFACE" >&2
+                            exit 126
+                        fi
+                        /usr/bin/defaults write "$ac_plist" Interface -string "$IFACE"
+                        /usr/bin/defaults write "$ac_plist" LocalSubnetsOnly -bool false
+                        /usr/bin/defaults delete "$ac_plist" PublicRanges 2>/dev/null || true
+                        if [[ -n "$RANGE_FIRST" && -n "$RANGE_LAST" && "$RANGE_FIRST" =~ ^[0-9.]+$ && "$RANGE_LAST" =~ ^[0-9.]+$ ]]; then
+                            /usr/bin/defaults write "$ac_plist" ListenRangesOnly -bool true
+                            /usr/libexec/PlistBuddy -c "Delete :ListenRanges" "$ac_plist" 2>/dev/null || true
+                            /usr/libexec/PlistBuddy -c "Add :ListenRanges array" "$ac_plist"
+                            /usr/libexec/PlistBuddy -c "Add :ListenRanges:0 dict" "$ac_plist"
+                            /usr/libexec/PlistBuddy -c "Add :ListenRanges:0:type string IPv4" "$ac_plist"
+                            /usr/libexec/PlistBuddy -c "Add :ListenRanges:0:first string $RANGE_FIRST" "$ac_plist"
+                            /usr/libexec/PlistBuddy -c "Add :ListenRanges:0:last string $RANGE_LAST" "$ac_plist"
+                        else
+                            /usr/bin/defaults delete "$ac_plist" ListenRangesOnly 2>/dev/null || true
+                            /usr/bin/defaults delete "$ac_plist" ListenRanges 2>/dev/null || true
+                        fi
+                        /usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true
+                        /usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true
+                        exec /usr/bin/AssetCacheManagerUtil activate
+                        ;;
+                    reset-config)
+                        /usr/bin/defaults delete "$ac_plist" Interface 2>/dev/null || true
+                        /usr/bin/defaults delete "$ac_plist" ListenRangesOnly 2>/dev/null || true
+                        /usr/bin/defaults delete "$ac_plist" ListenRanges 2>/dev/null || true
+                        /usr/bin/defaults delete "$ac_plist" PublicRanges 2>/dev/null || true
+                        /usr/bin/defaults write "$ac_plist" LocalSubnetsOnly -bool false
+                        /usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true
+                        /usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true
+                        exec /usr/bin/AssetCacheManagerUtil activate
                         ;;
                     moveCacheTo)
                         TARGET_DIR="${1:-}"
                         reject_path_traversal "$TARGET_DIR"
+                        case "$TARGET_DIR" in
+                            */Library/Application\ Support/Apple/AssetCache/Data)
+                                ;;
+                            *)
+                                TARGET_DIR="${TARGET_DIR%/}/Library/Application Support/Apple/AssetCache/Data"
+                                ;;
+                        esac
                         /bin/mkdir -p "$TARGET_DIR"
                         exec /usr/bin/AssetCacheManagerUtil moveCacheTo "$TARGET_DIR"
                         ;;
@@ -212,6 +290,9 @@ nonisolated enum ZeroPromptAuthService {
         let ping = runSync("/usr/bin/sudo", arguments: ["-n", runnerPath, "--ping"])
         if ping.exitCode == 0 && ping.output.contains(pingToken) {
             return .active
+        }
+        if ping.exitCode == 0 && ping.output.contains("YES_ROOT_RUNNER_OK_V1") {
+            return .misconfigured("One-Time Access runner is v1 (outdated). Click Enable One-Time Access once to upgrade to v2.7.0 hardened runner.")
         }
         return .misconfigured("One-Time Access runner is present but sudoers authorization needs re-enabling.")
     }

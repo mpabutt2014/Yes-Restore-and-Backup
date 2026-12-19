@@ -107,6 +107,10 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 980, minHeight: 650)
+        .sheet(isPresented: Binding(get: { controller.internetRecoveryRescue.isSheetPresented }, set: { controller.internetRecoveryRescue.isSheetPresented = $0 })) {
+            InternetRecoveryRescueSheet()
+                .environment(controller)
+        }
         .task {
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                 await controller.refreshAll()

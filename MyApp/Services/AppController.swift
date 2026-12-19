@@ -8,6 +8,7 @@
 import AppKit
 import Foundation
 import Observation
+import os
 import UniformTypeIdentifiers
 
 @Observable
@@ -136,6 +137,12 @@ final class AppController {
     let intelT2DFU = IntelT2DFUController()
     var isProbingBlankT2Model = false
 
+    // Automated Internet Recovery Stuck Device Rescue Controller (v2.7.0)
+    let internetRecoveryRescue = InternetRecoveryRescueController()
+    var rescuePreselectedDiskID: String?
+    var rescuePreselectedModelID: String?
+    var activeRestoreImageByJobID: [UUID: String] = [:]
+
     // Services
     private let catalogService = ModelCatalogService()
     private let diskService = DiskDiscoveryService()
@@ -245,7 +252,39 @@ final class AppController {
     }
 
     var runningTargetDiskIDs: Set<String> {
-        Set(runningJobs.filter { $0.category == .tdmRestore }.compactMap(\.targetDiskID))
+        Set(runningJobs.compactMap(\.targetDiskID))
+    }
+
+    var activeRestoreImageFileNames: Set<String> {
+        let activeIDs = Set(runningJobs.map(\.id))
+        return Set(activeRestoreImageByJobID.filter { activeIDs.contains($0.key) }.values)
+    }
+
+    var hasAnyActiveOperation: Bool {
+        hasRunningJob
+            || appleSilicon.hasRunningJob
+            || appleSilicon.isRunningOOBE
+            || appleSilicon.isUpdatingContentCache
+            || intelT2DFU.hasRunningJob
+            || internetRecoveryRescue.isActive
+            || isSyncingImages
+            || isDeploying
+            || isSettingUpHost
+            || isVerifyingAllImages
+            || isUpdating
+    }
+
+    var totalRunningOperationsCount: Int {
+        var count = runningJobsCount
+        count += appleSilicon.runningJobs.count
+        if appleSilicon.isDownloadingIPSW { count += 1 }
+        if appleSilicon.isRunningOOBE { count += 1 }
+        count += intelT2DFU.runningJobs.count
+        if intelT2DFU.isDownloadingFirmware { count += 1 }
+        if isSyncingImages { count += 1 }
+        if isDeploying { count += 1 }
+        if isVerifyingAllImages { count += 1 }
+        return count
     }
 
     var runningBackupVolumeIDs: Set<String> {
@@ -362,7 +401,9 @@ final class AppController {
         async let disksTask: Void = refreshDisks()
         async let sipTask: Void = refreshSIPStatus()
         async let hostExtTask: Void = refreshHostAndExternalState()
-        _ = await (preflightTask, imagesTask, localInstallersTask, auditTask, savedLogsTask, permissionsTask, disksTask, sipTask, hostExtTask)
+        async let mSeriesTask: Void = appleSilicon.refreshAll(drivePath: activeDrivePath)
+        async let t2Task: Void = intelT2DFU.refreshAll(drivePath: activeDrivePath, checkRemoteFeed: false)
+        _ = await (preflightTask, imagesTask, localInstallersTask, auditTask, savedLogsTask, permissionsTask, disksTask, sipTask, hostExtTask, mSeriesTask, t2Task)
         await checkForUpdatesIfScheduled()
     }
 
@@ -410,6 +451,10 @@ final class AppController {
 
     func revokeZeroPromptAccess() async {
         guard !isConfiguringZeroPrompt else { return }
+        guard !hasAnyActiveOperation else {
+            permissionStatusMessage = "Cannot revoke Zero-Prompt access while imaging, DFU, Rescue, or Sync operations are running."
+            return
+        }
         isConfiguringZeroPrompt = true
         defer { isConfiguringZeroPrompt = false }
         let result = await permissionService.revokeZeroPromptAccess()
@@ -507,8 +552,8 @@ final class AppController {
 
     func installUpdate(_ release: AppUpdateRelease) async {
         guard !isUpdating else { return }
-        guard !hasRunningJob else {
-            let msg = "Wait for active imaging/backup jobs to finish before installing an update."
+        guard !hasAnyActiveOperation else {
+            let msg = "Wait for all active TDM, M-Series DFU, Intel T2 DFU, Rescue, or Sync jobs to finish before installing an update."
             statusBanner = msg
             updateStatus = .failed(msg)
             return
@@ -546,8 +591,8 @@ final class AppController {
 
     func installOfflineUpdatePackage() {
         guard !isUpdating else { return }
-        guard !hasRunningJob else {
-            statusBanner = "Wait for active imaging/backup jobs to finish before installing an offline update."
+        guard !hasAnyActiveOperation else {
+            statusBanner = "Wait for all active TDM, M-Series DFU, Intel T2 DFU, Rescue, or Sync jobs to finish before installing an offline update."
             return
         }
         let panel = NSOpenPanel()
@@ -597,7 +642,8 @@ final class AppController {
             pendingDiskRefresh = false
             connectedDisks = await diskService.discoverDisks(
                 activeImagingDrivePath: activeDrivePath,
-                intelCatalog: intelModels
+                intelCatalog: intelModels,
+                busyDiskIDs: runningTargetDiskIDs
             )
         } while pendingDiskRefresh
 
@@ -1082,8 +1128,8 @@ final class AppController {
     }
 
     func deleteImage(_ image: OSImageItem) async {
-        guard !runningMaintenanceKeys.contains(image.id) else {
-            statusBanner = "Cannot delete \(image.fileName) while a maintenance job is running on it."
+        guard !runningMaintenanceKeys.contains(image.id) && !activeRestoreImageFileNames.contains(image.fileName) else {
+            statusBanner = "Cannot delete \(image.fileName) while a restore or maintenance job is using it."
             return
         }
         do {
@@ -1105,8 +1151,8 @@ final class AppController {
     }
 
     func renameImage(_ image: OSImageItem, to newName: String) async {
-        guard !runningMaintenanceKeys.contains(image.id) else {
-            statusBanner = "Cannot rename \(image.fileName) while a maintenance job is running on it."
+        guard !runningMaintenanceKeys.contains(image.id) && !activeRestoreImageFileNames.contains(image.fileName) else {
+            statusBanner = "Cannot rename \(image.fileName) while a restore or maintenance job is using it."
             return
         }
         do {
@@ -1127,8 +1173,8 @@ final class AppController {
     }
 
     func recompressImage(_ image: OSImageItem, to format: DMGCompressionFormat) async {
-        guard !runningMaintenanceKeys.contains(image.id) else {
-            statusBanner = "Re-compression is already running on \(image.fileName)."
+        guard !runningMaintenanceKeys.contains(image.id) && !activeRestoreImageFileNames.contains(image.fileName) else {
+            statusBanner = "Cannot re-compress \(image.fileName) while a restore or maintenance job is using it."
             return
         }
         var args = ["recompress", "--image", image.fileURL.path, "--format", format.rawValue]
@@ -1214,7 +1260,8 @@ final class AppController {
                     arguments: args,
                     category: .tdmRestore,
                     resourceKey: disk.id,
-                    targetDiskID: disk.id
+                    targetDiskID: disk.id,
+                    activeImageFileName: resolvedImg?.fileName
                 )
             )
         }
@@ -1814,6 +1861,19 @@ final class AppController {
         let category: JobCategory
         let resourceKey: String?
         let targetDiskID: String?
+        var activeImageFileName: String? = nil
+    }
+
+    private func effectiveEngineArguments(_ arguments: [String]) -> [String] {
+        guard dryRunMode else { return arguments }
+        // Read-only verification/check subcommands don't take --dry-run; all destructive commands do
+        if let sub = arguments.first, ["verify", "preflight", "list-disks"].contains(sub) {
+            return arguments
+        }
+        if arguments.contains("--dry-run") {
+            return arguments
+        }
+        return arguments + ["--dry-run"]
     }
 
     private func executeEngineBatch(
@@ -1830,15 +1890,18 @@ final class AppController {
                 category: only.category,
                 resourceKey: only.resourceKey,
                 targetDiskID: only.targetDiskID,
-                allowConcurrent: true
+                allowConcurrent: true,
+                activeImageFileName: only.activeImageFileName
             )
             return
         }
 
         var specs: [EngineBatchJobSpec] = []
         let now = Date()
+        let effectiveRequiresAdmin = dryRunMode ? false : requiresAdmin
         for item in items {
             let jobID = UUID()
+            let effArgs = effectiveEngineArguments(item.arguments)
             let startHeader = makeConsoleLine("=== \(item.title)\(dryRunMode ? " [DRY-RUN]" : "") ===")
             let job = ParallelJobState(
                 id: jobID,
@@ -1846,7 +1909,7 @@ final class AppController {
                 resourceKey: item.resourceKey,
                 targetDiskID: item.targetDiskID,
                 title: item.title,
-                currentStep: requiresAdmin ? "Waiting for single administrator authorization..." : "Starting...",
+                currentStep: effectiveRequiresAdmin ? "Waiting for single administrator authorization..." : "Starting...",
                 progress: 0.03,
                 isRunning: true,
                 isDryRun: dryRunMode,
@@ -1858,7 +1921,10 @@ final class AppController {
                 savedLogURL: nil
             )
             jobs.append(job)
-            specs.append(EngineBatchJobSpec(jobID: jobID, arguments: item.arguments))
+            if let imgName = item.activeImageFileName {
+                activeRestoreImageByJobID[jobID] = imgName
+            }
+            specs.append(EngineBatchJobSpec(jobID: jobID, arguments: effArgs))
         }
 
         trimOldCompletedJobs()
@@ -1874,9 +1940,12 @@ final class AppController {
             isPreventingSleep = sleepManager.isPreventingSleep
         }
 
+        // Thread-safe exit code recorder prevents the double-finalize / exitCode=1 race on MainActor hops
+        let recordedExitCodes = OSAllocatedUnfairLock<[UUID: Int32]>(initialState: [:])
+
         await executor.runBundledEngineBatch(
             specs: specs,
-            requiresAdmin: requiresAdmin,
+            requiresAdmin: effectiveRequiresAdmin,
             onEvent: { [weak self] jobID, event in
                 guard let self else { return }
                 Task { @MainActor in
@@ -1884,23 +1953,21 @@ final class AppController {
                 }
             },
             onJobFinished: { [weak self] jobID, exitCode in
+                recordedExitCodes.withLock { $0[jobID] = exitCode }
                 guard let self else { return }
                 Task { @MainActor in
-                    let task = Task { @MainActor in
-                        await self.finalizeJob(jobID: jobID, exitCode: exitCode)
-                    }
-                    self.pendingFinalizeTasks[jobID] = task
+                    await self.finalizeJob(jobID: jobID, exitCode: exitCode)
                 }
             }
         )
 
-        // Drain any queued MainActor event / finalize tasks before returning to caller.
+        // Drain any queued MainActor event / finalize tasks deterministically using the recorded exit codes
         await Task.yield()
+        let exitSnapshot = recordedExitCodes.withLock { $0 }
         for spec in specs {
-            if let task = pendingFinalizeTasks.removeValue(forKey: spec.jobID) {
-                await task.value
-            } else if let idx = jobs.firstIndex(where: { $0.id == spec.jobID }), jobs[idx].isRunning {
-                await finalizeJob(jobID: spec.jobID, exitCode: 1)
+            if let idx = jobs.firstIndex(where: { $0.id == spec.jobID }), jobs[idx].isRunning {
+                let code = exitSnapshot[spec.jobID] ?? 1
+                await finalizeJob(jobID: spec.jobID, exitCode: code)
             }
         }
         await drainPendingAuditTasks()
@@ -1914,11 +1981,14 @@ final class AppController {
         category: JobCategory,
         resourceKey: String?,
         targetDiskID: String?,
-        allowConcurrent: Bool
+        allowConcurrent: Bool,
+        activeImageFileName: String? = nil
     ) async {
         if !allowConcurrent && hasRunningJob { return }
 
         let jobID = UUID()
+        let effArgs = effectiveEngineArguments(arguments)
+        let effectiveRequiresAdmin = dryRunMode ? false : requiresAdmin
         let startHeader = makeConsoleLine("=== \(title)\(dryRunMode ? " [DRY-RUN]" : "") ===")
         let job = ParallelJobState(
             id: jobID,
@@ -1938,6 +2008,9 @@ final class AppController {
             savedLogURL: nil
         )
         jobs.append(job)
+        if let activeImageFileName {
+            activeRestoreImageByJobID[jobID] = activeImageFileName
+        }
         trimOldCompletedJobs()
         selectedJobID = jobID
         syncSelectedJobMirror()
@@ -1951,8 +2024,8 @@ final class AppController {
 
         let exitCode = await executor.runBundledEngine(
             jobID: jobID,
-            arguments: arguments,
-            requiresAdmin: requiresAdmin
+            arguments: effArgs,
+            requiresAdmin: effectiveRequiresAdmin
         ) { [weak self] event in
             guard let self else { return }
             Task { @MainActor in
@@ -1981,6 +2054,7 @@ final class AppController {
         var finalLines: [String] = []
         var jobTitle = "Job"
         let wasCancelledByUser = cancellingJobIDs.remove(jobID) != nil
+        activeRestoreImageByJobID.removeValue(forKey: jobID)
 
         if let idx = jobs.firstIndex(where: { $0.id == jobID }) {
             guard jobs[idx].isRunning else { return }

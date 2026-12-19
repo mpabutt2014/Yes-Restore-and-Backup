@@ -399,9 +399,12 @@ nonisolated struct AppleSiliconService: Sendable {
                 let vendor = (item["vendor_id"] as? String ?? "").lowercased()
                 let product = (item["product_id"] as? String ?? "").lowercased()
                 let name = (item["_name"] as? String ?? "").lowercased()
+                let serialNum = (item["serial_num"] as? String ?? "").lowercased()
                 let isAppleVendor = vendor.contains("0x05ac") || vendor.contains("apple")
+                // Exclude Intel T2 (CPID:8012) so T2 DFU Macs do not trigger M-Series DFU banners
+                let isIntelT2 = serialNum.contains("cpid:8012") || name.contains("ibridge")
 
-                if isAppleVendor {
+                if isAppleVendor && !isIntelT2 {
                     if product.contains("0x1227") || name.contains("dfu") {
                         dfu += 1
                     } else if product.contains("0x1281") || name.contains("recovery") {
@@ -810,16 +813,32 @@ nonisolated struct AppleSiliconService: Sendable {
         let supportedProductTypes: [String]
     }
 
+    private nonisolated static let manifestCache = OSAllocatedUnfairLock(initialState: [String: IPSWManifestSummary]())
+
     nonisolated static func inspectIPSWBuildManifest(at ipswURL: URL) -> IPSWManifestSummary? {
+        let vals = try? ipswURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let size = vals?.fileSize ?? 0
+        let mtime = Int64(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0)
+        let cacheKey = "\(ipswURL.standardizedFileURL.path)|\(size)|\(mtime)"
+        if size > 0, let cached = manifestCache.withLock({ $0[cacheKey] }) {
+            return cached
+        }
         let res = runSyncCommand(
             executable: "/usr/bin/unzip",
             arguments: ["-p", ipswURL.path, "BuildManifest.plist"],
             timeout: 12
         )
-        guard res.exitCode == 0, !res.rawStdoutData.isEmpty else {
+        guard res.exitCode == 0, !res.rawStdoutData.isEmpty,
+              let parsed = parseBuildManifestPlistData(res.rawStdoutData) else {
             return nil
         }
-        return parseBuildManifestPlistData(res.rawStdoutData)
+        if size > 0 {
+            manifestCache.withLock { cache in
+                if cache.count > 64 { cache.removeAll() }
+                cache[cacheKey] = parsed
+            }
+        }
+        return parsed
     }
 
     nonisolated static func parseBuildManifestPlistData(_ data: Data) -> IPSWManifestSummary? {
@@ -1559,6 +1578,7 @@ nonisolated struct AppleSiliconService: Sendable {
             )
 
             let unifiedMonitor = DeviceServiceLiveMonitor(
+                targetECID: device.ecid,
                 startedAt: restoreStartedAt,
                 onLogLine: handleUnifiedLogLine,
                 onInterfaceSample: handleInterfaceSample
@@ -1840,6 +1860,135 @@ nonisolated struct AppleSiliconService: Sendable {
 
     // MARK: - Without-DFU Host OS Content Cache Accelerator (AssetCacheManagerUtil)
 
+    /// Classifies an IPv4 address string into `(isRFC1918, isCGNAT, isLoopback, isLinkLocal)`.
+    nonisolated static func classifyIPv4Address(_ ip: String) -> (isRFC1918: Bool, isCGNAT: Bool, isLoopback: Bool, isLinkLocal: Bool) {
+        let parts = ip.split(separator: ".").compactMap { UInt8($0) }
+        guard parts.count == 4 else { return (false, false, false, false) }
+        let a = parts[0], b = parts[1]
+        if a == 127 { return (false, false, true, false) }
+        if a == 169 && b == 254 { return (false, false, false, true) }
+        if a == 10 { return (true, false, false, false) }
+        if a == 172 && (16...31).contains(b) { return (true, false, false, false) }
+        if a == 192 && b == 168 { return (true, false, false, false) }
+        if a == 100 && (64...127).contains(b) { return (false, true, false, false) }
+        return (false, false, false, false)
+    }
+
+    nonisolated static func ipv4SubnetRange(ip: String, netmask: String) -> (first: String, last: String) {
+        let ipOcts = ip.split(separator: ".").compactMap { UInt32($0) }
+        let maskOcts = netmask.split(separator: ".").compactMap { UInt32($0) }
+        guard ipOcts.count == 4, maskOcts.count == 4 else { return (ip, ip) }
+        let ipVal = (ipOcts[0] << 24) | (ipOcts[1] << 16) | (ipOcts[2] << 8) | ipOcts[3]
+        let maskVal = (maskOcts[0] << 24) | (maskOcts[1] << 16) | (maskOcts[2] << 8) | maskOcts[3]
+        let network = ipVal & maskVal
+        let broadcast = network | (~maskVal)
+        let firstVal = (broadcast > network + 1) ? (network + 1) : network
+        let lastVal = (broadcast > network + 1) ? (broadcast - 1) : broadcast
+        func fmt(_ v: UInt32) -> String {
+            "\((v >> 24) & 0xFF).\((v >> 16) & 0xFF).\((v >> 8) & 0xFF).\(v & 0xFF)"
+        }
+        return (fmt(firstVal), fmt(lastVal))
+    }
+
+    /// Instant in-process `getifaddrs` network preflight detecting non-RFC 1918 IPs, VPNs, and Thunderbolt bridges
+    /// BEFORE calling `AssetCacheManagerUtil activate` (prevents 60s Code=60 timeout mysteries!).
+    nonisolated static func inspectContentCacheNetworkPreflight() -> ContentCacheNetworkPreflight {
+        var primaryIfName: String?
+        let routeOut = runSyncCommand(executable: "/sbin/route", arguments: ["-n", "get", "default"], timeout: 3)
+        if routeOut.exitCode == 0 {
+            for line in routeOut.stdout.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("interface:") {
+                    primaryIfName = trimmed.replacingOccurrences(of: "interface:", with: "")
+                        .trimmingCharacters(in: .whitespaces)
+                    break
+                }
+            }
+        }
+
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else {
+            return .empty
+        }
+        defer { freeifaddrs(first) }
+
+        var allIfaces: [HostIPv4InterfaceInfo] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
+                  let namePtr = current.pointee.ifa_name,
+                  let addrPtr = current.pointee.ifa_addr,
+                  addrPtr.pointee.sa_family == UInt8(AF_INET) else {
+                continue
+            }
+            let name = String(cString: namePtr)
+            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            var sin = addrPtr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            guard inet_ntop(AF_INET, &sin, &ipBuf, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
+            let ipStr = String(cString: ipBuf)
+
+            var maskStr = "255.255.255.0"
+            if let maskPtr = current.pointee.ifa_netmask, maskPtr.pointee.sa_family == UInt8(AF_INET) {
+                var mBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                var mSin = maskPtr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                if inet_ntop(AF_INET, &mSin, &mBuf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    maskStr = String(cString: mBuf)
+                }
+            }
+
+            let cls = classifyIPv4Address(ipStr)
+            if cls.isLoopback || cls.isLinkLocal { continue }
+
+            let lowerName = name.lowercased()
+            let isBridge = lowerName.hasPrefix("bridge")
+            let isVPN = lowerName.hasPrefix("utun") || lowerName.hasPrefix("ipsec") || lowerName.hasPrefix("ppp")
+            let range = ipv4SubnetRange(ip: ipStr, netmask: maskStr)
+
+            allIfaces.append(
+                HostIPv4InterfaceInfo(
+                    interfaceName: name,
+                    ipAddress: ipStr,
+                    netmask: maskStr,
+                    rangeStart: range.first,
+                    rangeEnd: range.last,
+                    isRFC1918Private: cls.isRFC1918,
+                    isCGNAT: cls.isCGNAT,
+                    isThunderboltBridge: isBridge,
+                    isVPNTunnel: isVPN,
+                    isPrimaryRoute: name == primaryIfName
+                )
+            )
+        }
+
+        let primary = allIfaces.first(where: \.isPrimaryRoute)
+        let nonRFC1918 = allIfaces.filter { !$0.isRFC1918Private && !$0.isVPNTunnel && !$0.isThunderboltBridge }
+        let bridges = allIfaces.filter { $0.isThunderboltBridge && $0.isRFC1918Private }
+        let lanPrivate = allIfaces.filter { !$0.isThunderboltBridge && !$0.isVPNTunnel && $0.isRFC1918Private }
+        let vpns = allIfaces.filter { $0.isVPNTunnel }
+
+        return ContentCacheNetworkPreflight(
+            interfaces: allIfaces,
+            primaryInterface: primary,
+            nonRFC1918Interfaces: nonRFC1918,
+            rfc1918BridgeInterfaces: bridges,
+            rfc1918LANInterfaces: lanPrivate,
+            activeVPNInterfaces: vpns
+        )
+    }
+
+    nonisolated static func canonicalAssetCacheDataPath(forDrive drivePath: String) -> String {
+        let trimmed = drivePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = "Library/Application Support/Apple/AssetCache/Data"
+        if trimmed.hasSuffix("/" + suffix) {
+            return trimmed
+        }
+        return URL(fileURLWithPath: trimmed)
+            .appendingPathComponent(suffix, isDirectory: true)
+            .path
+    }
+
     nonisolated func fetchContentCacheStatus() async -> ContentCacheStatus {
         await Task.detached(priority: .utility) {
             let statusOut = Self.runSyncCommand(
@@ -1848,33 +1997,53 @@ nonisolated struct AppleSiliconService: Sendable {
                 timeout: 6
             )
 
-            let localSubnetsOut = Self.runSyncCommand(
-                executable: "/usr/bin/defaults",
-                arguments: ["read", "/Library/Preferences/com.apple.AssetCache.plist", "LocalSubnetsOnly"],
-                timeout: 4
-            )
-            let localSubnetsOnly: Bool? = (localSubnetsOut.exitCode == 0)
-                ? Self.parseBoolJSONValue(localSubnetsOut.stdout)
-                : nil
-
-            let dataPathOut = Self.runSyncCommand(
-                executable: "/usr/bin/defaults",
-                arguments: ["read", "/Library/Preferences/com.apple.AssetCache.plist", "DataPath"],
-                timeout: 4
-            )
-            let cachePath: String = {
-                let raw = dataPathOut.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                return (dataPathOut.exitCode == 0 && !raw.isEmpty)
-                    ? raw
-                    : "/Library/Application Support/Apple/AssetCache/Data"
+            let plistDict: [String: Any] = {
+                let plistURL = URL(fileURLWithPath: "/Library/Preferences/com.apple.AssetCache.plist")
+                if let data = try? Data(contentsOf: plistURL),
+                   let parsed = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+                    return parsed
+                }
+                return [:]
             }()
 
-            let bridgeOut = Self.runSyncCommand(
-                executable: "/sbin/ifconfig",
-                arguments: ["bridge100"],
-                timeout: 4
-            )
-            let bridgeActive = (bridgeOut.exitCode == 0) && bridgeOut.stdout.contains("status: active")
+            let localSubnetsOnly: Bool? = {
+                if let val = plistDict["LocalSubnetsOnly"] {
+                    return Self.parseBoolJSONValue(val)
+                }
+                let out = Self.runSyncCommand(
+                    executable: "/usr/bin/defaults",
+                    arguments: ["read", "/Library/Preferences/com.apple.AssetCache.plist", "LocalSubnetsOnly"],
+                    timeout: 4
+                )
+                return out.exitCode == 0 ? Self.parseBoolJSONValue(out.stdout) : nil
+            }()
+
+            let cachePath: String = {
+                if let raw = plistDict["DataPath"] as? String, !raw.isEmpty {
+                    return raw
+                }
+                return "/Library/Application Support/Apple/AssetCache/Data"
+            }()
+
+            let configuredInterface = (plistDict["Interface"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let configuredListenRangesOnly = plistDict["ListenRangesOnly"].flatMap { Self.parseBoolJSONValue($0) }
+            let configuredListenRanges: [ContentCacheIPRange] = {
+                guard let arr = plistDict["ListenRanges"] as? [[String: Any]] else { return [] }
+                return arr.compactMap { entry in
+                    guard let first = entry["first"] as? String, let last = entry["last"] as? String else { return nil }
+                    return ContentCacheIPRange(first: first, last: last)
+                }
+            }()
+
+            // Check BOTH bridge0 (Thunderbolt Bridge) AND bridge100 (Internet Sharing NAT)
+            var activeBridges: [String] = []
+            for bName in ["bridge0", "bridge100"] {
+                let bOut = Self.runSyncCommand(executable: "/sbin/ifconfig", arguments: [bName], timeout: 3)
+                if bOut.exitCode == 0 && (bOut.stdout.contains("status: active") || bOut.stdout.contains("inet ")) {
+                    activeBridges.append(bName)
+                }
+            }
+            let bridgeActive = !activeBridges.isEmpty
 
             guard statusOut.exitCode == 0, !statusOut.rawStdoutData.isEmpty else {
                 let err = statusOut.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1889,7 +2058,11 @@ nonisolated struct AppleSiliconService: Sendable {
                     cachePath: cachePath,
                     localSubnetsOnly: localSubnetsOnly,
                     thunderboltBridgeActive: bridgeActive,
-                    errorMessage: err.isEmpty ? "AssetCacheManagerUtil unavailable on this macOS version." : err
+                    errorMessage: err.isEmpty ? "AssetCacheManagerUtil unavailable on this macOS version." : err,
+                    configuredInterface: configuredInterface,
+                    configuredListenRangesOnly: configuredListenRangesOnly,
+                    configuredListenRanges: configuredListenRanges,
+                    activeBridgeInterfaces: activeBridges
                 )
             }
 
@@ -1897,7 +2070,11 @@ nonisolated struct AppleSiliconService: Sendable {
                 statusOut.rawStdoutData,
                 cachePath: cachePath,
                 localSubnetsOnly: localSubnetsOnly,
-                thunderboltBridgeActive: bridgeActive
+                thunderboltBridgeActive: bridgeActive,
+                configuredInterface: configuredInterface,
+                configuredListenRangesOnly: configuredListenRangesOnly,
+                configuredListenRanges: configuredListenRanges,
+                activeBridgeInterfaces: activeBridges
             )
         }.value
     }
@@ -1906,7 +2083,11 @@ nonisolated struct AppleSiliconService: Sendable {
         _ data: Data,
         cachePath: String = "/Library/Application Support/Apple/AssetCache/Data",
         localSubnetsOnly: Bool? = nil,
-        thunderboltBridgeActive: Bool = false
+        thunderboltBridgeActive: Bool = false,
+        configuredInterface: String? = nil,
+        configuredListenRangesOnly: Bool? = nil,
+        configuredListenRanges: [ContentCacheIPRange] = [],
+        activeBridgeInterfaces: [String] = []
     ) -> ContentCacheStatus {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let res = root["result"] as? [String: Any] else {
@@ -1932,6 +2113,12 @@ nonisolated struct AppleSiliconService: Sendable {
         let free = (res["CacheFree"] as? NSNumber)?.int64Value ?? 0
         let returned = (res["TotalBytesReturnedToClients"] as? NSNumber)?.int64Value ?? 0
         let origin = (res["TotalBytesStoredFromOrigin"] as? NSNumber)?.int64Value ?? 0
+        let startupStatus = (res["StartupStatus"] as? String) ?? ""
+        let registrationStatus = (res["RegistrationStatus"] as? NSNumber)?.intValue ?? 0
+        let registrationResponseCode = (res["RegistrationResponseCode"] as? NSNumber)?.intValue
+        let registrationError = (res["RegistrationError"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let privateAddresses = (res["PrivateAddresses"] as? [String]) ?? []
+        let publicAddress = (res["PublicAddress"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         return ContentCacheStatus(
             activated: activated,
@@ -1944,7 +2131,17 @@ nonisolated struct AppleSiliconService: Sendable {
             cachePath: cachePath,
             localSubnetsOnly: localSubnetsOnly,
             thunderboltBridgeActive: thunderboltBridgeActive,
-            errorMessage: nil
+            errorMessage: nil,
+            startupStatus: startupStatus,
+            registrationStatus: registrationStatus,
+            registrationResponseCode: registrationResponseCode,
+            registrationError: (registrationError?.isEmpty == false) ? registrationError : nil,
+            privateAddresses: privateAddresses,
+            publicAddress: (publicAddress?.isEmpty == false) ? publicAddress : nil,
+            configuredInterface: configuredInterface,
+            configuredListenRangesOnly: configuredListenRangesOnly,
+            configuredListenRanges: configuredListenRanges,
+            activeBridgeInterfaces: activeBridgeInterfaces
         )
     }
 
@@ -1971,7 +2168,13 @@ nonisolated struct AppleSiliconService: Sendable {
         if res.exitCode == 0 {
             return (true, "Host macOS Content Caching activated.")
         }
-        return (false, Self.formatPrivilegedError(res, fallback: "Failed to activate Content Caching."))
+        let rawErr = Self.formatPrivilegedError(res, fallback: "Failed to activate Content Caching.")
+        // On Code=60 / Active=YES timeout, pull the live daemon registration error immediately so the technician sees the real cause!
+        let diagStatus = await fetchContentCacheStatus()
+        if let diagnosis = diagStatus.humanReadableDiagnosis, !diagnosis.isEmpty {
+            return (false, "\(diagnosis) [Raw: \(rawErr)]")
+        }
+        return (false, rawErr)
     }
 
     nonisolated func deactivateContentCache() async -> (success: Bool, message: String) {
@@ -1999,8 +2202,71 @@ nonisolated struct AppleSiliconService: Sendable {
         return (false, Self.formatPrivilegedError(res, fallback: "Failed updating AssetCache Thunderbolt Bridge settings."))
     }
 
+    nonisolated func bindContentCacheToInterface(_ iface: HostIPv4InterfaceInfo) async -> (success: Bool, message: String) {
+        let plist = "/Library/Preferences/com.apple.AssetCache.plist"
+        let fallbackCmd = [
+            "/usr/bin/defaults write \(plist) Interface -string \(Self.shellQuote(iface.interfaceName))",
+            "/usr/bin/defaults write \(plist) LocalSubnetsOnly -bool false",
+            "(/usr/bin/defaults delete \(plist) PublicRanges 2>/dev/null || true)",
+            "/usr/bin/defaults write \(plist) ListenRangesOnly -bool true",
+            "(/usr/libexec/PlistBuddy -c 'Delete :ListenRanges' \(plist) 2>/dev/null || true)",
+            "/usr/libexec/PlistBuddy -c 'Add :ListenRanges array' \(plist)",
+            "/usr/libexec/PlistBuddy -c 'Add :ListenRanges:0 dict' \(plist)",
+            "/usr/libexec/PlistBuddy -c 'Add :ListenRanges:0:type string IPv4' \(plist)",
+            "/usr/libexec/PlistBuddy -c 'Add :ListenRanges:0:first string \(iface.rangeStart)' \(plist)",
+            "/usr/libexec/PlistBuddy -c 'Add :ListenRanges:0:last string \(iface.rangeEnd)' \(plist)",
+            "(/usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true)",
+            "(/usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true)",
+            "/usr/bin/AssetCacheManagerUtil activate"
+        ].joined(separator: " && ")
+
+        let res = await Self.runAssetCacheAction(
+            zeroPromptArgs: ["bind-interface", iface.interfaceName, iface.rangeStart, iface.rangeEnd],
+            fallbackShell: fallbackCmd,
+            prompt: "Yes Restore & Backup needs administrator permission to bind macOS Content Caching to \(iface.interfaceName) (\(iface.ipAddress)) and activate."
+        )
+        if res.exitCode == 0 {
+            return (true, "Bound Content Caching to \(iface.interfaceName) (\(iface.rangeStart)–\(iface.rangeEnd)) and activated cleanly.")
+        }
+        let rawErr = Self.formatPrivilegedError(res, fallback: "Failed binding Content Caching to \(iface.interfaceName).")
+        let diagStatus = await fetchContentCacheStatus()
+        if let diagnosis = diagStatus.humanReadableDiagnosis, !diagnosis.isEmpty {
+            return (false, "\(diagnosis) [Raw: \(rawErr)]")
+        }
+        return (false, rawErr)
+    }
+
+    nonisolated func resetContentCacheConfigAndRetry() async -> (success: Bool, message: String) {
+        let plist = "/Library/Preferences/com.apple.AssetCache.plist"
+        let fallbackCmd = [
+            "(/usr/bin/defaults delete \(plist) Interface 2>/dev/null || true)",
+            "(/usr/bin/defaults delete \(plist) ListenRangesOnly 2>/dev/null || true)",
+            "(/usr/bin/defaults delete \(plist) ListenRanges 2>/dev/null || true)",
+            "(/usr/bin/defaults delete \(plist) PublicRanges 2>/dev/null || true)",
+            "/usr/bin/defaults write \(plist) LocalSubnetsOnly -bool false",
+            "(/usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true)",
+            "(/usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true)",
+            "/usr/bin/AssetCacheManagerUtil activate"
+        ].joined(separator: " && ")
+
+        let res = await Self.runAssetCacheAction(
+            zeroPromptArgs: ["reset-config"],
+            fallbackShell: fallbackCmd,
+            prompt: "Yes Restore & Backup needs administrator permission to reset macOS Content Caching configuration and retry activation."
+        )
+        if res.exitCode == 0 {
+            return (true, "Reset Content Caching network settings and activated cleanly.")
+        }
+        let rawErr = Self.formatPrivilegedError(res, fallback: "Failed resetting Content Caching.")
+        let diagStatus = await fetchContentCacheStatus()
+        if let diagnosis = diagStatus.humanReadableDiagnosis, !diagnosis.isEmpty {
+            return (false, "\(diagnosis) [Raw: \(rawErr)]")
+        }
+        return (false, rawErr)
+    }
+
     nonisolated func moveContentCache(toDrive drivePath: String) async -> (success: Bool, message: String) {
-        let targetDir = URL(fileURLWithPath: drivePath).appendingPathComponent("AssetCache", isDirectory: true).path
+        let targetDir = Self.canonicalAssetCacheDataPath(forDrive: drivePath)
         let cmd = "/bin/mkdir -p \(Self.shellQuote(targetDir)) && /usr/bin/AssetCacheManagerUtil moveCacheTo \(Self.shellQuote(targetDir))"
         let res = await Self.runAssetCacheAction(
             zeroPromptArgs: ["moveCacheTo", targetDir],
@@ -2114,17 +2380,23 @@ nonisolated struct AppleSiliconService: Sendable {
             waitSem.signal()
         }
 
+        var didTimeout = false
         if waitSem.wait(timeout: .now() + timeout) == .timedOut {
+            didTimeout = true
             proc.terminate()
-            _ = waitSem.wait(timeout: .now() + 1)
+            if waitSem.wait(timeout: .now() + 1) == .timedOut && proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+                _ = waitSem.wait(timeout: .now() + 1)
+            }
         }
         _ = readGroup.wait(timeout: .now() + 2)
 
         let outData = outDataBox.withLock { $0 }
         let errData = errDataBox.withLock { $0 }
+        let exitCode: Int32 = proc.isRunning ? -15 : (didTimeout ? -15 : proc.terminationStatus)
 
         return SyncCommandOutput(
-            exitCode: proc.terminationStatus,
+            exitCode: exitCode,
             stdout: String(data: outData, encoding: .utf8) ?? "",
             stderr: String(data: errData, encoding: .utf8) ?? "",
             rawStdoutData: outData

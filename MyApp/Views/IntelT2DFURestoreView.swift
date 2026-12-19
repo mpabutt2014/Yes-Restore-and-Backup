@@ -12,9 +12,10 @@ import UniformTypeIdentifiers
 struct IntelT2DFURestoreView: View {
     @Bindable var controller: AppController
 
-    @State private var dryRun = false
     @State private var showingImportSheet = false
     @State private var confirmRestoreDevice: IntelT2Device?
+    @State private var confirmReviveDevice: IntelT2Device?
+    @State private var pendingDeleteIPSW: IPSWImageInfo?
     @State private var confirmBatchRestore = false
     @State private var showPortReference = false
     @State private var portSearchText = ""
@@ -28,6 +29,7 @@ struct IntelT2DFURestoreView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     headerSection
+                    internetRecoveryRescueBanner
                     if !t2.jobs.isEmpty || t2.isDownloadingFirmware || t2.firmwareDownloadResult != nil {
                         t2LiveProgressHero(scrollProxy: scrollProxy)
                             .id("t2LiveHeroAnchor")
@@ -91,7 +93,7 @@ struct IntelT2DFURestoreView: View {
                         operation: .dfuRestore,
                         ipsw: t2.selectedIPSW,
                         drivePath: controller.activeDrivePath,
-                        dryRun: dryRun
+                        dryRun: controller.dryRunMode
                     ) {
                         await controller.refreshAuditLogs()
                     }
@@ -112,7 +114,7 @@ struct IntelT2DFURestoreView: View {
                     operation: .dfuRestore,
                     ipsw: t2.selectedIPSW,
                     drivePath: controller.activeDrivePath,
-                    dryRun: dryRun
+                    dryRun: controller.dryRunMode
                 ) {
                     await controller.refreshAuditLogs()
                 }
@@ -120,6 +122,52 @@ struct IntelT2DFURestoreView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Runs parallel ECID-targeted BridgeOS DFU Restore on all connected cfgutil-ready Intel T2 Macs simultaneously.")
+        }
+        .confirmationDialog(
+            "Confirm Intel T2 DFU Revive?",
+            isPresented: Binding(
+                get: { confirmReviveDevice != nil },
+                set: { if !$0 { confirmReviveDevice = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let dev = confirmReviveDevice {
+                Button("Revive BridgeOS on \(dev.displayName)") {
+                    confirmReviveDevice = nil
+                    liveHeroScrollTrigger += 1
+                    t2.startT2Operation(
+                        for: dev,
+                        operation: .dfuRevive,
+                        ipsw: t2.selectedIPSW,
+                        drivePath: controller.activeDrivePath,
+                        dryRun: controller.dryRunMode
+                    ) {
+                        await controller.refreshAuditLogs()
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) { confirmReviveDevice = nil }
+        } message: {
+            Text("Revive updates Apple BridgeOS firmware without wiping internal SSD data. Keep USB-C connected until completion.")
+        }
+        .confirmationDialog(
+            "Delete Local BridgeOS IPSW?",
+            isPresented: Binding(
+                get: { pendingDeleteIPSW != nil },
+                set: { if !$0 { pendingDeleteIPSW = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let ipsw = pendingDeleteIPSW {
+                Button("Delete \(ipsw.fileName)", role: .destructive) {
+                    let target = ipsw
+                    pendingDeleteIPSW = nil
+                    Task { await t2.deleteLocalIPSW(target, drivePath: controller.activeDrivePath) }
+                }
+            }
+            Button("Cancel", role: .cancel) { pendingDeleteIPSW = nil }
+        } message: {
+            Text("This removes the cached BridgeOS IPSW from \(controller.activeDrivePath)/ipsw/intel-t2/.")
         }
         .alert(
             "Abort Active Intel T2 DFU Operation?",
@@ -195,7 +243,7 @@ struct IntelT2DFURestoreView: View {
                     subtitle: stepLine,
                     progress: job.progress,
                     isRunning: job.isRunning,
-                    isDryRun: dryRun,
+                    isDryRun: job.isDryRun,
                     didFail: job.didFail,
                     isLikelyPostFlashSuccess: job.isLikelyPostFlashSuccess,
                     startedAt: job.startedAt,
@@ -210,7 +258,7 @@ struct IntelT2DFURestoreView: View {
                         didFail: job.didFail
                     ),
                     onCancel: job.isRunning ? {
-                        if dryRun {
+                        if job.isDryRun {
                             t2.cancelJob(job)
                         } else {
                             pendingCancelJob = job
@@ -265,7 +313,7 @@ struct IntelT2DFURestoreView: View {
             Spacer()
 
             HStack(spacing: 8) {
-                Toggle("Dry-Run", isOn: $dryRun)
+                Toggle("Dry-Run", isOn: $controller.dryRunMode)
                     .toggleStyle(.switch)
                     .controlSize(.small)
 
@@ -276,6 +324,53 @@ struct IntelT2DFURestoreView: View {
                 }
                 .disabled(t2.isScanningDevices)
             }
+        }
+    }
+
+    // MARK: - Automated Internet Recovery Stuck Mac Rescue CTA
+
+    private var internetRecoveryRescueBanner: some View {
+        let rescueActive = controller.internetRecoveryRescue.isActive
+        return GroupBox {
+            HStack(spacing: 14) {
+                Image(systemName: "wand.and.stars.inverse")
+                    .font(.title2.bold())
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .background(
+                        LinearGradient(
+                            colors: [Color.orange, Color.pink],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(rescueActive
+                         ? "Internet Recovery Rescue Active — \(controller.internetRecoveryRescue.stage.title)"
+                         : "Internet Recovery Stuck Devices (Automated DFU → TDM)")
+                        .font(.subheadline.bold())
+                    Text("Stuck on Globe / -2003F / -1008F? Auto-enters T2 DFU, locks exact model from ECID, restores BridgeOS, guides Hold-T TDM, and opens a single Confirmation Popup for model, macOS DMG & restore options.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Button {
+                    controller.internetRecoveryRescue.openWizard(origin: .intelT2DFU, app: controller)
+                } label: {
+                    Label(
+                        rescueActive ? "Open Active Rescue" : "Internet Recovery Stuck Devices",
+                        systemImage: rescueActive ? "arrow.up.forward.app.fill" : "wand.and.stars"
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.pink)
+                .controlSize(.regular)
+            }
+            .padding(6)
         }
     }
 
@@ -477,10 +572,11 @@ struct IntelT2DFURestoreView: View {
                                         .clipShape(Capsule())
                                 }
                                 Button(role: .destructive) {
-                                    Task { await t2.deleteLocalIPSW(ipsw, drivePath: controller.activeDrivePath) }
+                                    pendingDeleteIPSW = ipsw
                                 } label: {
                                     Image(systemName: "trash")
                                 }
+                                .disabled(t2.hasRunningJob)
                                 .buttonStyle(.borderless)
                                 .help("Delete BridgeOS IPSW")
                             }
@@ -521,14 +617,14 @@ struct IntelT2DFURestoreView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.indigo)
-                    .disabled(t2.isRunningVDMAction || t2.readiness?.vdmHelperPath == nil)
+                    .disabled(t2.isRunningVDMAction || t2.hasRunningJob || t2.readiness?.vdmHelperPath == nil)
 
                     Button {
                         Task { await t2.runVDMAction(.rebootTarget) }
                     } label: {
                         Label("Restart Target Mac", systemImage: "restart.circle")
                     }
-                    .disabled(t2.isRunningVDMAction || t2.readiness?.vdmHelperPath == nil)
+                    .disabled(t2.isRunningVDMAction || t2.hasRunningJob || t2.readiness?.vdmHelperPath == nil)
 
                     Spacer()
 
@@ -727,21 +823,18 @@ struct IntelT2DFURestoreView: View {
                                 ProgressView().controlSize(.small)
                                 Text("Running...").font(.caption).foregroundStyle(.secondary)
                             } else {
+                                let canExecuteDFU = controller.dryRunMode || (
+                                    t2.readiness?.cfgutilPath != nil
+                                    && t2.readiness?.appleConfiguratorAppRunning != true
+                                    && t2.readiness?.tssReachable != false
+                                    && !device.detectedViaNativeUSBOnly
+                                )
                                 Button {
-                                    liveHeroScrollTrigger += 1
-                                    t2.startT2Operation(
-                                        for: device,
-                                        operation: .dfuRevive,
-                                        ipsw: t2.selectedIPSW,
-                                        drivePath: controller.activeDrivePath,
-                                        dryRun: dryRun
-                                    ) {
-                                        await controller.refreshAuditLogs()
-                                    }
+                                    confirmReviveDevice = device
                                 } label: {
                                     Label("Revive BridgeOS", systemImage: "wrench.and.screwdriver.fill")
                                 }
-                                .disabled(t2.readiness?.cfgutilPath == nil && !dryRun)
+                                .disabled(!canExecuteDFU)
 
                                 Button {
                                     confirmRestoreDevice = device
@@ -750,7 +843,7 @@ struct IntelT2DFURestoreView: View {
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .tint(.orange)
-                                .disabled(t2.readiness?.cfgutilPath == nil && !dryRun)
+                                .disabled(!canExecuteDFU)
                             }
                         }
                         .padding(10)
@@ -791,6 +884,12 @@ struct IntelT2DFURestoreView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button("Dismiss") {
+                    t2.dismissHandoffBanner()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+
                 Button {
                     controller.selectedSection = .tdmRestore
                 } label: {
@@ -807,6 +906,18 @@ struct IntelT2DFURestoreView: View {
 
     private var liveJobsAndConsoleCard: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if t2.jobs.contains(where: { !$0.isRunning }) {
+                HStack {
+                    Spacer()
+                    Button {
+                        t2.clearFinishedJobs()
+                    } label: {
+                        Label("Clear Finished Jobs", systemImage: "trash")
+                    }
+                    .controlSize(.small)
+                }
+            }
+
             if t2.jobs.count > 1 {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -840,7 +951,7 @@ struct IntelT2DFURestoreView: View {
                     lines: job.consoleLines,
                     emptyPlaceholder: "Waiting for Intel T2 BridgeOS output...",
                     isRunning: job.isRunning,
-                    isDryRun: dryRun,
+                    isDryRun: job.isDryRun,
                     didFail: job.didFail,
                     progress: job.progress,
                     currentStep: job.currentStep,
@@ -850,7 +961,7 @@ struct IntelT2DFURestoreView: View {
                     accentColor: .orange,
                     showAwakeBadge: job.isRunning,
                     onCancel: job.isRunning ? {
-                        if dryRun {
+                        if job.isDryRun {
                             t2.cancelJob(job)
                         } else {
                             pendingCancelJob = job

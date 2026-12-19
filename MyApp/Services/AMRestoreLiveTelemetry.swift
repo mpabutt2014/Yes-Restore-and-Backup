@@ -693,10 +693,12 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
         let upperECID = ecidHex.uppercased()
         var fallbackHostLog: String?
 
+        var openLogs: [String] = []
         for rawLine in lsofOut.components(separatedBy: .newlines) {
             guard rawLine.hasPrefix("n") else { continue }
             let path = String(rawLine.dropFirst())
             guard path.contains("ACURestoreLogs") && path.hasSuffix("/host.log") else { continue }
+            openLogs.append(path)
             if !upperECID.isEmpty && path.uppercased().contains("/\(upperECID)/HOST.LOG") {
                 return path
             }
@@ -704,7 +706,11 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
                 fallbackHostLog = path
             }
         }
-        return fallbackHostLog
+        // When ECID is known, never attach to a foreign ECID's host.log during parallel restores!
+        if !upperECID.isEmpty {
+            return nil
+        }
+        return openLogs.count == 1 ? fallbackHostLog : nil
     }
 
     nonisolated static func findTempACURestoreLog(ecidHex: String, startedAt: Date) -> String? {

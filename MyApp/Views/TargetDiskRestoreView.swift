@@ -34,6 +34,7 @@ struct TargetDiskRestoreView: View {
     @State private var showingEraseConfirmation: Bool = false
     @State private var showingSysprepConfirmation: Bool = false
     @State private var showingRepairBootConfirmation: Bool = false
+    @State private var pendingCancelTDMJob: ParallelJobState?
 
     // Collapsible TDM Quick Guide & Live Activity auto-scroll
     @State private var isTDMGuideExpanded: Bool = true
@@ -146,7 +147,10 @@ struct TargetDiskRestoreView: View {
 
     private var activeOrRecentTDMJobs: [ParallelJobState] {
         controller.jobs
-            .filter { $0.category == .tdmRestore || $0.title.hasPrefix("Repair Intel Boot") }
+            .filter {
+                ($0.category == .tdmRestore && !$0.title.hasPrefix("Bootable External Drive"))
+                || $0.title.hasPrefix("Repair Intel Boot")
+            }
             .reversed()
     }
 
@@ -170,6 +174,17 @@ struct TargetDiskRestoreView: View {
             .onChange(of: serialInput) { _, newSerial in
                 handleSerialInputChange(newSerial)
             }
+            .onChange(of: selectedDiskIDs) { _, _ in
+                if serialInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    serialDecodeBanner = nil
+                }
+            }
+            .onChange(of: controller.rescuePreselectedDiskID) { _, newDiskID in
+                applyRescuePreselection(diskID: newDiskID, modelID: controller.rescuePreselectedModelID)
+            }
+            .onChange(of: controller.rescuePreselectedModelID) { _, newModelID in
+                applyRescuePreselection(diskID: controller.rescuePreselectedDiskID, modelID: newModelID)
+            }
             .toolbar { toolbarContent }
             .alert(eraseAlertTitle, isPresented: $showingEraseConfirmation) {
                 Button("Cancel", role: .cancel) {}
@@ -189,6 +204,23 @@ struct TargetDiskRestoreView: View {
             } message: {
                 Text(repairBootConfirmationMessage)
             }
+            .alert(
+                "Abort Active Target Disk Mode Restore?",
+                isPresented: Binding(
+                    get: { pendingCancelTDMJob != nil },
+                    set: { if !$0 { pendingCancelTDMJob = nil } }
+                ),
+                presenting: pendingCancelTDMJob
+            ) { job in
+                Button("Keep Running (Recommended)", role: .cancel) { pendingCancelTDMJob = nil }
+                Button("Force Cancel Job", role: .destructive) {
+                    let id = job.id
+                    pendingCancelTDMJob = nil
+                    Task { await controller.cancelJob(id: id) }
+                }
+            } message: { job in
+                Text("\(job.title) is currently running (\(Int(job.progress * 100))%). Aborting mid-restore will leave the target SSD partially written and unbootable until restored again.")
+            }
     }
 
     private var mainScrollView: some View {
@@ -197,6 +229,7 @@ struct TargetDiskRestoreView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     instructionsBanner
                         .id("tdmLiveTrackerTop")
+                    internetRecoveryRescueBanner
                     if !activeOrRecentTDMJobs.isEmpty {
                         liveRestoreActivityHero(scrollProxy: scrollProxy)
                     }
@@ -285,6 +318,21 @@ struct TargetDiskRestoreView: View {
             isTDMGuideExpanded = controller.tdmCandidateDisks.isEmpty
         }
         applyAutomaticTDMDetection(for: controller.externalConnectedDisks)
+        applyRescuePreselection(diskID: controller.rescuePreselectedDiskID, modelID: controller.rescuePreselectedModelID)
+    }
+
+    private func applyRescuePreselection(diskID: String?, modelID: String?) {
+        guard let diskID,
+              let disk = controller.externalConnectedDisks.first(where: { $0.id == diskID && $0.isTDMTargetAllowed }) else {
+            return
+        }
+        selectedDiskIDs.insert(disk.id)
+        if let modelID, !modelID.isEmpty,
+           controller.intelModels.contains(where: { $0.modelIdentifier == modelID }) {
+            perDiskModelIDs[disk.id] = modelID
+            manuallyEditedModelDiskIDs.insert(disk.id)
+            selectedModelID = modelID
+        }
     }
 
     private func handleConnectedDisksChange(_ newDisks: [ConnectedDiskInfo]) {
@@ -498,6 +546,56 @@ struct TargetDiskRestoreView: View {
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.blue.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var internetRecoveryRescueBanner: some View {
+        let rescueActive = controller.internetRecoveryRescue.isActive
+        return HStack(spacing: 14) {
+            Image(systemName: "wand.and.stars.inverse")
+                .font(.title2.bold())
+                .foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .background(
+                    LinearGradient(
+                        colors: [Color.orange, Color.pink],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(rescueActive
+                     ? "Internet Recovery Rescue Active — \(controller.internetRecoveryRescue.stage.title)"
+                     : "Internet Recovery Stuck Devices (Automated DFU → TDM)")
+                    .font(.subheadline.bold())
+                Text("Mac stuck on Internet Recovery globe / -2003F / -1008F? Click to auto-DFU restore BridgeOS, pull exact model from DFU ECID, watch Target Disk Mode, and confirm model, macOS DMG & restore options in one popup.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Button {
+                controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
+            } label: {
+                Label(
+                    rescueActive ? "Open Active Rescue" : "Internet Recovery Stuck Devices",
+                    systemImage: rescueActive ? "arrow.up.forward.app.fill" : "wand.and.stars"
+                )
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.pink)
+            .controlSize(.regular)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.pink.opacity(0.08))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.pink.opacity(0.24), lineWidth: 1)
+        )
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
@@ -833,6 +931,8 @@ struct TargetDiskRestoreView: View {
         let compat = incompatibilityStatus(for: disk)
         if case let .incompatibleOS(imgMajor, _, _, maxMajor, maxName) = compat {
             badge("⊘ INCOMPATIBLE: macOS \(imgMajor) > Max \(maxName) \(maxMajor)", color: .red)
+        } else if case let .tooOldOS(imgVersion, _, _, minOSLabel) = compat {
+            badge("⊘ TOO OLD: macOS \(imgVersion) < Min \(minOSLabel)", color: .red)
         } else if needsAmbiguousOSConfirmation(for: disk) {
             badge("Confirm Model First (Avoids ⊘)", color: .orange)
         } else if let match = resolvedImageMatch(for: disk) {
@@ -1026,6 +1126,8 @@ struct TargetDiskRestoreView: View {
                                 selectedModelID = hit.modelID
                                 for disk in selectedDisks {
                                     perDiskModelIDs[disk.id] = hit.modelID
+                                    manuallyEditedModelDiskIDs.insert(disk.id)
+                                    controller.rememberConfirmedTDMModel(hit.modelID, for: disk)
                                 }
                             }
                         }
@@ -1043,6 +1145,8 @@ struct TargetDiskRestoreView: View {
                         Button("Apply to All Selected") {
                             for disk in selectedDisks {
                                 perDiskModelIDs[disk.id] = selectedModelID
+                                manuallyEditedModelDiskIDs.insert(disk.id)
+                                controller.rememberConfirmedTDMModel(selectedModelID, for: disk)
                             }
                         }
                         .controlSize(.small)
@@ -1246,8 +1350,10 @@ struct TargetDiskRestoreView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(.purple)
-            .disabled(selectedDisks.isEmpty)
-            .help("Deletes all existing user accounts & user home data on the selected restored Mac(s) and resets Setup Assistant to the fresh 'Hello' screen without erasing macOS.")
+            .disabled(selectedDisks.isEmpty || hasLockedDiskSelected)
+            .help(hasLockedDiskSelected
+                  ? "Sysprep requires an unlocked macOS volume. For FileVault-locked SSDs, use Complete Security Erase & Restore."
+                  : "Deletes all existing user accounts & user home data on the selected restored Mac(s) and resets Setup Assistant to the fresh 'Hello' screen without erasing macOS.")
 
             Button {
                 showingEraseConfirmation = true
@@ -1301,7 +1407,13 @@ struct TargetDiskRestoreView: View {
                 stages: stages,
                 activeStageIndex: stageIdx,
                 isCancelling: controller.cancellingJobIDs.contains(job.id),
-                onCancel: job.isRunning ? { Task { await controller.cancelJob(id: job.id) } } : nil,
+                onCancel: job.isRunning ? {
+                    if job.isDryRun {
+                        Task { await controller.cancelJob(id: job.id) }
+                    } else {
+                        pendingCancelTDMJob = job
+                    }
+                } : nil,
                 onSelect: { controller.selectJob(job.id) }
             )
         }
@@ -1365,7 +1477,11 @@ struct TargetDiskRestoreView: View {
                             if job.isRunning {
                                 let isCancelling = controller.cancellingJobIDs.contains(job.id)
                                 Button(isCancelling ? "Cancelling…" : "Cancel", role: .destructive) {
-                                    Task { await controller.cancelJob(id: job.id) }
+                                    if job.isDryRun {
+                                        Task { await controller.cancelJob(id: job.id) }
+                                    } else {
+                                        pendingCancelTDMJob = job
+                                    }
                                 }
                                 .controlSize(.small)
                                 .disabled(isCancelling)

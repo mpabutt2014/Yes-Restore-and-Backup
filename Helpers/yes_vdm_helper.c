@@ -323,7 +323,8 @@ static bool hpm_unlock_ace(AppleHPMLib **dev, uint32_t key) {
     return true;
 }
 
-static bool hpm_send_vdm(AppleHPMLib **dev, const uint32_t *words, size_t count) {
+static bool hpm_send_vdm(AppleHPMLib **dev, const uint32_t *words, size_t count, bool *outAcked) {
+    if (outAcked) *outAcked = false;
     if (!words || count == 0 || count > 7) return false;
 
     uint8_t initialRx[64];
@@ -345,26 +346,27 @@ static bool hpm_send_vdm(AppleHPMLib **dev, const uint32_t *words, size_t count)
     }
 
     /* Poll register 0x4d up to 1.5s for VDM reply.
-     * Note: On M3/M4 Macs, the target frequently reboots into DFU immediately
-     * before returning the final VDM ACK, so timeout after transmit is treated as success. */
+     * Emit explicit [VDM_ACK] vs [VDM_NO_ACK] telemetry so the host app can distinguish
+     * a confirmed peer ACK from an unacknowledged transmit (M3/M4 instant reboot OR wrong port/cable). */
     for (int attempt = 0; attempt < 15; ++attempt) {
         usleep(100000);
         uint8_t rx[64];
         if (hpm_read_reg(dev, 0x4d, rx, sizeof(rx), &rlen) == kIOReturnSuccess && rx[0] != rxSeqBefore) {
             uint32_t replyHdr = 0;
             memcpy(&replyHdr, rx + 1, sizeof(replyHdr));
+            if (outAcked) *outAcked = true;
             if (replyHdr == (words[0] | 0x40u)) {
-                printf("[VDM] Target acknowledged VDM (reply=0x%08x).\n", replyHdr);
+                printf("[VDM_ACK] Target acknowledged VDM (reply=0x%08x).\n", replyHdr);
                 fflush(stdout);
                 return true;
             }
-            printf("[VDM] Target responded with VDM header 0x%08x.\n", replyHdr);
+            printf("[VDM_ACK] Target responded with VDM header 0x%08x.\n", replyHdr);
             fflush(stdout);
             return true;
         }
     }
 
-    printf("[VDM] VDM transmitted cleanly (target rebooted immediately without final ACK).\n");
+    printf("[VDM_NO_ACK] VDM transmitted without peer ACK within 1.5s (target either rebooted immediately or port/cable does not forward Apple debug VDM).\n");
     fflush(stdout);
     return true;
 }
@@ -432,7 +434,7 @@ static int cmd_send_action(const char *action, int targetRID) {
     AppleHPMLib **device = NULL;
     SInt32 score = 0;
     int exitCode = 1;
-    bool enteredDBMa = false;
+    bool enteredDBMaByUs = false;
 
     IOReturn kr = IOCreatePlugInInterfaceForService(
         service,
@@ -495,35 +497,43 @@ static int cmd_send_action(const char *action, int targetRID) {
             exitCode = 8;
             goto cleanup;
         }
-        enteredDBMa = true;
+        enteredDBMaByUs = true;
         usleep(100000);
         if (hpm_read_mode(device, mode)) {
             printf("[VDM] Active controller mode: %s\n", mode);
             fflush(stdout);
         }
-    } else {
-        enteredDBMa = true;
     }
 
     if (strcmp(action, "dfu") == 0) {
         const uint32_t dfuVDM[3] = { 0x05ac8012u, 0x00000106u, 0x80010000u };
+        bool acked = false;
         printf("[VDM] Sending Apple USB-PD DFU trigger to target Mac...\n");
         fflush(stdout);
-        if (!hpm_send_vdm(device, dfuVDM, 3)) {
+        if (!hpm_send_vdm(device, dfuVDM, 3, &acked)) {
             exitCode = 9;
             goto cleanup;
         }
-        printf("[OK] DFU VDM sent successfully. Target Mac is entering True DFU mode.\n");
+        if (acked) {
+            printf("[OK] DFU VDM acknowledged by target Mac. Entering True DFU mode.\n");
+        } else {
+            printf("[OK] DFU VDM sent (no peer ACK — verifying via USB DFU enumeration).\n");
+        }
         exitCode = 0;
     } else if (strcmp(action, "reboot") == 0) {
         const uint32_t rebootVDM[3] = { 0x05ac8012u, 0x00000105u, 0x80000000u };
+        bool acked = false;
         printf("[VDM] Sending Apple USB-PD Reboot trigger to target Mac...\n");
         fflush(stdout);
-        if (!hpm_send_vdm(device, rebootVDM, 3)) {
+        if (!hpm_send_vdm(device, rebootVDM, 3, &acked)) {
             exitCode = 9;
             goto cleanup;
         }
-        printf("[OK] Reboot VDM sent successfully. Target Mac is restarting.\n");
+        if (acked) {
+            printf("[OK] Reboot VDM acknowledged by target Mac. Target is restarting.\n");
+        } else {
+            printf("[OK] Reboot VDM sent (no peer ACK — check target Mac screen/port).\n");
+        }
         exitCode = 0;
     } else {
         fprintf(stderr, "[ERROR] Unknown action: %s\n", action);
@@ -531,7 +541,7 @@ static int cmd_send_action(const char *action, int targetRID) {
     }
 
 cleanup:
-    if (enteredDBMa && device) {
+    if (enteredDBMaByUs && device) {
         uint8_t disableFlag = 0x00;
         printf("[VDM] Exiting DBMa mode cleanly...\n");
         fflush(stdout);

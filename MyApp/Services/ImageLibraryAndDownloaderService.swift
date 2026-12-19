@@ -7,6 +7,7 @@
 
 import CryptoKit
 import Foundation
+import os
 
 nonisolated struct ImageLibraryAndDownloaderService: Sendable {
 
@@ -134,8 +135,15 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
         )
     }
 
-    /// Checks if a staging filename embeds an active process ID (`_<pid>` before extension) that is still running.
+    /// Checks if a staging filename embeds an active process ID (`_<pid>` or `.yes_sync_part.<pid>`) that is still running.
     private nonisolated static func stagingItemHasLiveOwnerProcess(_ fileName: String) -> Bool {
+        // Check `.yes_sync_part.<pid>` suffix first
+        if let range = fileName.range(of: ".yes_sync_part.") {
+            let pidStr = String(fileName[range.upperBound...])
+            if let pid = Int32(pidStr), pid > 1 {
+                return kill(pid, 0) == 0 || errno == EPERM
+            }
+        }
         let base = (fileName as NSString).deletingPathExtension
         guard let lastUnderscore = base.lastIndex(of: "_") else { return false }
         let pidStr = String(base[base.index(after: lastUnderscore)...])
@@ -147,11 +155,11 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
     }
 
     /// Locates leftover hidden staging bundles/DMGs/partial downloads in `<drive>/imgs/` from interrupted runs,
-    /// skipping any staging file whose owning process PID is still alive.
+    /// skipping any staging file whose owning process PID is still alive OR that was modified recently (<10m).
     nonisolated static func findStaleStagingItems(inDrive drivePath: String) -> (urls: [URL], totalBytes: Int64) {
         let fm = FileManager.default
         let rootURL = URL(fileURLWithPath: drivePath, isDirectory: true)
-        let subDirs = ["imgs", "ipsw", "installers"].map { rootURL.appendingPathComponent($0, isDirectory: true) }
+        let subDirs = ["imgs", "ipsw", "ipsw/intel-t2", "installers"].map { rootURL.appendingPathComponent($0, isDirectory: true) }
 
         var matched: [URL] = []
         var totalSize: Int64 = 0
@@ -159,20 +167,28 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
         for dirURL in subDirs {
             guard let entries = try? fm.contentsOfDirectory(
                 at: dirURL,
-                includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
+                includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey],
                 options: []
             ) else { continue }
 
             for url in entries {
                 let name = url.lastPathComponent
+                let isSyncPart = name.hasSuffix(".yes_sync_part") || name.contains(".yes_sync_part.")
                 let isStaleTemp = name.hasPrefix(".yes_stage_")
                     || name.hasPrefix(".yes_installer_stage_")
                     || name.hasPrefix(".yes_pkg_stage_")
                     || name.hasPrefix(".yes_master_dl_")
-                    || name.hasSuffix(".yes_sync_part")
+                    || isSyncPart
                     || (name.hasPrefix(".") && name.contains("_recompress_") && name.hasSuffix(".dmg"))
                 guard isStaleTemp else { continue }
                 if stagingItemHasLiveOwnerProcess(name) { continue }
+                // Never delete an un-PID-tagged `.yes_sync_part` that was actively written in the last 10 minutes
+                if isSyncPart,
+                   let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
+                   let mtime = vals.contentModificationDate,
+                   Date().timeIntervalSince(mtime) < 600 {
+                    continue
+                }
                 matched.append(url)
                 totalSize += directoryOrFileSize(at: url)
             }
@@ -651,7 +667,7 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
     }
 
     private nonisolated static func extractVersionHint(from text: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: #"(?:^|[^0-9])((?:1[0-5]|26)\.\d+(?:\.\d+)?)(?:[^0-9]|$)"#) else {
+        guard let regex = try? NSRegularExpression(pattern: #"(?:^|[^0-9])((?:1[0-5]|2[6-9])\.\d+(?:\.\d+)?)(?:[^0-9]|$)"#) else {
             return nil
         }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
@@ -744,10 +760,29 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
                 do {
                     try process.run()
                     try? pipe.fileHandleForWriting.close()
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    try? pipe.fileHandleForReading.close()
-                    process.waitUntilExit()
-                    outputText = String(data: data, encoding: .utf8) ?? ""
+                    let outBox = OSAllocatedUnfairLock(initialState: Data())
+                    let readGroup = DispatchGroup()
+                    readGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        let d = pipe.fileHandleForReading.readDataToEndOfFile()
+                        try? pipe.fileHandleForReading.close()
+                        outBox.withLock { $0 = d }
+                        readGroup.leave()
+                    }
+                    let exitSem = DispatchSemaphore(value: 0)
+                    DispatchQueue.global(qos: .utility).async {
+                        process.waitUntilExit()
+                        exitSem.signal()
+                    }
+                    if exitSem.wait(timeout: .now() + 30) == .timedOut {
+                        process.terminate()
+                        if exitSem.wait(timeout: .now() + 1) == .timedOut && process.isRunning {
+                            kill(process.processIdentifier, SIGKILL)
+                            _ = exitSem.wait(timeout: .now() + 1)
+                        }
+                    }
+                    _ = readGroup.wait(timeout: .now() + 2)
+                    outputText = String(data: outBox.withLock { $0 }, encoding: .utf8) ?? ""
                 } catch {
                     outputText = ""
                 }

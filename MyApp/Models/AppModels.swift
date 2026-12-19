@@ -10,7 +10,7 @@ import Foundation
 nonisolated enum AppMetadata {
     static let appName = "Yes Restore & Backup"
     static let author = "Muhammad Muzammal Ashraf"
-    static let baseVersion = "2.6.4"
+    static let baseVersion = "2.7.0"
     static var version: String {
         if let bundleVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !bundleVer.isEmpty,
@@ -103,6 +103,24 @@ nonisolated struct IntelMacModel: Codable, Identifiable, Hashable, Sendable {
     var latestOSLabel: String {
         "macOS \(latestOSMajor) \(latestOSName)"
     }
+
+    /// Minimum supported macOS major/minor floor to prevent restoring an older macOS onto newer Intel hardware.
+    var minSupportedOSMinorVersion: (major: Int, minor: Int, label: String) {
+        if year >= 2020 {
+            return (10, 15, "macOS 10.15 Catalina")
+        }
+        if year == 2019 {
+            // Late-2019 16-inch MBP (MacBookPro16,1) and MacPro7,1 shipped with Catalina 10.15
+            if modelIdentifier == "MacBookPro16,1" || modelIdentifier == "MacPro7,1" {
+                return (10, 15, "macOS 10.15 Catalina")
+            }
+            return (10, 14, "macOS 10.14 Mojave")
+        }
+        if year == 2018 {
+            return (10, 13, "macOS 10.13 High Sierra")
+        }
+        return (10, 12, "macOS 10.12 Sierra")
+    }
 }
 
 // MARK: - OS Disk Image & Manifest
@@ -180,10 +198,18 @@ nonisolated enum ModelImageCompatibilityStatus: Equatable, Sendable {
         maxOSMajor: Int,
         maxOSName: String
     )
+    case tooOldOS(
+        imageVersion: String,
+        imageName: String,
+        modelID: String,
+        minOSLabel: String
+    )
 
     var isIncompatible: Bool {
-        if case .incompatibleOS = self { return true }
-        return false
+        switch self {
+        case .compatible: return false
+        case .incompatibleOS, .tooOldOS: return true
+        }
     }
 
     var warningMessage: String? {
@@ -192,6 +218,8 @@ nonisolated enum ModelImageCompatibilityStatus: Equatable, Sendable {
             return nil
         case let .incompatibleOS(imageMajor, imageName, modelID, maxOSMajor, maxOSName):
             return "Incompatible OS: \(modelID) supports up to macOS \(maxOSMajor) \(maxOSName). Restoring \(imageName) (macOS \(imageMajor)) will fail to boot with a Prohibitory Symbol (⊘)."
+        case let .tooOldOS(imageVersion, imageName, modelID, minOSLabel):
+            return "OS Too Old for Hardware: \(modelID) requires at least \(minOSLabel). Restoring \(imageName) (macOS \(imageVersion)) will fail to boot with a Prohibitory Symbol (⊘)."
         }
     }
 
@@ -207,7 +235,34 @@ nonisolated enum ModelImageCompatibilityStatus: Equatable, Sendable {
                 maxOSName: model.latestOSName
             )
         }
+        // Check minimum OS floor (e.g., 10.13/10.14 on 2019-2020 T2 Macs)
+        let minFloor = model.minSupportedOSMinorVersion
+        let imgMinor = parseMinorVersion(from: image)
+        if imgMajor < minFloor.major || (imgMajor == minFloor.major && imgMinor >= 0 && imgMinor < minFloor.minor) {
+            let verStr = image.manifest?.osVersion ?? (imgMinor >= 0 ? "\(imgMajor).\(imgMinor)" : "\(imgMajor)")
+            return .tooOldOS(
+                imageVersion: verStr,
+                imageName: image.fileName,
+                modelID: model.modelIdentifier,
+                minOSLabel: minFloor.label
+            )
+        }
         return .compatible
+    }
+
+    private static func parseMinorVersion(from image: OSImageItem) -> Int {
+        if let ver = image.manifest?.osVersion {
+            let parts = ver.split(separator: ".")
+            if parts.count >= 2, let minor = Int(parts[1]) {
+                return minor
+            }
+        }
+        let lc = image.fileName.lowercased()
+        if lc.contains("10.15") || lc.contains("catalina") { return 15 }
+        if lc.contains("10.14") || lc.contains("mojave") { return 14 }
+        if lc.contains("10.13") || lc.contains("highsierra") || lc.contains("high_sierra") { return 13 }
+        if lc.contains("10.12") || lc.contains("sierra") { return 12 }
+        return -1
     }
 }
 
@@ -397,7 +452,10 @@ nonisolated struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
     /// True when the blank SSD's hardware group spans multiple max macOS ceilings
     /// (e.g., APxxxxM = Air Sonoma 14 vs Pro Sequoia 15) and needs 1-click confirmation or serial scan.
     var requiresModelConfirmation: Bool {
-        detectedModelHint == nil && detectionConfidenceTier == .hardwareAmbiguousOS
+        detectedModelHint == nil && (
+            detectionConfidenceTier == .hardwareAmbiguousOS ||
+            detectionConfidenceTier == .unknownExternal
+        )
     }
 
     var narrowedCandidateModelIDs: [String] {
@@ -654,6 +712,8 @@ nonisolated enum AuditStatusFilter: String, CaseIterable, Identifiable, Sendable
 nonisolated enum AuditModeFilter: String, CaseIterable, Identifiable, Sendable {
     case all = "All Modes"
     case tdm = "TDM"
+    case intelT2DFU = "Intel T2 DFU"
+    case appleSiliconDFU = "M-Series DFU"
     case recovery = "Recovery"
     case backup = "Backup"
 

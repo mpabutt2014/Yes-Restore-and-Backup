@@ -445,9 +445,14 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
             let partURL = destDir.appendingPathComponent(entry.fileName + ".part")
 
             if fm.fileExists(atPath: finalURL.path) {
-                onLine("[INFO] \(entry.fileName) already exists in \(destDir.path).")
-                onProgress(1.0, "Firmware Ready")
-                return (true, finalURL, "\(entry.fileName) already downloaded and ready.")
+                if AppleSiliconService.inspectIPSWBuildManifest(at: finalURL) != nil {
+                    onLine("[INFO] \(entry.fileName) already exists and passed BuildManifest.plist verification.")
+                    onProgress(1.0, "Firmware Ready")
+                    return (true, finalURL, "\(entry.fileName) already downloaded and verified.")
+                } else {
+                    onLine("[WARN] Existing \(entry.fileName) failed BuildManifest.plist verification (corrupt/truncated) — removing and re-downloading...")
+                    try? fm.removeItem(at: finalURL)
+                }
             }
 
             // Free-space pre-flight guard

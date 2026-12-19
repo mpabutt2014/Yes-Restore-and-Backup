@@ -527,6 +527,7 @@ nonisolated enum KernelInterfaceByteReader {
 /// Zero-sudo background monitor combining `/usr/bin/log stream` on `com.apple.configurator.xpc.DeviceService`
 /// with 1-second kernel `anri*` USB-C byte-counter sampling.
 nonisolated final class DeviceServiceLiveMonitor: @unchecked Sendable {
+    private let targetECIDNormalized: String?
     private let onLogLine: @Sendable (String) -> Void
     private let onInterfaceSample: @Sendable (String, UInt64, TimeInterval) -> Void
     private let startedAt: Date
@@ -543,14 +544,46 @@ nonisolated final class DeviceServiceLiveMonitor: @unchecked Sendable {
     }
 
     init(
+        targetECID: String? = nil,
         startedAt: Date = Date(),
         onLogLine: @escaping @Sendable (String) -> Void,
         onInterfaceSample: @escaping @Sendable (String, UInt64, TimeInterval) -> Void
     ) {
+        if let ecid = targetECID {
+            let norm = ecid.trimmingCharacters(in: .whitespacesAndNewlines)
+                .uppercased()
+                .replacingOccurrences(of: "0X", with: "")
+                .drop(while: { $0 == "0" })
+            self.targetECIDNormalized = norm.isEmpty ? nil : String(norm)
+        } else {
+            self.targetECIDNormalized = nil
+        }
         self.startedAt = startedAt
         self.initialANRIs = Set(KernelInterfaceByteReader.snapshotANRIInterfaces().keys)
         self.onLogLine = onLogLine
         self.onInterfaceSample = onInterfaceSample
+    }
+
+    private func lineBelongsToAnotherECID(_ line: String) -> Bool {
+        guard let target = targetECIDNormalized else { return false }
+        // Check explicit ECID mentions (e.g., ECID:0x... or 0x<10-16 hex>)
+        let pattern = #"(?i)(?:ecid[:=\s]+(?:0x)?|0x)([0-9a-f]{10,16})\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
+        let nsRange = NSRange(line.startIndex..., in: line)
+        let matches = regex.matches(in: line, range: nsRange)
+        guard !matches.isEmpty else { return false }
+        var sawMatchingECID = false
+        var sawForeignECID = false
+        for m in matches {
+            guard m.numberOfRanges > 1, let r = Range(m.range(at: 1), in: line) else { continue }
+            let found = String(line[r]).uppercased().drop(while: { $0 == "0" })
+            if String(found) == target {
+                sawMatchingECID = true
+            } else {
+                sawForeignECID = true
+            }
+        }
+        return sawForeignECID && !sawMatchingECID
     }
 
     func setPreferredInterface(_ iface: String) {
@@ -609,6 +642,7 @@ nonisolated final class DeviceServiceLiveMonitor: @unchecked Sendable {
                 return parts
             }
             for line in completedLines where !line.isEmpty {
+                if self.lineBelongsToAnotherECID(line) { continue }
                 if let iface = DeviceServiceUnifiedLogParser.extractANRIInterface(from: line) {
                     self.setPreferredInterface(iface)
                 }
@@ -644,13 +678,17 @@ nonisolated final class DeviceServiceLiveMonitor: @unchecked Sendable {
                     if let preferred, snap[preferred] != nil {
                         return preferred
                     }
-                    // Prefer any `anri*` interface that appeared after restore started
-                    if let fresh = snap.keys.first(where: { !self.initialANRIs.contains($0) }) {
+                    // Prefer a uniquely new `anri*` interface that appeared after this restore started
+                    let freshSet = snap.keys.filter { !self.initialANRIs.contains($0) }
+                    if freshSet.count == 1, let fresh = freshSet.first {
                         self.setPreferredInterface(fresh)
                         return fresh
                     }
-                    // Fallback: single active anri interface with highest TX bytes
-                    return snap.max(by: { $0.value < $1.value })?.key
+                    // Fallback ONLY when exactly ONE active `anri*` interface exists on the host (never mix parallel Macs!)
+                    if snap.count == 1 {
+                        return snap.keys.first
+                    }
+                    return nil
                 }()
 
                 if let iface = chosenName, let txBytes = snap[iface] {

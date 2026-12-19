@@ -76,10 +76,10 @@ nonisolated struct TDMHardwareFingerprint: Codable, Hashable, Sendable {
     /// `APPLE SSD SM0256G` -> `"G"`, `APPLE SSD SD0128F` -> `"F"`.
     var appleSSDSeriesLetter: String? {
         guard let raw = ssdModel?.uppercased(),
-              raw.contains("APPLE") || raw.hasPrefix("AP0") || raw.hasPrefix("AP1") || raw.hasPrefix("AP2") || raw.hasPrefix("AP4") || raw.hasPrefix("AP8") || raw.hasPrefix("SM0") || raw.hasPrefix("SD0") else {
+              raw.contains("APPLE") || raw.hasPrefix("AP0") || raw.hasPrefix("AP1") || raw.hasPrefix("AP2") || raw.hasPrefix("AP4") || raw.hasPrefix("AP8") || raw.hasPrefix("SM") || raw.hasPrefix("SD") || raw.hasPrefix("TS") else {
             return nil
         }
-        let pattern = #"\b(?:AP|SM|SD|TS)\d{4}([A-Z])\b"#
+        let pattern = #"\b(?:AP|SM|SD|TS)\d{3,4}([A-Z])\b"#
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let match = regex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
               match.numberOfRanges > 1,
@@ -730,15 +730,25 @@ nonisolated enum TDMHardwareFingerprintEngine {
             sourceLabel = "SSD Series N (T2 Hardware)"
 
         case "M":
-            // 2018–2019 Apple T2 Macs (M-series NVMe SSD) — spans Sonoma 14 (Air8,x) AND Sequoia 15 (Pro15,x / Macmini8,1)!
+            // 2017–2019 Apple T2 Macs (M-series NVMe SSD) — spans Sonoma 14 (Air8,x) AND Sequoia 15 (Pro15,x / Macmini8,1 / iMacPro1,1)!
             let mSeriesIDs: Set<String> = [
                 "MacBookAir8,1", "MacBookAir8,2",
                 "MacBookPro15,1", "MacBookPro15,2", "MacBookPro15,3", "MacBookPro15,4",
-                "Macmini8,1"
+                "Macmini8,1", "iMacPro1,1"
             ]
             candidateModels = catalog.filter { mSeriesIDs.contains($0.modelIdentifier) }
-            generationLabel = "2018–2019 Apple T2 Mac (\(fingerprint.ssdModel ?? "APxxxxM"))"
+            generationLabel = "2017–2019 Apple T2 Mac (\(fingerprint.ssdModel ?? "APxxxxM"))"
             sourceLabel = "SSD Series M (T2 Hardware)"
+
+        case "L":
+            // 2017–2019 Desktop iMac PCIe NVMe SSD (L-series) — spans Ventura 13 (iMac18,x) AND Sequoia 15 (iMac19,x)!
+            let lSeriesIDs: Set<String> = [
+                "iMac18,1", "iMac18,2", "iMac18,3",
+                "iMac19,1", "iMac19,2"
+            ]
+            candidateModels = catalog.filter { lSeriesIDs.contains($0.modelIdentifier) }
+            generationLabel = "2017–2019 Intel iMac (\(fingerprint.ssdModel ?? "APxxxxL"))"
+            sourceLabel = "SSD Series L (iMac NVMe)"
 
         case "J":
             // 2016–2017 Non-T2 Apple NVMe Macs (J-series) — spans Monterey 12 (2016) AND Ventura 13 (2017)!
@@ -762,8 +772,8 @@ nonisolated enum TDMHardwareFingerprintEngine {
             generationLabel = "2015–2017 Intel Mac (\(fingerprint.ssdModel ?? "SM/SDxxxxG"))"
             sourceLabel = "SSD Series G (PCIe Gen3)"
 
-        case "F":
-            // 2013–2014 PCIe Gen2 Intel Macs — ALL max out at macOS Big Sur 11!
+        case "F", "E":
+            // 2013–2014 PCIe Gen2 Intel Macs (SM/SD/TSxxxE or F) — ALL max out at macOS Big Sur 11!
             let fSeriesIDs: Set<String> = [
                 "MacBookAir6,1", "MacBookAir6,2",
                 "MacBookPro11,1", "MacBookPro11,2", "MacBookPro11,3"
@@ -794,8 +804,8 @@ nonisolated enum TDMHardwareFingerprintEngine {
             // Even without an Apple SSD series letter, Thunderbolt switch family + link speed narrows candidates
             var pool = catalog.filter { $0.family.caseInsensitiveCompare(familyHint) == .orderedSame }
             if let speed = fingerprint.thunderboltLinkSpeedGbps {
-                if speed <= 20 {
-                    // Thunderbolt 2 (20 Gb/s) = pre-2016/2017 Air & Retina Macs (non-T2)
+                if speed <= 20 && !fingerprint.isAppleT2Storage {
+                    // Thunderbolt 2 (20 Gb/s) = pre-2016/2017 Air & Retina Macs (non-T2; never filter out T2 Macs on degraded cables)
                     pool = pool.filter { !$0.hasT2 && $0.year <= 2017 }
                 } else if speed >= 40 {
                     // Thunderbolt 3 (40 Gb/s) = 2016+ Intel Macs
@@ -866,6 +876,38 @@ nonisolated enum TDMHardwareFingerprintEngine {
             generationSummary: generationLabel,
             sourceLabel: sourceLabel
         )
+    }
+
+    /// Cross-verifies whether a proposed Intel model (e.g., from a recent T2 DFU Handoff record)
+    /// is hardware-compatible with a detected blank disk's IOKit fingerprint (prevents cross-Mac cache poisoning!).
+    static func isModelCompatible(
+        _ modelID: String,
+        with fingerprint: TDMHardwareFingerprint,
+        catalog: [IntelMacModel]
+    ) -> Bool {
+        guard let model = catalog.first(where: { $0.modelIdentifier == modelID }) else {
+            return false
+        }
+        // A T2 DFU model must only bind to T2 storage or Thunderbolt/USB Apple SSD targets, never an older non-T2 series (E/F/G/J/L)
+        if let series = fingerprint.appleSSDSeriesLetter {
+            if model.hasT2 && !["M", "N"].contains(series) {
+                return false
+            }
+            if !model.hasT2 && ["M", "N"].contains(series) {
+                return false
+            }
+        }
+        // If Thunderbolt peer explicitly reports a Mac family (e.g., "MacBook Air" vs "MacBook Pro"), enforce family match!
+        if let tbFamily = fingerprint.inferredThunderboltFamily,
+           tbFamily.caseInsensitiveCompare(model.family) != .orderedSame {
+            return false
+        }
+        // If classification produced a non-empty candidate list, verify the proposed model belongs to it
+        let resolution = classify(fingerprint: fingerprint, catalog: catalog)
+        if !resolution.candidateModelIDs.isEmpty && !resolution.candidateModelIDs.contains(modelID) {
+            return false
+        }
+        return true
     }
 
     /// Groups candidate models into clean 1-click technician disambiguation chips by `(Family, MaxOSMajor)`.

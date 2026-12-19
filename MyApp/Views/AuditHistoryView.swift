@@ -43,7 +43,7 @@ struct AuditHistoryView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 112)
+                .frame(width: 142)
 
                 Picker("Status", selection: $statusFilter) {
                     ForEach(AuditStatusFilter.allCases) { f in
@@ -151,12 +151,13 @@ struct AuditHistoryView: View {
     }
 
     private func modeTint(for mode: String) -> Color {
-        switch mode.lowercased() {
-        case "tdm": return .blue
-        case "recovery": return .purple
-        case "backup": return .teal
-        default: return .accentColor
-        }
+        let lower = mode.lowercased()
+        if lower.contains("tdm") { return .blue }
+        if lower.contains("t2") || lower.contains("bridgeos") { return .orange }
+        if lower.contains("m_series") || lower.contains("apple_silicon") || lower.contains("dfu") { return .indigo }
+        if lower.contains("recovery") { return .purple }
+        if lower.contains("backup") { return .teal }
+        return .accentColor
     }
 
     private var kpiStrip: some View {

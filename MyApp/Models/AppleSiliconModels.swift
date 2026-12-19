@@ -138,6 +138,98 @@ nonisolated struct ConfiguratorFirmwareCacheInfo: Equatable, Sendable {
     }
 }
 
+nonisolated enum ContentCacheLifecycleState: String, Equatable, Sendable {
+    case active = "Active"
+    case starting = "Starting"
+    case registrationFailed = "Registration Failed"
+    case inactive = "Inactive"
+}
+
+nonisolated struct ContentCacheIPRange: Codable, Hashable, Sendable {
+    let first: String
+    let last: String
+
+    var displayLabel: String { "\(first) – \(last)" }
+}
+
+nonisolated struct HostIPv4InterfaceInfo: Identifiable, Hashable, Sendable {
+    let interfaceName: String
+    let ipAddress: String
+    let netmask: String
+    let rangeStart: String
+    let rangeEnd: String
+    let isRFC1918Private: Bool
+    let isCGNAT: Bool
+    let isThunderboltBridge: Bool
+    let isVPNTunnel: Bool
+    let isPrimaryRoute: Bool
+
+    var id: String { "\(interfaceName):\(ipAddress)" }
+
+    var classificationLabel: String {
+        if isThunderboltBridge { return "Thunderbolt / USB-C Bridge (RFC 1918)" }
+        if isVPNTunnel { return "VPN Tunnel" }
+        if isRFC1918Private { return "Private LAN (RFC 1918)" }
+        if isCGNAT { return "Carrier NAT (100.64/10)" }
+        return "Public / Non-RFC 1918 IP"
+    }
+}
+
+nonisolated struct ContentCacheNetworkPreflight: Sendable {
+    let interfaces: [HostIPv4InterfaceInfo]
+    let primaryInterface: HostIPv4InterfaceInfo?
+    let nonRFC1918Interfaces: [HostIPv4InterfaceInfo]
+    let rfc1918BridgeInterfaces: [HostIPv4InterfaceInfo]
+    let rfc1918LANInterfaces: [HostIPv4InterfaceInfo]
+    let activeVPNInterfaces: [HostIPv4InterfaceInfo]
+
+    static let empty = ContentCacheNetworkPreflight(
+        interfaces: [],
+        primaryInterface: nil,
+        nonRFC1918Interfaces: [],
+        rfc1918BridgeInterfaces: [],
+        rfc1918LANInterfaces: [],
+        activeVPNInterfaces: []
+    )
+
+    var hasPublicAddressMismatchRisk: Bool {
+        !nonRFC1918Interfaces.isEmpty
+    }
+
+    var recommendedBindInterface: HostIPv4InterfaceInfo? {
+        if let bridge = rfc1918BridgeInterfaces.first {
+            return bridge
+        }
+        return rfc1918LANInterfaces.first
+    }
+
+    var recommendedListenRanges: [ContentCacheIPRange] {
+        let candidates = rfc1918BridgeInterfaces + rfc1918LANInterfaces
+        var seen = Set<String>()
+        var result: [ContentCacheIPRange] = []
+        for iface in candidates {
+            let key = "\(iface.rangeStart)-\(iface.rangeEnd)"
+            if seen.insert(key).inserted {
+                result.append(ContentCacheIPRange(first: iface.rangeStart, last: iface.rangeEnd))
+            }
+        }
+        return result
+    }
+
+    var summaryWarning: String? {
+        if let bad = nonRFC1918Interfaces.first {
+            if let bridge = recommendedBindInterface {
+                return "Host interface \(bad.interfaceName) has non-private IP \(bad.ipAddress). Apple's CDN registration rejects mismatched public IPs (HTTP 403 / Code=60 timeout). Click 'Bind to \(bridge.interfaceName) (\(bridge.ipAddress)) & Retry' to fix instantly."
+            }
+            return "Host interface \(bad.interfaceName) has non-private IP \(bad.ipAddress) (not 10.x / 172.16-31.x / 192.168.x). Apple Content Caching requires a private RFC 1918 subnet or a Thunderbolt Bridge (bridge0/bridge100) to register without HTTP 403 / Code=60."
+        }
+        if let vpn = activeVPNInterfaces.first {
+            return "Active VPN tunnel detected on \(vpn.interfaceName) (\(vpn.ipAddress)). Split/corporate VPN routing can cause Apple Content Caching registration to time out."
+        }
+        return nil
+    }
+}
+
 nonisolated struct ContentCacheStatus: Sendable {
     let activated: Bool
     let active: Bool
@@ -150,6 +242,62 @@ nonisolated struct ContentCacheStatus: Sendable {
     let localSubnetsOnly: Bool?
     let thunderboltBridgeActive: Bool
     let errorMessage: String?
+    let startupStatus: String
+    let registrationStatus: Int
+    let registrationResponseCode: Int?
+    let registrationError: String?
+    let privateAddresses: [String]
+    let publicAddress: String?
+    let configuredInterface: String?
+    let configuredListenRangesOnly: Bool?
+    let configuredListenRanges: [ContentCacheIPRange]
+    let activeBridgeInterfaces: [String]
+
+    init(
+        activated: Bool,
+        active: Bool,
+        port: Int,
+        cacheUsedBytes: Int64,
+        cacheFreeBytes: Int64,
+        bytesReturnedToClients: Int64,
+        bytesStoredFromOrigin: Int64,
+        cachePath: String,
+        localSubnetsOnly: Bool?,
+        thunderboltBridgeActive: Bool,
+        errorMessage: String?,
+        startupStatus: String = "",
+        registrationStatus: Int = 0,
+        registrationResponseCode: Int? = nil,
+        registrationError: String? = nil,
+        privateAddresses: [String] = [],
+        publicAddress: String? = nil,
+        configuredInterface: String? = nil,
+        configuredListenRangesOnly: Bool? = nil,
+        configuredListenRanges: [ContentCacheIPRange] = [],
+        activeBridgeInterfaces: [String] = []
+    ) {
+        self.activated = activated
+        self.active = active
+        self.port = port
+        self.cacheUsedBytes = cacheUsedBytes
+        self.cacheFreeBytes = cacheFreeBytes
+        self.bytesReturnedToClients = bytesReturnedToClients
+        self.bytesStoredFromOrigin = bytesStoredFromOrigin
+        self.cachePath = cachePath
+        self.localSubnetsOnly = localSubnetsOnly
+        self.thunderboltBridgeActive = thunderboltBridgeActive
+        self.errorMessage = errorMessage
+        self.startupStatus = startupStatus
+        self.registrationStatus = registrationStatus
+        self.registrationResponseCode = registrationResponseCode
+        self.registrationError = registrationError
+        self.privateAddresses = privateAddresses
+        self.publicAddress = publicAddress
+        self.configuredInterface = configuredInterface
+        self.configuredListenRangesOnly = configuredListenRangesOnly
+        self.configuredListenRanges = configuredListenRanges
+        self.activeBridgeInterfaces = activeBridgeInterfaces
+    }
 
     var formattedCacheUsed: String {
         ByteCountFormatter.string(fromByteCount: max(0, cacheUsedBytes), countStyle: .file)
@@ -169,6 +317,41 @@ nonisolated struct ContentCacheStatus: Sendable {
 
     var needsThunderboltBridgeFix: Bool {
         localSubnetsOnly != false
+    }
+
+    var isPublicAddressMismatchError: Bool {
+        let regErr = (registrationError ?? "").uppercased()
+        return regErr.contains("MISMATCHED_PUBLIC_ADDRESSES") || registrationResponseCode == 403
+    }
+
+    var lifecycleState: ContentCacheLifecycleState {
+        if active {
+            return .active
+        }
+        let st = startupStatus.uppercased()
+        if st == "FAILED" || registrationStatus < 0 || !(registrationError ?? "").isEmpty {
+            return .registrationFailed
+        }
+        if activated {
+            return .starting
+        }
+        return .inactive
+    }
+
+    var humanReadableDiagnosis: String? {
+        if isPublicAddressMismatchError {
+            let priv = privateAddresses.joined(separator: ", ")
+            let pub = publicAddress ?? "unknown"
+            return "Apple CDN rejected registration (HTTP \(registrationResponseCode ?? 403) • \(registrationError ?? "MISMATCHED_PUBLIC_ADDRESSES_NOT_SUPPORTED")). This Host reports non-RFC 1918 local IP [\(priv)] behind public IP \(pub). Bind Content Caching to an RFC 1918 Thunderbolt Bridge (bridge0/bridge100) or private LAN interface, or disable VPN / switch to a 192.168.x / 10.x router."
+        }
+        if let regErr = registrationError, !regErr.isEmpty {
+            let codeText = registrationResponseCode.map { "HTTP \($0) • " } ?? ""
+            return "Apple Content Caching registration failed (\(codeText)\(regErr)). Check internet access to lcdn-registration.apple.com, disable VPN/proxy, or Reset & Retry."
+        }
+        if startupStatus.uppercased() == "FAILED" {
+            return "AssetCache daemon failed to start (StartupStatus=FAILED). Click Reset Content Caching Config & Retry."
+        }
+        return errorMessage
     }
 }
 

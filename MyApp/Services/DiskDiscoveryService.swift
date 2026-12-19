@@ -255,7 +255,8 @@ nonisolated struct DiskDiscoveryService: Sendable {
 
     nonisolated func discoverDisks(
         activeImagingDrivePath: String,
-        intelCatalog: [IntelMacModel] = []
+        intelCatalog: [IntelMacModel] = [],
+        busyDiskIDs: Set<String> = []
     ) async -> [ConnectedDiskInfo] {
         await withCheckedContinuation { continuation in
             Self.discoveryQueue.async {
@@ -267,7 +268,11 @@ nonisolated struct DiskDiscoveryService: Sendable {
                     let mainModels = loader.loadCatalog(from: .main)
                     catalog = mainModels.isEmpty ? loader.loadCatalog(from: Bundle(for: AppController.self)) : mainModels
                 }
-                let disks = Self.discoverDisksSync(activeImagingDrivePath: activeImagingDrivePath, intelCatalog: catalog)
+                let disks = Self.discoverDisksSync(
+                    activeImagingDrivePath: activeImagingDrivePath,
+                    intelCatalog: catalog,
+                    busyDiskIDs: busyDiskIDs
+                )
                 continuation.resume(returning: disks)
             }
         }
@@ -275,7 +280,8 @@ nonisolated struct DiskDiscoveryService: Sendable {
 
     private nonisolated static func discoverDisksSync(
         activeImagingDrivePath: String,
-        intelCatalog: [IntelMacModel]
+        intelCatalog: [IntelMacModel],
+        busyDiskIDs: Set<String>
     ) -> [ConnectedDiskInfo] {
         guard let listData = Self.runSync("/usr/sbin/diskutil", arguments: ["list", "-plist"]),
               let listPlist = try? PropertyListSerialization.propertyList(from: listData, format: nil) as? [String: Any],
@@ -499,8 +505,12 @@ nonisolated struct DiskDiscoveryService: Sendable {
                 if hwSerialHint == nil, let usbSN = fp.usbSerialNumber, !usbSN.isEmpty {
                     hwSerialHint = usbSN
                 }
+                var isTransientDFUHandoff = false
+                let isBusyTargetDisk = busyDiskIDs.contains(wholeID)
 
                 if volumeModel == nil {
+                    // Layer 2A–2C: Skip mounting/unmounting Preboot/Recovery/EFI while an active job owns this disk!
+                    if !isBusyTargetDisk {
                     // Layer 2A: Unencrypted APFS Preboot single-board probe (FileVault-safe, rejects PlatformSupport.plist)
                     for preboot in prebootCandidates {
                         let prebootHit = IntelTDMModelDetector.inspectUnencryptedPrebootVolume(
@@ -544,6 +554,7 @@ nonisolated struct DiskDiscoveryService: Sendable {
                             }
                         }
                     }
+                    } // end !isBusyTargetDisk
 
                     // Layer 1A: Direct per-disk IORegistry ancestor identifiers (iBridge2,x, JxxxAP, Board-ID, Model)
                     if hwModelHint == nil, fp.directBusIdentifiers.count == 1, let directID = fp.directBusIdentifiers.first {
@@ -585,16 +596,21 @@ nonisolated struct DiskDiscoveryService: Sendable {
                         if hwSerialHint == nil { hwSerialHint = cached.record.macSerial }
                     }
 
-                    // Layer 0B (v2.6.2 Fix): Recent Intel T2 DFU -> TDM Blank-SSD Handoff (30-min TTL)
-                    // Works on BOTH unformatted AND freshly formatted blank APFS SSDs (!hasInstalledOS)!
+                    // Layer 0B (v2.7.0 Hardened): Recent Intel T2 DFU -> TDM Blank-SSD Handoff (30-min TTL, unconsumed only)
+                    // Requires confirmed Apple T2 storage AND hardware fingerprint compatibility (SSD series M/N + TB family)
+                    // so a non-T2 Mac or different T2 Mac NEVER inherits the wrong model or poisons KnownHardwareCache!
                     if hwModelHint == nil,
                        !hasInstalledOS,
-                       (busProtocol.localizedCaseInsensitiveContains("thunderbolt")
-                        || mediaName.localizedCaseInsensitiveContains("apple ssd")
-                        || fp.isAppleT2Storage),
-                       let handoff = RecentT2DFUHandoffStore.shared.latestFreshRecord() {
+                       fp.isAppleT2Storage,
+                       let handoff = RecentT2DFUHandoffStore.shared.latestAvailableRecord(),
+                       TDMHardwareFingerprintEngine.isModelCompatible(
+                           handoff.macModelIdentifier,
+                           with: fp,
+                           catalog: intelCatalog
+                       ) {
                         hwModelHint = handoff.macModelIdentifier
                         hwModelSource = "Verified via T2 DFU Handoff (\(handoff.aNumber))"
+                        isTransientDFUHandoff = true
                     }
 
                     // Layer 0C (v2.6.2): Zero-⊘ Candidate-Set Hardware Classifier (SSD Series + Controller + TB Family)
@@ -612,7 +628,8 @@ nonisolated struct DiskDiscoveryService: Sendable {
                 }
 
                 // Auto-remember verified model against permanent SSD Serial / TB Switch UID so future blank wipes recognize it!
-                if let verifiedModel = volumeModel ?? hwModelHint {
+                // Never persist transient T2 DFU handoffs during passive scan — only bind once technician confirms/restores!
+                if !isTransientDFUHandoff, let verifiedModel = volumeModel ?? hwModelHint {
                     KnownHardwareCacheService.shared.remember(
                         modelIdentifier: verifiedModel,
                         macSerial: volumeSerial ?? hwSerialHint,

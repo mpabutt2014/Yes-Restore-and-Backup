@@ -13,7 +13,7 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.6.4"
+ENGINE_VERSION="2.7.0"
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
 
 detect_default_drive() {
@@ -252,24 +252,40 @@ resolve_image_for_model() {
         return 0
     fi
 
-    # Priority 2: Legacy filename hints from intel_models.tsv (enforce x86_64 manifest guard)
+    # Priority 2: Legacy filename hints from intel_models.tsv (enforce x86_64 + OS ceiling guard)
     local old_ifs="$IFS"
     IFS=','
     for hint in $hints; do
         IFS="$old_ifs"
         if [ -f "$imgs_dir/$hint" ] && is_dmg_intel_compatible "$imgs_dir/$hint"; then
+            local h_man="${imgs_dir}/${hint%.dmg}.json"
+            local h_maj=""
+            if [ -f "$h_man" ]; then
+                h_maj="$(read_manifest_field "$h_man" "osMajor")"
+            fi
+            if [ -n "$h_maj" ] && [ "$h_maj" -eq "$h_maj" ] 2>/dev/null && [ "$h_maj" -gt "$latest_major" ] 2>/dev/null; then
+                continue
+            fi
             echo "$imgs_dir/$hint"
             return 0
         fi
     done
     IFS="$old_ifs"
 
-    # Priority 3: Case-insensitive OS name match (normalized spaces/underscores/hyphens)
+    # Priority 3: Case-insensitive OS name match (normalized spaces/underscores/hyphens + OS ceiling guard)
     local os_compact
     os_compact="$(echo "$latest_os" | /usr/bin/tr -d ' _-' | /usr/bin/tr '[:upper:]' '[:lower:]')"
     for dmg in "$imgs_dir"/*.dmg; do
         [ -f "$dmg" ] || continue
         is_dmg_intel_compatible "$dmg" || continue
+        local c_man="${dmg%.dmg}.json"
+        local c_maj=""
+        if [ -f "$c_man" ]; then
+            c_maj="$(read_manifest_field "$c_man" "osMajor")"
+        fi
+        if [ -n "$c_maj" ] && [ "$c_maj" -eq "$c_maj" ] 2>/dev/null && [ "$c_maj" -gt "$latest_major" ] 2>/dev/null; then
+            continue
+        fi
         local base_lc
         base_lc="$(/usr/bin/basename "$dmg" | /usr/bin/tr -d ' _-' | /usr/bin/tr '[:upper:]' '[:lower:]')"
         case "$base_lc" in
@@ -465,6 +481,41 @@ verify_asr_efi_embed_only_failure() {
     fi
 
     emit_warn "Apple asr completed APFS volume replication before host returned error 49197 (ENOTSUP) on legacy apfs.efi embed; verified complete APFS volumes on /dev/$post_synth."
+    # If bundled yes-apfs-efi-embed is available, embed official apfs.efi for 2013-2017 non-T2 Macs
+    local embed_tool="$SCRIPT_DIR/yes-apfs-efi-embed"
+    if [ -x "$embed_tool" ]; then
+        local phys_store
+        phys_store="$(/usr/sbin/diskutil apfs list "/dev/$post_synth" 2>/dev/null | /usr/bin/awk '/APFS Physical Store Disk:/ { for (i=1;i<=NF;i++) if ($i ~ /^disk[0-9]+s[0-9]+$/) { print $i; exit } }' || true)"
+        if [ -n "$phys_store" ]; then
+            local tmp_efi="/tmp/yes_rec_apfs_$$.efi"
+            local has_efi=0
+            local sys_mnt="" sys_was_mounted=1
+            sys_mnt="$(/usr/sbin/diskutil info "/dev/$sys_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+            if [ -z "$sys_mnt" ]; then
+                sys_was_mounted=0
+                /usr/sbin/diskutil mount readOnly "/dev/$sys_vol" >/dev/null 2>&1 || true
+                sys_mnt="$(/usr/sbin/diskutil info "/dev/$sys_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+            fi
+            if [ -n "$sys_mnt" ] && [ -f "$sys_mnt/usr/standalone/i386/apfs.efi" ]; then
+                /bin/cp -f "$sys_mnt/usr/standalone/i386/apfs.efi" "$tmp_efi" 2>/dev/null && has_efi=1
+            fi
+            if [ "$sys_was_mounted" -eq 0 ]; then
+                /usr/sbin/diskutil unmount "/dev/$sys_vol" >/dev/null 2>&1 || true
+            fi
+            if [ "$has_efi" -eq 0 ] && [ -f "/usr/standalone/i386/apfs.efi" ]; then
+                /bin/cp -f "/usr/standalone/i386/apfs.efi" "$tmp_efi" 2>/dev/null && has_efi=1
+            fi
+            if [ "$has_efi" -eq 1 ]; then
+                /usr/sbin/diskutil unmountDisk force "/dev/$post_synth" >/dev/null 2>&1 || true
+                /usr/sbin/diskutil unmount force "/dev/$phys_store" >/dev/null 2>&1 || true
+                /bin/sleep 1
+                if "$embed_tool" --device "/dev/r$phys_store" --efi "$tmp_efi" >/dev/null 2>&1; then
+                    emit_info "Embedded APFS EFI Jumpstart driver (apfs.efi) onto /dev/r$phys_store via yes-apfs-efi-embed."
+                fi
+                /bin/rm -f "$tmp_efi" 2>/dev/null || true
+            fi
+        fi
+    fi
     return 0
 }
 

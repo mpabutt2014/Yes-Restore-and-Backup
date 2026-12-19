@@ -560,6 +560,8 @@ nonisolated struct AppUpdateService: Sendable {
         let qMacdeploy = CommandExecutionService.shellQuote(currentAppURL.path + "/Contents/Resources/macdeploy.sh")
         let qRecovery = CommandExecutionService.shellQuote(currentAppURL.path + "/Contents/Resources/recovery_restore.sh")
         let qSysprep = CommandExecutionService.shellQuote(currentAppURL.path + "/Contents/Resources/sysprep.sh")
+        let qVdmHelper = CommandExecutionService.shellQuote(currentAppURL.path + "/Contents/Resources/yes-vdm-helper")
+        let qEfiHelper = CommandExecutionService.shellQuote(currentAppURL.path + "/Contents/Resources/yes-apfs-efi-embed")
 
         let swapScriptBody = """
         #!/bin/zsh -f
@@ -568,7 +570,7 @@ nonisolated struct AppUpdateService: Sendable {
         /bin/mv \(qCurrent) \(qBackup)
         if /usr/bin/ditto \(qNew) \(qCurrent); then
             /usr/bin/xattr -dr com.apple.quarantine \(qCurrent) 2>/dev/null || true
-            /bin/chmod +x \(qMacdeploy) \(qRecovery) \(qSysprep) 2>/dev/null || true
+            /bin/chmod +x \(qMacdeploy) \(qRecovery) \(qSysprep) \(qVdmHelper) \(qEfiHelper) 2>/dev/null || true
             /bin/rm -rf \(qBackup)
         else
             /bin/mv \(qBackup) \(qCurrent)

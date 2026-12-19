@@ -276,10 +276,9 @@ nonisolated struct PermissionManagerService: Sendable {
             var failures: [String] = []
 
             let driveURL = URL(fileURLWithPath: activeDrivePath)
+            // Never chmod files inside Bundle.main (preserves macOS codesign seal!).
+            // Only repair executable permissions on external imaging drive CLI launchers/scripts.
             let targets: [URL?] = [
-                Bundle.main.url(forResource: "macdeploy", withExtension: "sh"),
-                Bundle.main.url(forResource: "recovery_restore", withExtension: "sh"),
-                Bundle.main.url(forResource: "sysprep", withExtension: "sh"),
                 driveURL.appendingPathComponent("macdeploy"),
                 driveURL.appendingPathComponent("macdeploy.sh"),
                 driveURL.appendingPathComponent("recovery_restore.sh"),

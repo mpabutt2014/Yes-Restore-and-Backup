@@ -142,7 +142,8 @@ struct PermissionsView: View {
                             Label(controller.isConfiguringZeroPrompt ? "Revoking…" : "Revoke Access", systemImage: "xmark.shield")
                         }
                         .controlSize(.regular)
-                        .disabled(controller.isConfiguringZeroPrompt)
+                        .disabled(controller.isConfiguringZeroPrompt || controller.hasAnyActiveOperation)
+                        .help(controller.hasAnyActiveOperation ? "Wait for active jobs to complete before revoking Zero-Prompt access." : "Revoke Zero-Prompt root runner")
                     } else {
                         Button {
                             Task { await controller.enableZeroPromptAccess() }
@@ -179,8 +180,8 @@ struct PermissionsView: View {
                     setupStepBadge(
                         step: "3",
                         title: "USB Accessories: Always",
-                        done: true,
-                        actionTitle: "Privacy Settings"
+                        done: false,
+                        actionTitle: "Verify in Privacy Settings"
                     ) {
                         controller.openPrivacyAndSecuritySettings()
                     }
@@ -297,7 +298,7 @@ struct PermissionsView: View {
                         controller.pickDriveFolder()
                     }
                     .controlSize(.small)
-                    .disabled(controller.hasRunningJob)
+                    .disabled(controller.hasAnyActiveOperation)
                 }
 
                 if let settingsURL = item.systemSettingsURL {

@@ -6,7 +6,9 @@
 //
 
 import AppKit
+import Darwin
 import Foundation
+import os
 
 // MARK: - Apple Silicon OOBE & Clean User Data Models
 
@@ -478,24 +480,46 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
             return (1, "", error.localizedDescription)
         }
 
-        let deadline = Date().addingTimeInterval(timeout)
-        while proc.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
+        let outBox = OSAllocatedUnfairLock(initialState: Data())
+        let errBox = OSAllocatedUnfairLock(initialState: Data())
+        let readGroup = DispatchGroup()
+
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let d = outPipe.fileHandleForReading.readDataToEndOfFile()
+            outBox.withLock { $0 = d }
+            readGroup.leave()
         }
-        if proc.isRunning {
-            proc.terminate()
-            Thread.sleep(forTimeInterval: 0.1)
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let d = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errBox.withLock { $0 = d }
+            readGroup.leave()
         }
 
-        try? outPipe.fileHandleForWriting.close()
-        try? errPipe.fileHandleForWriting.close()
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        try? outPipe.fileHandleForReading.close()
-        try? errPipe.fileHandleForReading.close()
+        let exitSem = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            proc.waitUntilExit()
+            exitSem.signal()
+        }
+
+        var didTimeout = false
+        if exitSem.wait(timeout: .now() + timeout) == .timedOut {
+            didTimeout = true
+            proc.terminate()
+            if exitSem.wait(timeout: .now() + 1.0) == .timedOut && proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+                _ = exitSem.wait(timeout: .now() + 1.0)
+            }
+        }
+        _ = readGroup.wait(timeout: .now() + 2.0)
+
+        let outData = outBox.withLock { $0 }
+        let errData = errBox.withLock { $0 }
+        let exitCode: Int32 = proc.isRunning ? -15 : (didTimeout ? -15 : proc.terminationStatus)
 
         return (
-            proc.terminationStatus,
+            exitCode,
             String(data: outData, encoding: .utf8) ?? "",
             String(data: errData, encoding: .utf8) ?? ""
         )

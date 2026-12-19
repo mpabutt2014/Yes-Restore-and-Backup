@@ -36,6 +36,7 @@ final class AppleSiliconController {
 
     // Without-DFU Host OS Content Cache State
     var contentCacheStatus: ContentCacheStatus?
+    var contentCachePreflight: ContentCacheNetworkPreflight = .empty
     var isUpdatingContentCache: Bool = false
     var isManagingConfiguratorCache: Bool = false
     var cacheConsoleLines: [ConsoleLine] = []
@@ -143,6 +144,9 @@ final class AppleSiliconController {
         }
         self.hostPortInventory = portInv
         self.contentCacheStatus = cacheStatus
+        self.contentCachePreflight = await Task.detached(priority: .utility) {
+            AppleSiliconService.inspectContentCacheNetworkPreflight()
+        }.value
         syncSelectedVDMPort(from: portInv)
         self.isScanningDevices = false
         self.isScanningIPSWs = false
@@ -166,7 +170,9 @@ final class AppleSiliconController {
     private func syncSelectedVDMPort(from inv: HostVDMPortInventory) {
         let ports = inv.usbCPorts
         guard !ports.isEmpty else { return }
-        if ports.contains(where: { $0.rid == selectedVDMPortRID }) {
+        // Only stick to current selection if it exists AND is connected (or no other port is connected)
+        if let existing = ports.first(where: { $0.rid == selectedVDMPortRID }),
+           existing.isConnected || !ports.contains(where: \.isConnected) {
             return
         }
         if let ridZero = ports.first(where: { $0.rid == 0 && $0.isConnected }) {
@@ -184,8 +190,19 @@ final class AppleSiliconController {
 
     func runVDMAction(_ action: VDMActionKind) async {
         guard !isRunningVDMAction else { return }
+        guard !hasRunningJob else {
+            vdmStatusIsError = true
+            vdmStatusBanner = "Cannot send USB-PD VDM trigger while an Apple Silicon DFU restore/revive or IPSW download is active."
+            return
+        }
         postVDMPollTask?.cancel()
         isPollingPostVDM = false
+        let baselineDFUECIDs = Set(
+            devices
+                .filter { $0.bootState == .dfu }
+                .map { IntelT2DFUService.normalizeECID($0.ecid) }
+        )
+        let baselineUSBDFUCount = readiness?.nativeUSBDFUCount ?? 0
         isRunningVDMAction = true
         vdmStatusIsError = false
         vdmStatusBanner = action == .enterDFU
@@ -202,9 +219,13 @@ final class AppleSiliconController {
             return
         }
 
+        let peerNoAck = result.output.contains("[VDM_NO_ACK]")
+
         if action == .rebootTarget {
-            vdmStatusIsError = false
-            vdmStatusBanner = "Restart signal sent on Port RID \(selectedVDMPortRID). Target Mac is rebooting cleanly."
+            vdmStatusIsError = peerNoAck
+            vdmStatusBanner = peerNoAck
+                ? "Restart VDM transmitted on RID \(selectedVDMPortRID) without peer ACK — verify target DFU USB-C port."
+                : "Restart signal acknowledged on Port RID \(selectedVDMPortRID). Target Mac is rebooting cleanly."
             statusMessage = vdmStatusBanner
             try? await Task.sleep(for: .seconds(2))
             await refreshDevicesAndReadiness()
@@ -213,7 +234,9 @@ final class AppleSiliconController {
 
         // For DFU entry: immediately poll for up to 20s to catch fast-reboot M3/M4 targets
         vdmStatusIsError = false
-        vdmStatusBanner = "DFU signal sent! Waiting for target Mac to enumerate in True DFU (approve 'Allow accessory to connect?' if macOS prompts)..."
+        vdmStatusBanner = peerNoAck
+            ? "DFU VDM sent (no peer ACK yet) — polling 20s for new True DFU Mac (approve 'Allow accessory?' if macOS prompts)..."
+            : "DFU VDM acknowledged! Waiting for target Mac to enumerate in True DFU (approve 'Allow accessory to connect?' if macOS prompts)..."
         isPollingPostVDM = true
 
         postVDMPollTask = Task { [weak self] in
@@ -223,7 +246,10 @@ final class AppleSiliconController {
                 try? await Task.sleep(for: .milliseconds(1600))
                 if Task.isCancelled { break }
                 await self.refreshDevicesAndReadiness()
-                if self.hasAnyDeviceInTrueDFU {
+                let currentDFU = self.devices.filter { $0.bootState == .dfu }
+                let hasNewECID = currentDFU.contains { !baselineDFUECIDs.contains(IntelT2DFUService.normalizeECID($0.ecid)) }
+                let usbCountIncreased = (self.readiness?.nativeUSBDFUCount ?? 0) > baselineUSBDFUCount
+                if hasNewECID || usbCountIncreased || (baselineDFUECIDs.isEmpty && baselineUSBDFUCount == 0 && self.hasAnyDeviceInTrueDFU) {
                     self.isPollingPostVDM = false
                     self.vdmStatusIsError = false
                     self.vdmStatusBanner = "TRUE DFU READY — Target Apple Silicon Mac detected in True DFU mode."
@@ -288,7 +314,45 @@ final class AppleSiliconController {
     // MARK: - Without-DFU Host OS Content Cache Controls
 
     func refreshContentCacheStatus() async {
-        contentCacheStatus = await service.fetchContentCacheStatus()
+        async let statusTask = service.fetchContentCacheStatus()
+        async let preflightTask = Task.detached(priority: .utility) {
+            AppleSiliconService.inspectContentCacheNetworkPreflight()
+        }.value
+        let (st, pf) = await (statusTask, preflightTask)
+        contentCacheStatus = st
+        contentCachePreflight = pf
+    }
+
+    func bindContentCacheToInterface(_ iface: HostIPv4InterfaceInfo) async {
+        guard !isUpdatingContentCache else { return }
+        isUpdatingContentCache = true
+        cacheDidFail = false
+        cacheCurrentStep = "Binding Content Caching to \(iface.interfaceName) (\(iface.ipAddress)) & activating..."
+        appendCacheLine("=== \(cacheCurrentStep) ===")
+        let res = await service.bindContentCacheToInterface(iface)
+        appendCacheLine(res.success ? "[DONE] \(res.message)" : "[ERROR] \(res.message)")
+        cacheDidFail = !res.success
+        cacheLastResult = res.message
+        statusMessage = res.message
+        try? await Task.sleep(for: .milliseconds(800))
+        await refreshContentCacheStatus()
+        isUpdatingContentCache = false
+    }
+
+    func resetContentCacheConfigAndRetry() async {
+        guard !isUpdatingContentCache else { return }
+        isUpdatingContentCache = true
+        cacheDidFail = false
+        cacheCurrentStep = "Resetting Content Caching network config & retrying activation..."
+        appendCacheLine("=== \(cacheCurrentStep) ===")
+        let res = await service.resetContentCacheConfigAndRetry()
+        appendCacheLine(res.success ? "[DONE] \(res.message)" : "[ERROR] \(res.message)")
+        cacheDidFail = !res.success
+        cacheLastResult = res.message
+        statusMessage = res.message
+        try? await Task.sleep(for: .milliseconds(800))
+        await refreshContentCacheStatus()
+        isUpdatingContentCache = false
     }
 
     func toggleContentCache() async {
@@ -296,6 +360,14 @@ final class AppleSiliconController {
         isUpdatingContentCache = true
         cacheDidFail = false
         let currentlyActivated = contentCacheStatus?.activated ?? false
+        if !currentlyActivated {
+            contentCachePreflight = await Task.detached(priority: .utility) {
+                AppleSiliconService.inspectContentCacheNetworkPreflight()
+            }.value
+            if let warn = contentCachePreflight.summaryWarning {
+                appendCacheLine("[PREFLIGHT WARNING] \(warn)")
+            }
+        }
         cacheCurrentStep = currentlyActivated ? "Stopping Apple Content Caching..." : "Activating Apple Content Caching..."
         appendCacheLine("=== \(cacheCurrentStep) ===")
         let res = currentlyActivated

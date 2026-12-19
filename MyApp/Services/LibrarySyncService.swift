@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import os
 
 nonisolated struct LibrarySyncService: Sendable {
     static let defaultHostReserveBytes: Int64 = 25 * 1_073_741_824  // 25 GB Host boot SSD safety reserve
@@ -647,7 +648,6 @@ nonisolated struct LibrarySyncService: Sendable {
     // MARK: - Deduplicated Append-Only Audit History CSV Merge
 
     nonisolated static func mergeAuditHistoryCSV(hostRoot: URL, driveRoot: URL) -> Int {
-        let fm = FileManager.default
         let hostCSV = hostRoot.appendingPathComponent("logs/restore_history.csv")
         let driveCSV = driveRoot.appendingPathComponent("logs/restore_history.csv")
 
@@ -674,19 +674,32 @@ nonisolated struct LibrarySyncService: Sendable {
                 merged.append(entry)
             }
         }
-        merged.sort { $0.timestamp < $1.timestamp }
+        let isoParser = ISO8601DateFormatter()
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        func parsedDate(_ ts: String) -> Date? {
+            isoFrac.date(from: ts) ?? isoParser.date(from: ts)
+        }
+        merged.sort { lhs, rhs in
+            if let ld = parsedDate(lhs.timestamp), let rd = parsedDate(rhs.timestamp), ld != rd {
+                return ld < rd
+            }
+            return lhs.timestamp < rhs.timestamp
+        }
 
         let newForHost = merged.filter { !hostKeys.contains(key($0)) }.count
         let newForDrive = merged.filter { !driveKeys.contains(key($0)) }.count
         guard newForHost > 0 || newForDrive > 0 else { return 0 }
 
         let csvText = AuditAndSyncService.formatAuditCSV(entries: merged)
-        for targetCSV in [hostCSV, driveCSV] {
-            do {
-                try fm.createDirectory(at: targetCSV.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try csvText.write(to: targetCSV, atomically: true, encoding: .utf8)
-            } catch {
-                // Non-fatal if one side is read-only
+        AuditAndSyncService.csvAppendLock.withLock {
+            for targetCSV in [hostCSV, driveCSV] {
+                do {
+                    try FileManager.default.createDirectory(at: targetCSV.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try csvText.write(to: targetCSV, atomically: true, encoding: .utf8)
+                } catch {
+                    // Non-fatal if one side is read-only
+                }
             }
         }
         return newForHost + newForDrive

@@ -10,7 +10,7 @@ import os
 import UserNotifications
 
 nonisolated struct AuditAndSyncService: Sendable {
-    private static let csvAppendLock = OSAllocatedUnfairLock()
+    static let csvAppendLock = OSAllocatedUnfairLock()
     private static var supportsUserNotifications: Bool {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
     }
@@ -80,6 +80,12 @@ nonisolated struct AuditAndSyncService: Sendable {
                 if !entry.mode.localizedCaseInsensitiveContains("recovery") { return false }
             case .backup:
                 if !entry.mode.localizedCaseInsensitiveContains("backup") { return false }
+            case .intelT2DFU:
+                let m = entry.mode.lowercased()
+                if !(m.contains("t2") || m.contains("bridgeos") || m.contains("intel_t2")) { return false }
+            case .appleSiliconDFU:
+                let m = entry.mode.lowercased()
+                if !(m.contains("m_series") || m.contains("apple_silicon") || m.contains("dfu_restore") || m.contains("dfu_revive") || m.contains("oobe")) || m.contains("t2") { return false }
             }
 
             if dateFilter != .allTime {

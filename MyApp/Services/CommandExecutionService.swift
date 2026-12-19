@@ -490,6 +490,7 @@ actor CommandExecutionService {
         let logSnapshot = jobLogURLs
         let exitSnapshot = jobExitURLs
         let offsetsLock = OSAllocatedUnfairLock(initialState: [UUID: UInt64]())
+        let partialBuffersLock = OSAllocatedUnfairLock(initialState: [UUID: String]())
 
         let drainBatchLogs: @Sendable () -> Void = {
             for spec in specs {
@@ -501,16 +502,36 @@ actor CommandExecutionService {
                     try? handle.close()
                     if !data.isEmpty {
                         offsetsLock.withLock { $0[spec.jobID] = off + UInt64(data.count) }
-                        if let chunk = String(data: data, encoding: .utf8) {
-                            for line in chunk.components(separatedBy: .newlines) where !line.isEmpty {
-                                onEvent(spec.jobID, EngineStreamEvent.parse(line: line))
+                        let chunk = String(decoding: data, as: UTF8.self)
+                        let completedLines: [String] = partialBuffersLock.withLock { buffers in
+                            let combined = (buffers[spec.jobID] ?? "") + chunk
+                            let normalized = combined.replacingOccurrences(of: "\r\n", with: "\n")
+                            var parts = normalized.components(separatedBy: "\n")
+                            if normalized.hasSuffix("\n") {
+                                buffers[spec.jobID] = ""
+                                if parts.last == "" { parts.removeLast() }
+                            } else {
+                                buffers[spec.jobID] = parts.popLast() ?? ""
                             }
+                            return parts
+                        }
+                        for line in completedLines where !line.isEmpty {
+                            onEvent(spec.jobID, EngineStreamEvent.parse(line: line))
                         }
                     }
                 }
                 if let exitURL = exitSnapshot[spec.jobID],
                    FileManager.default.fileExists(atPath: exitURL.path),
                    let raw = try? String(contentsOf: exitURL, encoding: .utf8) {
+                    // Flush any final unterminated line before marking finished
+                    let trailing: String = partialBuffersLock.withLock { buffers in
+                        let rem = buffers[spec.jobID] ?? ""
+                        buffers[spec.jobID] = ""
+                        return rem
+                    }
+                    if !trailing.isEmpty {
+                        onEvent(spec.jobID, EngineStreamEvent.parse(line: trailing))
+                    }
                     let code = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1
                     markFinishedOnce(spec.jobID, code)
                 }
@@ -544,6 +565,8 @@ actor CommandExecutionService {
         process.standardOutput = FileHandle.nullDevice
         process.standardError = errPipe
         batchProcesses[batchID] = process
+        let errBox = OSAllocatedUnfairLock(initialState: Data())
+        let errReadDone = DispatchGroup()
 
         let batchExit: Int32 = await withCheckedContinuation { continuation in
             let resumed = OSAllocatedUnfairLock(initialState: false)
@@ -559,8 +582,8 @@ actor CommandExecutionService {
             }
 
             process.terminationHandler = { [weak self] proc in
-                let errData = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
-                try? errPipe.fileHandleForReading.close()
+                _ = errReadDone.wait(timeout: .now() + 2.0)
+                let errData = errBox.withLock { $0 }
                 if proc.terminationStatus != 0,
                    let errStr = String(data: errData, encoding: .utf8) {
                     let hasFileBytes = logSnapshot.values.contains { url in
@@ -587,6 +610,13 @@ actor CommandExecutionService {
                 }
                 try? inPipe?.fileHandleForWriting.close()
                 try? errPipe.fileHandleForWriting.close()
+                errReadDone.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    let data = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+                    try? errPipe.fileHandleForReading.close()
+                    errBox.withLock { $0 = data }
+                    errReadDone.leave()
+                }
             } catch {
                 try? inPipe?.fileHandleForWriting.close()
                 try? errPipe.fileHandleForWriting.close()

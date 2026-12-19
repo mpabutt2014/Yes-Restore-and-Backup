@@ -92,11 +92,15 @@ nonisolated enum IntelTDMModelDetector {
         "MAC-E7203C0F68AA0004": "MacBookPro16,3",
         "MAC-A61BADE1FDAD7B05": "MacBookPro16,4",
 
-        // MacBook 12-inch (2016–2017)
+        // MacBook 12-inch (2015–2017)
+        "MAC-BE0E8AC46FE800CC": "MacBook8,1",
         "MAC-9AE82516C7C6B903": "MacBook9,1",
         "MAC-EE2EBD4B90B839A8": "MacBook10,1",
 
-        // iMac & iMac Pro (2015–2020)
+        // iMac & iMac Pro (2014–2020)
+        "MAC-81E3E92DD6088272": "iMac14,4",
+        "MAC-42FD25EABCABB274": "iMac15,1",
+        "MAC-FA842E06C61E91C5": "iMac15,1",
         "MAC-A369DDC4E67F1C45": "iMac16,1",
         "MAC-FFE5EF870D7BA81A": "iMac16,2",
         "MAC-B809C3757DA9BB8D": "iMac17,1",
@@ -172,8 +176,8 @@ nonisolated enum IntelTDMModelDetector {
         "MBP141": "MacBookPro14,1", "MBP142": "MacBookPro14,2", "MBP143": "MacBookPro14,3",
         "MBP151": "MacBookPro15,1", "MBP152": "MacBookPro15,2", "MBP153": "MacBookPro15,3", "MBP154": "MacBookPro15,4",
         "MBP161": "MacBookPro16,1", "MBP162": "MacBookPro16,2", "MBP163": "MacBookPro16,3", "MBP164": "MacBookPro16,4",
-        "MB91": "MacBook9,1", "MB101": "MacBook10,1",
-        "IM161": "iMac16,1", "IM162": "iMac16,2", "IM171": "iMac17,1",
+        "MB81": "MacBook8,1", "MB91": "MacBook9,1", "MB101": "MacBook10,1",
+        "IM144": "iMac14,4", "IM151": "iMac15,1", "IM161": "iMac16,1", "IM162": "iMac16,2", "IM171": "iMac17,1",
         "IM181": "iMac18,1", "IM182": "iMac18,2", "IM183": "iMac18,3",
         "IM191": "iMac19,1", "IM192": "iMac19,2", "IM201": "iMac20,1", "IM202": "iMac20,2",
         "IMP11": "iMacPro1,1",
@@ -206,11 +210,11 @@ nonisolated enum IntelTDMModelDetector {
         AppleANumberEntry(aNumber: "A2141", modelIdentifiers: ["MacBookPro16,1", "MacBookPro16,4"], summary: "MacBook Pro 16-inch (2019, T2)"),
 
         // MacBook 12-inch
-        AppleANumberEntry(aNumber: "A1534", modelIdentifiers: ["MacBook10,1", "MacBook9,1"], summary: "MacBook 12-inch Retina (2016–2017)"),
+        AppleANumberEntry(aNumber: "A1534", modelIdentifiers: ["MacBook10,1", "MacBook9,1", "MacBook8,1"], summary: "MacBook 12-inch Retina (2015–2017)"),
 
         // iMac & iMac Pro
-        AppleANumberEntry(aNumber: "A1418", modelIdentifiers: ["iMac18,2", "iMac18,1", "iMac16,2", "iMac16,1"], summary: "iMac 21.5-inch (2015–2017)"),
-        AppleANumberEntry(aNumber: "A1419", modelIdentifiers: ["iMac18,3", "iMac17,1"], summary: "iMac 27-inch Retina 5K (2015–2017)"),
+        AppleANumberEntry(aNumber: "A1418", modelIdentifiers: ["iMac18,2", "iMac18,1", "iMac16,2", "iMac16,1", "iMac14,4"], summary: "iMac 21.5-inch (2014–2017)"),
+        AppleANumberEntry(aNumber: "A1419", modelIdentifiers: ["iMac18,3", "iMac17,1", "iMac15,1"], summary: "iMac 27-inch Retina 5K (2014–2017)"),
         AppleANumberEntry(aNumber: "A2116", modelIdentifiers: ["iMac19,2"], summary: "iMac 21.5-inch Retina 4K (2019)"),
         AppleANumberEntry(aNumber: "A2115", modelIdentifiers: ["iMac20,1", "iMac20,2", "iMac19,1"], summary: "iMac 27-inch Retina 5K (2019–2020)"),
         AppleANumberEntry(aNumber: "A1862", modelIdentifiers: ["iMacPro1,1"], summary: "iMac Pro 27-inch (2017, T2)"),
@@ -426,6 +430,7 @@ nonisolated enum IntelTDMModelDetector {
         if s.contains("macbook") && s.contains("12-inch") {
             if s.contains("2017") { return "MacBook10,1" }
             if s.contains("2016") { return "MacBook9,1" }
+            if s.contains("2015") { return "MacBook8,1" }
         }
 
         if s.contains("imac pro") {
@@ -441,9 +446,14 @@ nonisolated enum IntelTDMModelDetector {
                 return "iMac18,1"
             }
             if s.contains("2015") {
+                if (s.contains("mid 2015") || s.contains("mid-2015")) && (s.contains("27-inch") || s.contains("5k")) { return "iMac15,1" }
                 if s.contains("27-inch") || s.contains("5k") { return "iMac17,1" }
                 if s.contains("4k") { return "iMac16,2" }
                 return "iMac16,1"
+            }
+            if s.contains("2014") {
+                if s.contains("27-inch") || s.contains("5k") { return "iMac15,1" }
+                return "iMac14,4"
             }
         }
 
@@ -935,7 +945,7 @@ nonisolated enum IntelTDMModelDetector {
             return nil
         }
         var foundModels: Set<String> = []
-        var foundSerial: String?
+        var foundSerials: Set<String> = []
 
         func walk(_ node: [String: Any]) {
             let name = (node["_name"] as? String) ?? ""
@@ -949,12 +959,11 @@ nonisolated enum IntelTDMModelDetector {
                 if let found = extractUniqueSingleModel(from: String(describing: shallowCopy), excludingModels: excludingModels) {
                     foundModels.insert(found.model)
                 }
-                if foundSerial == nil,
-                   let sn = node["serial_num"] as? String,
+                if let sn = node["serial_num"] as? String,
                    sn.count >= 10 && sn.count <= 14,
                    sn.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
                    sn.uppercased() != HostMachineProtection.hostSerialNumber.uppercased() {
-                    foundSerial = sn
+                    foundSerials.insert(sn.uppercased())
                 }
             }
             if let children = node["_items"] as? [[String: Any]] {
@@ -968,11 +977,13 @@ nonisolated enum IntelTDMModelDetector {
             walk(item)
         }
 
+        // Parallel-safe: only accept USB TDM model or serial when exactly ONE target exists on the USB bus
         let resolvedModel = foundModels.count == 1 ? foundModels.first : nil
-        if resolvedModel != nil || foundSerial != nil {
+        let resolvedSerial = foundSerials.count == 1 ? foundSerials.first : nil
+        if resolvedModel != nil || resolvedSerial != nil {
             return IntelTDMDetectionResult(
                 modelIdentifier: resolvedModel,
-                serialNumber: foundSerial,
+                serialNumber: resolvedSerial,
                 source: resolvedModel != nil ? "USB Target Disk Mode Bus" : nil,
                 confidence: resolvedModel != nil ? .verifiedHardwareBus : .none
             )

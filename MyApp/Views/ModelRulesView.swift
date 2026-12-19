@@ -225,15 +225,19 @@ struct ModelRulesView: View {
                     if !controller.images.isEmpty {
                         Divider()
                         ForEach(controller.images) { img in
+                            let compat = ModelImageCompatibilityStatus.evaluate(image: img, model: model)
                             Button {
                                 Task { await controller.setOverride(imageName: img.fileName, forModelID: model.modelIdentifier) }
                             } label: {
                                 if overrideName == img.fileName {
                                     Label("\(img.fileName) (\(img.displayOS))", systemImage: "checkmark")
+                                } else if compat.isIncompatible {
+                                    Text("⊘ \(img.fileName) (\(img.displayOS) — Incompatible)")
                                 } else {
                                     Text("\(img.fileName) (\(img.displayOS))")
                                 }
                             }
+                            .disabled(compat.isIncompatible)
                         }
                     }
                 } label: {

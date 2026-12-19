@@ -28,7 +28,6 @@ struct AppleSiliconRestoreView: View {
     @State private var showingSavedLogsSheet: Bool = false
     @State private var remoteSSHHost: String = ""
     @State private var remoteSSHUser: String = ""
-    @State private var pendingDeleteLocalUser: AppleSiliconLocalUserInfo?
     @State private var liveHeroScrollTrigger: Int = 0
     @State private var pendingCancelJob: AppleSiliconJobState?
     @State private var showingCancelAllConfirm: Bool = false
@@ -44,6 +43,11 @@ struct AppleSiliconRestoreView: View {
     private var selectedLocalIPSW: IPSWImageInfo? {
         guard selectedIPSWID != "__APPLE_LATEST__" else { return nil }
         return mSeries.localIPSWs.first(where: { $0.id == selectedIPSWID })
+    }
+
+    private var selectedHasIPSWMismatch: Bool {
+        guard let ipsw = selectedLocalIPSW else { return false }
+        return selectedDevices.contains { ipsw.supports(deviceType: $0.deviceType) == false }
     }
 
     private var filteredGuideModels: [AppleSiliconMacModel] {
@@ -125,26 +129,6 @@ struct AppleSiliconRestoreView: View {
         .sheet(isPresented: $showingSavedLogsSheet) {
             SavedJobLogsSheet(controller: controller)
         }
-        .alert(
-            "Remove Secondary User Account?",
-            isPresented: Binding(
-                get: { pendingDeleteLocalUser != nil },
-                set: { if !$0 { pendingDeleteLocalUser = nil } }
-            ),
-            presenting: pendingDeleteLocalUser
-        ) { user in
-            Button("Cancel", role: .cancel) { pendingDeleteLocalUser = nil }
-            Button("Delete '\(user.username)' & Home Folder", role: .destructive) {
-                let target = user
-                pendingDeleteLocalUser = nil
-                Task {
-                    await mSeries.deleteExtraLocalUser(target, drivePath: controller.activeDrivePath)
-                    await controller.refreshSavedJobLogs()
-                }
-            }
-        } message: { user in
-            Text("This runs Apple's native sysadminctl -deleteUser to remove '\(user.username)' and its home folder (\(user.homePath)) while preserving Apple Silicon Secure Enclave Volume Ownership.")
-        }
         .task {
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                 await mSeries.refreshAll(drivePath: controller.activeDrivePath)
@@ -190,7 +174,7 @@ struct AppleSiliconRestoreView: View {
                         operation: .dfuRestore,
                         ipsw: ipsw,
                         drivePath: controller.activeDrivePath,
-                        dryRun: false,
+                        dryRun: controller.dryRunMode,
                         onAuditUpdated: { await controller.refreshAuditLogs() }
                     )
                 }
@@ -222,7 +206,7 @@ struct AppleSiliconRestoreView: View {
                         operation: .dfuRevive,
                         ipsw: ipsw,
                         drivePath: controller.activeDrivePath,
-                        dryRun: false,
+                        dryRun: controller.dryRunMode,
                         onAuditUpdated: { await controller.refreshAuditLogs() }
                     )
                 }
@@ -264,6 +248,9 @@ struct AppleSiliconRestoreView: View {
             Button("Cancel", role: .cancel) { pendingDeleteIPSW = nil }
             Button("Delete", role: .destructive) {
                 if let ipsw = pendingDeleteIPSW {
+                    if selectedIPSWID == ipsw.id {
+                        selectedIPSWID = "__APPLE_LATEST__"
+                    }
                     pendingDeleteIPSW = nil
                     Task { await mSeries.deleteIPSW(ipsw, drivePath: controller.activeDrivePath) }
                 }
@@ -299,6 +286,10 @@ struct AppleSiliconRestoreView: View {
             }
 
             Spacer()
+
+            Toggle("Dry-Run", isOn: $controller.dryRunMode)
+                .toggleStyle(.switch)
+                .controlSize(.small)
 
             Button {
                 Task { await mSeries.refreshAll(drivePath: controller.activeDrivePath) }
@@ -537,7 +528,11 @@ struct AppleSiliconRestoreView: View {
         let r = mSeries.readiness
         return GroupBox {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 195), spacing: 8, alignment: .leading)],
+                    alignment: .leading,
+                    spacing: 8
+                ) {
                     statusPill(
                         ok: r?.isCfgutilReady ?? false,
                         okText: r?.cfgutilVersion ?? "cfgutil Ready",
@@ -564,7 +559,6 @@ struct AppleSiliconRestoreView: View {
                         badText: (r?.isAppleSiliconHost ?? false) ? "VDM Helper Missing" : "Intel Host (Manual DFU Only)"
                     )
                 }
-                .fixedSize(horizontal: false, vertical: true)
 
                 if r?.isCfgutilReady == false {
                     HStack(spacing: 10) {
@@ -938,7 +932,7 @@ struct AppleSiliconRestoreView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.indigo)
-                        .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction)
+                        .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction || mSeries.hasRunningJob)
                     }
                     .padding(10)
                     .background(Color.indigo.opacity(0.06))
@@ -1136,24 +1130,43 @@ struct AppleSiliconRestoreView: View {
                         .clipShape(Capsule())
                 }
 
+                if selectedHasIPSWMismatch {
+                    Label(
+                        "Selected local IPSW does not list one or more selected M-Series models in BuildManifest.plist. Pick a newer UniversalMac IPSW or switch to 'Apple Latest Signed macOS' before restoring.",
+                        systemImage: "xmark.octagon.fill"
+                    )
+                    .font(.caption.bold())
+                    .foregroundStyle(.red)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
                 HStack(spacing: 10) {
                     Button {
                         showingRestoreConfirm = true
                     } label: {
-                        Label("DFU Restore (Clean OS + Hello Screen)", systemImage: "arrow.triangle.2.circlepath.circle.fill")
+                        Label(
+                            controller.dryRunMode ? "Dry-Run DFU Restore" : "DFU Restore (Clean OS + Hello Screen)",
+                            systemImage: "arrow.triangle.2.circlepath.circle.fill"
+                        )
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .disabled(selectedDevices.isEmpty || mSeries.readiness?.isCfgutilReady != true)
+                    .tint(controller.dryRunMode ? .orange : .red)
+                    .disabled(selectedDevices.isEmpty || selectedHasIPSWMismatch || (!controller.dryRunMode && mSeries.readiness?.isCfgutilReady != true))
 
                     Button {
                         showingReviveConfirm = true
                     } label: {
-                        Label("DFU Revive (Repair Firmware Only)", systemImage: "wand.and.stars")
+                        Label(
+                            controller.dryRunMode ? "Dry-Run DFU Revive" : "DFU Revive (Repair Firmware Only)",
+                            systemImage: "wand.and.stars"
+                        )
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.indigo)
-                    .disabled(selectedDevices.isEmpty || mSeries.readiness?.isCfgutilReady != true)
+                    .disabled(selectedDevices.isEmpty || selectedHasIPSWMismatch || (!controller.dryRunMode && mSeries.readiness?.isCfgutilReady != true))
 
                     Button {
                         let targets = selectedDevices
@@ -1321,7 +1334,7 @@ struct AppleSiliconRestoreView: View {
                                     .buttonStyle(.borderedProminent)
                                     .tint(.indigo)
                                     .controlSize(.small)
-                                    .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction)
+                                    .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction || mSeries.hasRunningJob)
 
                                     Button {
                                         Task { await mSeries.runVDMAction(.rebootTarget) }
@@ -1331,7 +1344,7 @@ struct AppleSiliconRestoreView: View {
                                     .buttonStyle(.bordered)
                                     .tint(.orange)
                                     .controlSize(.small)
-                                    .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction)
+                                    .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction || mSeries.hasRunningJob)
                                 }
                             }
                             .padding(10)
@@ -1701,6 +1714,9 @@ struct AppleSiliconRestoreView: View {
                     .foregroundStyle(.red)
                 }
 
+                let isSelfTarget = HostMachineProtection.isHostSelfTargetAddress(remoteSSHHost)
+                let sshDisabled = remoteSSHHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSelfTarget
+
                 HStack(spacing: 10) {
                     Button {
                         Task {
@@ -1711,7 +1727,7 @@ struct AppleSiliconRestoreView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.indigo)
-                    .disabled(remoteSSHHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || mSeries.isRunningOOBE)
+                    .disabled(sshDisabled || mSeries.isRunningOOBE)
 
                     Button {
                         Task {
@@ -1727,7 +1743,7 @@ struct AppleSiliconRestoreView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.orange)
-                    .disabled(remoteSSHHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || mSeries.isRunningOOBE)
+                    .disabled(sshDisabled || mSeries.isRunningOOBE)
 
                     Button {
                         AppleSiliconOOBEService.openInteractiveSSHTerminal(
@@ -1739,7 +1755,7 @@ struct AppleSiliconRestoreView: View {
                         Label("Interactive SSH Terminal (Password)", systemImage: "terminal")
                     }
                     .buttonStyle(.bordered)
-                    .disabled(remoteSSHHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(sshDisabled)
 
                     Spacer()
 
@@ -1799,35 +1815,114 @@ struct AppleSiliconRestoreView: View {
 
     private var hostContentCacheCard: some View {
         let cache = mSeries.contentCacheStatus
+        let preflight = mSeries.contentCachePreflight
+        let lifecycle = cache?.lifecycleState ?? .inactive
+        let bridgesText: String = {
+            let names = cache?.activeBridgeInterfaces ?? []
+            if !names.isEmpty {
+                return "Bridge Active (\(names.joined(separator: ", ")))"
+            }
+            return "Bridge Idle (Enable Internet Sharing)"
+        }()
+
         return GroupBox {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Turn this Host Mac into a local Apple macOS Recovery Cache Server (built-in Apple AssetCacheManagerUtil). When you reinstall macOS without DFU over Thunderbolt/USB-C or Ethernet, the target Mac downloads the ~15 GB macOS OS directly from this Host at local Gigabit/Thunderbolt speed — zero USB installer and zero .app installer needed.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                if let err = cache?.errorMessage {
-                    Label(err, systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-
-                // Live Status Pills
-                HStack(spacing: 10) {
-                    statusPill(
-                        ok: (cache?.activated ?? false) && (cache?.active ?? false),
-                        okText: "Cache Active (Port \(cache?.port ?? 0))",
-                        badText: (cache?.activated ?? false) ? "Cache Starting…" : "Content Cache Inactive"
-                    )
+                // 4-State Live Status Pills (Active / Starting / Registration Failed / Inactive)
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 220), spacing: 8, alignment: .leading)],
+                    alignment: .leading,
+                    spacing: 8
+                ) {
+                    contentCacheLifecyclePill(lifecycle: lifecycle, port: cache?.port ?? 0, code: cache?.registrationResponseCode)
                     statusPill(
                         ok: cache?.localSubnetsOnly == false,
                         okText: "Thunderbolt Bridge NAT Fixed",
-                        badText: "LocalSubnetsOnly = true (Blocks Thunderbolt Bridge!)"
+                        badText: "LocalSubnetsOnly = true (Blocks Bridge!)"
                     )
                     statusPill(
                         ok: cache?.thunderboltBridgeActive ?? false,
-                        okText: "Internet Sharing Bridge (bridge100) Active",
-                        badText: "bridge100 Idle (Enable Internet Sharing)"
+                        okText: bridgesText,
+                        badText: bridgesText
                     )
+                }
+
+                // Live Registration / Network Preflight Diagnostic Callout + 1-Click Recovery
+                if let diag = cache?.humanReadableDiagnosis ?? preflight.summaryWarning {
+                    let isFailure = (lifecycle == .registrationFailed) || preflight.hasPublicAddressMismatchRisk
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: isFailure ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(isFailure ? .red : .orange)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(lifecycle == .registrationFailed
+                                     ? "Apple Content Caching Registration Failed (Fixes Code=60 Timeout)"
+                                     : "Network Preflight Notice (Apple Content Caching)")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(isFailure ? .red : .orange)
+                                Text(diag)
+                                    .font(.caption)
+                                    .textSelection(.enabled)
+                                if let pub = cache?.publicAddress, !pub.isEmpty {
+                                    Text("Detected Public IP: \(pub)\(cache?.configuredInterface.map { " • Bound Interface: \($0)" } ?? "")")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            if let recIface = preflight.recommendedBindInterface {
+                                Button {
+                                    Task { await mSeries.bindContentCacheToInterface(recIface) }
+                                } label: {
+                                    Label(
+                                        "Bind to \(recIface.interfaceName) (\(recIface.ipAddress)) & Retry",
+                                        systemImage: "link.circle.fill"
+                                    )
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.green)
+                                .controlSize(.small)
+                                .disabled(mSeries.isUpdatingContentCache)
+                            }
+
+                            Button {
+                                Task { await mSeries.resetContentCacheConfigAndRetry() }
+                            } label: {
+                                Label("Reset Config & Retry", systemImage: "arrow.counterclockwise.circle")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(mSeries.isUpdatingContentCache)
+
+                            if preflight.recommendedBindInterface == nil {
+                                Button {
+                                    mSeries.openInternetSharingSettings()
+                                } label: {
+                                    Label("Enable Internet Sharing (Creates bridge100)", systemImage: "network.badge.shield.half.filled")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.indigo)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background((isFailure ? Color.red : Color.orange).opacity(0.09))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke((isFailure ? Color.red : Color.orange).opacity(0.3), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                } else if let err = cache?.errorMessage {
+                    Label(err, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
 
                 // Metrics Row
@@ -1839,10 +1934,15 @@ struct AppleSiliconRestoreView: View {
                         metricTile(title: "Downloaded Once", value: cache.formattedBytesFromOrigin)
                     }
 
-                    Text("Cache Storage Path: \(cache.cachePath)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
+                    HStack(spacing: 12) {
+                        Text("Cache Storage Path: \(cache.cachePath)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        if let iface = cache.configuredInterface, !iface.isEmpty {
+                            pill("Interface: \(iface)", color: .blue)
+                        }
+                    }
                 }
 
                 // Action Buttons
@@ -1909,6 +2009,33 @@ struct AppleSiliconRestoreView: View {
                 pill("ZERO USB • ZERO .APP", color: .green)
             }
         }
+    }
+
+    private func contentCacheLifecyclePill(lifecycle: ContentCacheLifecycleState, port: Int, code: Int?) -> some View {
+        let (icon, label, color): (String, String, Color) = {
+            switch lifecycle {
+            case .active:
+                return ("checkmark.circle.fill", "Cache Active (Port \(port))", .green)
+            case .starting:
+                return ("hourglass.circle.fill", "Cache Starting…", .orange)
+            case .registrationFailed:
+                let suffix = code.map { " (HTTP \($0))" } ?? ""
+                return ("xmark.octagon.fill", "Registration Failed\(suffix)", .red)
+            case .inactive:
+                return ("pause.circle.fill", "Content Cache Inactive", .secondary)
+            }
+        }()
+        return HStack(spacing: 5) {
+            Image(systemName: icon)
+                .foregroundStyle(color)
+            Text(label)
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(color.opacity(0.12))
+        .clipShape(Capsule())
     }
 
     private var withoutDFUWorkflowACard: some View {

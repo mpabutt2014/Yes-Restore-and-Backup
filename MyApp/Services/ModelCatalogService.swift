@@ -53,19 +53,21 @@ nonisolated struct ModelCatalogService: Sendable {
         in images: [OSImageItem],
         overrides: [String: String] = [:]
     ) -> ResolvedImageMatch? {
-        // 1. Explicit technician override
+        // 1. Explicit technician override (must also satisfy Zero-⊘ OS ceiling & floor checks)
         if let customName = overrides[model.modelIdentifier],
            !customName.isEmpty,
-           let matched = images.first(where: { $0.fileName == customName }) {
+           let matched = images.first(where: { $0.fileName == customName }),
+           matched.isIntelVerified,
+           !ModelImageCompatibilityStatus.evaluate(image: matched, model: model).isIncompatible {
             return ResolvedImageMatch(image: matched, quality: .customOverride)
         }
 
-        // 2. Highest available compatible Intel-verified image (manifest OR inferred OS major <= latestOSMajor)
+        // 2. Highest available compatible Intel-verified image (enforcing both OS ceiling AND minimum hardware floor)
         let compatible = images
             .filter { item in
                 item.isIntelVerified
                     && item.effectiveOSMajor > 0
-                    && item.effectiveOSMajor <= model.latestOSMajor
+                    && !ModelImageCompatibilityStatus.evaluate(image: item, model: model).isIncompatible
             }
             .sorted { lhs, rhs in
                 if lhs.effectiveOSMajor != rhs.effectiveOSMajor {
@@ -96,20 +98,24 @@ nonisolated struct ModelCatalogService: Sendable {
             return ResolvedImageMatch(image: best, quality: quality)
         }
 
-        // 3. Legacy filename hints (Intel-verified only, for custom-named DMGs without version tokens)
+        // 3. Legacy filename hints (Intel-verified + Zero-⊘ compatible)
         for hint in model.legacyImageHints {
             if let match = images.first(where: {
-                $0.isIntelVerified && $0.fileName.caseInsensitiveCompare(hint) == .orderedSame
+                $0.isIntelVerified
+                    && $0.fileName.caseInsensitiveCompare(hint) == .orderedSame
+                    && !ModelImageCompatibilityStatus.evaluate(image: $0, model: model).isIncompatible
             }) {
                 return ResolvedImageMatch(image: match, quality: .legacyHint)
             }
         }
 
-        // 4. Case-insensitive OS name match (normalized across spaces, underscores, and hyphens)
+        // 4. Case-insensitive OS name match (normalized across spaces, underscores, and hyphens + Zero-⊘ compatible)
         let compactOS = Self.compactToken(model.latestOSName)
         if !compactOS.isEmpty,
            let match = images.first(where: {
-               $0.isIntelVerified && Self.compactToken($0.fileName).contains(compactOS)
+               $0.isIntelVerified
+                   && Self.compactToken($0.fileName).contains(compactOS)
+                   && !ModelImageCompatibilityStatus.evaluate(image: $0, model: model).isIncompatible
            }) {
             return ResolvedImageMatch(image: match, quality: .osNameMatch)
         }
@@ -122,7 +128,7 @@ nonisolated struct ModelCatalogService: Sendable {
             return ver
         }
         // Extract dotted version from filename if present (e.g., Ventura_13.7.8.dmg or Intel_macOS_15_15.4.1.dmg)
-        if let regex = try? NSRegularExpression(pattern: #"(?:^|[^0-9])((?:26|15|14|13|12|11)\.[0-9]+(?:\.[0-9]+)?)(?:[^0-9]|$)"#),
+        if let regex = try? NSRegularExpression(pattern: #"(?:^|[^0-9])((?:2[6-9]|15|14|13|12|11|10)\.[0-9]+(?:\.[0-9]+)?)(?:[^0-9]|$)"#),
            let match = regex.firstMatch(in: item.fileName, range: NSRange(item.fileName.startIndex..., in: item.fileName)),
            match.numberOfRanges > 1,
            let range = Range(match.range(at: 1), in: item.fileName) {
@@ -151,6 +157,9 @@ nonisolated struct ModelCatalogService: Sendable {
         if lower.contains("ventura") { return ("Ventura", 13) }
         if lower.contains("monterey") { return ("Monterey", 12) }
         if compact.contains("bigsur") { return ("Big Sur", 11) }
+        if lower.contains("catalina") || lower.contains("10.15") { return ("Catalina", 10) }
+        if lower.contains("mojave") || lower.contains("10.14") { return ("Mojave", 10) }
+        if compact.contains("highsierra") || lower.contains("10.13") { return ("High Sierra", 10) }
 
         // 2. Legacy model-year filename hints
         if compact.contains("air2020") || compact.contains("pro2018") || compact.contains("pro2019") || compact.contains("pro2020") {
@@ -170,12 +179,13 @@ nonisolated struct ModelCatalogService: Sendable {
         }
 
         // 3. Bounded numeric major version tokens (explicitly excludes 4-digit years like 2026)
-        let numericRegex = #"(?:^|[^0-9])(26|15|14|13|12|11)(?:\.[0-9]+|[^0-9]|$)"#
+        let numericRegex = #"(?:^|[^0-9])(2[6-9]|15|14|13|12|11)(?:\.[0-9]+|[^0-9]|$)"#
         if let regex = try? NSRegularExpression(pattern: numericRegex),
            let match = regex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
            let majorRange = Range(match.range(at: 1), in: lower),
            let major = Int(lower[majorRange]) {
             switch major {
+            case 27...29: return ("macOS \(major)", major)
             case 26: return ("Tahoe", 26)
             case 15: return ("Sequoia", 15)
             case 14: return ("Sonoma", 14)

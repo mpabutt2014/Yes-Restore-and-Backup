@@ -7,8 +7,35 @@
 
 import SwiftUI
 
+private enum DashboardActiveSheet: String, Identifiable {
+    case externalPicker
+    case deploySync
+    case masterDriveBuilder
+    case batchInstallers
+
+    var id: String { rawValue }
+}
+
 struct DashboardView: View {
     @Bindable var controller: AppController
+
+    private var activeSheetBinding: Binding<DashboardActiveSheet?> {
+        Binding(
+            get: {
+                if controller.showExternalPickerSheet { return .externalPicker }
+                if controller.showDeploySyncSheet { return .deploySync }
+                if controller.showMasterDriveBuilderSheet { return .masterDriveBuilder }
+                if controller.showBatchInstallersSheet { return .batchInstallers }
+                return nil
+            },
+            set: { newValue in
+                controller.showExternalPickerSheet = (newValue == .externalPicker)
+                controller.showDeploySyncSheet = (newValue == .deploySync)
+                controller.showMasterDriveBuilderSheet = (newValue == .masterDriveBuilder)
+                controller.showBatchInstallersSheet = (newValue == .batchInstallers)
+            }
+        )
+    }
 
     var body: some View {
         ScrollView {
@@ -43,17 +70,17 @@ struct DashboardView: View {
                 }
             }
         }
-        .sheet(isPresented: $controller.showExternalPickerSheet) {
-            ExternalDestinationPickerSheet(controller: controller)
-        }
-        .sheet(isPresented: $controller.showDeploySyncSheet) {
-            DeployAndTwoWaySyncSheet(controller: controller)
-        }
-        .sheet(isPresented: $controller.showMasterDriveBuilderSheet) {
-            MasterDriveBuilderSheet(controller: controller)
-        }
-        .sheet(isPresented: $controller.showBatchInstallersSheet) {
-            BatchExistingPartitionInstallersSheet(controller: controller)
+        .sheet(item: activeSheetBinding) { sheet in
+            switch sheet {
+            case .externalPicker:
+                ExternalDestinationPickerSheet(controller: controller)
+            case .deploySync:
+                DeployAndTwoWaySyncSheet(controller: controller)
+            case .masterDriveBuilder:
+                MasterDriveBuilderSheet(controller: controller)
+            case .batchInstallers:
+                BatchExistingPartitionInstallersSheet(controller: controller)
+            }
         }
     }
 
@@ -103,7 +130,7 @@ struct DashboardView: View {
             } label: {
                 Label("Run CLI Self-Test", systemImage: "terminal")
             }
-            .disabled(controller.hasRunningJob)
+            .disabled(controller.hasAnyActiveOperation)
         }
     }
 
@@ -222,13 +249,13 @@ struct DashboardView: View {
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .frame(width: 210)
-                    .disabled(controller.hasRunningJob || controller.isSyncingImages)
+                    .disabled(controller.hasAnyActiveOperation)
                     .help("Switch the active library between your local Host Mac Workspace and your External Imaging Drive.")
 
                     Button("Change…") {
                         controller.pickHostWorkspaceFolder()
                     }
-                    .disabled(controller.hasRunningJob || controller.isSyncingImages)
+                    .disabled(controller.hasAnyActiveOperation)
 
                     Button {
                         controller.openHostWorkspaceInFinder()
@@ -247,7 +274,7 @@ struct DashboardView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.indigo)
-                    .disabled(controller.hasRunningJob || controller.isSettingUpHost || controller.isSyncingImages)
+                    .disabled(controller.hasAnyActiveOperation || controller.isSettingUpHost)
                 }
             }
             .padding(6)
@@ -286,7 +313,7 @@ struct DashboardView: View {
                     Button("Choose Drive…") {
                         controller.pickDriveFolder()
                     }
-                    .disabled(controller.hasRunningJob || controller.isSyncingImages)
+                    .disabled(controller.hasAnyActiveOperation)
                 }
 
                 HStack(spacing: 10) {
@@ -299,9 +326,12 @@ struct DashboardView: View {
                         )
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(controller.hasRunningJob || controller.isDeploying || controller.isSyncingImages)
+                    .disabled(controller.hasAnyActiveOperation || controller.isDeploying)
 
                     Button {
+                        controller.showExternalPickerSheet = false
+                        controller.showDeploySyncSheet = false
+                        controller.showBatchInstallersSheet = false
                         controller.showMasterDriveBuilderSheet = true
                         Task { await controller.prepareMasterDriveBuilder() }
                     } label: {
@@ -309,15 +339,18 @@ struct DashboardView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.purple)
-                    .disabled(controller.hasRunningJob || controller.isSyncingImages)
+                    .disabled(controller.hasAnyActiveOperation)
 
                     Button {
+                        controller.showExternalPickerSheet = false
+                        controller.showDeploySyncSheet = false
+                        controller.showMasterDriveBuilderSheet = false
                         controller.showBatchInstallersSheet = true
                         Task { await controller.prepareMasterDriveBuilder() }
                     } label: {
                         Label("Batch Installers", systemImage: "square.stack.3d.up")
                     }
-                    .disabled(controller.hasRunningJob || controller.isSyncingImages)
+                    .disabled(controller.hasAnyActiveOperation)
 
                     Spacer()
 
@@ -329,7 +362,7 @@ struct DashboardView: View {
                             systemImage: "square.and.arrow.down.on.square"
                         )
                     }
-                    .disabled(controller.hasRunningJob || controller.isDeploying || controller.isSyncingImages)
+                    .disabled(controller.hasAnyActiveOperation || controller.isDeploying)
                 }
 
                 if let breakdown = controller.storageBreakdown, breakdown.isMounted, breakdown.totalBytes > 0 {
@@ -409,7 +442,7 @@ struct DashboardView: View {
                     }
                     .controlSize(.small)
                     .tint(.orange)
-                    .disabled(controller.hasRunningJob || controller.isCleaningStaging)
+                    .disabled(controller.hasAnyActiveOperation || controller.isCleaningStaging)
                 }
             }
         }

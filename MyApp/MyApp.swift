@@ -13,23 +13,33 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
     weak var controller: AppController?
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let controller, (controller.hasRunningJob || controller.appleSilicon.hasRunningJob), !controller.isUpdating else {
+        guard let controller, controller.hasAnyActiveOperation, !controller.isUpdating else {
             return .terminateNow
         }
 
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Active Imaging or Backup Jobs Are Running"
-        let totalActive = controller.runningJobsCount + controller.appleSilicon.runningJobs.count + (controller.appleSilicon.isDownloadingIPSW ? 1 : 0)
-        alert.informativeText = "\(totalActive) job(s) are currently running. Quitting now may leave a target drive, M-Series DFU restore, or image incomplete."
+        alert.messageText = "Active Imaging, DFU, or Rescue Operations Are Running"
+        let totalActive = max(1, controller.totalRunningOperationsCount)
+        alert.informativeText = "\(totalActive) operation(s) are currently running (TDM, Intel T2 DFU, M-Series DFU, Rescue, or Sync). Quitting now may leave a target Mac or image incomplete."
         alert.addButton(withTitle: "Keep Running")
-        alert.addButton(withTitle: "Cancel Jobs & Quit")
+        alert.addButton(withTitle: "Cancel Operations & Quit")
 
         let response = alert.runModal()
         if response == .alertSecondButtonReturn {
             Task { @MainActor in
                 await controller.cancelAllJobs()
                 controller.appleSilicon.cancelAllActive()
+                for job in controller.intelT2DFU.runningJobs {
+                    controller.intelT2DFU.cancelJob(job)
+                }
+                controller.intelT2DFU.cancelFirmwareDownload()
+                if controller.internetRecoveryRescue.isActive {
+                    controller.internetRecoveryRescue.cancelRescue(app: controller)
+                }
+                if controller.isSyncingImages {
+                    controller.cancelSync()
+                }
                 sender.reply(toApplicationShouldTerminate: true)
             }
             return .terminateLater
@@ -75,10 +85,18 @@ struct YesRestoreBackupApp: App {
                     appDelegate.controller = controller
                 }
         } label: {
-            if controller.hasRunningJob {
-                let running = controller.runningJobs
-                let avgPct = Int((running.map(\.progress).reduce(0, +) / Double(max(1, running.count))) * 100)
-                let labelText = running.count > 1 ? "\(running.count)× \(avgPct)%" : "\(avgPct)%"
+            if controller.hasAnyActiveOperation {
+                let progresses = controller.runningJobs.map(\.progress)
+                    + controller.appleSilicon.runningJobs.map(\.progress)
+                    + controller.intelT2DFU.runningJobs.map(\.progress)
+                let totalCount = max(1, controller.totalRunningOperationsCount)
+                let avgPct = progresses.isEmpty ? 0 : Int((progresses.reduce(0, +) / Double(progresses.count)) * 100)
+                let labelText: String = {
+                    if progresses.isEmpty {
+                        return controller.internetRecoveryRescue.isActive ? "Rescue" : "\(totalCount) Active"
+                    }
+                    return totalCount > 1 ? "\(totalCount)× \(avgPct)%" : "\(avgPct)%"
+                }()
                 Label(labelText, systemImage: "externaldrive.badge.timemachine")
             } else if controller.availableUpdateRelease != nil {
                 Label("Update", systemImage: "arrow.down.app.fill")

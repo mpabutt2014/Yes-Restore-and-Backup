@@ -134,8 +134,8 @@ struct AppUpdaterView: View {
                         .background(Color(nsColor: .textBackgroundColor))
                         .clipShape(RoundedRectangle(cornerRadius: 6))
 
-                    if controller.hasRunningJob {
-                        Label("Wait for active jobs to finish before installing an update.", systemImage: "exclamationmark.triangle.fill")
+                    if controller.hasAnyActiveOperation {
+                        Label("Wait for all active TDM, Intel T2 DFU, M-Series DFU, Rescue, or Sync jobs to finish before installing an update.", systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
@@ -155,7 +155,7 @@ struct AppUpdaterView: View {
                             )
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(isBusyUpdating || controller.hasRunningJob)
+                        .disabled(isBusyUpdating || controller.hasAnyActiveOperation)
                     }
                 }
                 .padding(6)
@@ -278,7 +278,7 @@ struct AppUpdaterView: View {
                 } label: {
                     Label("Choose Package…", systemImage: "folder.badge.plus")
                 }
-                .disabled(isBusyUpdating || controller.hasRunningJob)
+                .disabled(isBusyUpdating || controller.hasAnyActiveOperation)
             }
             .padding(8)
         }

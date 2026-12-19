@@ -413,6 +413,9 @@ struct BackupAndImagesView: View {
                                     if img.isUnusedByCatalog {
                                         badge("UNUSED", color: .orange)
                                     }
+                                    if controller.activeRestoreImageFileNames.contains(img.fileName) {
+                                        badge("IN USE", color: .blue)
+                                    }
                                 }
                                 Text("\(img.displayOS) • \(img.formattedSize) • Format: \(img.manifest?.compressionFormat ?? "Legacy DMG")")
                                     .font(.caption)
@@ -432,7 +435,8 @@ struct BackupAndImagesView: View {
                                 .disabled(controller.verifyingImageID != nil || controller.isVerifyingAllImages)
                             }
 
-                            let isImageBusy = controller.runningMaintenanceKeys.contains(img.id) || controller.verifyingImageID == img.id
+                            let isUsedByActiveRestore = controller.activeRestoreImageFileNames.contains(img.fileName)
+                            let isImageBusy = controller.runningMaintenanceKeys.contains(img.id) || controller.verifyingImageID == img.id || isUsedByActiveRestore
 
                             Button("Inspect") {
                                 activeSheet = .inspectManifest(img)
@@ -488,6 +492,7 @@ struct BackupAndImagesView: View {
                             }
                             .menuStyle(.borderlessButton)
                             .frame(width: 24)
+                            .help(isUsedByActiveRestore ? "In use by active TDM restore — Rename, Re-compress, and Delete are locked until restore finishes." : "Image actions")
                         }
                         .padding(10)
                         .background(.quaternary.opacity(0.35))
@@ -1041,8 +1046,19 @@ struct BackupAndImagesView: View {
 
     // MARK: - Tab 4: Local & Apple Installers & Bootable USB Builder
 
+    private var applicationsFreeBytes: Int64 {
+        let url = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        if let vals = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
+            if let imp = vals.volumeAvailableCapacityForImportantUsage, imp > 0 { return imp }
+            if let cap = vals.volumeAvailableCapacity, cap > 0 { return Int64(cap) }
+        }
+        return Int64.max
+    }
+
     private var installerBuilderSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let appsFree = applicationsFreeBytes
+        let lowAppsSpace = appsFree < 20_000_000_000
+        return VStack(alignment: .leading, spacing: 14) {
             // Collapsible 3-Step Golden Master Quick Guide
             GroupBox {
                 DisclosureGroup(isExpanded: $showMasterWorkflowGuide) {
@@ -1100,6 +1116,20 @@ struct BackupAndImagesView: View {
                     Label("Check Apple Updates", systemImage: "arrow.triangle.2.circlepath")
                 }
                 .disabled(controller.isRefreshingInstallers)
+            }
+
+            if lowAppsSpace {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text("Low /Applications free space: \(ByteCountFormatter.string(fromByteCount: appsFree, countStyle: .file)) available. Downloading an official Apple macOS installer requires at least 20 GB free on your startup disk.")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Spacer()
+                }
+                .padding(10)
+                .background(Color.red.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
             // Drag & Drop + Unified Installer List
@@ -1205,8 +1235,8 @@ struct BackupAndImagesView: View {
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
-                                .disabled(isBusy)
-                                .help("Downloads official Apple 'Install macOS *.app' cleanly into /Applications via softwareupdate.")
+                                .disabled(isBusy || (!controller.dryRunMode && lowAppsSpace))
+                                .help(lowAppsSpace ? "Requires at least 20 GB free on /Applications to download an official Apple macOS installer." : "Downloads official Apple 'Install macOS *.app' cleanly into /Applications via softwareupdate.")
                             }
                         }
                         .padding(10)
@@ -1634,8 +1664,26 @@ private struct BootableUSBSheet: View {
         availablePartitionVolumes.first { $0.id == selectedVolumeID }
     }
 
+    private var selectedTargetBytes: Int64? {
+        targetScope == .wholeDisk ? selectedDisk?.sizeBytes : selectedVolume?.sizeBytes
+    }
+
+    private var usbCapacityWarning: (isBlocking: Bool, message: String)? {
+        guard let bytes = selectedTargetBytes, bytes > 0 else { return nil }
+        if bytes < 14_000_000_000 {
+            return (true, "Selected target is \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) — too small for a bootable macOS installer (minimum 14 GB; 16 GB+ recommended).")
+        }
+        if bytes < 16_000_000_000 {
+            return (false, "Selected target is \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) — tight fit for modern macOS installers (16 GB+ recommended).")
+        }
+        return nil
+    }
+
     private var canProceed: Bool {
-        targetScope == .wholeDisk ? (selectedDisk != nil) : (selectedVolume != nil)
+        let hasTarget = targetScope == .wholeDisk ? (selectedDisk != nil) : (selectedVolume != nil)
+        guard hasTarget else { return false }
+        if !controller.dryRunMode && usbCapacityWarning?.isBlocking == true { return false }
+        return true
     }
 
     var body: some View {
@@ -1727,6 +1775,20 @@ private struct BootableUSBSheet: View {
                     }
                     .frame(minHeight: 150)
                 }
+            }
+
+            if let capWarn = usbCapacityWarning {
+                HStack(spacing: 8) {
+                    Image(systemName: capWarn.isBlocking ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(capWarn.isBlocking ? .red : .orange)
+                    Text(capWarn.message)
+                        .font(.caption)
+                        .foregroundStyle(capWarn.isBlocking ? .red : .orange)
+                    Spacer()
+                }
+                .padding(8)
+                .background((capWarn.isBlocking ? Color.red : Color.orange).opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
             HStack {
@@ -1859,9 +1921,34 @@ private struct InstallOSToDiskSheet: View {
         selectedMode == .bootableExternalDrive && targetScope == .singlePartition
     }
 
+    private var installCapacityWarning: (isBlocking: Bool, message: String)? {
+        let bytes = usesSinglePartition ? selectedVolume?.sizeBytes : selectedDisk?.sizeBytes
+        guard let bytes, bytes > 0 else { return nil }
+        let formatted = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        if selectedMode == .bootableExternalDrive {
+            if bytes < 14_000_000_000 {
+                return (true, "Target is \(formatted) — too small for a bootable installer (minimum 14 GB; 16 GB+ recommended).")
+            }
+            if bytes < 16_000_000_000 {
+                return (false, "Target is \(formatted) — tight fit for a bootable macOS installer (16 GB+ recommended).")
+            }
+        } else {
+            if bytes < 24_000_000_000 {
+                return (true, "Target is \(formatted) — too small for a full macOS installation (minimum 24 GB; 32 GB+ recommended).")
+            }
+            if bytes < 32_000_000_000 {
+                return (false, "Target is \(formatted) — tight fit for a full macOS installation (32 GB+ recommended).")
+            }
+        }
+        return nil
+    }
+
     private var canProceed: Bool {
         guard !isGUIModeBlockedByHostOS else { return false }
-        return usesSinglePartition ? (selectedVolume != nil) : (selectedDisk != nil)
+        let hasTarget = usesSinglePartition ? (selectedVolume != nil) : (selectedDisk != nil)
+        guard hasTarget else { return false }
+        if !controller.dryRunMode && installCapacityWarning?.isBlocking == true { return false }
+        return true
     }
 
     private var primaryButtonTitle: String {
@@ -2058,6 +2145,20 @@ private struct InstallOSToDiskSheet: View {
                         }
                     }
                 }
+            }
+
+            if let capWarn = installCapacityWarning {
+                HStack(spacing: 8) {
+                    Image(systemName: capWarn.isBlocking ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(capWarn.isBlocking ? .red : .orange)
+                    Text(capWarn.message)
+                        .font(.caption)
+                        .foregroundStyle(capWarn.isBlocking ? .red : .orange)
+                    Spacer()
+                }
+                .padding(8)
+                .background((capWarn.isBlocking ? Color.red : Color.orange).opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
             Divider()

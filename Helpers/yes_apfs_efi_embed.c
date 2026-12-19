@@ -54,7 +54,8 @@
 #define NX_EFI_JUMPSTART_OFFSET       0x4F8u
 #define NX_KEYLOCKER_OFFSET           0x510u /* prange_t after 16-byte nx_fusion_uuid at 0x500 */
 #define MAX_JUMPSTART_EXTENTS         240u
-#define MAX_ROLLBACK_BLOCKS           16u
+#define MAX_ROLLBACK_BLOCKS           64u
+#define MAX_MODIFIED_META_BLOCKS      24u
 #define MAX_RESERVED_RANGES           16u
 
 typedef struct {
@@ -557,7 +558,8 @@ static bool find_allocation_in_spaceman(
         }
     }
 
-    /* Pass 1: Look for a single contiguous run (ideal for EFI Jumpstart) */
+    /* Pass 1: Single contiguous run in one chunk (ideal for EFI Jumpstart)
+     * Pass 2: Multi-extent within a single initialized chunk */
     for (int pass = 0; pass < 2; pass++) {
         bool contiguous = (pass == 0);
         for (size_t i = 0; i < cib_total; i++) {
@@ -566,6 +568,67 @@ static bool find_allocation_in_spaceman(
                 free(cib_addrs);
                 return true;
             }
+        }
+    }
+
+    /* Pass 3: Span across multiple initialized chunks (ci_bitmap_addr != 0 invariant preserved) */
+    {
+        size_t rc = 0;
+        uint32_t remaining = need_blocks;
+        size_t distinct_chunks = 0;
+        uint8_t cib_buf[APFS_BLOCK_SIZE];
+        uint8_t bmap[APFS_BLOCK_SIZE];
+        for (size_t i = 0; i < cib_total && remaining > 0 && rc < max_runs && distinct_chunks < MAX_MODIFIED_META_BLOCKS; i++) {
+            if (cib_addrs[i] == 0) continue;
+            if (!read_block(fd, base_offset, cib_addrs[i], cib_buf)) continue;
+            if (!verify_block_checksum(cib_buf, APFS_BLOCK_SIZE)) continue;
+            const chunk_info_block_t *cib = (const chunk_info_block_t *)cib_buf;
+            uint32_t max_chunks = (APFS_BLOCK_SIZE - 40u) / (uint32_t)sizeof(chunk_info_t);
+            uint32_t count = cib->cib_chunk_info_count;
+            if (count > max_chunks) count = max_chunks;
+            for (uint32_t idx = 0; idx < count && remaining > 0 && rc < max_runs && distinct_chunks < MAX_MODIFIED_META_BLOCKS; idx++) {
+                const chunk_info_t *ci = &cib->cib_chunk_info[idx];
+                if (ci->ci_bitmap_addr == 0 || ci->ci_free_count == 0 || ci->ci_block_count == 0) continue;
+                if (ci->ci_block_count > APFS_BLOCK_SIZE * 8u) continue;
+                if (ci->ci_addr + ci->ci_block_count > container_block_count) continue;
+                if (!read_block(fd, base_offset, ci->ci_bitmap_addr, bmap)) continue;
+                uint32_t min_bit = (ci->ci_addr == 0) ? 1024u : 0u;
+                uint32_t b = min_bit;
+                bool used_this_chunk = false;
+                while (b < ci->ci_block_count && remaining > 0 && rc < max_runs) {
+                    uint64_t paddr = ci->ci_addr + b;
+                    bool used = (((bmap[b >> 3] >> (b & 7u)) & 1u) != 0) || is_paddr_reserved(reserved, paddr);
+                    if (used) { b++; continue; }
+                    uint32_t start = b;
+                    uint32_t len = 0;
+                    while (b < ci->ci_block_count && len < remaining) {
+                        uint64_t cur_p = ci->ci_addr + b;
+                        if ((((bmap[b >> 3] >> (b & 7u)) & 1u) != 0) || is_paddr_reserved(reserved, cur_p)) break;
+                        b++;
+                        len++;
+                    }
+                    if (len > 0) {
+                        runs[rc].cib_paddr = cib_addrs[i];
+                        runs[rc].chunk_index = idx;
+                        runs[rc].chunk_addr = ci->ci_addr;
+                        runs[rc].bitmap_paddr = ci->ci_bitmap_addr;
+                        runs[rc].chunk_block_count = ci->ci_block_count;
+                        runs[rc].bit_start = start;
+                        runs[rc].bit_count = len;
+                        rc++;
+                        remaining -= len;
+                        used_this_chunk = true;
+                    }
+                }
+                if (used_this_chunk) {
+                    distinct_chunks++;
+                }
+            }
+        }
+        if (remaining == 0 && rc > 0) {
+            *out_run_count = rc;
+            free(cib_addrs);
+            return true;
         }
     }
 
@@ -861,33 +924,66 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* All runs come from the same chunk (same CIB and bitmap block) */
-    uint64_t cib_paddr = runs[0].cib_paddr;
-    uint32_t chunk_index = runs[0].chunk_index;
-    uint64_t bitmap_paddr = runs[0].bitmap_paddr;
-
+    /* Collect all distinct CIB and bitmap blocks touched by runs[] (supports single- and multi-chunk Pass 3) */
     uint8_t blk0[APFS_BLOCK_SIZE];
-    uint8_t cib_blk[APFS_BLOCK_SIZE];
-    uint8_t bmap_blk[APFS_BLOCK_SIZE];
-    if (!read_block(fd, base_offset, 0, blk0) ||
-        !read_block(fd, base_offset, cib_paddr, cib_blk) ||
-        !read_block(fd, base_offset, bitmap_paddr, bmap_blk)) {
+    if (!read_block(fd, base_offset, 0, blk0)) {
         free(efi_data);
         close(fd);
         return 1;
     }
 
-    /* Snapshot ALL metadata blocks before writing a single byte */
+    typedef struct {
+        uint64_t paddr;
+        uint8_t  data[APFS_BLOCK_SIZE];
+    } meta_block_t;
+
+    meta_block_t mod_cibs[MAX_MODIFIED_META_BLOCKS];
+    size_t mod_cib_count = 0;
+    meta_block_t mod_bmaps[MAX_MODIFIED_META_BLOCKS];
+    size_t mod_bmap_count = 0;
+
     rollback_log_t rlog;
     memset(&rlog, 0, sizeof(rlog));
     if (!record_rollback(&rlog, 0, blk0) ||
         !record_rollback(&rlog, nxsb_paddr, nxsb) ||
-        !record_rollback(&rlog, sm_paddr, sm_blk) ||
-        !record_rollback(&rlog, cib_paddr, cib_blk) ||
-        !record_rollback(&rlog, bitmap_paddr, bmap_blk)) {
+        !record_rollback(&rlog, sm_paddr, sm_blk)) {
         free(efi_data);
         close(fd);
         return 1;
+    }
+
+    for (size_t r = 0; r < run_count; r++) {
+        size_t ci_pos = mod_cib_count;
+        for (size_t j = 0; j < mod_cib_count; j++) {
+            if (mod_cibs[j].paddr == runs[r].cib_paddr) { ci_pos = j; break; }
+        }
+        if (ci_pos == mod_cib_count) {
+            if (mod_cib_count >= MAX_MODIFIED_META_BLOCKS ||
+                !read_block(fd, base_offset, runs[r].cib_paddr, mod_cibs[mod_cib_count].data) ||
+                !record_rollback(&rlog, runs[r].cib_paddr, mod_cibs[mod_cib_count].data)) {
+                free(efi_data);
+                close(fd);
+                return 1;
+            }
+            mod_cibs[mod_cib_count].paddr = runs[r].cib_paddr;
+            mod_cib_count++;
+        }
+
+        size_t bm_pos = mod_bmap_count;
+        for (size_t j = 0; j < mod_bmap_count; j++) {
+            if (mod_bmaps[j].paddr == runs[r].bitmap_paddr) { bm_pos = j; break; }
+        }
+        if (bm_pos == mod_bmap_count) {
+            if (mod_bmap_count >= MAX_MODIFIED_META_BLOCKS ||
+                !read_block(fd, base_offset, runs[r].bitmap_paddr, mod_bmaps[mod_bmap_count].data) ||
+                !record_rollback(&rlog, runs[r].bitmap_paddr, mod_bmaps[mod_bmap_count].data)) {
+                free(efi_data);
+                close(fd);
+                return 1;
+            }
+            mod_bmaps[mod_bmap_count].paddr = runs[r].bitmap_paddr;
+            mod_bmap_count++;
+        }
     }
 
     /* Assign first allocated block to nx_efi_jumpstart_t, remaining blocks to apfs.efi extents */
@@ -899,11 +995,28 @@ int main(int argc, char **argv) {
     for (size_t r = 0; r < run_count; r++) {
         uint32_t start_bit = runs[r].bit_start;
         uint32_t count_bits = runs[r].bit_count;
-        /* Mark ALL bits in this run allocated in bitmap */
+        /* Locate this run's bitmap and CIB block */
+        uint8_t *run_bmap = NULL;
+        for (size_t j = 0; j < mod_bmap_count; j++) {
+            if (mod_bmaps[j].paddr == runs[r].bitmap_paddr) { run_bmap = mod_bmaps[j].data; break; }
+        }
+        uint8_t *run_cib = NULL;
+        for (size_t j = 0; j < mod_cib_count; j++) {
+            if (mod_cibs[j].paddr == runs[r].cib_paddr) { run_cib = mod_cibs[j].data; break; }
+        }
+        if (!run_bmap || !run_cib) {
+            apply_rollback(fd, base_offset, &rlog);
+            free(efi_data);
+            close(fd);
+            return 1;
+        }
+        /* Mark ALL bits in this run allocated in bitmap & decrement chunk free count */
         for (uint32_t k = 0; k < count_bits; k++) {
             uint32_t b = start_bit + k;
-            bmap_blk[b >> 3] |= (uint8_t)(1u << (b & 7u));
+            run_bmap[b >> 3] |= (uint8_t)(1u << (b & 7u));
         }
+        chunk_info_block_t *cib_mut = (chunk_info_block_t *)run_cib;
+        cib_mut->cib_chunk_info[runs[r].chunk_index].ci_free_count -= count_bits;
 
         uint32_t data_start_bit = (r == 0) ? (start_bit + 1u) : start_bit;
         uint32_t data_count = (r == 0) ? (count_bits - 1u) : count_bits;
@@ -952,10 +1065,10 @@ int main(int argc, char **argv) {
     }
     stamp_block_checksum(js_blk, APFS_BLOCK_SIZE);
 
-    /* Update CIB chunk free count & checksum */
-    chunk_info_block_t *cib_mut = (chunk_info_block_t *)cib_blk;
-    cib_mut->cib_chunk_info[chunk_index].ci_free_count -= total_blocks;
-    stamp_block_checksum(cib_blk, APFS_BLOCK_SIZE);
+    /* Re-stamp Fletcher-64 checksum on every modified CIB */
+    for (size_t j = 0; j < mod_cib_count; j++) {
+        stamp_block_checksum(mod_cibs[j].data, APFS_BLOCK_SIZE);
+    }
 
     /* Update spaceman SD_MAIN free count & checksum */
     spaceman_device_t sd_main;
@@ -969,14 +1082,19 @@ int main(int argc, char **argv) {
     stamp_block_checksum(nxsb, APFS_BLOCK_SIZE);
     memcpy(blk0, nxsb, APFS_BLOCK_SIZE);
 
-    /* Commit blocks in safe order: JSDR -> bitmap -> CIB -> spaceman -> checkpoint NXSB -> block 0 NXSB */
-    bool ok = write_block(fd, base_offset, js_paddr, js_blk)
-           && write_block(fd, base_offset, bitmap_paddr, bmap_blk)
-           && write_block(fd, base_offset, cib_paddr, cib_blk)
-           && write_block(fd, base_offset, sm_paddr, sm_blk)
-           && write_block(fd, base_offset, nxsb_paddr, nxsb)
-           && write_block(fd, base_offset, 0, blk0)
-           && (fsync(fd) == 0);
+    /* Commit blocks in safe order: JSDR -> bitmaps -> CIBs -> spaceman -> checkpoint NXSB -> block 0 NXSB */
+    bool ok = write_block(fd, base_offset, js_paddr, js_blk);
+    for (size_t j = 0; ok && j < mod_bmap_count; j++) {
+        ok = write_block(fd, base_offset, mod_bmaps[j].paddr, mod_bmaps[j].data);
+    }
+    for (size_t j = 0; ok && j < mod_cib_count; j++) {
+        ok = write_block(fd, base_offset, mod_cibs[j].paddr, mod_cibs[j].data);
+    }
+    ok = ok
+      && write_block(fd, base_offset, sm_paddr, sm_blk)
+      && write_block(fd, base_offset, nxsb_paddr, nxsb)
+      && write_block(fd, base_offset, 0, blk0)
+      && (fsync(fd) == 0);
     if (ok) {
         (void)fcntl(fd, F_FULLFSYNC);
     }

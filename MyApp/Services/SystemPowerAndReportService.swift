@@ -138,9 +138,19 @@ enum QCPDFReportGenerator {
             font: .systemFont(ofSize: 22, weight: .bold),
             color: .white
         )
+        let certSubtitle: String = {
+            let m = entry.mode.uppercased()
+            if m.contains("M_SERIES") || m.contains("APPLE_SILICON") {
+                return "APPLE SILICON (M-SERIES) RESTORE & QUALITY CONTROL CERTIFICATE"
+            }
+            if m.contains("T2_DFU") {
+                return "INTEL T2 BRIDGEOS DFU & QUALITY CONTROL CERTIFICATE"
+            }
+            return "INTEL MAC RESTORE & QUALITY CONTROL CERTIFICATE"
+        }()
         drawText(
-            "INTEL MAC RESTORE & QUALITY CONTROL CERTIFICATE",
-            in: CGRect(x: 42, y: 54, width: 420, height: 18),
+            certSubtitle,
+            in: CGRect(x: 42, y: 54, width: 440, height: 18),
             font: .systemFont(ofSize: 10, weight: .semibold),
             color: NSColor(calibratedWhite: 0.85, alpha: 1)
         )
@@ -175,7 +185,7 @@ enum QCPDFReportGenerator {
             title: "1. Device Identification & Hardware Diagnostics",
             rows: [
                 ("Serial Number", entry.serial),
-                ("Intel Model Identifier", entry.modelID),
+                ("Mac Model Identifier", entry.modelID),
                 ("Marketing Name", entry.modelName),
                 ("Processor (CPU)", entry.cpu),
                 ("Memory (RAM)", entry.ramGB == "0" || entry.ramGB.isEmpty ? "N/A (Target Disk Mode)" : "\(entry.ramGB) GB"),

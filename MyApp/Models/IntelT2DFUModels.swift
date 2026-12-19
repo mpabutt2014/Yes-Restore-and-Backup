@@ -262,9 +262,120 @@ nonisolated struct RecentT2DFUHandoffRecord: Codable, Equatable, Sendable {
     let ecid: String
     let sourceLabel: String
     let recordedAt: Date
+    let consumedAt: Date?
+    let consumedByDiskID: String?
+
+    init(
+        macModelIdentifier: String,
+        iBridgeIdentifier: String,
+        marketingName: String,
+        aNumber: String,
+        ecid: String,
+        sourceLabel: String,
+        recordedAt: Date,
+        consumedAt: Date? = nil,
+        consumedByDiskID: String? = nil
+    ) {
+        self.macModelIdentifier = macModelIdentifier
+        self.iBridgeIdentifier = iBridgeIdentifier
+        self.marketingName = marketingName
+        self.aNumber = aNumber
+        self.ecid = ecid
+        self.sourceLabel = sourceLabel
+        self.recordedAt = recordedAt
+        self.consumedAt = consumedAt
+        self.consumedByDiskID = consumedByDiskID
+    }
 
     var isFresh: Bool {
         Date().timeIntervalSince(recordedAt) <= 30 * 60
+    }
+
+    var isAvailableForHandoff: Bool {
+        isFresh && consumedAt == nil
+    }
+}
+
+// MARK: - Automated Internet Recovery Stuck Device Rescue Models
+
+nonisolated enum InternetRecoveryRescueOrigin: String, Sendable {
+    case intelT2DFU = "Intel T2 DFU"
+    case tdmRestore = "Intel TDM Restore"
+}
+
+nonisolated enum InternetRecoveryRescueMode: String, CaseIterable, Identifiable, Sendable {
+    case dfuRestore = "DFU Restore (Recommended — Full Clean Wipe)"
+    case dfuRevive = "DFU Revive (Repair BridgeOS Firmware Only)"
+
+    var id: String { rawValue }
+
+    var operationKind: IntelT2OperationKind {
+        switch self {
+        case .dfuRestore: return .dfuRestore
+        case .dfuRevive: return .dfuRevive
+        }
+    }
+}
+
+nonisolated enum InternetRecoveryRescueStage: Int, Equatable, Sendable {
+    case preflight = 0
+    case enteringDFU = 1
+    case identifyingModel = 2
+    case restoringDFU = 3
+    case waitingForTDM = 4
+    case confirmingRestore = 5
+    case restoringTDM = 6
+    case completed = 7
+    case failed = 8
+
+    var title: String {
+        switch self {
+        case .preflight: return "Preflight & Cable Check"
+        case .enteringDFU: return "Entering T2 DFU Mode"
+        case .identifyingModel: return "Identifying Model via DFU ECID"
+        case .restoringDFU: return "T2 DFU BridgeOS Restore"
+        case .waitingForTDM: return "Guided Target Disk Mode (Hold T)"
+        case .confirmingRestore: return "Confirm Model, Image & Options"
+        case .restoringTDM: return "Restoring macOS via TDM"
+        case .completed: return "Rescue Complete"
+        case .failed: return "Rescue Needs Attention"
+        }
+    }
+
+    var stepIndex: Int {
+        switch self {
+        case .preflight: return 0
+        case .enteringDFU: return 1
+        case .identifyingModel: return 2
+        case .restoringDFU: return 3
+        case .waitingForTDM: return 4
+        case .confirmingRestore: return 5
+        case .restoringTDM: return 6
+        case .completed: return 6
+        case .failed: return 0
+        }
+    }
+}
+
+nonisolated struct RescueSessionIdentity: Equatable, Sendable {
+    let ecid: String
+    let bdidHex: String?
+    let iBridgeIdentifier: String
+    let matchedT2Model: IntelT2MacModel?
+    let catalogModelID: String
+    let marketingName: String
+    let aNumber: String
+    let latestMacOSName: String
+    let latestMacOSMajor: Int
+    let dfuOperation: IntelT2OperationKind?
+    let dfuCompletedAt: Date?
+    let isNonT2SkipDFU: Bool
+
+    var displayHeader: String {
+        if isNonT2SkipDFU {
+            return "\(marketingName) (\(catalogModelID) • Non-T2 TDM Direct)"
+        }
+        return "\(marketingName) (\(catalogModelID) • \(aNumber))"
     }
 }
 
@@ -277,6 +388,7 @@ final class IntelT2JobState: Identifiable {
     let matchedModel: IntelT2MacModel?
     let operation: IntelT2OperationKind
     let ipswLabel: String
+    let isDryRun: Bool
     let startedAt: Date
     var progress: Double = 0
     var currentStep: String = "Queued..."
@@ -296,6 +408,7 @@ final class IntelT2JobState: Identifiable {
         matchedModel: IntelT2MacModel?,
         operation: IntelT2OperationKind,
         ipswLabel: String,
+        isDryRun: Bool = false,
         startedAt: Date = Date()
     ) {
         self.id = id
@@ -304,6 +417,7 @@ final class IntelT2JobState: Identifiable {
         self.matchedModel = matchedModel
         self.operation = operation
         self.ipswLabel = ipswLabel
+        self.isDryRun = isDryRun
         self.startedAt = startedAt
     }
 
