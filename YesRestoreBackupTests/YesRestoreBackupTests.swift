@@ -938,7 +938,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.6.2\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.6.3\""))
         #expect(scriptSource.contains("whole_disk_node()"))
         #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
@@ -1011,7 +1011,7 @@ struct YesRestoreBackupTests {
         let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         #expect(recoverySource.hasPrefix("#!/bin/bash"))
-        #expect(recoverySource.contains("ENGINE_VERSION=\"2.6.2\""))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"2.6.3\""))
         #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
         #expect(!recoverySource.contains("exec /bin/zsh"))
         #expect(!recoverySource.contains("${0:A"))
@@ -1314,7 +1314,7 @@ struct YesRestoreBackupTests {
         #expect(rc == 0)
         let lines = outLock.withLock { $0 }
         #expect(lines.contains(where: { $0.contains("44 models mapped") }))
-        #expect(lines.contains(where: { $0.contains("v2.6.2") }))
+        #expect(lines.contains(where: { $0.contains("v2.6.3") }))
     }
 
     @Test func imageLibrarySelfImportSafetyRenameTraversalAndSHA256() async throws {
@@ -1589,7 +1589,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.2\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.3\""))
         #expect(macdeploySrc.contains("block_clone_apfs_gpt_fallback()"))
         #expect(macdeploySrc.contains("find_apfs_system_volume_in_container()"))
         #expect(macdeploySrc.contains("find_apfs_data_volume_in_container()"))
@@ -1598,7 +1598,7 @@ struct YesRestoreBackupTests {
         #expect(macdeploySrc.contains("dmg_is_udrw"))
         #expect(!macdeploySrc.contains("${synth_dev:+/dev/$synth_dev}${synth_dev:-none}"))
 
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.2\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.3\""))
         #expect(recoverySrc.contains("/bin/dd if=\"/dev/r${phys_id}\" of=\"/dev/r${target_id}\" bs=4m"))
         #expect(recoverySrc.contains("diskutil apfs resizeContainer"))
         #expect(recoverySrc.contains("GUID_partition_scheme"))
@@ -1621,8 +1621,8 @@ struct YesRestoreBackupTests {
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         // 1. Both scripts are bumped to 2.2.9 and prefer non-destructive -shadow attach before -readonly
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.2\""))
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.2\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.3\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.3\""))
         let shadowIdx = try #require(macdeploySrc.range(of: "-shadow \"$shadow_file\" -nomount")?.lowerBound)
         let readonlyIdx = try #require(macdeploySrc.range(of: "-readonly -nomount", range: shadowIdx..<macdeploySrc.endIndex)?.lowerBound)
         #expect(shadowIdx < readonlyIdx)
@@ -1674,7 +1674,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
 
         // 1. Verify subcommand & version exist
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.2\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.3\""))
         #expect(macdeploySrc.contains("cmd_sysprep_target()"))
         #expect(macdeploySrc.contains("sysprep-target) cmd_sysprep_target"))
 
@@ -3138,7 +3138,7 @@ struct YesRestoreBackupTests {
     }
 
     @Test func v260T2DFUtoTDMBlankSSDHandoffStoreRoundTripsAndAppMetadataIs260() throws {
-        #expect(AppMetadata.baseVersion == "2.6.2")
+        #expect(AppMetadata.baseVersion == "2.6.3")
 
         RecentT2DFUHandoffStore.shared.clearAll()
         defer { RecentT2DFUHandoffStore.shared.clearAll() }
@@ -3390,5 +3390,126 @@ struct YesRestoreBackupTests {
         decoder.cacheMapping(eeeeCode: "Z999", modelIdentifier: "MacBookPro14,2")
         let decoder2 = IntelSerialModelDecoder(cacheURL: eeeeURL)
         #expect(decoder2.decodeOffline(serial: "C02AA1BBZ999")?.modelID == "MacBookPro14,2")
+    }
+
+    @Test func v263AMRestoreLiveParserMSeriesFullSequence() {
+        var parser = AMRestoreLiveLogParser(targetKind: .appleSiliconMac, isRevive: false)
+
+        // High-frequency Apple noise must be filtered cleanly
+        #expect(parser.consume("[10:53:26.1000] amai: _CFDictionaryGetBoolean: dict is NULL") == nil)
+        #expect(parser.consume("[10:53:26.2000] amai: _AMAuthInstallBundleCopyOverrideBuildIdentity: Inserting SEP to Manifest to personalize later") == nil)
+        #expect(parser.consume("[10:55:11.0000] ASR progress: Sending payload") == nil)
+
+        let sequence: [String] = [
+            "[10:53:30.2251] <DFU Device 0x756cd3a80>: operation 2 progress 50",
+            "[10:53:31.0815] Finished DFU Restore Phase: Successful",
+            "[10:53:52.7252] Finished Recovery Restore Phase: Successful",
+            "[10:54:14.3001] ASR progress: Initialized communication with client",
+            "[10:55:21.1707] <Restore Device 0x757288f00>: operation 13 progress 25",
+            "[10:56:40.0000] <Restore Device 0x757288f00>: operation 13 progress 50",
+            "[10:58:09.3413] <Restore Device 0x757288f00>: operation 13 progress 90",
+            "[10:58:35.5186] <Restore Device 0x757288f00>: operation 13 progress 100",
+            "[10:58:35.5556] <Restore Device 0x757288f00>: operation 14 progress 100",
+            "[10:58:35.5546] ASR progress: Finished",
+            "[10:59:02.5053] repersonalization is ON for Cryptex1 updater",
+            "[11:00:34.2271] <Restore Device 0x757288f00>: operation 78 progress 50",
+            "[11:02:05.3402] <Restore Device 0x757288f00>: operation 78 progress 100",
+            "[11:02:06.9197]   Started checkpoint id: 0x692 (generate_boot_policies)",
+            "[11:02:12.5172]   Started checkpoint id: 0x691 (populate_paired_recovery_volume)",
+            "[11:02:42.5879] <Restore Device 0x757288f00>: operation 78 progress 100",
+            "[11:02:44.5004]   Started checkpoint id: 0x689 (bless_system_volume)",
+            "[11:02:48.4490] <Restore Device 0x757288f00>: operation 81 progress 100",
+            "[11:02:48.5770]   Started checkpoint id: 0x628 (install_kernel_cache)",
+            "[11:02:48.5810]   Started checkpoint id: 0x6BF (attest_restore)",
+            "[11:02:54.2299]   Started checkpoint id: 0x1614 (macos_populate_system_recovery_os)",
+            "[11:03:25.3537] <Restore Device 0x757288f00>: operation 78 progress 100",
+            "[11:03:27.7232]   Started checkpoint id: 0x68B (seal_system_volume)",
+            "[11:03:29.5048] <Restore Device 0x757288f00>: operation 78 progress 100",
+            "[11:03:50.2790]   Started checkpoint id: 0x669 (create_system_snapshot)",
+            "[11:03:50.4786]   Started checkpoint id: 0x642 (unmount_filesystems)",
+            "[11:03:50.5092] Restore completed, status: 0"
+        ]
+
+        var prevProgress = 0.0
+        var seenStages = Set<Int>()
+        var lastUpdate: AMRestoreProgressUpdate?
+
+        for line in sequence {
+            if let update = parser.consume(line) {
+                #expect(update.progress >= prevProgress)
+                prevProgress = update.progress
+                seenStages.insert(update.stageIndex)
+                lastUpdate = update
+            }
+        }
+
+        // Must smoothly traverse all 5 M-Series stages up to 99% (100% set on cfgutil exit 0)
+        #expect(seenStages == Set([0, 1, 2, 3, 4]))
+        #expect((lastUpdate?.progress ?? 0) >= 0.99)
+        #expect(lastUpdate?.stepLabel.localizedCaseInsensitiveContains("Hello") == true)
+    }
+
+    @Test func v263AMRestoreLiveParserIntelT2BridgeOSSequence() {
+        var parser = AMRestoreLiveLogParser(targetKind: .intelT2BridgeOS, isRevive: false)
+        let lines: [String] = [
+            "[18:35:04.2500] <DFU Device 0x77c9610c00>: operation 2 progress 50",
+            "[18:35:05.3889] Finished DFU Restore Phase: Successful",
+            "[18:35:15.6922] Finished Recovery Restore Phase: Successful",
+            "[18:35:19.9019]   Started checkpoint id: 0x60E (update_NAND_firmware)",
+            "[18:35:30.6422]   Started checkpoint id: 0x64E (clean_nand)",
+            "[18:35:34.1235]   Started checkpoint id: 0x621 (create_filesystem_partitions)",
+            "[18:36:10.0000] <Restore Device 0x77c9722580>: operation 13 progress 60",
+            "[18:36:30.0000] <Restore Device 0x77c9722580>: operation 14 progress 100",
+            "[18:36:50.0000]   Started checkpoint id: 0x689 (bless_system_volume)",
+            "[18:36:55.2640] Restore completed, status: 0"
+        ]
+
+        var prev = 0.0
+        var stages = Set<Int>()
+        for line in lines {
+            if let u = parser.consume(line) {
+                #expect(u.progress >= prev)
+                prev = u.progress
+                stages.insert(u.stageIndex)
+            }
+        }
+        #expect(stages == Set([0, 1, 2, 3]))
+        #expect(prev >= 0.99)
+    }
+
+    @Test func v263AMRestoreECIDNormalizationAndUnifiedStageMappers() {
+        // ECID normalization matches Apple's %llX directory format
+        #expect(AMRestoreLiveLogParser.normalizedECIDHex("0x000A1B2C3D4E5F") == "A1B2C3D4E5F")
+        #expect(AMRestoreLiveLogParser.normalizedECIDHex("0x1a2b") == "1A2B")
+        #expect(AMRestoreLiveLogParser.normalizedECIDHex("255") == "FF")
+
+        // TDM Restore, Sysprep, and Repair Boot stages
+        #expect(OperationStageMapper.tdmStages(forTitle: "TDM Restore -> disk4").count == 4)
+        #expect(OperationStageMapper.tdmStages(forTitle: "Clean Sysprep -> disk4").first?.title == "1. Verify Volume")
+        #expect(OperationStageMapper.tdmStages(forTitle: "Repair Intel Boot -> disk4").first?.title == "1. Verify APFS")
+        #expect(OperationStageMapper.tdmStageIndex(title: "TDM Restore -> disk4", step: "Restoring via asr...", progress: 0.45, isRunning: true, didFail: false) == 1)
+        #expect(OperationStageMapper.tdmStageIndex(title: "TDM Restore -> disk4", step: "Completed", progress: 1.0, isRunning: false, didFail: false) == 4)
+
+        // M-Series DFU Restore (5 stages) & Revive (4 stages)
+        #expect(OperationStageMapper.mSeriesDFUStages(operation: .dfuRestore).count == 5)
+        #expect(OperationStageMapper.mSeriesDFUStages(operation: .dfuRevive).count == 4)
+        #expect(OperationStageMapper.mSeriesDFUStageIndex(operation: .dfuRestore, step: "Streaming macOS System Image (ASR) — 42%", progress: 0.41, isRunning: true, didFail: false) == 1)
+        #expect(OperationStageMapper.mSeriesDFUStageIndex(operation: .dfuRestore, step: "Installing & Personalizing Cryptex1 — 50%", progress: 0.74, isRunning: true, didFail: false) == 2)
+        #expect(OperationStageMapper.mSeriesDFUStageIndex(operation: .dfuRestore, step: "Sealing System Volume (SSV) — 50%", progress: 0.97, isRunning: true, didFail: false) == 3)
+        #expect(OperationStageMapper.mSeriesDFUStageIndex(operation: .dfuRestore, step: "Completed", progress: 1.0, isRunning: false, didFail: false) == 5)
+
+        // Intel T2 DFU, Backup Capture, Master Download, Sync, Master Drive
+        #expect(OperationStageMapper.intelT2DFUStages(operation: .dfuRestore).count == 4)
+        #expect(OperationStageMapper.intelT2DFUStageIndex(operation: .dfuRestore, step: "Flashing BridgeOS System Image — 55%", progress: 0.55, isRunning: true, didFail: false) == 2)
+        #expect(OperationStageMapper.backupAndImagesStages(forTitle: "Backup Macintosh HD", category: .backup).count == 4)
+        #expect(OperationStageMapper.backupAndImagesStageIndex(title: "Backup Macintosh HD", category: .backup, step: "Capturing APFS image...", progress: 0.45, isRunning: true, didFail: false) == 1)
+        #expect(OperationStageMapper.backupAndImagesStageIndex(title: "Download Sequoia.dmg", category: .download, step: "Verifying SHA-256 checksum...", progress: 0.94, isRunning: true, didFail: false) == 2)
+        #expect(OperationStageMapper.syncStageIndex(fraction: 0.5, isRunning: true, didFail: false) == 1)
+        #expect(OperationStageMapper.masterDriveStageIndex(step: "Running createinstallmedia...", progress: 0.70, isRunning: true, didFail: false) == 2)
+
+        // Elapsed formatter matches "1m 57s"
+        let start = Date(timeIntervalSince1970: 1000)
+        let end = Date(timeIntervalSince1970: 1117)
+        #expect(OperationStageMapper.formatElapsed(startedAt: start, completedAt: end, now: end) == "1m 57s")
     }
 }

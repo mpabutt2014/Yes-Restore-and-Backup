@@ -18,25 +18,46 @@ struct IntelT2DFURestoreView: View {
     @State private var confirmBatchRestore = false
     @State private var showPortReference = false
     @State private var portSearchText = ""
+    @State private var liveHeroScrollTrigger = 0
+    @State private var pendingCancelJob: IntelT2JobState?
 
     private var t2: IntelT2DFUController { controller.intelT2DFU }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                headerSection
-                readinessBarCard
-                autoFirmwareEngineCard
-                dfuEntryToolsCard
-                connectedDevicesCard
-                if let handoff = t2.lastCompletedT2ModelForTDMHandoff {
-                    postDFUTDMHandoffCard(model: handoff)
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    headerSection
+                    if !t2.jobs.isEmpty || t2.isDownloadingFirmware || t2.firmwareDownloadResult != nil {
+                        t2LiveProgressHero(scrollProxy: scrollProxy)
+                            .id("t2LiveHeroAnchor")
+                    }
+                    readinessBarCard
+                    autoFirmwareEngineCard
+                    dfuEntryToolsCard
+                    connectedDevicesCard
+                    if let handoff = t2.lastCompletedT2ModelForTDMHandoff {
+                        postDFUTDMHandoffCard(model: handoff)
+                    }
+                    if !t2.jobs.isEmpty {
+                        liveJobsAndConsoleCard
+                            .id("t2LiveConsoleAnchor")
+                    }
                 }
-                if !t2.jobs.isEmpty {
-                    liveJobsAndConsoleCard
+                .padding(20)
+            }
+            .onChange(of: liveHeroScrollTrigger) { _, _ in
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    scrollProxy.scrollTo("t2LiveHeroAnchor", anchor: .top)
                 }
             }
-            .padding(20)
+            .onChange(of: t2.isDownloadingFirmware) { _, isDownloading in
+                if isDownloading {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        scrollProxy.scrollTo("t2LiveHeroAnchor", anchor: .top)
+                    }
+                }
+            }
         }
         .navigationTitle("Intel T2 DFU (BridgeOS)")
         .task {
@@ -64,6 +85,7 @@ struct IntelT2DFURestoreView: View {
             if let dev = confirmRestoreDevice {
                 Button("Erase SSD & Restore BridgeOS on \(dev.displayName)", role: .destructive) {
                     confirmRestoreDevice = nil
+                    liveHeroScrollTrigger += 1
                     t2.startT2Operation(
                         for: dev,
                         operation: .dfuRestore,
@@ -85,6 +107,7 @@ struct IntelT2DFURestoreView: View {
             titleVisibility: .visible
         ) {
             Button("Erase & Restore All (\(t2.devices.count)) T2 Macs", role: .destructive) {
+                liveHeroScrollTrigger += 1
                 t2.startBatchOperation(
                     operation: .dfuRestore,
                     ipsw: t2.selectedIPSW,
@@ -98,6 +121,111 @@ struct IntelT2DFURestoreView: View {
         } message: {
             Text("Runs parallel ECID-targeted BridgeOS DFU Restore on all connected cfgutil-ready Intel T2 Macs simultaneously.")
         }
+        .alert(
+            "Abort Active Intel T2 DFU Operation?",
+            isPresented: Binding(
+                get: { pendingCancelJob != nil },
+                set: { if !$0 { pendingCancelJob = nil } }
+            ),
+            presenting: pendingCancelJob
+        ) { job in
+            Button("Keep Running (Recommended)", role: .cancel) { pendingCancelJob = nil }
+            Button("Force Cancel T2 DFU", role: .destructive) {
+                let target = job
+                pendingCancelJob = nil
+                t2.cancelJob(target)
+            }
+        } message: { job in
+            Text("BridgeOS \(job.operation.displayTitle) on \(job.deviceDisplayName) is running (\(Int(job.progress * 100))% • Elapsed: \(job.formattedElapsed)). Cancelling mid-flash will require re-running T2 DFU Restore.")
+        }
+    }
+
+    private func t2LiveProgressHero(scrollProxy: ScrollViewProxy) -> some View {
+        var items: [OperationHeroItem] = []
+
+        if t2.isDownloadingFirmware || t2.firmwareDownloadResult != nil {
+            let dlTitle = t2.firmwareDownloadTitle.isEmpty ? "BridgeOS IPSW Download" : t2.firmwareDownloadTitle
+            let dlSub = t2.isDownloadingFirmware
+                ? (t2.firmwareDownloadStep.isEmpty ? "Downloading signed BridgeOS IPSW..." : t2.firmwareDownloadStep)
+                : (t2.firmwareDownloadResult ?? "Completed")
+            let dlStage = OperationStageMapper.ipswDownloadStageIndex(
+                step: t2.firmwareDownloadStep,
+                progress: t2.firmwareDownloadProgress,
+                isRunning: t2.isDownloadingFirmware,
+                didFail: t2.firmwareDownloadDidFail
+            )
+            items.append(
+                OperationHeroItem(
+                    id: "t2-bridgeos-download",
+                    title: dlTitle,
+                    subtitle: dlSub,
+                    progress: t2.isDownloadingFirmware ? t2.firmwareDownloadProgress : (t2.firmwareDownloadDidFail ? t2.firmwareDownloadProgress : 1.0),
+                    isRunning: t2.isDownloadingFirmware,
+                    isDryRun: false,
+                    didFail: t2.firmwareDownloadDidFail,
+                    startedAt: t2.firmwareDownloadStartedAt,
+                    completedAt: t2.firmwareDownloadCompletedAt,
+                    accentColor: .orange,
+                    stages: OperationStageMapper.ipswDownloadStages,
+                    activeStageIndex: dlStage,
+                    onCancel: t2.isDownloadingFirmware ? { t2.cancelFirmwareDownload() } : nil
+                )
+            )
+        }
+
+        let running = t2.jobs.filter(\.isRunning)
+        let displayedJobs = running.isEmpty ? Array(t2.jobs.prefix(2)) : running
+        for job in displayedJobs {
+            let opTitle = job.operation == .dfuRestore ? "Intel T2 DFU Restore" : "Intel T2 DFU Revive"
+            let stepLine = job.isRunning
+                ? (job.currentStep.isEmpty ? "Working..." : job.currentStep)
+                : (job.resultSummary ?? "Completed")
+            let stages = OperationStageMapper.intelT2DFUStages(operation: job.operation)
+            let stageIdx = OperationStageMapper.intelT2DFUStageIndex(
+                operation: job.operation,
+                step: job.currentStep,
+                progress: job.progress,
+                isRunning: job.isRunning,
+                didFail: job.didFail
+            )
+            items.append(
+                OperationHeroItem(
+                    id: job.id.uuidString,
+                    title: "\(opTitle) -> \(job.deviceDisplayName)",
+                    subtitle: stepLine,
+                    progress: job.progress,
+                    isRunning: job.isRunning,
+                    isDryRun: dryRun,
+                    didFail: job.didFail,
+                    isLikelyPostFlashSuccess: job.isLikelyPostFlashSuccess,
+                    startedAt: job.startedAt,
+                    completedAt: job.completedAt,
+                    accentColor: .orange,
+                    stages: stages,
+                    activeStageIndex: stageIdx,
+                    onCancel: job.isRunning ? {
+                        if dryRun {
+                            t2.cancelJob(job)
+                        } else {
+                            pendingCancelJob = job
+                        }
+                    } : nil,
+                    onSelect: { t2.selectedJobID = job.id }
+                )
+            )
+        }
+
+        return LiveOperationProgressHeroSection(
+            runningTitle: "Live Intel T2 DFU Progress — Real-Time BridgeOS Telemetry",
+            completedTitle: "Latest Intel T2 DFU Result",
+            accentColor: .orange,
+            items: items,
+            onViewConsole: !t2.jobs.isEmpty ? {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    scrollProxy.scrollTo("t2LiveConsoleAnchor", anchor: .top)
+                }
+            } : nil
+        )
     }
 
     // MARK: - Header
@@ -594,6 +722,7 @@ struct IntelT2DFURestoreView: View {
                                 Text("Running...").font(.caption).foregroundStyle(.secondary)
                             } else {
                                 Button {
+                                    liveHeroScrollTrigger += 1
                                     t2.startT2Operation(
                                         for: device,
                                         operation: .dfuRevive,
@@ -705,7 +834,13 @@ struct IntelT2DFURestoreView: View {
                     completedAt: job.completedAt,
                     accentColor: .orange,
                     showAwakeBadge: job.isRunning,
-                    onCancel: job.isRunning ? { t2.cancelJob(job) } : nil
+                    onCancel: job.isRunning ? {
+                        if dryRun {
+                            t2.cancelJob(job)
+                        } else {
+                            pendingCancelJob = job
+                        }
+                    } : nil
                 )
 
                 if let diag = job.diagnosis {

@@ -146,22 +146,33 @@ struct BackupAndImagesView: View {
             .padding([.horizontal, .top], 20)
             .padding(.bottom, 10)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    switch controller.selectedBackupTab {
-                    case .library:
-                        imageLibrarySection
-                    case .capture:
-                        backupCaptureSection
-                    case .masterDownloader:
-                        masterDownloaderSection
-                    case .installerBuilder:
-                        installerBuilderSection
-                    }
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        backupActiveTabHero(scrollProxy: scrollProxy)
+                            .id("backupLiveHeroAnchor")
 
-                    LiveConsoleView(controller: controller)
+                        switch controller.selectedBackupTab {
+                        case .library:
+                            imageLibrarySection
+                        case .capture:
+                            backupCaptureSection
+                        case .masterDownloader:
+                            masterDownloaderSection
+                        case .installerBuilder:
+                            installerBuilderSection
+                        }
+
+                        LiveConsoleView(controller: controller)
+                            .id("backupLiveConsoleAnchor")
+                    }
+                    .padding(20)
                 }
-                .padding(20)
+                .onChange(of: controller.jobs.count) { _, _ in
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        scrollProxy.scrollTo("backupLiveHeroAnchor", anchor: .top)
+                    }
+                }
             }
         }
         .navigationTitle("Backup & Images")
@@ -1279,63 +1290,98 @@ struct BackupAndImagesView: View {
         }
     }
 
+    @ViewBuilder
+    private func backupActiveTabHero(scrollProxy: ScrollViewProxy) -> some View {
+        let relevantJobs: [ParallelJobState] = {
+            switch controller.selectedBackupTab {
+            case .library:
+                return controller.jobs.filter { $0.category == .backup || $0.category == .download }.reversed()
+            case .capture:
+                return backupQueueJobs
+            case .masterDownloader:
+                return downloadQueueJobs
+            case .installerBuilder:
+                return installerQueueJobs
+            }
+        }()
+
+        let running = relevantJobs.filter(\.isRunning)
+        let displayed = running.isEmpty ? Array(relevantJobs.prefix(2)) : running
+
+        if !displayed.isEmpty {
+            let runningTitle: String = {
+                switch controller.selectedBackupTab {
+                case .capture: return "Live Backup Capture Progress — Real-Time Status"
+                case .masterDownloader: return "Live Master DMG Download Progress"
+                case .installerBuilder: return "Live Installer & USB Builder Progress"
+                case .library: return "Live Backup & Image Activity"
+                }
+            }()
+            let completedTitle: String = {
+                switch controller.selectedBackupTab {
+                case .capture: return "Latest Backup Capture Result"
+                case .masterDownloader: return "Latest Download Result"
+                case .installerBuilder: return "Latest Installer / USB Result"
+                case .library: return "Latest Backup & Image Result"
+                }
+            }()
+            let accent: Color = (controller.selectedBackupTab == .capture) ? .purple : .blue
+            LiveOperationProgressHeroSection(
+                runningTitle: runningTitle,
+                completedTitle: completedTitle,
+                accentColor: accent,
+                items: displayed.map { makeBackupHeroItem(for: $0, accent: accent) },
+                onViewConsole: {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        scrollProxy.scrollTo("backupLiveConsoleAnchor", anchor: .bottom)
+                    }
+                }
+            )
+        }
+    }
+
+    private func makeBackupHeroItem(for job: ParallelJobState, accent: Color) -> OperationHeroItem {
+        let stepLine = job.isRunning
+            ? (job.currentStep.isEmpty ? "Working..." : job.currentStep)
+            : (job.lastResultMessage ?? "Completed")
+        let stages = OperationStageMapper.backupAndImagesStages(forTitle: job.title, category: job.category)
+        let stageIdx = OperationStageMapper.backupAndImagesStageIndex(
+            title: job.title,
+            category: job.category,
+            step: job.currentStep,
+            progress: job.progress,
+            isRunning: job.isRunning,
+            didFail: job.didFail
+        )
+        return OperationHeroItem(
+            id: job.id.uuidString,
+            title: job.title,
+            subtitle: stepLine,
+            progress: job.progress,
+            isRunning: job.isRunning,
+            isDryRun: job.isDryRun,
+            didFail: job.didFail,
+            startedAt: job.startedAt,
+            completedAt: job.completedAt,
+            accentColor: accent,
+            stages: stages,
+            activeStageIndex: stageIdx,
+            isCancelling: controller.cancellingJobIDs.contains(job.id),
+            onCancel: job.isRunning ? { Task { await controller.cancelJob(id: job.id) } } : nil,
+            onSelect: { controller.selectJob(job.id) }
+        )
+    }
+
     private func jobQueueCard(title: String, jobs: [ParallelJobState]) -> some View {
-        GroupBox(title) {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                VStack(spacing: 8) {
+        let accent: Color = (jobs.first?.category == .backup) ? .purple : .blue
+        return GroupBox(title) {
+            TimelineView(.periodic(from: .now, by: jobs.contains(where: \.isRunning) ? 1 : 30)) { context in
+                VStack(spacing: 10) {
                     ForEach(jobs) { job in
-                        let state = job.asActiveJobState()
-                        let isSelected = controller.selectedJobID == job.id
-                        HStack(spacing: 10) {
-                            Image(systemName: job.isRunning
-                                  ? "gearshape.2.fill"
-                                  : (job.didFail ? "xmark.circle.fill" : "checkmark.circle.fill"))
-                                .foregroundStyle(job.isRunning ? .blue : (job.didFail ? .red : .green))
-
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(job.title)
-                                        .font(.subheadline.bold())
-                                    if job.isDryRun {
-                                        badge("DRY-RUN", color: .orange)
-                                    }
-                                    Spacer()
-                                    Text(state.formattedElapsed(now: context.date))
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                    if let eta = state.formattedETA(now: context.date) {
-                                        Text("• \(eta)")
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.blue)
-                                    }
-                                    Text("\(Int(job.progress * 100))%")
-                                        .font(.caption.bold().monospacedDigit())
-                                }
-                                ProgressView(value: job.progress)
-                                    .progressViewStyle(.linear)
-                                    .tint(job.didFail ? .red : .accentColor)
-                                Text(job.isRunning ? job.currentStep : (job.lastResultMessage ?? "Finished"))
-                                    .font(.caption)
-                                    .foregroundStyle(job.didFail ? .red : .secondary)
-                                    .lineLimit(1)
-                            }
-
-                            if job.isRunning {
-                                let isCancelling = controller.cancellingJobIDs.contains(job.id)
-                                Button(isCancelling ? "Cancelling…" : "Cancel", role: .destructive) {
-                                    Task { await controller.cancelJob(id: job.id) }
-                                }
-                                .controlSize(.small)
-                                .disabled(isCancelling)
-                            }
-                        }
-                        .padding(8)
-                        .background(isSelected ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.06))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            controller.selectJob(job.id)
-                        }
+                        OperationProgressHeroCard(
+                            item: makeBackupHeroItem(for: job, accent: accent),
+                            now: context.date
+                        )
                     }
                 }
                 .padding(4)

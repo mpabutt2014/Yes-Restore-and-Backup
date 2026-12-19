@@ -42,9 +42,12 @@ final class IntelT2DFUController {
     var lastFirmwareCheck: FirmwareCheckResult?
     var isCheckingFirmware: Bool = false
     var isDownloadingFirmware: Bool = false
+    var firmwareDownloadTitle: String = ""
     var firmwareDownloadProgress: Double = 0
     var firmwareDownloadStep: String = ""
     var firmwareDownloadLog: [ConsoleLine] = []
+    var firmwareDownloadStartedAt: Date?
+    var firmwareDownloadCompletedAt: Date?
     var firmwareDownloadDidFail: Bool = false
     var firmwareDownloadResult: String?
     @ObservationIgnored private var activeDownloadJobID: UUID?
@@ -217,9 +220,12 @@ final class IntelT2DFUController {
         let jobID = UUID()
         activeDownloadJobID = jobID
         isDownloadingFirmware = true
+        firmwareDownloadTitle = "BridgeOS Download — \(entry.displayLabel)"
         firmwareDownloadProgress = 0.01
         firmwareDownloadStep = "Preparing BridgeOS \(entry.productVersion) download..."
         firmwareDownloadLog = []
+        firmwareDownloadStartedAt = Date()
+        firmwareDownloadCompletedAt = nil
         firmwareDownloadDidFail = false
         firmwareDownloadResult = nil
         sleepManager.beginActivity(reason: "Downloading BridgeOS IPSW \(entry.displayLabel)")
@@ -249,6 +255,7 @@ final class IntelT2DFUController {
 
         sleepManager.endActivity()
         isDownloadingFirmware = false
+        firmwareDownloadCompletedAt = Date()
         activeDownloadJobID = nil
         firmwareDownloadDidFail = !res.success
         firmwareDownloadResult = res.message
@@ -468,6 +475,9 @@ final class IntelT2DFUController {
 
             if result.exitCode == 0, operation == .dfuRestore, let m = device.matchedModel {
                 self.lastCompletedT2ModelForTDMHandoff = m
+            }
+            if !dryRun && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+                NSSound(named: result.exitCode == 0 ? "Glass" : "Basso")?.play()
             }
 
             // Persist saved log & audit CSV entry

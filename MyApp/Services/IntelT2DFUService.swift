@@ -440,13 +440,55 @@ nonisolated final class IntelT2DFUService: Sendable {
             proc.standardOutput = stdoutPipe
             proc.standardError = stderrPipe
 
+            let restoreStartedAt = Date()
             let stateLock = OSAllocatedUnfairLock(
                 initialState: (
                     progress: 0.05,
+                    stepIndex: 0,
+                    stepTotal: 4,
                     lastStep: "Connecting to T2 Security Chip...",
                     allLogs: [String](),
-                    formatter: AppleSiliconService.CfgutilLogFormatter()
+                    formatter: AppleSiliconService.CfgutilLogFormatter(),
+                    amRestoreParser: AMRestoreLiveLogParser(
+                        targetKind: .intelT2BridgeOS,
+                        isRevive: operation == .dfuRevive
+                    ),
+                    liveAMRestoreActive: false,
+                    lastTelemetryAt: restoreStartedAt
                 )
+            )
+
+            let handleAMRestoreLine: @Sendable (String) -> Void = { rawLine in
+                let update: AMRestoreProgressUpdate? = stateLock.withLock { st in
+                    st.lastTelemetryAt = Date()
+                    guard let parsed = st.amRestoreParser.consume(rawLine) else { return nil }
+                    st.liveAMRestoreActive = true
+                    let monotonic = max(st.progress, parsed.progress)
+                    st.progress = monotonic
+                    st.lastStep = parsed.stepLabel
+                    return AMRestoreProgressUpdate(
+                        progress: monotonic,
+                        stepLabel: parsed.stepLabel,
+                        stageIndex: parsed.stageIndex,
+                        consoleLine: parsed.consoleLine
+                    )
+                }
+                if let update {
+                    if let line = update.consoleLine {
+                        onLine(line)
+                    }
+                    onProgress(update.progress, update.stepLabel)
+                }
+            }
+
+            let liveTailer = AMRestoreLiveLogTailer(
+                ecid: device.ecid,
+                targetKind: .intelT2BridgeOS,
+                startedAt: restoreStartedAt,
+                onAttachedPath: { path in
+                    onLine("[LIVE] Attached to Apple BridgeOS telemetry stream: \((path as NSString).lastPathComponent)")
+                },
+                onRawLogLine: handleAMRestoreLine
             )
 
             let handleChunk: @Sendable (Data) -> Void = { data in
@@ -458,6 +500,7 @@ nonisolated final class IntelT2DFUService: Sendable {
                     let stepMeta = AppleSiliconService.parseCfgutilStepFraction(from: trimmed)
 
                     let formatted: String? = stateLock.withLock { st in
+                        st.lastTelemetryAt = Date()
                         st.allLogs.append(trimmed)
                         if st.allLogs.count > 200 {
                             st.allLogs.removeFirst(st.allLogs.count - 200)
@@ -469,18 +512,24 @@ nonisolated final class IntelT2DFUService: Sendable {
                     }
 
                     let progressUpdate: (Double, String)? = stateLock.withLock { st in
+                        if let stepMeta {
+                            st.stepIndex = stepMeta.current
+                            st.stepTotal = max(1, stepMeta.total)
+                        }
+                        if st.liveAMRestoreActive {
+                            return nil
+                        }
                         var changed = false
                         if let step = parsed.step, !step.isEmpty {
                             st.lastStep = step
                             changed = true
                         }
                         if let frac = parsed.progress {
-                            let overall: Double
-                            if let stepMeta, stepMeta.total > 0 {
-                                overall = (Double(stepMeta.current - 1) + frac) / Double(stepMeta.total)
-                            } else {
-                                overall = frac
-                            }
+                            let overall = AppleSiliconService.mapCfgutilOverallProgress(
+                                stepIndex: st.stepIndex,
+                                stepTotal: st.stepTotal,
+                                stepFraction: frac
+                            )
                             let clamped = min(0.98, max(st.progress, overall))
                             if abs(clamped - st.progress) >= 0.005 {
                                 st.progress = clamped
@@ -498,12 +547,37 @@ nonisolated final class IntelT2DFUService: Sendable {
             stdoutPipe.fileHandleForReading.readabilityHandler = { h in handleChunk(h.availableData) }
             stderrPipe.fileHandleForReading.readabilityHandler = { h in handleChunk(h.availableData) }
 
+            var heartbeatTask: Task<Void, Never>?
             do {
                 try proc.run()
                 self.processRegistry.register(proc, for: jobID)
+                liveTailer.start()
+                let runningPID = proc.processIdentifier
+                heartbeatTask = Task.detached(priority: .utility) {
+                    while !Task.isCancelled && proc.isRunning {
+                        try? await Task.sleep(for: .seconds(30))
+                        if Task.isCancelled || !proc.isRunning { break }
+                        let silentInfo: (Double, String, Int)? = stateLock.withLock { st in
+                            let silentSec = Int(Date().timeIntervalSince(st.lastTelemetryAt))
+                            guard silentSec >= 45 else { return nil }
+                            let totalSec = Int(Date().timeIntervalSince(restoreStartedAt))
+                            return (st.progress, st.lastStep, totalSec)
+                        }
+                        if let (prog, stepLabel, totalSec) = silentInfo {
+                            let mins = totalSec / 60
+                            let secs = totalSec % 60
+                            onLine(String(format: "[HEARTBEAT] BridgeOS DFU active (cfgutil PID %d • %dm %02ds elapsed) — %@", runningPID, mins, secs, stepLabel))
+                            onProgress(prog, stepLabel)
+                        }
+                    }
+                }
                 proc.waitUntilExit()
+                heartbeatTask?.cancel()
+                liveTailer.stop()
                 self.processRegistry.unregister(for: jobID)
             } catch {
+                heartbeatTask?.cancel()
+                liveTailer.stop()
                 stdoutPipe.fileHandleForReading.readabilityHandler = nil
                 stderrPipe.fileHandleForReading.readabilityHandler = nil
                 self.processRegistry.unregister(for: jobID)

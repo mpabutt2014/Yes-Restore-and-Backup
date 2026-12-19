@@ -313,53 +313,77 @@ struct DeployAndTwoWaySyncSheet: View {
                 }
             }
 
-            // Live Progress or Completion Report
+            // Live Progress or Completion Report (Unified Hero Card)
             if controller.isSyncingImages, let prog = controller.syncProgress {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("\(prog.directionLabel) — \(prog.currentFileName)")
-                            .font(.caption.bold())
-                            .lineLimit(1)
-                        Spacer()
-                        let speedMB = prog.bytesPerSecond / 1_000_000.0
-                        Text(String(format: "%.1f MB/s • %d/%d", speedMB, prog.completedFiles, max(1, prog.totalFiles)))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    ProgressView(value: prog.fraction)
-                        .progressViewStyle(.linear)
-                    HStack {
-                        Text("\(ByteCountFormatter.string(fromByteCount: prog.bytesCopied, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: prog.totalBytes, countStyle: .file))")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("\(Int(prog.fraction * 100))%")
-                            .font(.caption2.bold().monospacedDigit())
-                    }
-                }
-                .padding(10)
-                .background(Color.blue.opacity(0.08))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                let speedMB = prog.bytesPerSecond / 1_000_000.0
+                let copiedStr = ByteCountFormatter.string(fromByteCount: prog.bytesCopied, countStyle: .file)
+                let totalStr = ByteCountFormatter.string(fromByteCount: prog.totalBytes, countStyle: .file)
+                let subtitle = String(
+                    format: "%@ — %@ (%@ / %@ • %.1f MB/s • %d/%d)",
+                    prog.directionLabel,
+                    prog.currentFileName,
+                    copiedStr,
+                    totalStr,
+                    speedMB,
+                    prog.completedFiles,
+                    max(1, prog.totalFiles)
+                )
+                OperationProgressHeroCard(
+                    item: OperationHeroItem(
+                        id: "sync-active",
+                        title: "External Drive & Host Library Sync",
+                        subtitle: subtitle,
+                        progress: prog.fraction,
+                        isRunning: true,
+                        isDryRun: false,
+                        didFail: false,
+                        startedAt: nil,
+                        completedAt: nil,
+                        accentColor: .blue,
+                        stages: OperationStageMapper.syncStages,
+                        activeStageIndex: OperationStageMapper.syncStageIndex(
+                            fraction: prog.fraction,
+                            isRunning: true,
+                            didFail: false
+                        ),
+                        onCancel: { controller.cancelSync() }
+                    ),
+                    now: Date()
+                )
             } else if let report = controller.syncReport {
-                HStack(spacing: 10) {
-                    Image(systemName: report.wasCancelled ? "exclamationmark.triangle.fill" : (report.errors.isEmpty ? "checkmark.circle.fill" : "exclamationmark.octagon.fill"))
-                        .foregroundStyle(report.wasCancelled ? .orange : (report.errors.isEmpty ? .green : .red))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(report.wasCancelled
-                             ? "Sync cancelled cleanly (no partial files left behind)."
-                             : "Synced \(report.copiedToDriveCount) → Drive, \(report.copiedToHostCount) → Host (\(ByteCountFormatter.string(fromByteCount: report.bytesTransferred, countStyle: .file))) • Merged \(report.mergedAuditRows) audit row(s).")
-                            .font(.caption.bold())
-                        if let firstErr = report.errors.first {
-                            Text(firstErr)
-                                .font(.caption2)
-                                .foregroundStyle(.red)
-                        }
+                let didFail = !report.errors.isEmpty || report.wasCancelled
+                let summary: String = {
+                    if report.wasCancelled {
+                        return "Sync cancelled cleanly (no partial files left behind)."
                     }
-                    Spacer()
-                }
-                .padding(8)
-                .background((report.errors.isEmpty && !report.wasCancelled ? Color.green : Color.orange).opacity(0.10))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                    let base = "Synced \(report.copiedToDriveCount) → Drive, \(report.copiedToHostCount) → Host (\(ByteCountFormatter.string(fromByteCount: report.bytesTransferred, countStyle: .file))) • Merged \(report.mergedAuditRows) audit row(s)."
+                    if let firstErr = report.errors.first {
+                        return "\(base) — \(firstErr)"
+                    }
+                    return base
+                }()
+                OperationProgressHeroCard(
+                    item: OperationHeroItem(
+                        id: "sync-result",
+                        title: "External Drive & Host Library Sync",
+                        subtitle: summary,
+                        progress: didFail ? 0.5 : 1.0,
+                        isRunning: false,
+                        isDryRun: false,
+                        didFail: didFail,
+                        isLikelyPostFlashSuccess: report.wasCancelled,
+                        startedAt: nil,
+                        completedAt: nil,
+                        accentColor: .blue,
+                        stages: OperationStageMapper.syncStages,
+                        activeStageIndex: OperationStageMapper.syncStageIndex(
+                            fraction: didFail ? 0.5 : 1.0,
+                            isRunning: false,
+                            didFail: didFail
+                        )
+                    ),
+                    now: Date()
+                )
             }
 
             // Action Footer
@@ -660,6 +684,35 @@ struct MasterDriveBuilderSheet: View {
                 }
                 .controlSize(.small)
                 .disabled(controller.isScanningMasterSources)
+            }
+
+            if let masterJob = controller.jobs.reversed().first(where: { $0.title.localizedCaseInsensitiveContains("Master") && $0.title.localizedCaseInsensitiveContains("Drive") }) {
+                TimelineView(.periodic(from: .now, by: masterJob.isRunning ? 1 : 30)) { context in
+                    OperationProgressHeroCard(
+                        item: OperationHeroItem(
+                            id: masterJob.id.uuidString,
+                            title: masterJob.title,
+                            subtitle: masterJob.isRunning ? (masterJob.currentStep.isEmpty ? "Building Master Drive..." : masterJob.currentStep) : (masterJob.lastResultMessage ?? "Completed"),
+                            progress: masterJob.progress,
+                            isRunning: masterJob.isRunning,
+                            isDryRun: masterJob.isDryRun,
+                            didFail: masterJob.didFail,
+                            startedAt: masterJob.startedAt,
+                            completedAt: masterJob.completedAt,
+                            accentColor: .purple,
+                            stages: OperationStageMapper.masterDriveStages,
+                            activeStageIndex: OperationStageMapper.masterDriveStageIndex(
+                                step: masterJob.currentStep,
+                                progress: masterJob.progress,
+                                isRunning: masterJob.isRunning,
+                                didFail: masterJob.didFail
+                            ),
+                            isCancelling: controller.cancellingJobIDs.contains(masterJob.id),
+                            onCancel: masterJob.isRunning ? { Task { await controller.cancelJob(id: masterJob.id) } } : nil
+                        ),
+                        now: context.date
+                    )
+                }
             }
 
             ScrollView {

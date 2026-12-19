@@ -29,6 +29,9 @@ struct AppleSiliconRestoreView: View {
     @State private var remoteSSHHost: String = ""
     @State private var remoteSSHUser: String = ""
     @State private var pendingDeleteLocalUser: AppleSiliconLocalUserInfo?
+    @State private var liveHeroScrollTrigger: Int = 0
+    @State private var pendingCancelJob: AppleSiliconJobState?
+    @State private var showingCancelAllConfirm: Bool = false
 
     private var selectedDevices: [AppleSiliconDevice] {
         mSeries.devices.filter { selectedECIDs.contains($0.ecid) && !mSeries.runningDeviceECIDs.contains($0.ecid) }
@@ -59,49 +62,64 @@ struct AppleSiliconRestoreView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                headerBanner
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    headerBanner
+                        .id("mSeriesTopAnchor")
 
-                Picker("M-Series Mode", selection: Binding(
-                    get: { mSeries.selectedTab },
-                    set: { mSeries.selectedTab = $0 }
-                )) {
-                    ForEach(AppleSiliconTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                if let msg = mSeries.statusMessage {
-                    HStack(spacing: 8) {
-                        Image(systemName: "info.circle.fill")
-                            .foregroundStyle(.blue)
-                        Text(msg)
-                            .font(.callout)
-                            .textSelection(.enabled)
-                        Spacer()
-                        Button("Dismiss") {
-                            mSeries.statusMessage = nil
+                    Picker("M-Series Mode", selection: Binding(
+                        get: { mSeries.selectedTab },
+                        set: { mSeries.selectedTab = $0 }
+                    )) {
+                        ForEach(AppleSiliconTab.allCases) { tab in
+                            Text(tab.rawValue).tag(tab)
                         }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
                     }
-                    .padding(10)
-                    .background(Color.blue.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
+                    .pickerStyle(.segmented)
 
-                switch mSeries.selectedTab {
-                case .dfuRestore:
-                    dfuRestoreSection
-                case .oobeDataClear:
-                    oobeDataClearSection
-                case .noDFUHostCache:
-                    noDFUHostCacheSection
+                    if let msg = mSeries.statusMessage {
+                        HStack(spacing: 8) {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundStyle(.blue)
+                            Text(msg)
+                                .font(.callout)
+                                .textSelection(.enabled)
+                            Spacer()
+                            Button("Dismiss") {
+                                mSeries.statusMessage = nil
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                        }
+                        .padding(10)
+                        .background(Color.blue.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    switch mSeries.selectedTab {
+                    case .dfuRestore:
+                        dfuRestoreSection(scrollProxy: scrollProxy)
+                    case .oobeDataClear:
+                        oobeDataClearSection(scrollProxy: scrollProxy)
+                    case .noDFUHostCache:
+                        noDFUHostCacheSection
+                    }
+                }
+                .padding(20)
+            }
+            .onChange(of: liveHeroScrollTrigger) { _, _ in
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    scrollProxy.scrollTo("mSeriesLiveHeroAnchor", anchor: .top)
                 }
             }
-            .padding(20)
+            .onChange(of: mSeries.isDownloadingIPSW) { _, isDownloading in
+                if isDownloading {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        scrollProxy.scrollTo("mSeriesLiveHeroAnchor", anchor: .top)
+                    }
+                }
+            }
         }
         .navigationTitle("Apple Silicon (M-Series)")
         .sheet(isPresented: $showingSavedLogsSheet) {
@@ -165,6 +183,7 @@ struct AppleSiliconRestoreView: View {
             ) {
                 let targets = selectedDevices
                 let ipsw = selectedLocalIPSW
+                liveHeroScrollTrigger += 1
                 Task {
                     await mSeries.runDFUBatch(
                         devices: targets,
@@ -179,6 +198,9 @@ struct AppleSiliconRestoreView: View {
         } message: {
             let names = selectedDevices.map { "\($0.displayName) (\($0.bootState.rawValue), ECID \($0.ecid))" }.joined(separator: "\n")
             let ipswDesc = selectedLocalIPSW?.fileName ?? "Latest Signed macOS IPSW from Apple"
+            let etaNote = selectedLocalIPSW != nil
+                ? "Typical duration: ~10–15 min (Local IPSW). Live progress tracks every Apple AMRestore step (DFU → ASR macOS Stream → Cryptex1 → RecoveryOS → Seal)."
+                : "Typical duration: ~20–40 min (downloads ~15 GB from Apple before flashing). Live progress tracks every Apple AMRestore step."
             let recoveryWarning = selectedHasIBootRecovery
                 ? "\n\n⚠️ WARNING: One or more selected Macs are in ! iBoot Recovery (Not True DFU). If Restore fails with Error 4042, use 'Put Mac into DFU (1-Click)' first!"
                 : ""
@@ -186,13 +208,14 @@ struct AppleSiliconRestoreView: View {
                 guard let r = mSeries.readiness, !r.hasRecommendedHostFreeSpace else { return "" }
                 return "\n\n⚠️ LOW HOST SSD SPACE: Only \(r.formattedHostFreeSpace) free on this Host Mac (< 60 GB recommended). Free space or click 'Move Mac IPSW to Drive' first to avoid slowdowns or stalls."
             }()
-            Text("This will COMPLETELY ERASE all data and reflash firmware + clean macOS ('Hello' screen) on:\n\n\(names)\n\nImage: \(ipswDesc)\(recoveryWarning)\(lowSpaceWarning)\n\nDo NOT unplug the USB-C cable during restore.")
+            Text("This will COMPLETELY ERASE all data and reflash firmware + clean macOS ('Hello' screen) on:\n\n\(names)\n\nImage: \(ipswDesc)\n\(etaNote)\(recoveryWarning)\(lowSpaceWarning)\n\nDo NOT unplug the USB-C cable during restore.")
         }
         .alert("DFU Revive — Repair Firmware & RecoveryOS", isPresented: $showingReviveConfirm) {
             Button("Cancel", role: .cancel) {}
             Button("Start DFU Revive (\(selectedDevices.count) Mac\(selectedDevices.count == 1 ? "" : "s"))") {
                 let targets = selectedDevices
                 let ipsw = selectedLocalIPSW
+                liveHeroScrollTrigger += 1
                 Task {
                     await mSeries.runDFUBatch(
                         devices: targets,
@@ -207,6 +230,32 @@ struct AppleSiliconRestoreView: View {
         } message: {
             let names = selectedDevices.map { "\($0.displayName) (ECID \($0.ecid))" }.joined(separator: "\n")
             Text("Revive repairs Apple Silicon firmware and RecoveryOS while attempting to preserve existing user data on:\n\n\(names)\n\n(Note: Revive does NOT wipe user data to the 'Hello' screen.)")
+        }
+        .alert(
+            "Abort Active M-Series DFU Restore?",
+            isPresented: Binding(
+                get: { pendingCancelJob != nil },
+                set: { if !$0 { pendingCancelJob = nil } }
+            ),
+            presenting: pendingCancelJob
+        ) { job in
+            Button("Keep Running (Recommended)", role: .cancel) { pendingCancelJob = nil }
+            Button("Force Cancel Restore", role: .destructive) {
+                let id = job.id
+                pendingCancelJob = nil
+                mSeries.cancelJob(id: id)
+            }
+        } message: { job in
+            let elapsed = OperationStageMapper.formatElapsed(startedAt: job.startedAt, completedAt: nil, now: Date()) ?? "running"
+            Text("Restore for \(job.deviceLabel) is actively running (\(Int(job.progress * 100))% • Elapsed: \(elapsed)). Cancelling mid-flash can leave the target Mac at the ! Recovery screen until you re-run DFU Restore.")
+        }
+        .alert("Abort All Active M-Series DFU Restores?", isPresented: $showingCancelAllConfirm) {
+            Button("Keep Running (Recommended)", role: .cancel) {}
+            Button("Force Cancel All", role: .destructive) {
+                mSeries.cancelAllActive()
+            }
+        } message: {
+            Text("This will immediately terminate all active cfgutil DFU restore processes. Interrupted Macs may boot to the ! Recovery screen until restored again.")
         }
         .alert("Delete Local IPSW?", isPresented: Binding(
             get: { pendingDeleteIPSW != nil },
@@ -265,8 +314,12 @@ struct AppleSiliconRestoreView: View {
 
     // MARK: - TAB 1: WITH DFU MODE
 
-    private var dfuRestoreSection: some View {
+    private func dfuRestoreSection(scrollProxy: ScrollViewProxy) -> some View {
         VStack(alignment: .leading, spacing: 16) {
+            if !mSeries.jobs.isEmpty || mSeries.isDownloadingIPSW || mSeries.ipswDownloadResult != nil {
+                mSeriesLiveProgressHero(scrollProxy: scrollProxy)
+                    .id("mSeriesLiveHeroAnchor")
+            }
             hostReadinessCard
             autoFirmwareEngineCard
             vdmHardwareControlCard
@@ -275,9 +328,98 @@ struct AppleSiliconRestoreView: View {
             ipswSelectionAndActionCard
             if !mSeries.jobs.isEmpty {
                 activeJobsAndConsoleCard
+                    .id("mSeriesLiveConsoleAnchor")
             }
             ipswLibraryAndDownloaderCard
         }
+    }
+
+    private func mSeriesLiveProgressHero(scrollProxy: ScrollViewProxy) -> some View {
+        var items: [OperationHeroItem] = []
+
+        if mSeries.isDownloadingIPSW || mSeries.ipswDownloadResult != nil {
+            let dlTitle = mSeries.ipswDownloadTitle.isEmpty ? "macOS IPSW Download" : mSeries.ipswDownloadTitle
+            let dlSub = mSeries.isDownloadingIPSW
+                ? (mSeries.ipswDownloadStep.isEmpty ? "Downloading signed macOS IPSW..." : mSeries.ipswDownloadStep)
+                : (mSeries.ipswDownloadResult ?? "Completed")
+            let dlStage = OperationStageMapper.ipswDownloadStageIndex(
+                step: mSeries.ipswDownloadStep,
+                progress: mSeries.ipswDownloadProgress,
+                isRunning: mSeries.isDownloadingIPSW,
+                didFail: mSeries.ipswDownloadDidFail
+            )
+            items.append(
+                OperationHeroItem(
+                    id: "mseries-ipsw-download",
+                    title: dlTitle,
+                    subtitle: dlSub,
+                    progress: mSeries.isDownloadingIPSW ? mSeries.ipswDownloadProgress : (mSeries.ipswDownloadDidFail ? mSeries.ipswDownloadProgress : 1.0),
+                    isRunning: mSeries.isDownloadingIPSW,
+                    isDryRun: false,
+                    didFail: mSeries.ipswDownloadDidFail,
+                    startedAt: mSeries.ipswDownloadStartedAt,
+                    completedAt: mSeries.ipswDownloadCompletedAt,
+                    accentColor: .blue,
+                    stages: OperationStageMapper.ipswDownloadStages,
+                    activeStageIndex: dlStage,
+                    onCancel: mSeries.isDownloadingIPSW ? { mSeries.cancelIPSWDownload() } : nil
+                )
+            )
+        }
+
+        let running = mSeries.jobs.filter(\.isRunning)
+        let displayedJobs = running.isEmpty ? Array(mSeries.jobs.prefix(2)) : running
+        for job in displayedJobs {
+            let opTitle = job.operation == .dfuRestore ? "M-Series DFU Restore" : "M-Series DFU Revive"
+            let stepLine = job.isRunning
+                ? (job.currentStep.isEmpty ? "Working..." : job.currentStep)
+                : (job.lastResultMessage ?? "Completed")
+            let stages = OperationStageMapper.mSeriesDFUStages(operation: job.operation)
+            let stageIdx = OperationStageMapper.mSeriesDFUStageIndex(
+                operation: job.operation,
+                step: job.currentStep,
+                progress: job.progress,
+                isRunning: job.isRunning,
+                didFail: job.didFail
+            )
+            items.append(
+                OperationHeroItem(
+                    id: job.id.uuidString,
+                    title: "\(opTitle) -> \(job.deviceLabel)",
+                    subtitle: stepLine,
+                    progress: job.progress,
+                    isRunning: job.isRunning,
+                    isDryRun: job.isDryRun,
+                    didFail: job.didFail,
+                    isLikelyPostFlashSuccess: job.diagnosis?.isLikelyPostFlashSuccess == true,
+                    startedAt: job.startedAt,
+                    completedAt: job.completedAt,
+                    accentColor: .indigo,
+                    stages: stages,
+                    activeStageIndex: stageIdx,
+                    onCancel: job.isRunning ? {
+                        if job.isDryRun {
+                            mSeries.cancelJob(id: job.id)
+                        } else {
+                            pendingCancelJob = job
+                        }
+                    } : nil,
+                    onSelect: { mSeries.selectedJobID = job.id }
+                )
+            )
+        }
+
+        return LiveOperationProgressHeroSection(
+            runningTitle: "Live M-Series DFU Progress — Real-Time Apple AMRestore Telemetry",
+            completedTitle: "Latest M-Series DFU Result",
+            accentColor: .indigo,
+            items: items,
+            onViewConsole: !mSeries.jobs.isEmpty ? {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    scrollProxy.scrollTo("mSeriesLiveConsoleAnchor", anchor: .top)
+                }
+            } : nil
+        )
     }
 
     // MARK: - Built-In Auto-Firmware Engine Card (M-Series macOS IPSW)
@@ -1001,6 +1143,7 @@ struct AppleSiliconRestoreView: View {
                     Button {
                         let targets = selectedDevices
                         let ipsw = selectedLocalIPSW
+                        liveHeroScrollTrigger += 1
                         Task {
                             await mSeries.runDFUBatch(
                                 devices: targets,
@@ -1021,7 +1164,11 @@ struct AppleSiliconRestoreView: View {
 
                     if !mSeries.runningJobs.isEmpty {
                         Button("Cancel All", role: .destructive) {
-                            mSeries.cancelAllActive()
+                            if mSeries.runningJobs.allSatisfy(\.isDryRun) {
+                                mSeries.cancelAllActive()
+                            } else {
+                                showingCancelAllConfirm = true
+                            }
                         }
                         .buttonStyle(.bordered)
                     }
@@ -1071,7 +1218,11 @@ struct AppleSiliconRestoreView: View {
 
                         if job.isRunning {
                             Button("Cancel", role: .destructive) {
-                                mSeries.cancelJob(id: job.id)
+                                if job.isDryRun {
+                                    mSeries.cancelJob(id: job.id)
+                                } else {
+                                    pendingCancelJob = job
+                                }
                             }
                             .controlSize(.small)
                         }
@@ -1341,8 +1492,12 @@ struct AppleSiliconRestoreView: View {
 
     // MARK: - TAB 2: CLEAN USER DATA & OOBE ("HELLO" SCREEN) ON APPLE SILICON (M-SERIES)
 
-    private var oobeDataClearSection: some View {
+    private func oobeDataClearSection(scrollProxy: ScrollViewProxy) -> some View {
         VStack(alignment: .leading, spacing: 16) {
+            if mSeries.isRunningOOBE || mSeries.oobeLastResult != nil {
+                mSeriesOOBELiveHero(scrollProxy: scrollProxy)
+                    .id("mSeriesLiveHeroAnchor")
+            }
             oobeHardwareSafetyBanner
             oobeMode1LocalAndBenchCard
             oobeMode2DFUZeroPasswordCard
@@ -1372,7 +1527,45 @@ struct AppleSiliconRestoreView: View {
             .padding(12)
             .background(.quaternary.opacity(0.35))
             .clipShape(RoundedRectangle(cornerRadius: 12))
+            .id("mSeriesOOBEConsoleAnchor")
         }
+    }
+
+    private func mSeriesOOBELiveHero(scrollProxy: ScrollViewProxy) -> some View {
+        let stepLine = mSeries.isRunningOOBE
+            ? (mSeries.oobeCurrentStep.isEmpty ? "Running Apple Silicon OOBE cleanup..." : mSeries.oobeCurrentStep)
+            : (mSeries.oobeLastResult ?? "Completed")
+        let stageIdx = OperationStageMapper.mSeriesOOBEStageIndex(
+            step: mSeries.oobeCurrentStep,
+            progress: mSeries.oobeProgress,
+            isRunning: mSeries.isRunningOOBE,
+            didFail: mSeries.oobeDidFail
+        )
+        let item = OperationHeroItem(
+            id: "mseries-oobe-job",
+            title: "Apple Silicon Clean User Data (OOBE)",
+            subtitle: stepLine,
+            progress: mSeries.isRunningOOBE ? mSeries.oobeProgress : (mSeries.oobeDidFail ? mSeries.oobeProgress : 1.0),
+            isRunning: mSeries.isRunningOOBE,
+            isDryRun: false,
+            didFail: mSeries.oobeDidFail,
+            startedAt: mSeries.oobeStartedAt,
+            completedAt: mSeries.oobeCompletedAt,
+            accentColor: .purple,
+            stages: OperationStageMapper.mSeriesOOBEStages,
+            activeStageIndex: stageIdx
+        )
+        return LiveOperationProgressHeroSection(
+            runningTitle: "Live M-Series OOBE Progress — Real-Time Status",
+            completedTitle: "Latest M-Series OOBE Result",
+            accentColor: .purple,
+            items: [item],
+            onViewConsole: {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    scrollProxy.scrollTo("mSeriesOOBEConsoleAnchor", anchor: .bottom)
+                }
+            }
+        )
     }
 
     private var oobeHardwareSafetyBanner: some View {

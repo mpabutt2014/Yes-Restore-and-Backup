@@ -64,6 +64,7 @@ final class AppleSiliconController {
     var autoSelectedIPSWID: String?
 
     var isDownloadingIPSW: Bool = false
+    var ipswDownloadTitle: String = ""
     var ipswDownloadProgress: Double = 0
     var ipswDownloadStep: String = ""
     var ipswDownloadLog: [ConsoleLine] = []
@@ -650,6 +651,7 @@ final class AppleSiliconController {
         let jobID = UUID()
         activeDownloadJobID = jobID
         isDownloadingIPSW = true
+        ipswDownloadTitle = "IPSW Download — \(entry.displayLabel)"
         ipswDownloadProgress = 0.01
         ipswDownloadStep = "Preparing IPSW download..."
         ipswDownloadLog = []
@@ -950,6 +952,10 @@ final class AppleSiliconController {
         statusMessage = summary
 
         guard !dryRun else { return }
+
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            NSSound(named: exitCode == 0 ? "Glass" : "Basso")?.play()
+        }
 
         let df = ISO8601DateFormatter()
         df.formatOptions = [.withInternetDateTime]
