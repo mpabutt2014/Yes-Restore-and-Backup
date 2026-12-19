@@ -50,6 +50,8 @@ final class AppController {
     var isSyncingImages = false
     var syncProgress: SyncProgressUpdate?
     var syncReport: SyncExecutionReport?
+    var syncStartedAt: Date?
+    var syncCompletedAt: Date?
     var masterInstallers: [MasterInstallerSlot] = []
     var masterLiveOSes: [MasterLiveOSSlot] = []
     var isScanningMasterSources = false
@@ -2281,6 +2283,8 @@ final class AppController {
     func runDeployAndSync(deployAppAndCLI: Bool, runImageSync: Bool) async {
         guard !isSyncingImages && !isDeploying && !hasRunningJob else { return }
         isSyncingImages = true
+        syncStartedAt = Date()
+        syncCompletedAt = nil
         syncCancellationFlag.reset()
         syncReport = nil
         syncProgress = nil
@@ -2288,6 +2292,7 @@ final class AppController {
         isPreventingSleep = sleepManager.isPreventingSleep
         defer {
             isSyncingImages = false
+            if syncCompletedAt == nil { syncCompletedAt = Date() }
             sleepManager.endActivity()
             isPreventingSleep = sleepManager.isPreventingSleep
         }

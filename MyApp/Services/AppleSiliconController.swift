@@ -955,6 +955,10 @@ final class AppleSiliconController {
 
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
             NSSound(named: exitCode == 0 ? "Glass" : "Basso")?.play()
+            let notifTitle = (exitCode == 0)
+                ? "M-Series \(operation.rawValue) Complete"
+                : "M-Series \(operation.rawValue) Needs Attention"
+            auditService.postNotification(title: notifTitle, body: summary)
         }
 
         let df = ISO8601DateFormatter()

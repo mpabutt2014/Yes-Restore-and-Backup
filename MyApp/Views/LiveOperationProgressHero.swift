@@ -12,6 +12,19 @@ nonisolated struct OperationStagePillDescriptor: Identifiable, Equatable, Sendab
     let title: String
 }
 
+nonisolated enum OperationBannerSeverity: Equatable, Sendable {
+    case info
+    case amber
+    case warning
+}
+
+nonisolated struct OperationHeroGuidanceBanner: Equatable, Sendable {
+    let icon: String
+    let title: String
+    let message: String
+    let severity: OperationBannerSeverity
+}
+
 struct OperationHeroItem: Identifiable {
     let id: String
     let title: String
@@ -26,6 +39,9 @@ struct OperationHeroItem: Identifiable {
     let accentColor: Color
     let stages: [OperationStagePillDescriptor]
     let activeStageIndex: Int
+    var targetScreenHint: String? = nil
+    var waitCoach: OperationHeroGuidanceBanner? = nil
+    var enableMSeriesWaitCoach: Bool = false
     var isCancelling: Bool = false
     var onCancel: (() -> Void)? = nil
     var onSelect: (() -> Void)? = nil
@@ -136,6 +152,14 @@ struct OperationProgressHeroCard: View {
             if !item.stages.isEmpty {
                 stagePipelineRow
             }
+
+            if let hint = item.targetScreenHint, !hint.isEmpty {
+                targetScreenHintStrip(hint, accent: accent)
+            }
+
+            if let coach = item.waitCoach ?? (item.enableMSeriesWaitCoach ? OperationStageMapper.mSeriesWaitCoach(startedAt: item.startedAt, isRunning: item.isRunning, isDryRun: item.isDryRun, now: now) : nil) {
+                waitCoachStrip(coach)
+            }
         }
         .padding(10)
         .background(accent.opacity(0.07))
@@ -244,6 +268,59 @@ struct OperationProgressHeroCard: View {
         .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 
+    private func targetScreenHintStrip(_ text: String, accent: Color) -> some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: "laptopcomputer")
+                .font(.caption)
+                .foregroundStyle(accent)
+                .padding(.top, 1)
+            Text("Target Mac Screen Right Now: ")
+                .font(.caption.bold())
+                .foregroundStyle(.primary)
+            + Text(text)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(accent.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+    }
+
+    private func waitCoachStrip(_ coach: OperationHeroGuidanceBanner) -> some View {
+        let tint: Color = {
+            switch coach.severity {
+            case .info: return item.accentColor
+            case .amber: return .orange
+            case .warning: return .orange
+            }
+        }()
+        return HStack(alignment: .top, spacing: 7) {
+            Image(systemName: coach.icon)
+                .font(.caption)
+                .foregroundStyle(tint)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(coach.title)
+                    .font(.caption.bold())
+                    .foregroundStyle(tint)
+                Text(coach.message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(tint.opacity(coach.severity == .warning ? 0.14 : 0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .stroke(tint.opacity(coach.severity == .info ? 0.15 : 0.35), lineWidth: 1)
+        )
+    }
+
     private func pillBadge(_ text: String, color: Color) -> some View {
         Text(text)
             .font(.caption2.bold())
@@ -307,6 +384,13 @@ nonisolated enum OperationStageMapper {
         .init(id: 0, title: "1. Connect Apple CDN"),
         .init(id: 1, title: "2. Download IPSW"),
         .init(id: 2, title: "3. Verify SHA-1"),
+        .init(id: 3, title: "4. Ready to Flash")
+    ]
+
+    static let bridgeOSDownloadStages: [OperationStagePillDescriptor] = [
+        .init(id: 0, title: "1. Connect Apple CDN"),
+        .init(id: 1, title: "2. Download BridgeOS"),
+        .init(id: 2, title: "3. Verify Manifest"),
         .init(id: 3, title: "4. Ready to Flash")
     ]
 
@@ -585,5 +669,103 @@ nonisolated enum OperationStageMapper {
             return "\(remaining / 60)m \(remaining % 60)s left"
         }
         return "\(remaining)s left"
+    }
+
+    // MARK: - First-Time User DFU Screen Hints & Smart Wait-Time Coach
+
+    static func mSeriesTargetScreenHint(
+        operation: AppleSiliconOperationKind,
+        stageIndex: Int,
+        isRunning: Bool,
+        didFail: Bool
+    ) -> String {
+        if !isRunning && !didFail {
+            return operation == .dfuRestore
+                ? "Target Mac is booting into the clean 'Hello' Setup Assistant. Safe to unplug USB-C once 'Hello' appears."
+                : "DFU Revive complete — Target Mac is booting normally with user data preserved."
+        }
+        if didFail {
+            return "Check the target Mac screen: if 'Hello' is already visible, the restore succeeded; if you see a '!' Recovery icon, use 'Put Mac into DFU (1-Click)' and retry."
+        }
+        if operation == .dfuRevive {
+            switch stageIndex {
+            case 0, 1:
+                return "Target Mac screen is completely BLACK — normal in DFU mode while uploading bootloader."
+            case 2:
+                return "Target Mac screen wakes up with an Apple logo & progress bar while repairing firmware — do NOT unplug USB-C."
+            default:
+                return "Target Mac is restarting into macOS with user data preserved."
+            }
+        }
+        switch stageIndex {
+        case 0:
+            return "Target Mac screen is completely BLACK — normal in DFU mode while authenticating with Apple TSS & sending bootloader."
+        case 1:
+            return "Target Mac wakes up showing an Apple logo & progress bar while streaming macOS over USB-C — do NOT unplug."
+        case 2:
+            return "Target Mac shows an Apple logo & progress bar while installing Cryptex1 & Preboot — screen may appear steady for several minutes."
+        case 3:
+            return "Target Mac populates RecoveryOS, seals macOS (SSV), and restarts 1–2 times automatically — do NOT unplug or press keys!"
+        default:
+            return "Target Mac is finishing boot into the clean 'Hello' Setup Assistant — wait for 100% before unplugging."
+        }
+    }
+
+    static func intelT2TargetScreenHint(
+        operation: IntelT2OperationKind,
+        stageIndex: Int,
+        isRunning: Bool,
+        didFail: Bool
+    ) -> String {
+        if !isRunning && !didFail {
+            return operation == .dfuRestore
+                ? "BridgeOS complete — T2 screen stays dark (SSD wiped). Hold 'T' at power-on to enter Target Disk Mode and install macOS."
+                : "BridgeOS revive complete — T2 firmware repaired; Mac can now power on normally."
+        }
+        if didFail {
+            return "Check if the T2 Mac exited DFU or needs a fresh USB-C DFU cycle (Left-Front Thunderbolt port on Intel T2 laptops)."
+        }
+        switch stageIndex {
+        case 0:
+            return "Target T2 Mac screen is completely BLACK — normal in DFU mode while requesting Apple TSS signature."
+        case 1:
+            return "Target T2 Mac boots RestoreOS (Apple logo may flash briefly) — keep USB-C cable steady."
+        case 2:
+            return "Flashing BridgeOS firmware onto the T2 chip (~2–5 min) — do NOT unplug USB-C."
+        default:
+            return "Verifying BridgeOS & finalizing T2 Security Chip — screen will go black when ready."
+        }
+    }
+
+    static func mSeriesWaitCoach(
+        startedAt: Date?,
+        isRunning: Bool,
+        isDryRun: Bool,
+        now: Date
+    ) -> OperationHeroGuidanceBanner? {
+        guard isRunning, !isDryRun, let startedAt else { return nil }
+        let elapsedMin = max(0, now.timeIntervalSince(startedAt) / 60.0)
+        if elapsedMin < 12.0 {
+            return OperationHeroGuidanceBanner(
+                icon: "clock.badge.checkmark",
+                title: "Working Normally (~10–15 min typical)",
+                message: "M-Series DFU Restore streams ~15 GB over USB-C and seals macOS on internal NAND. You can step away — macOS will chime & notify you when done.",
+                severity: .info
+            )
+        } else if elapsedMin < 20.0 {
+            return OperationHeroGuidanceBanner(
+                icon: "hourglass",
+                title: "Extended Wait (12–20 min) — Still Normal",
+                message: "Larger IPSWs or slower USB-C cables can take 15–18 min. If the Apple progress bar on the target Mac is still moving, keep waiting. If 'Hello' is ALREADY on screen, the restore succeeded!",
+                severity: .amber
+            )
+        } else {
+            return OperationHeroGuidanceBanner(
+                icon: "exclamationmark.triangle.fill",
+                title: "Over 20 Min Elapsed — Quick 3-Point Target Check",
+                message: "1) Already on 'Hello' screen? Restore succeeded (Apple cfgutil post-flash hang) — safe to Cancel. 2) Apple progress bar still moving? Keep waiting. 3) Stuck black or on '!' Recovery? Cancel and use 1-Click VDM Force DFU to retry.",
+                severity: .warning
+            )
+        }
     }
 }

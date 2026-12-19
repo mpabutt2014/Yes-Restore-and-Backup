@@ -478,6 +478,10 @@ final class IntelT2DFUController {
             }
             if !dryRun && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                 NSSound(named: result.exitCode == 0 ? "Glass" : "Basso")?.play()
+                let notifTitle = (result.exitCode == 0)
+                    ? "Intel T2 \(operation.displayTitle) Complete"
+                    : "Intel T2 \(operation.displayTitle) Needs Attention"
+                self.auditService.postNotification(title: notifTitle, body: result.summary)
             }
 
             // Persist saved log & audit CSV entry

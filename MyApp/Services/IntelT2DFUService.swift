@@ -441,6 +441,7 @@ nonisolated final class IntelT2DFUService: Sendable {
             proc.standardError = stderrPipe
 
             let restoreStartedAt = Date()
+            let expectedIPSWBytes: UInt64? = ipsw.map { UInt64(max(0, $0.sizeBytes)) }
             let stateLock = OSAllocatedUnfairLock(
                 initialState: (
                     progress: 0.05,
@@ -453,7 +454,13 @@ nonisolated final class IntelT2DFUService: Sendable {
                         targetKind: .intelT2BridgeOS,
                         isRevive: operation == .dfuRevive
                     ),
+                    unifiedParser: DeviceServiceUnifiedLogParser(
+                        targetKind: .intelT2BridgeOS,
+                        isRevive: operation == .dfuRevive,
+                        expectedPayloadBytes: expectedIPSWBytes
+                    ),
                     liveAMRestoreActive: false,
+                    liveUnifiedActive: false,
                     lastTelemetryAt: restoreStartedAt
                 )
             )
@@ -463,6 +470,58 @@ nonisolated final class IntelT2DFUService: Sendable {
                     st.lastTelemetryAt = Date()
                     guard let parsed = st.amRestoreParser.consume(rawLine) else { return nil }
                     st.liveAMRestoreActive = true
+                    let monotonic = max(st.progress, parsed.progress)
+                    st.progress = monotonic
+                    st.lastStep = parsed.stepLabel
+                    return AMRestoreProgressUpdate(
+                        progress: monotonic,
+                        stepLabel: parsed.stepLabel,
+                        stageIndex: parsed.stageIndex,
+                        consoleLine: parsed.consoleLine
+                    )
+                }
+                if let update {
+                    if let line = update.consoleLine {
+                        onLine(line)
+                    }
+                    onProgress(update.progress, update.stepLabel)
+                }
+            }
+
+            let handleUnifiedLogLine: @Sendable (String) -> Void = { rawLine in
+                let update: AMRestoreProgressUpdate? = stateLock.withLock { st in
+                    guard !st.liveAMRestoreActive else { return nil }
+                    guard let parsed = st.unifiedParser.consumeLogLine(rawLine) else { return nil }
+                    st.liveUnifiedActive = true
+                    st.lastTelemetryAt = Date()
+                    let monotonic = max(st.progress, parsed.progress)
+                    st.progress = monotonic
+                    st.lastStep = parsed.stepLabel
+                    return AMRestoreProgressUpdate(
+                        progress: monotonic,
+                        stepLabel: parsed.stepLabel,
+                        stageIndex: parsed.stageIndex,
+                        consoleLine: parsed.consoleLine
+                    )
+                }
+                if let update {
+                    if let line = update.consoleLine {
+                        onLine(line)
+                    }
+                    onProgress(update.progress, update.stepLabel)
+                }
+            }
+
+            let handleInterfaceSample: @Sendable (String, UInt64, TimeInterval) -> Void = { iface, txBytes, elapsed in
+                let update: AMRestoreProgressUpdate? = stateLock.withLock { st in
+                    guard !st.liveAMRestoreActive else { return nil }
+                    guard let parsed = st.unifiedParser.consumeInterfaceSample(
+                        interfaceName: iface,
+                        txBytes: txBytes,
+                        sampleTime: elapsed
+                    ) else { return nil }
+                    st.liveUnifiedActive = true
+                    st.lastTelemetryAt = Date()
                     let monotonic = max(st.progress, parsed.progress)
                     st.progress = monotonic
                     st.lastStep = parsed.stepLabel
@@ -491,6 +550,12 @@ nonisolated final class IntelT2DFUService: Sendable {
                 onRawLogLine: handleAMRestoreLine
             )
 
+            let unifiedMonitor = DeviceServiceLiveMonitor(
+                startedAt: restoreStartedAt,
+                onLogLine: handleUnifiedLogLine,
+                onInterfaceSample: handleInterfaceSample
+            )
+
             let handleChunk: @Sendable (Data) -> Void = { data in
                 guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
                 for raw in text.components(separatedBy: CharacterSet(charactersIn: "\r\n")) {
@@ -516,7 +581,7 @@ nonisolated final class IntelT2DFUService: Sendable {
                             st.stepIndex = stepMeta.current
                             st.stepTotal = max(1, stepMeta.total)
                         }
-                        if st.liveAMRestoreActive {
+                        if st.liveAMRestoreActive || st.liveUnifiedActive {
                             return nil
                         }
                         var changed = false
@@ -552,31 +617,37 @@ nonisolated final class IntelT2DFUService: Sendable {
                 try proc.run()
                 self.processRegistry.register(proc, for: jobID)
                 liveTailer.start()
+                unifiedMonitor.start()
                 let runningPID = proc.processIdentifier
                 heartbeatTask = Task.detached(priority: .utility) {
                     while !Task.isCancelled && proc.isRunning {
                         try? await Task.sleep(for: .seconds(30))
                         if Task.isCancelled || !proc.isRunning { break }
-                        let silentInfo: (Double, String, Int)? = stateLock.withLock { st in
+                        let silentInfo: (Double, String, Int, UInt64)? = stateLock.withLock { st in
                             let silentSec = Int(Date().timeIntervalSince(st.lastTelemetryAt))
                             guard silentSec >= 45 else { return nil }
                             let totalSec = Int(Date().timeIntervalSince(restoreStartedAt))
-                            return (st.progress, st.lastStep, totalSec)
+                            return (st.progress, st.lastStep, totalSec, st.unifiedParser.lastBytesTransferred)
                         }
-                        if let (prog, stepLabel, totalSec) = silentInfo {
+                        if let (prog, stepLabel, totalSec, sentBytes) = silentInfo {
                             let mins = totalSec / 60
                             let secs = totalSec % 60
-                            onLine(String(format: "[HEARTBEAT] BridgeOS DFU active (cfgutil PID %d • %dm %02ds elapsed) — %@", runningPID, mins, secs, stepLabel))
+                            let xferSuffix = sentBytes > 5_000_000
+                                ? " • \(DeviceServiceUnifiedLogParser.formatGB(sentBytes)) sent over USB-C"
+                                : ""
+                            onLine(String(format: "[HEARTBEAT] BridgeOS DFU active (cfgutil PID %d • %dm %02ds elapsed%@) — %@", runningPID, mins, secs, xferSuffix, stepLabel))
                             onProgress(prog, stepLabel)
                         }
                     }
                 }
                 proc.waitUntilExit()
                 heartbeatTask?.cancel()
+                unifiedMonitor.stop()
                 liveTailer.stop()
                 self.processRegistry.unregister(for: jobID)
             } catch {
                 heartbeatTask?.cancel()
+                unifiedMonitor.stop()
                 liveTailer.stop()
                 stdoutPipe.fileHandleForReading.readabilityHandler = nil
                 stderrPipe.fileHandleForReading.readabilityHandler = nil

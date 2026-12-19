@@ -710,15 +710,22 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
     nonisolated static func findTempACURestoreLog(ecidHex: String, startedAt: Date) -> String? {
         let fm = FileManager.default
         let cutoff = startedAt.addingTimeInterval(-10)
+        let home = fm.homeDirectoryForCurrentUser
         var candidateRoots: [URL] = [
+            // Apple Configurator's actual App-Sandboxed XPC container temp paths (readable when FDA is active)
+            home.appendingPathComponent("Library/Containers/com.apple.configurator.xpc.DeviceService/Data/tmp", isDirectory: true),
+            home.appendingPathComponent("Library/Containers/com.apple.configurator.ui/Data/tmp", isDirectory: true),
             fm.temporaryDirectory
         ]
         // Also check sibling per-user XPC temp folders directly under `/var/folders/<xx>/<yy>/T`
         let tmpParent = fm.temporaryDirectory.standardizedFileURL
-        if tmpParent.lastPathComponent == "T" {
-            candidateRoots.append(tmpParent)
-        } else if tmpParent.deletingLastPathComponent().lastPathComponent == "T" {
-            candidateRoots.append(tmpParent.deletingLastPathComponent())
+        let perUserT: URL? = (tmpParent.lastPathComponent == "T")
+            ? tmpParent
+            : (tmpParent.deletingLastPathComponent().lastPathComponent == "T" ? tmpParent.deletingLastPathComponent() : nil)
+        if let perUserT {
+            candidateRoots.append(perUserT.appendingPathComponent("com.apple.configurator.xpc.DeviceService", isDirectory: true))
+            candidateRoots.append(perUserT.appendingPathComponent("com.apple.configurator.ui", isDirectory: true))
+            candidateRoots.append(perUserT)
         }
 
         var seen = Set<String>()

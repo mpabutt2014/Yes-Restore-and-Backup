@@ -1245,6 +1245,7 @@ nonisolated struct AppleSiliconService: Sendable {
     nonisolated struct CfgutilLogFormatter: Sendable {
         private var pendingProgress: Double?
         private var pendingStep: String?
+        private var inDevicesArray: Bool = false
         private var lastEmittedStep: String = ""
         private var lastEmittedPercent: Int = -1
 
@@ -1253,6 +1254,20 @@ nonisolated struct AppleSiliconService: Sendable {
         mutating func consume(_ rawLine: String, timestamp: String? = nil) -> String? {
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
+
+            // Suppress OpenStep plist `Devices = ( 0x... );` array blocks completely
+            if inDevicesArray {
+                if trimmed == ");" || trimmed == ")" || trimmed.hasPrefix(");") {
+                    inDevicesArray = false
+                }
+                return nil
+            }
+            if trimmed.range(of: #"^Devices\s*=\s*\("#, options: [.regularExpression, .caseInsensitive]) != nil {
+                if !trimmed.contains(")") {
+                    inDevicesArray = true
+                }
+                return nil
+            }
 
             // Strip leading/trailing OpenStep plist braces (`}{`, `{`, `}`)
             if trimmed == "{" || trimmed == "}" || trimmed == "}{" {
@@ -1267,10 +1282,21 @@ nonisolated struct AppleSiliconService: Sendable {
                 return flushPending(timestamp: timestamp)
             }
 
-            // Detect OpenStep plist fields emitted by cfgutil --progress
-            if cleaned.range(of: #"^Type\s*=\s*Progress\s*;?$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            // Suppress auxiliary OpenStep plist metadata lines (`Type = Step;`, `Type = StepComplete;`, `Progress = "-1";`, `Command = ...;`)
+            if cleaned.range(of: #"^Type\s*=\s*(Progress|Step|StepComplete)\s*;?$"#, options: [.regularExpression, .caseInsensitive]) != nil {
                 return flushPending(timestamp: timestamp)
             }
+            if cleaned.range(of: #"^Progress\s*=\s*"?-1"?\s*;?$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                pendingProgress = nil
+                return nil
+            }
+            if cleaned.range(of: #"^(Command|Output|Devices)\s*="#, options: [.regularExpression, .caseInsensitive]) != nil {
+                return nil
+            }
+            if cleaned.range(of: #"^0x[0-9A-Fa-f]{8,20},?$"#, options: .regularExpression) != nil {
+                return nil
+            }
+
             if cleaned.range(of: #"^Progress\s*="#, options: [.regularExpression, .caseInsensitive]) != nil,
                let pct = AppleSiliconService.parseCfgutilPlistProgress(from: cleaned) {
                 pendingProgress = pct
@@ -1293,7 +1319,7 @@ nonisolated struct AppleSiliconService: Sendable {
                let pct = AppleSiliconService.parseProgressPercent(from: cleaned) {
                 let pctInt = Int((pct * 100.0).rounded())
                 let stepKey = "Step \(frac.current)/\(frac.total)"
-                if stepKey == lastEmittedStep && abs(pctInt - lastEmittedPercent) < 1 {
+                if stepKey == lastEmittedStep && abs(pctInt - lastEmittedPercent) < 2 && pctInt != 100 {
                     return nil
                 }
                 lastEmittedStep = stepKey
@@ -1308,6 +1334,11 @@ nonisolated struct AppleSiliconService: Sendable {
 
         private mutating func flushPending(timestamp: String?) -> String? {
             guard pendingProgress != nil || pendingStep != nil else { return nil }
+            // Ignore empty step-transition flushes that carry no progress value for an already-logged step
+            if pendingProgress == nil, let stepText = pendingStep, stepText == lastEmittedStep {
+                pendingStep = nil
+                return nil
+            }
             let pct = pendingProgress ?? 0.0
             let stepText = pendingStep ?? lastEmittedStep
             pendingProgress = nil
@@ -1316,7 +1347,7 @@ nonisolated struct AppleSiliconService: Sendable {
             let pctInt = Int((pct * 100.0).rounded())
             let displayStep = stepText.isEmpty ? "Working..." : stepText
             let stepChanged = displayStep != lastEmittedStep
-            let pctChangedEnough = abs(pctInt - lastEmittedPercent) >= 2 || pctInt == 0 || pctInt == 100 || (pctInt == 33 && lastEmittedPercent != 33)
+            let pctChangedEnough = abs(pctInt - lastEmittedPercent) >= 2 || (pctInt == 100 && lastEmittedPercent != 100) || (pctInt == 33 && lastEmittedPercent != 33)
             guard stepChanged || pctChangedEnough else { return nil }
 
             lastEmittedStep = displayStep
@@ -1415,6 +1446,7 @@ nonisolated struct AppleSiliconService: Sendable {
             proc.standardError = stderrPipe
 
             let restoreStartedAt = Date()
+            let expectedIPSWBytes: UInt64? = ipsw.map { UInt64(max(0, $0.sizeBytes)) }
             let progressLock = OSAllocatedUnfairLock(
                 initialState: (
                     progress: 0.05,
@@ -1429,7 +1461,13 @@ nonisolated struct AppleSiliconService: Sendable {
                         targetKind: .appleSiliconMac,
                         isRevive: operation == .dfuRevive
                     ),
+                    unifiedParser: DeviceServiceUnifiedLogParser(
+                        targetKind: .appleSiliconMac,
+                        isRevive: operation == .dfuRevive,
+                        expectedPayloadBytes: expectedIPSWBytes
+                    ),
                     liveAMRestoreActive: false,
+                    liveUnifiedActive: false,
                     lastTelemetryAt: restoreStartedAt
                 )
             )
@@ -1458,6 +1496,58 @@ nonisolated struct AppleSiliconService: Sendable {
                 }
             }
 
+            let handleUnifiedLogLine: @Sendable (String) -> Void = { rawLine in
+                let update: AMRestoreProgressUpdate? = progressLock.withLock { state in
+                    guard !state.liveAMRestoreActive else { return nil }
+                    guard let parsed = state.unifiedParser.consumeLogLine(rawLine) else { return nil }
+                    state.liveUnifiedActive = true
+                    state.lastTelemetryAt = Date()
+                    let monotonic = max(state.progress, parsed.progress)
+                    state.progress = monotonic
+                    state.lastStepLabel = parsed.stepLabel
+                    return AMRestoreProgressUpdate(
+                        progress: monotonic,
+                        stepLabel: parsed.stepLabel,
+                        stageIndex: parsed.stageIndex,
+                        consoleLine: parsed.consoleLine
+                    )
+                }
+                if let update {
+                    if let line = update.consoleLine {
+                        onLine(line)
+                    }
+                    onProgress(update.progress, update.stepLabel)
+                }
+            }
+
+            let handleInterfaceSample: @Sendable (String, UInt64, TimeInterval) -> Void = { iface, txBytes, elapsed in
+                let update: AMRestoreProgressUpdate? = progressLock.withLock { state in
+                    guard !state.liveAMRestoreActive else { return nil }
+                    guard let parsed = state.unifiedParser.consumeInterfaceSample(
+                        interfaceName: iface,
+                        txBytes: txBytes,
+                        sampleTime: elapsed
+                    ) else { return nil }
+                    state.liveUnifiedActive = true
+                    state.lastTelemetryAt = Date()
+                    let monotonic = max(state.progress, parsed.progress)
+                    state.progress = monotonic
+                    state.lastStepLabel = parsed.stepLabel
+                    return AMRestoreProgressUpdate(
+                        progress: monotonic,
+                        stepLabel: parsed.stepLabel,
+                        stageIndex: parsed.stageIndex,
+                        consoleLine: parsed.consoleLine
+                    )
+                }
+                if let update {
+                    if let line = update.consoleLine {
+                        onLine(line)
+                    }
+                    onProgress(update.progress, update.stepLabel)
+                }
+            }
+
             let liveTailer = AMRestoreLiveLogTailer(
                 ecid: device.ecid,
                 targetKind: .appleSiliconMac,
@@ -1466,6 +1556,12 @@ nonisolated struct AppleSiliconService: Sendable {
                     onLine("[LIVE] Attached to Apple AMRestore telemetry stream: \((path as NSString).lastPathComponent)")
                 },
                 onRawLogLine: handleAMRestoreLine
+            )
+
+            let unifiedMonitor = DeviceServiceLiveMonitor(
+                startedAt: restoreStartedAt,
+                onLogLine: handleUnifiedLogLine,
+                onInterfaceSample: handleInterfaceSample
             )
 
             let handleChunk: @Sendable (Data) -> Void = { data in
@@ -1499,9 +1595,9 @@ nonisolated struct AppleSiliconService: Sendable {
                             state.stepTotal = max(1, stepMeta.total)
                         }
 
-                        // Once live AMRestore telemetry is streaming granular 1% operation updates,
-                        // let AMRestore drive progress & labels so coarse cfgutil lines don't overwrite it.
-                        if state.liveAMRestoreActive {
+                        // Once Layer 1 (AMRestore host.log) or Layer 2 (DeviceService unified stream + USB-C anri* telemetry)
+                        // is driving granular live progress, do not let coarse cfgutil lines overwrite progress or step labels.
+                        if state.liveAMRestoreActive || state.liveUnifiedActive {
                             return nil
                         }
 
@@ -1554,31 +1650,37 @@ nonisolated struct AppleSiliconService: Sendable {
                 try proc.run()
                 self.processRegistry.register(proc, for: jobID)
                 liveTailer.start()
+                unifiedMonitor.start()
                 let runningPID = proc.processIdentifier
                 heartbeatTask = Task.detached(priority: .utility) {
                     while !Task.isCancelled && proc.isRunning {
                         try? await Task.sleep(for: .seconds(30))
                         if Task.isCancelled || !proc.isRunning { break }
-                        let silentInfo: (Double, String, Int)? = progressLock.withLock { state in
+                        let silentInfo: (Double, String, Int, UInt64)? = progressLock.withLock { state in
                             let silentSec = Int(Date().timeIntervalSince(state.lastTelemetryAt))
                             guard silentSec >= 45 else { return nil }
                             let totalSec = Int(Date().timeIntervalSince(restoreStartedAt))
-                            return (state.progress, state.lastStepLabel, totalSec)
+                            return (state.progress, state.lastStepLabel, totalSec, state.unifiedParser.lastBytesTransferred)
                         }
-                        if let (prog, stepLabel, totalSec) = silentInfo {
+                        if let (prog, stepLabel, totalSec, sentBytes) = silentInfo {
                             let mins = totalSec / 60
                             let secs = totalSec % 60
-                            onLine(String(format: "[HEARTBEAT] Restore active (cfgutil PID %d • %dm %02ds elapsed) — %@ (Do NOT unplug USB-C)", runningPID, mins, secs, stepLabel))
+                            let xferSuffix = sentBytes > 10_000_000
+                                ? " • \(DeviceServiceUnifiedLogParser.formatGB(sentBytes)) sent over USB-C"
+                                : ""
+                            onLine(String(format: "[HEARTBEAT] Restore active (cfgutil PID %d • %dm %02ds elapsed%@) — %@ (Do NOT unplug USB-C)", runningPID, mins, secs, xferSuffix, stepLabel))
                             onProgress(prog, stepLabel)
                         }
                     }
                 }
                 proc.waitUntilExit()
                 heartbeatTask?.cancel()
+                unifiedMonitor.stop()
                 liveTailer.stop()
                 self.processRegistry.unregister(for: jobID)
             } catch {
                 heartbeatTask?.cancel()
+                unifiedMonitor.stop()
                 liveTailer.stop()
                 stdoutPipe.fileHandleForReading.readabilityHandler = nil
                 stderrPipe.fileHandleForReading.readabilityHandler = nil
@@ -1681,6 +1783,19 @@ nonisolated struct AppleSiliconService: Sendable {
         let clampedFraction = max(0.0, min(1.0, stepFraction))
         guard stepIndex >= 1, stepTotal >= 2 else {
             return max(0.05, min(0.96, clampedFraction))
+        }
+        if stepTotal == 2 {
+            // Local `-I` IPSW restore emits only 2 steps:
+            // Step 1/2 (`Waiting for the device`) completes in <1s -> 5%..10%
+            // Step 2/2 (`Installing System`) races 0%..49% in ~45s (DFU upload), then spends 11m+ flashing ->
+            // map 0%..50% across 10%..25% so progress never jumps prematurely to ~73%, reserving 25%..96% for real restore work.
+            if stepIndex == 1 {
+                return 0.05 + clampedFraction * 0.05 // 0.05 .. 0.10
+            }
+            if clampedFraction <= 0.50 {
+                return 0.10 + (clampedFraction / 0.50) * 0.15 // 0.10 .. 0.25
+            }
+            return 0.25 + ((clampedFraction - 0.50) / 0.50) * 0.71 // 0.25 .. 0.96
         }
         if stepTotal == 4 {
             switch stepIndex {

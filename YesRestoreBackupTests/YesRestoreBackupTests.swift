@@ -938,7 +938,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.6.3\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.6.4\""))
         #expect(scriptSource.contains("whole_disk_node()"))
         #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
@@ -1011,7 +1011,7 @@ struct YesRestoreBackupTests {
         let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         #expect(recoverySource.hasPrefix("#!/bin/bash"))
-        #expect(recoverySource.contains("ENGINE_VERSION=\"2.6.3\""))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"2.6.4\""))
         #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
         #expect(!recoverySource.contains("exec /bin/zsh"))
         #expect(!recoverySource.contains("${0:A"))
@@ -1314,7 +1314,7 @@ struct YesRestoreBackupTests {
         #expect(rc == 0)
         let lines = outLock.withLock { $0 }
         #expect(lines.contains(where: { $0.contains("44 models mapped") }))
-        #expect(lines.contains(where: { $0.contains("v2.6.3") }))
+        #expect(lines.contains(where: { $0.contains("v2.6.4") }))
     }
 
     @Test func imageLibrarySelfImportSafetyRenameTraversalAndSHA256() async throws {
@@ -1589,7 +1589,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.3\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.4\""))
         #expect(macdeploySrc.contains("block_clone_apfs_gpt_fallback()"))
         #expect(macdeploySrc.contains("find_apfs_system_volume_in_container()"))
         #expect(macdeploySrc.contains("find_apfs_data_volume_in_container()"))
@@ -1598,7 +1598,7 @@ struct YesRestoreBackupTests {
         #expect(macdeploySrc.contains("dmg_is_udrw"))
         #expect(!macdeploySrc.contains("${synth_dev:+/dev/$synth_dev}${synth_dev:-none}"))
 
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.3\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.4\""))
         #expect(recoverySrc.contains("/bin/dd if=\"/dev/r${phys_id}\" of=\"/dev/r${target_id}\" bs=4m"))
         #expect(recoverySrc.contains("diskutil apfs resizeContainer"))
         #expect(recoverySrc.contains("GUID_partition_scheme"))
@@ -1621,8 +1621,8 @@ struct YesRestoreBackupTests {
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         // 1. Both scripts are bumped to 2.2.9 and prefer non-destructive -shadow attach before -readonly
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.3\""))
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.3\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.4\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.4\""))
         let shadowIdx = try #require(macdeploySrc.range(of: "-shadow \"$shadow_file\" -nomount")?.lowerBound)
         let readonlyIdx = try #require(macdeploySrc.range(of: "-readonly -nomount", range: shadowIdx..<macdeploySrc.endIndex)?.lowerBound)
         #expect(shadowIdx < readonlyIdx)
@@ -1674,7 +1674,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
 
         // 1. Verify subcommand & version exist
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.3\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.4\""))
         #expect(macdeploySrc.contains("cmd_sysprep_target()"))
         #expect(macdeploySrc.contains("sysprep-target) cmd_sysprep_target"))
 
@@ -3138,7 +3138,7 @@ struct YesRestoreBackupTests {
     }
 
     @Test func v260T2DFUtoTDMBlankSSDHandoffStoreRoundTripsAndAppMetadataIs260() throws {
-        #expect(AppMetadata.baseVersion == "2.6.3")
+        #expect(AppMetadata.baseVersion == "2.6.4")
 
         RecentT2DFUHandoffStore.shared.clearAll()
         defer { RecentT2DFUHandoffStore.shared.clearAll() }
@@ -3511,5 +3511,167 @@ struct YesRestoreBackupTests {
         let start = Date(timeIntervalSince1970: 1000)
         let end = Date(timeIntervalSince1970: 1117)
         #expect(OperationStageMapper.formatElapsed(startedAt: start, completedAt: end, now: end) == "1m 57s")
+    }
+
+    // MARK: - v2.6.4 Unified DeviceService Log Stream + USB-C anri* Telemetry, Plist Cleanup & DFU Guidance Tests
+
+    @Test func v264DeviceServiceUnifiedLogAndANRIBulkTransferEliminates49PercentFreeze() {
+        // Replays the exact real M2 DFU Restore timeline (14:18:00 -> 14:29:49) + USB-C anri19 byte transfer
+        var parser = DeviceServiceUnifiedLogParser(
+            targetKind: .appleSiliconMac,
+            isRevive: false,
+            expectedPayloadBytes: 15_200_000_000
+        )
+
+        var lastProgress = 0.0
+        var stagesSeen: Set<Int> = []
+
+        func feedLog(_ line: String) -> AMRestoreProgressUpdate? {
+            let upd = parser.consumeLogLine(line)
+            if let upd {
+                #expect(upd.progress >= lastProgress)
+                lastProgress = upd.progress
+                stagesSeen.insert(upd.stageIndex)
+            }
+            return upd
+        }
+
+        let u1 = feedLog("2026-12-19 14:18:00.854 Df com.apple.configurator.xpc.DeviceService[24262:4ed89a] (MobileDevice) DFU mode device disconnected")
+        #expect(u1 != nil)
+        #expect(lastProgress >= 0.12)
+
+        let u2 = feedLog("2026-12-19 14:18:02.138 Df com.apple.configurator.xpc.DeviceService[24262:4ed248] (MobileDevice) Recovery mode device connected")
+        #expect(u2 != nil)
+
+        let u3 = feedLog("2026-12-19 14:18:02.313 Df com.apple.configurator.xpc.DeviceService[24262:4ed89a] (MobileDevice) amai: Found variant: Customer Erase Install (IPSW)")
+        #expect(u3 != nil)
+        #expect(lastProgress >= 0.18)
+
+        let u4 = feedLog("2026-12-19 14:18:28.994 Df com.apple.configurator.xpc.DeviceService[24262:4ed895] (MobileDevice) Recovery mode device disconnected")
+        #expect(u4 != nil)
+
+        let u5 = feedLog("2026-12-19 14:18:33.194 Df com.apple.configurator.xpc.DeviceService[24262:4ed895] (MobileDevice) RestoreOS mode device connected")
+        #expect(u5 != nil)
+        #expect(lastProgress >= 0.25)
+
+        let u6 = feedLog("2026-12-19 14:18:36.106 Df com.apple.configurator.xpc.DeviceService[24262:4ed248] (MobileDevice) connected to [fe80::4c10:baff:fe51:8d62%anri19]:1082 as [fe80::4c10:baff:fe51:8d9d%anri19]:57661")
+        #expect(u6 != nil)
+        #expect(parser.discoveredInterface == "anri19")
+
+        // Simulate 1-second kernel `ifi_obytes` samples streaming 15.2 GB over anri19 (~50 MB/s)
+        _ = parser.consumeInterfaceSample(interfaceName: "anri19", txBytes: 1_000_000, sampleTime: 40, timestamp: "14:18:37")
+        var streamUpdateCount = 0
+        for step in 1...15 {
+            let bytes = UInt64(step) * 1_010_000_000
+            let sampleTime = 40.0 + Double(step) * 20.0
+            if let upd = parser.consumeInterfaceSample(interfaceName: "anri19", txBytes: bytes, sampleTime: sampleTime, timestamp: "14:20:00") {
+                #expect(upd.progress >= lastProgress)
+                #expect(upd.stepLabel.contains("anri19"))
+                #expect(upd.stepLabel.contains("MB/s"))
+                lastProgress = upd.progress
+                stagesSeen.insert(upd.stageIndex)
+                streamUpdateCount += 1
+            }
+        }
+        #expect(streamUpdateCount >= 10)
+        #expect(lastProgress >= 0.64 && lastProgress <= 0.66)
+
+        // Bulk transfer plateaus for >= 8s -> triggers Cryptex1 & Preboot phase cleanly
+        _ = parser.consumeInterfaceSample(interfaceName: "anri19", txBytes: 15_150_000_000, sampleTime: 350, timestamp: "14:23:30")
+        let bulkDone = parser.consumeInterfaceSample(interfaceName: "anri19", txBytes: 15_150_100_000, sampleTime: 360, timestamp: "14:23:40")
+        #expect(bulkDone != nil)
+        #expect(parser.sawBulkTransferComplete == true)
+        lastProgress = max(lastProgress, bulkDone?.progress ?? 0)
+
+        // Post-ASR Cryptex1, RecoveryOS, SSV Seal, Finalize, Reboot & BootedOS 'Hello'
+        _ = feedLog("2026-12-19 14:23:42.835 Df com.apple.configurator.xpc.DeviceService[24262:4ee6e0] (MobileDevice) Socks5Server.c:320(ClientHasDataHelper): unknown event type 8")
+        #expect(lastProgress >= 0.70)
+
+        _ = feedLog("2026-12-19 14:24:20.078 Df com.apple.configurator.xpc.DeviceService[24262:4ed245] (MobileDevice) Entered:_AMMuxedOrIOKitDeviceDisconnected, mux-device:1685")
+        #expect(lastProgress >= 0.83)
+
+        _ = feedLog("2026-12-19 14:25:50.284 Df com.apple.configurator.xpc.DeviceService[24262:4ed245] (MobileDevice) Entered:_AMMuxedOrIOKitDeviceDisconnected, mux-device:1686")
+        #expect(lastProgress >= 0.90)
+
+        _ = feedLog("2026-12-19 14:29:27.768 Df com.apple.configurator.xpc.DeviceService[24262:4ed8bf] (MobileDevice) RPSocket.cpp:455(FinalizeRPSocket): Closed")
+        #expect(lastProgress >= 0.96)
+
+        _ = feedLog("2026-12-19 14:29:33.091 Df com.apple.configurator.xpc.DeviceService[24262:4ed245] (MobileDevice) RestoreOS mode device disconnected")
+        #expect(lastProgress >= 0.97)
+
+        _ = feedLog("2026-12-19 14:29:48.634 Df com.apple.configurator.xpc.DeviceService[24262:4ed8bf] (MobileDevice) BootedOS mode device connected")
+        #expect(lastProgress == 0.99)
+        #expect(stagesSeen.contains(0))
+        #expect(stagesSeen.contains(1))
+        #expect(stagesSeen.contains(2))
+        #expect(stagesSeen.contains(3))
+        #expect(stagesSeen.contains(4))
+    }
+
+    @Test func v264CfgutilPlistNoiseFilterAndTwoStepProgressMath() {
+        // Real noisy cfgutil --progress output from live M2 DFU run must be stripped cleanly
+        let noisyLines = [
+            "Waiting for the device [1/2] 0%",
+            "Devices =     (",
+            "0x261EA3EDBC01E",
+            ");",
+            "Type = Step;",
+            "Progress = \"-1\";",
+            "Type = StepComplete;",
+            "Step 2 of 2: Installing System [2/2] 49%",
+            "Restored System on Unknown device (ECID: 0x261EA3EDBC01E)."
+        ]
+        let cleaned = AppleSiliconService.CfgutilLogFormatter.formatLines(noisyLines, fixedTimestamp: "14:18:00")
+        #expect(!cleaned.contains(where: { $0.contains("Devices =") }))
+        #expect(!cleaned.contains(where: { $0 == "0x261EA3EDBC01E" }))
+        #expect(!cleaned.contains(where: { $0 == ");" }))
+        #expect(!cleaned.contains(where: { $0.contains("Type = Step") }))
+        #expect(!cleaned.contains(where: { $0.contains("Progress = \"-1\"") }))
+        #expect(cleaned.contains(where: { $0.contains("Restored System on Unknown device") }))
+
+        // Local `-I` 2-step progress math must NOT jump prematurely to 73% at 45 seconds!
+        let step1End = AppleSiliconService.mapCfgutilOverallProgress(stepIndex: 1, stepTotal: 2, stepFraction: 1.0)
+        #expect(step1End >= 0.09 && step1End <= 0.11)
+
+        let step2At49 = AppleSiliconService.mapCfgutilOverallProgress(stepIndex: 2, stepTotal: 2, stepFraction: 0.49)
+        #expect(step2At49 >= 0.23 && step2At49 <= 0.26)
+
+        let step2At100 = AppleSiliconService.mapCfgutilOverallProgress(stepIndex: 2, stepTotal: 2, stepFraction: 1.0)
+        #expect(step2At100 >= 0.95)
+    }
+
+    @Test func v264TargetScreenHintsWaitTimeCoachThresholdsAndBridgeOSStages() {
+        // BridgeOS dedicated download pills
+        #expect(OperationStageMapper.bridgeOSDownloadStages.count == 4)
+        #expect(OperationStageMapper.bridgeOSDownloadStages[1].title == "2. Download BridgeOS")
+        #expect(OperationStageMapper.bridgeOSDownloadStages[2].title == "3. Verify Manifest")
+
+        // M-Series target screen hints across stages
+        let dfuHint = OperationStageMapper.mSeriesTargetScreenHint(operation: .dfuRestore, stageIndex: 0, isRunning: true, didFail: false)
+        #expect(dfuHint.contains("BLACK"))
+        let sealHint = OperationStageMapper.mSeriesTargetScreenHint(operation: .dfuRestore, stageIndex: 3, isRunning: true, didFail: false)
+        #expect(sealHint.contains("DO NOT unplug") || sealHint.contains("do NOT unplug"))
+        let doneHint = OperationStageMapper.mSeriesTargetScreenHint(operation: .dfuRestore, stageIndex: 5, isRunning: false, didFail: false)
+        #expect(doneHint.contains("Hello"))
+
+        // Intel T2 target screen hint after restore mentions Target Disk Mode
+        let t2Done = OperationStageMapper.intelT2TargetScreenHint(operation: .dfuRestore, stageIndex: 4, isRunning: false, didFail: false)
+        #expect(t2Done.contains("Target Disk Mode"))
+
+        // Smart Wait-Time Coach thresholds: 0-12m (.info), 12-20m (.amber), >20m (.warning)
+        let start = Date(timeIntervalSince1970: 10_000)
+        let c5 = OperationStageMapper.mSeriesWaitCoach(startedAt: start, isRunning: true, isDryRun: false, now: start.addingTimeInterval(5 * 60))
+        #expect(c5?.severity == .info)
+
+        let c15 = OperationStageMapper.mSeriesWaitCoach(startedAt: start, isRunning: true, isDryRun: false, now: start.addingTimeInterval(15 * 60))
+        #expect(c15?.severity == .amber)
+
+        let c22 = OperationStageMapper.mSeriesWaitCoach(startedAt: start, isRunning: true, isDryRun: false, now: start.addingTimeInterval(22 * 60))
+        #expect(c22?.severity == .warning)
+        #expect(c22?.message.contains("Hello") == true)
+
+        // Dry-run and finished jobs must not show the running wait coach
+        #expect(OperationStageMapper.mSeriesWaitCoach(startedAt: start, isRunning: true, isDryRun: true, now: start.addingTimeInterval(25 * 60)) == nil)
+        #expect(OperationStageMapper.mSeriesWaitCoach(startedAt: start, isRunning: false, isDryRun: false, now: start.addingTimeInterval(25 * 60)) == nil)
     }
 }

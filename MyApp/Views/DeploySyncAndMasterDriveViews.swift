@@ -313,7 +313,7 @@ struct DeployAndTwoWaySyncSheet: View {
                 }
             }
 
-            // Live Progress or Completion Report (Unified Hero Card)
+            // Live Progress or Completion Report (Unified Hero Section with live Elapsed & ETA)
             if controller.isSyncingImages, let prog = controller.syncProgress {
                 let speedMB = prog.bytesPerSecond / 1_000_000.0
                 let copiedStr = ByteCountFormatter.string(fromByteCount: prog.bytesCopied, countStyle: .file)
@@ -328,27 +328,31 @@ struct DeployAndTwoWaySyncSheet: View {
                     prog.completedFiles,
                     max(1, prog.totalFiles)
                 )
-                OperationProgressHeroCard(
-                    item: OperationHeroItem(
-                        id: "sync-active",
-                        title: "External Drive & Host Library Sync",
-                        subtitle: subtitle,
-                        progress: prog.fraction,
-                        isRunning: true,
-                        isDryRun: false,
-                        didFail: false,
-                        startedAt: nil,
-                        completedAt: nil,
-                        accentColor: .blue,
-                        stages: OperationStageMapper.syncStages,
-                        activeStageIndex: OperationStageMapper.syncStageIndex(
-                            fraction: prog.fraction,
+                LiveOperationProgressHeroSection(
+                    runningTitle: "Live Library Sync Progress",
+                    completedTitle: "Latest Sync Result",
+                    accentColor: .blue,
+                    items: [
+                        OperationHeroItem(
+                            id: "sync-active",
+                            title: "External Drive & Host Library Sync",
+                            subtitle: subtitle,
+                            progress: prog.fraction,
                             isRunning: true,
-                            didFail: false
-                        ),
-                        onCancel: { controller.cancelSync() }
-                    ),
-                    now: Date()
+                            isDryRun: false,
+                            didFail: false,
+                            startedAt: controller.syncStartedAt,
+                            completedAt: nil,
+                            accentColor: .blue,
+                            stages: OperationStageMapper.syncStages,
+                            activeStageIndex: OperationStageMapper.syncStageIndex(
+                                fraction: prog.fraction,
+                                isRunning: true,
+                                didFail: false
+                            ),
+                            onCancel: { controller.cancelSync() }
+                        )
+                    ]
                 )
             } else if let report = controller.syncReport {
                 let didFail = !report.errors.isEmpty || report.wasCancelled
@@ -362,27 +366,31 @@ struct DeployAndTwoWaySyncSheet: View {
                     }
                     return base
                 }()
-                OperationProgressHeroCard(
-                    item: OperationHeroItem(
-                        id: "sync-result",
-                        title: "External Drive & Host Library Sync",
-                        subtitle: summary,
-                        progress: didFail ? 0.5 : 1.0,
-                        isRunning: false,
-                        isDryRun: false,
-                        didFail: didFail,
-                        isLikelyPostFlashSuccess: report.wasCancelled,
-                        startedAt: nil,
-                        completedAt: nil,
-                        accentColor: .blue,
-                        stages: OperationStageMapper.syncStages,
-                        activeStageIndex: OperationStageMapper.syncStageIndex(
-                            fraction: didFail ? 0.5 : 1.0,
+                LiveOperationProgressHeroSection(
+                    runningTitle: "Live Library Sync Progress",
+                    completedTitle: "Latest Sync Result",
+                    accentColor: .blue,
+                    items: [
+                        OperationHeroItem(
+                            id: "sync-result",
+                            title: "External Drive & Host Library Sync",
+                            subtitle: summary,
+                            progress: didFail ? 0.5 : 1.0,
                             isRunning: false,
-                            didFail: didFail
+                            isDryRun: false,
+                            didFail: didFail,
+                            isLikelyPostFlashSuccess: report.wasCancelled,
+                            startedAt: controller.syncStartedAt,
+                            completedAt: controller.syncCompletedAt,
+                            accentColor: .blue,
+                            stages: OperationStageMapper.syncStages,
+                            activeStageIndex: OperationStageMapper.syncStageIndex(
+                                fraction: didFail ? 0.5 : 1.0,
+                                isRunning: false,
+                                didFail: didFail
+                            )
                         )
-                    ),
-                    now: Date()
+                    ]
                 )
             }
 

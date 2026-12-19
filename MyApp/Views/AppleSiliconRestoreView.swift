@@ -397,6 +397,13 @@ struct AppleSiliconRestoreView: View {
                     accentColor: .indigo,
                     stages: stages,
                     activeStageIndex: stageIdx,
+                    targetScreenHint: OperationStageMapper.mSeriesTargetScreenHint(
+                        operation: job.operation,
+                        stageIndex: stageIdx,
+                        isRunning: job.isRunning,
+                        didFail: job.didFail
+                    ),
+                    enableMSeriesWaitCoach: job.operation == .dfuRestore,
                     onCancel: job.isRunning ? {
                         if job.isDryRun {
                             mSeries.cancelJob(id: job.id)
@@ -1119,6 +1126,14 @@ struct AppleSiliconRestoreView: View {
                         }
                     }
                     .labelsHidden()
+
+                    Text(selectedLocalIPSW != nil ? "~10–15 min • Local IPSW" : "~20–40 min • Apple Download")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.indigo.opacity(0.14))
+                        .foregroundStyle(.indigo)
+                        .clipShape(Capsule())
                 }
 
                 HStack(spacing: 10) {
@@ -1256,7 +1271,11 @@ struct AppleSiliconRestoreView: View {
                                 showingSavedLogsSheet = true
                             },
                             onCancel: activeJob.isRunning ? {
-                                mSeries.cancelJob(id: activeJob.id)
+                                if activeJob.isDryRun {
+                                    mSeries.cancelJob(id: activeJob.id)
+                                } else {
+                                    pendingCancelJob = activeJob
+                                }
                             } : nil,
                             onClear: mSeries.runningJobs.isEmpty ? {
                                 mSeries.clearFinishedJobs()

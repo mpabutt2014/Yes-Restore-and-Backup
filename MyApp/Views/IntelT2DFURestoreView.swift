@@ -166,7 +166,7 @@ struct IntelT2DFURestoreView: View {
                     startedAt: t2.firmwareDownloadStartedAt,
                     completedAt: t2.firmwareDownloadCompletedAt,
                     accentColor: .orange,
-                    stages: OperationStageMapper.ipswDownloadStages,
+                    stages: OperationStageMapper.bridgeOSDownloadStages,
                     activeStageIndex: dlStage,
                     onCancel: t2.isDownloadingFirmware ? { t2.cancelFirmwareDownload() } : nil
                 )
@@ -203,6 +203,12 @@ struct IntelT2DFURestoreView: View {
                     accentColor: .orange,
                     stages: stages,
                     activeStageIndex: stageIdx,
+                    targetScreenHint: OperationStageMapper.intelT2TargetScreenHint(
+                        operation: job.operation,
+                        stageIndex: stageIdx,
+                        isRunning: job.isRunning,
+                        didFail: job.didFail
+                    ),
                     onCancel: job.isRunning ? {
                         if dryRun {
                             t2.cancelJob(job)
@@ -755,8 +761,17 @@ struct IntelT2DFURestoreView: View {
             }
             .padding(6)
         } label: {
-            Label("Connected Intel T2 Macs (iBridge2 / CPID 0x8012)", systemImage: "externaldrive.connected.to.line.below")
-                .font(.headline)
+            HStack(spacing: 8) {
+                Label("Connected Intel T2 Macs (iBridge2 / CPID 0x8012)", systemImage: "externaldrive.connected.to.line.below")
+                    .font(.headline)
+                Text("~2–5 min • BridgeOS DFU")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.orange.opacity(0.14))
+                    .foregroundStyle(.orange)
+                    .clipShape(Capsule())
+            }
         }
     }
 
