@@ -39,6 +39,7 @@ struct TargetDiskRestoreView: View {
     @State private var isTDMGuideExpanded: Bool = true
     @State private var didInitializeGuideState: Bool = false
     @State private var liveTrackerScrollTrigger: Int = 0
+    @State private var serialDecodeBanner: String?
 
     private var selectedDisks: [ConnectedDiskInfo] {
         controller.externalConnectedDisks.filter {
@@ -101,11 +102,33 @@ struct TargetDiskRestoreView: View {
         return image.sizeBytes > disk.sizeBytes
     }
 
+    private func needsAmbiguousOSConfirmation(for disk: ConnectedDiskInfo) -> Bool {
+        disk.requiresModelConfirmation && !manuallyEditedModelDiskIDs.contains(disk.id)
+    }
+
+    private func incompatibilityStatus(for disk: ConnectedDiskInfo) -> ModelImageCompatibilityStatus {
+        guard let model = assignedModel(for: disk),
+              let image = resolvedImage(for: disk) else {
+            return .compatible
+        }
+        return controller.compatibilityStatus(for: image, on: model)
+    }
+
+    private var hasAnyAmbiguousUnconfirmedDisk: Bool {
+        selectedDisks.contains { needsAmbiguousOSConfirmation(for: $0) }
+    }
+
+    private var hasAnyIncompatibleOSWarning: Bool {
+        selectedDisks.contains { incompatibilityStatus(for: $0).isIncompatible }
+    }
+
     private var allSelectedDisksReady: Bool {
         guard !selectedDisks.isEmpty else { return false }
         for disk in selectedDisks {
+            if needsAmbiguousOSConfirmation(for: disk) { return false }
             guard let img = resolvedImage(for: disk) else { return false }
             if isCapacityTooSmall(disk: disk, image: img) { return false }
+            if incompatibilityStatus(for: disk).isIncompatible { return false }
         }
         return true
     }
@@ -143,6 +166,9 @@ struct TargetDiskRestoreView: View {
             }
             .onChange(of: modelSearchText) { _, newQuery in
                 handleModelSearchChange(newQuery)
+            }
+            .onChange(of: serialInput) { _, newSerial in
+                handleSerialInputChange(newSerial)
             }
             .toolbar { toolbarContent }
             .alert(eraseAlertTitle, isPresented: $showingEraseConfirmation) {
@@ -290,6 +316,31 @@ struct TargetDiskRestoreView: View {
             for disk in selectedDisks where disk.detectedModelHint == nil {
                 perDiskModelIDs[disk.id] = exact.modelIdentifier
                 manuallyEditedModelDiskIDs.insert(disk.id)
+                controller.rememberConfirmedTDMModel(exact.modelIdentifier, for: disk)
+            }
+        }
+    }
+
+    private func handleSerialInputChange(_ rawSerial: String) {
+        let trimmed = rawSerial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard trimmed.count == 12,
+              IntelSerialModelDecoder.extractIntelEEEECode(from: trimmed) != nil else {
+            if trimmed.isEmpty {
+                serialDecodeBanner = nil
+            }
+            return
+        }
+        Task {
+            guard let hit = await controller.decodeIntelSerialToModel(trimmed) else { return }
+            guard serialInput.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == trimmed else { return }
+            selectedModelID = hit.modelID
+            let aNum = IntelTDMModelDetector.aNumber(forModelIdentifier: hit.modelID) ?? ""
+            let aSuffix = aNum.isEmpty ? "" : " (\(aNum))"
+            serialDecodeBanner = "Auto-decoded from Serial: \(hit.modelID)\(aSuffix) • \(hit.source)"
+            for disk in selectedDisks where disk.detectedModelHint == nil {
+                perDiskModelIDs[disk.id] = hit.modelID
+                manuallyEditedModelDiskIDs.insert(disk.id)
+                controller.rememberConfirmedTDMModel(hit.modelID, for: disk, serial: trimmed)
             }
         }
     }
@@ -659,12 +710,7 @@ struct TargetDiskRestoreView: View {
                                             if disk.hasMDMProfile {
                                                 badge("MDM / DEP", color: .orange)
                                             }
-                                            if let hint = disk.detectedModelHint {
-                                                let srcSuffix = disk.detectedModelSource.map { " • \($0)" } ?? ""
-                                                badge("Verified: \(hint)\(srcSuffix)", color: .green)
-                                            } else if disk.isTDMTargetAllowed {
-                                                badge("Blank / Wiped SSD — Select Model or Enter A-Number", color: .orange)
-                                            }
+                                            diskDetectionBadge(for: disk)
                                             if let sn = disk.detectedSerialHint {
                                                 badge("SN: \(sn)", color: .teal)
                                             }
@@ -713,6 +759,7 @@ struct TargetDiskRestoreView: View {
                                         set: {
                                             perDiskModelIDs[disk.id] = $0
                                             manuallyEditedModelDiskIDs.insert(disk.id)
+                                            controller.rememberConfirmedTDMModel($0, for: disk)
                                         }
                                     )) {
                                         ForEach(controller.intelModels) { model in
@@ -742,20 +789,11 @@ struct TargetDiskRestoreView: View {
 
                                     Spacer()
 
-                                    if let match = resolvedImageMatch(for: disk) {
-                                        let img = match.image
-                                        if tooSmall {
-                                            badge("Image \(img.formattedSize) > Disk \(disk.formattedSize)", color: .red)
-                                        } else if match.quality == .latestAvailableFallback, let model = assignedModel(for: disk) {
-                                            badge("✓ Latest on Drive: \(img.displayOS) (Max: \(model.latestOSName))", color: .blue)
-                                        } else {
-                                            badge("✓ Latest OS: \(img.fileName) (\(img.formattedSize))", color: .green)
-                                        }
-                                    } else {
-                                        badge("Missing Compatible OS Image", color: .orange)
-                                    }
+                                    diskResolvedImageBadge(for: disk, tooSmall: tooSmall)
                                 }
                                 .padding(.leading, 26)
+
+                                diskBlankDiagnosticAndGuardRows(for: disk)
                             }
                         }
                         .padding(8)
@@ -768,6 +806,136 @@ struct TargetDiskRestoreView: View {
         }
     }
 
+    @ViewBuilder
+    private func diskDetectionBadge(for disk: ConnectedDiskInfo) -> some View {
+        if let hint = disk.detectedModelHint {
+            let aTag = IntelTDMModelDetector.aNumber(forModelIdentifier: hint).map { " (\($0))" } ?? ""
+            let srcSuffix = disk.detectedModelSource.map { " • \($0)" } ?? ""
+            badge("Verified: \(hint)\(aTag)\(srcSuffix)", color: .green)
+        } else if manuallyEditedModelDiskIDs.contains(disk.id),
+                  let chosen = perDiskModelIDs[disk.id] {
+            let aTag = IntelTDMModelDetector.aNumber(forModelIdentifier: chosen).map { " (\($0))" } ?? ""
+            badge("Confirmed: \(chosen)\(aTag)", color: .green)
+        } else if let res = disk.hardwareCandidateResolution, res.tier == .hardwareUniformOS {
+            let osLabel = res.safeCommonMaxOSName.map { " → \($0) \(res.safeCommonMaxOSMajor ?? 0)" } ?? ""
+            badge("Hardware OS Match: \(res.generationSummary ?? "Intel Mac")\(osLabel)", color: .blue)
+        } else if let res = disk.hardwareCandidateResolution, res.tier == .hardwareAmbiguousOS {
+            let branches = res.quickConfirmBranches.map { "\($0.maxOSName) \($0.maxOSMajor)" }
+            let uniqueOS = Array(NSOrderedSet(array: branches)) as? [String] ?? branches
+            badge("Blank SSD • Confirm Model (\(uniqueOS.joined(separator: " vs ")))", color: .orange)
+        } else if disk.isTDMTargetAllowed {
+            badge("Blank / External SSD — Select Model, A-Number, or Scan Serial", color: .orange)
+        }
+    }
+
+    @ViewBuilder
+    private func diskResolvedImageBadge(for disk: ConnectedDiskInfo, tooSmall: Bool) -> some View {
+        let compat = incompatibilityStatus(for: disk)
+        if case let .incompatibleOS(imgMajor, _, _, maxMajor, maxName) = compat {
+            badge("⊘ INCOMPATIBLE: macOS \(imgMajor) > Max \(maxName) \(maxMajor)", color: .red)
+        } else if needsAmbiguousOSConfirmation(for: disk) {
+            badge("Confirm Model First (Avoids ⊘)", color: .orange)
+        } else if let match = resolvedImageMatch(for: disk) {
+            let img = match.image
+            if tooSmall {
+                badge("Image \(img.formattedSize) > Disk \(disk.formattedSize)", color: .red)
+            } else if match.quality == .latestAvailableFallback, let model = assignedModel(for: disk) {
+                badge("✓ Latest on Drive: \(img.displayOS) (Max: \(model.latestOSName))", color: .blue)
+            } else {
+                badge("✓ Latest OS: \(img.fileName) (\(img.formattedSize))", color: .green)
+            }
+        } else if let model = assignedModel(for: disk) {
+            badge("Missing Compatible Image (Max: \(model.latestOSName) \(model.latestOSMajor))", color: .orange)
+        } else {
+            badge("Missing Compatible OS Image", color: .orange)
+        }
+    }
+
+    @ViewBuilder
+    private func diskBlankDiagnosticAndGuardRows(for disk: ConnectedDiskInfo) -> some View {
+        let compat = incompatibilityStatus(for: disk)
+        if let warnMsg = compat.warningMessage {
+            HStack(spacing: 8) {
+                Image(systemName: "nosign")
+                    .foregroundStyle(.red)
+                Text(warnMsg)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                Spacer()
+                Button("Use Auto Compatible OS") {
+                    perDiskOverrideImageIDs[disk.id] = ""
+                    useManualImageOverride = false
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+            }
+            .padding(8)
+            .background(Color.red.opacity(0.09))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .padding(.leading, 26)
+        }
+
+        if needsAmbiguousOSConfirmation(for: disk),
+           let res = disk.hardwareCandidateResolution,
+           !res.quickConfirmBranches.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .foregroundStyle(.orange)
+                    Text("\(res.generationSummary ?? "Blank Intel Mac") spans multiple max macOS versions — tap your model to avoid a ⊘ boot error (or scan Serial barcode):")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                }
+                HStack(spacing: 8) {
+                    ForEach(res.quickConfirmBranches) { branch in
+                        Button(branch.label) {
+                            perDiskModelIDs[disk.id] = branch.representativeModelID
+                            manuallyEditedModelDiskIDs.insert(disk.id)
+                            if selectedDisks.count == 1 {
+                                selectedModelID = branch.representativeModelID
+                            }
+                            controller.rememberConfirmedTDMModel(branch.representativeModelID, for: disk)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                        .tint(.blue)
+                    }
+                    Spacer()
+                    if disk.hardwareFingerprint != nil {
+                        Button {
+                            controller.copyTDMHardwareFingerprint(for: disk)
+                        } label: {
+                            Label("Copy Fingerprint", systemImage: "doc.on.clipboard")
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+            .padding(8)
+            .background(Color.orange.opacity(0.09))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .padding(.leading, 26)
+        } else if disk.detectedModelHint == nil, disk.hardwareFingerprint != nil {
+            HStack(spacing: 8) {
+                if let ssd = disk.hardwareFingerprint?.ssdModel {
+                    Text("Detected SSD Hardware: \(ssd)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    controller.copyTDMHardwareFingerprint(for: disk)
+                } label: {
+                    Label("Copy TDM Hardware Fingerprint", systemImage: "doc.on.clipboard")
+                }
+                .controlSize(.mini)
+                .buttonStyle(.bordered)
+            }
+            .padding(.leading, 26)
+        }
+    }
+
     private func selectDisk(_ disk: ConnectedDiskInfo) {
         selectedDiskIDs.insert(disk.id)
         if perDiskModelIDs[disk.id] == nil {
@@ -776,6 +944,12 @@ struct TargetDiskRestoreView: View {
                 perDiskModelIDs[disk.id] = hint
                 if selectedDiskIDs.count == 1 {
                     selectedModelID = hint
+                }
+            } else if let firstCandidate = disk.narrowedCandidateModelIDs.first,
+                      controller.intelModels.contains(where: { $0.modelIdentifier == firstCandidate }) {
+                perDiskModelIDs[disk.id] = firstCandidate
+                if selectedDiskIDs.count == 1 {
+                    selectedModelID = firstCandidate
                 }
             } else {
                 perDiskModelIDs[disk.id] = selectedModelID
@@ -799,10 +973,15 @@ struct TargetDiskRestoreView: View {
         let eligible = disks.filter { $0.isTDMTargetAllowed && !controller.runningTargetDiskIDs.contains($0.id) }
         for disk in eligible {
             // Auto-assign detected Intel model unless technician manually edited this disk's model
-            if !manuallyEditedModelDiskIDs.contains(disk.id),
-               let hint = disk.detectedModelHint,
-               controller.intelModels.contains(where: { $0.modelIdentifier == hint }) {
-                perDiskModelIDs[disk.id] = hint
+            if !manuallyEditedModelDiskIDs.contains(disk.id) {
+                if let hint = disk.detectedModelHint,
+                   controller.intelModels.contains(where: { $0.modelIdentifier == hint }) {
+                    perDiskModelIDs[disk.id] = hint
+                } else if disk.detectionConfidenceTier == .hardwareUniformOS,
+                          let firstCandidate = disk.narrowedCandidateModelIDs.first,
+                          controller.intelModels.contains(where: { $0.modelIdentifier == firstCandidate }) {
+                    perDiskModelIDs[disk.id] = firstCandidate
+                }
             }
 
             // Auto-select newly plugged Thunderbolt TDM Macs when Auto-Select is enabled
@@ -994,9 +1173,14 @@ struct TargetDiskRestoreView: View {
                         Text(selectedDisks.count > 1 ? "Serial Number (Auto per disk in batch mode)" : "Scanned Serial Number")
                             .font(.caption.bold())
                             .foregroundStyle(.secondary)
-                        TextField("e.g. C02ZK1ABCD12", text: $serialInput)
+                        TextField("Scan barcode or type 12-char Serial (auto-detects Intel model)…", text: $serialInput)
                             .textFieldStyle(.roundedBorder)
                             .disabled(selectedDisks.count > 1)
+                        if let banner = serialDecodeBanner {
+                            Text(banner)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.green)
+                        }
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Technician QC Notes")
@@ -1015,7 +1199,15 @@ struct TargetDiskRestoreView: View {
 
     private var actionRow: some View {
         HStack {
-            if hasCapacityWarning {
+            if hasAnyIncompatibleOSWarning {
+                Label("Zero-⊘ Guard: Selected DMG exceeds the Mac's maximum supported macOS. Switch to a compatible image before restoring.", systemImage: "nosign")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            } else if hasAnyAmbiguousUnconfirmedDisk {
+                Label("Confirm blank Mac model above (e.g. Air vs Pro) or scan Serial barcode so the exact compatible macOS is selected.", systemImage: "exclamationmark.shield.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else if hasCapacityWarning {
                 Label("Capacity Guard: One or more selected disks are smaller than the assigned DMG image.", systemImage: "xmark.octagon.fill")
                     .font(.caption)
                     .foregroundStyle(.red)

@@ -593,8 +593,38 @@ final class AppController {
 
         repeat {
             pendingDiskRefresh = false
-            connectedDisks = await diskService.discoverDisks(activeImagingDrivePath: activeDrivePath)
+            connectedDisks = await diskService.discoverDisks(
+                activeImagingDrivePath: activeDrivePath,
+                intelCatalog: intelModels
+            )
         } while pendingDiskRefresh
+
+        // Background async 4-char EEEE serial lookup for any blank USB TDM disk exposing a 12-char Intel serial
+        let unresolvedSerialDisks = connectedDisks.filter {
+            $0.isTDMTargetAllowed && $0.detectedModelHint == nil && $0.detectedSerialHint != nil
+        }
+        if !unresolvedSerialDisks.isEmpty {
+            Task { [weak self] in
+                guard let self else { return }
+                var anyResolved = false
+                for disk in unresolvedSerialDisks {
+                    guard let sn = disk.detectedSerialHint else { continue }
+                    if let hit = await IntelSerialModelDecoder.shared.resolveModel(forSerial: sn) {
+                        KnownHardwareCacheService.shared.remember(
+                            modelIdentifier: hit.modelID,
+                            macSerial: sn,
+                            ssdSerial: disk.hardwareFingerprint?.ssdHardwareSerial,
+                            switchUID: disk.hardwareFingerprint?.thunderboltSwitchUID,
+                            source: hit.source
+                        )
+                        anyResolved = true
+                    }
+                }
+                if anyResolved {
+                    await self.refreshDisks()
+                }
+            }
+        }
     }
 
     func refreshImages() async {
@@ -1132,6 +1162,13 @@ final class AppController {
 
         for assignment in eligible {
             let disk = assignment.disk
+            if let model = assignment.model {
+                rememberConfirmedTDMModel(
+                    model.modelIdentifier,
+                    for: disk,
+                    serial: assignment.serialOverride ?? disk.detectedSerialHint
+                )
+            }
             var args = ["tdm", "--disk", disk.deviceNode, "--drive", activeDrivePath, "--yes"]
             if let model = assignment.model {
                 args += ["--model", model.modelIdentifier]
@@ -2468,6 +2505,39 @@ final class AppController {
 
     /// Read-only USB CPID:8012 / BDID hardware probe for blank / DFU-wiped Intel T2 Macs.
     /// Identifies the exact Intel Mac model (e.g. `MacBookAir9,1` / `A2179`) without touching the SSD.
+    func compatibilityStatus(for image: OSImageItem, on model: IntelMacModel) -> ModelImageCompatibilityStatus {
+        ModelImageCompatibilityStatus.evaluate(image: image, model: model)
+    }
+
+    func decodeIntelSerialToModel(_ serial: String) async -> (modelID: String, source: String)? {
+        guard let hit = await IntelSerialModelDecoder.shared.resolveModel(forSerial: serial) else {
+            return nil
+        }
+        guard intelModels.contains(where: { $0.modelIdentifier == hit.modelID }) else {
+            return nil
+        }
+        return hit
+    }
+
+    func rememberConfirmedTDMModel(_ modelID: String, for disk: ConnectedDiskInfo, serial: String? = nil) {
+        guard let fp = disk.hardwareFingerprint else { return }
+        KnownHardwareCacheService.shared.remember(
+            modelIdentifier: modelID,
+            macSerial: serial ?? disk.detectedSerialHint,
+            ssdSerial: fp.ssdHardwareSerial,
+            switchUID: fp.thunderboltSwitchUID,
+            source: "Technician Confirmed"
+        )
+    }
+
+    func copyTDMHardwareFingerprint(for disk: ConnectedDiskInfo) {
+        let summary = disk.hardwareFingerprint?.diagnosticSummary
+            ?? "Disk: \(disk.deviceNode) (\(disk.mediaName) — \(disk.busProtocol))"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(summary, forType: .string)
+        statusBanner = "Copied TDM hardware fingerprint for \(disk.deviceIdentifier) to clipboard."
+    }
+
     func probeBlankT2ModelViaUSB() async -> (modelID: String, summary: String)? {
         guard !isProbingBlankT2Model else { return nil }
         isProbingBlankT2Model = true

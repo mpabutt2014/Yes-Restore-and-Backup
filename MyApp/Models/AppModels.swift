@@ -10,7 +10,7 @@ import Foundation
 nonisolated enum AppMetadata {
     static let appName = "Yes Restore & Backup"
     static let author = "Muhammad Muzammal Ashraf"
-    static let baseVersion = "2.6.1"
+    static let baseVersion = "2.6.2"
     static var version: String {
         if let bundleVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !bundleVer.isEmpty,
@@ -170,6 +170,47 @@ nonisolated struct ResolvedImageMatch: Equatable, Sendable {
     let quality: ImageMatchQuality
 }
 
+/// Zero-Prohibitory-Sign (⊘) OS compatibility status for a target Intel Mac model vs a chosen DMG image.
+nonisolated enum ModelImageCompatibilityStatus: Equatable, Sendable {
+    case compatible
+    case incompatibleOS(
+        imageMajor: Int,
+        imageName: String,
+        modelID: String,
+        maxOSMajor: Int,
+        maxOSName: String
+    )
+
+    var isIncompatible: Bool {
+        if case .incompatibleOS = self { return true }
+        return false
+    }
+
+    var warningMessage: String? {
+        switch self {
+        case .compatible:
+            return nil
+        case let .incompatibleOS(imageMajor, imageName, modelID, maxOSMajor, maxOSName):
+            return "Incompatible OS: \(modelID) supports up to macOS \(maxOSMajor) \(maxOSName). Restoring \(imageName) (macOS \(imageMajor)) will fail to boot with a Prohibitory Symbol (⊘)."
+        }
+    }
+
+    static func evaluate(image: OSImageItem, model: IntelMacModel) -> ModelImageCompatibilityStatus {
+        let imgMajor = image.effectiveOSMajor
+        guard imgMajor > 0, model.latestOSMajor > 0 else { return .compatible }
+        if imgMajor > model.latestOSMajor {
+            return .incompatibleOS(
+                imageMajor: imgMajor,
+                imageName: image.fileName,
+                modelID: model.modelIdentifier,
+                maxOSMajor: model.latestOSMajor,
+                maxOSName: model.latestOSName
+            )
+        }
+        return .compatible
+    }
+}
+
 // MARK: - Disk & Volume Models
 
 nonisolated struct MountedVolumeInfo: Identifiable, Hashable, Sendable {
@@ -258,6 +299,8 @@ nonisolated struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
     let hardwareDetectedModelHint: String?
     let hardwareDetectedModelSource: String?
     let hardwareDetectedSerialHint: String?
+    let hardwareFingerprint: TDMHardwareFingerprint?
+    let hardwareCandidateResolution: TDMHardwareCandidateResolution?
 
     init(
         id: String,
@@ -277,7 +320,9 @@ nonisolated struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
         encryptedVolumeCount: Int = 0,
         hardwareDetectedModelHint: String? = nil,
         hardwareDetectedModelSource: String? = nil,
-        hardwareDetectedSerialHint: String? = nil
+        hardwareDetectedSerialHint: String? = nil,
+        hardwareFingerprint: TDMHardwareFingerprint? = nil,
+        hardwareCandidateResolution: TDMHardwareCandidateResolution? = nil
     ) {
         self.id = id
         self.deviceIdentifier = deviceIdentifier
@@ -297,6 +342,8 @@ nonisolated struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
         self.hardwareDetectedModelHint = hardwareDetectedModelHint
         self.hardwareDetectedModelSource = hardwareDetectedModelSource
         self.hardwareDetectedSerialHint = hardwareDetectedSerialHint
+        self.hardwareFingerprint = hardwareFingerprint
+        self.hardwareCandidateResolution = hardwareCandidateResolution
     }
 
     var formattedSize: String {
@@ -334,6 +381,27 @@ nonisolated struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
             return volSN
         }
         return hardwareDetectedSerialHint
+    }
+
+    var hasInstalledOS: Bool {
+        volumes.contains(where: { $0.detectedOSVersion != nil })
+    }
+
+    var detectionConfidenceTier: TDMDetectionConfidenceTier {
+        if detectedModelHint != nil {
+            return .verifiedExact
+        }
+        return hardwareCandidateResolution?.tier ?? .unknownExternal
+    }
+
+    /// True when the blank SSD's hardware group spans multiple max macOS ceilings
+    /// (e.g., APxxxxM = Air Sonoma 14 vs Pro Sequoia 15) and needs 1-click confirmation or serial scan.
+    var requiresModelConfirmation: Bool {
+        detectedModelHint == nil && detectionConfidenceTier == .hardwareAmbiguousOS
+    }
+
+    var narrowedCandidateModelIDs: [String] {
+        hardwareCandidateResolution?.candidateModelIDs ?? []
     }
 
     var detectedOSDescription: String? {

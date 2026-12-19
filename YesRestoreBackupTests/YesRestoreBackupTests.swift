@@ -938,7 +938,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.6.1\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.6.2\""))
         #expect(scriptSource.contains("whole_disk_node()"))
         #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
@@ -1011,7 +1011,7 @@ struct YesRestoreBackupTests {
         let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         #expect(recoverySource.hasPrefix("#!/bin/bash"))
-        #expect(recoverySource.contains("ENGINE_VERSION=\"2.6.1\""))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"2.6.2\""))
         #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
         #expect(!recoverySource.contains("exec /bin/zsh"))
         #expect(!recoverySource.contains("${0:A"))
@@ -1314,7 +1314,7 @@ struct YesRestoreBackupTests {
         #expect(rc == 0)
         let lines = outLock.withLock { $0 }
         #expect(lines.contains(where: { $0.contains("44 models mapped") }))
-        #expect(lines.contains(where: { $0.contains("v2.6.1") }))
+        #expect(lines.contains(where: { $0.contains("v2.6.2") }))
     }
 
     @Test func imageLibrarySelfImportSafetyRenameTraversalAndSHA256() async throws {
@@ -1589,7 +1589,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.1\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.2\""))
         #expect(macdeploySrc.contains("block_clone_apfs_gpt_fallback()"))
         #expect(macdeploySrc.contains("find_apfs_system_volume_in_container()"))
         #expect(macdeploySrc.contains("find_apfs_data_volume_in_container()"))
@@ -1598,7 +1598,7 @@ struct YesRestoreBackupTests {
         #expect(macdeploySrc.contains("dmg_is_udrw"))
         #expect(!macdeploySrc.contains("${synth_dev:+/dev/$synth_dev}${synth_dev:-none}"))
 
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.1\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.2\""))
         #expect(recoverySrc.contains("/bin/dd if=\"/dev/r${phys_id}\" of=\"/dev/r${target_id}\" bs=4m"))
         #expect(recoverySrc.contains("diskutil apfs resizeContainer"))
         #expect(recoverySrc.contains("GUID_partition_scheme"))
@@ -1621,8 +1621,8 @@ struct YesRestoreBackupTests {
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         // 1. Both scripts are bumped to 2.2.9 and prefer non-destructive -shadow attach before -readonly
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.1\""))
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.1\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.2\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.6.2\""))
         let shadowIdx = try #require(macdeploySrc.range(of: "-shadow \"$shadow_file\" -nomount")?.lowerBound)
         let readonlyIdx = try #require(macdeploySrc.range(of: "-readonly -nomount", range: shadowIdx..<macdeploySrc.endIndex)?.lowerBound)
         #expect(shadowIdx < readonlyIdx)
@@ -1674,7 +1674,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
 
         // 1. Verify subcommand & version exist
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.1\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.6.2\""))
         #expect(macdeploySrc.contains("cmd_sysprep_target()"))
         #expect(macdeploySrc.contains("sysprep-target) cmd_sysprep_target"))
 
@@ -3138,7 +3138,7 @@ struct YesRestoreBackupTests {
     }
 
     @Test func v260T2DFUtoTDMBlankSSDHandoffStoreRoundTripsAndAppMetadataIs260() throws {
-        #expect(AppMetadata.baseVersion == "2.6.1")
+        #expect(AppMetadata.baseVersion == "2.6.2")
 
         RecentT2DFUHandoffStore.shared.clearAll()
         defer { RecentT2DFUHandoffStore.shared.clearAll() }
@@ -3184,5 +3184,211 @@ struct YesRestoreBackupTests {
         // 4. Bundled yes-apfs-efi-embed helper exists and is executable
         let embedURL = try #require(appBundle.url(forResource: "yes-apfs-efi-embed", withExtension: nil))
         #expect(FileManager.default.isExecutableFile(atPath: embedURL.path))
+    }
+    // MARK: - v2.6.2 Blank-SSD IOKit Hardware Fingerprinting, Zero-⊘ Guard, EFI Capsule & Serial EEEE Tests
+
+    @Test func v262ZeroProhibitorySignClassifierHandlesT2SonomaVsSequoiaVsTahoeAndNonT2Boundaries() throws {
+        let appBundle = Bundle(for: AppController.self)
+        let catalog = ModelCatalogService().loadCatalog(from: appBundle)
+        #expect(catalog.count >= 44)
+
+        func makeFP(
+            ssd: String?,
+            controller: String? = nil,
+            usbVID: String? = nil,
+            usbPID: String? = nil,
+            tbName: String? = nil,
+            tbSpeed: Int? = nil
+        ) -> TDMHardwareFingerprint {
+            TDMHardwareFingerprint(
+                bsdDiskID: "disk9",
+                ssdModel: ssd,
+                ssdFirmwareRevision: nil,
+                ssdHardwareSerial: "S46NNE0M123456",
+                storageControllerClass: controller,
+                pciVendorID: nil,
+                pciDeviceID: nil,
+                pciSubsystemID: nil,
+                usbVendorID: usbVID,
+                usbProductID: usbPID,
+                usbProductName: nil,
+                usbSerialNumber: nil,
+                thunderboltDeviceName: tbName,
+                thunderboltVendorName: tbName != nil ? "Apple Inc." : nil,
+                thunderboltSwitchUID: "0x0001000200030004",
+                thunderboltLinkSpeedGbps: tbSpeed,
+                directBusIdentifiers: []
+            )
+        }
+
+        // 1. Blank T2 APxxxxM WITHOUT Air/Pro family -> MUST be ambiguous (Sonoma 14 Air vs Sequoia 15 Pro — NEVER auto-pick Sequoia!)
+        let mAmbiguous = TDMHardwareFingerprintEngine.classify(
+            fingerprint: makeFP(ssd: "APPLE SSD AP0256M", controller: "AppleANS2NVMeController"),
+            catalog: catalog
+        )
+        #expect(mAmbiguous.tier == .hardwareAmbiguousOS)
+        #expect(mAmbiguous.safeCommonMaxOSMajor == 14)
+        #expect(mAmbiguous.quickConfirmBranches.contains(where: { $0.maxOSMajor == 14 && $0.representativeModelID.hasPrefix("MacBookAir8") }))
+        #expect(mAmbiguous.quickConfirmBranches.contains(where: { $0.maxOSMajor == 15 && $0.representativeModelID.hasPrefix("MacBookPro15") }))
+
+        // 2. Blank T2 APxxxxM WITH TB "MacBook Air" -> Uniform Sonoma 14 (blocks Sequoia!)
+        let mAir = TDMHardwareFingerprintEngine.classify(
+            fingerprint: makeFP(ssd: "APPLE SSD AP0256M", controller: "AppleANS2NVMeController", tbName: "MacBook Air"),
+            catalog: catalog
+        )
+        #expect(mAir.tier == .hardwareUniformOS)
+        #expect(mAir.safeCommonMaxOSMajor == 14)
+        #expect(mAir.safeCommonMaxOSName == "Sonoma")
+        #expect(Set(mAir.candidateModelIDs) == Set(["MacBookAir8,1", "MacBookAir8,2"]))
+
+        // 3. Blank T2 APxxxxM WITH TB "MacBook Pro" -> Uniform Sequoia 15
+        let mPro = TDMHardwareFingerprintEngine.classify(
+            fingerprint: makeFP(ssd: "APPLE SSD AP0512M", controller: "AppleANS2NVMeController", tbName: "MacBook Pro"),
+            catalog: catalog
+        )
+        #expect(mPro.tier == .hardwareUniformOS)
+        #expect(mPro.safeCommonMaxOSMajor == 15)
+        #expect(mPro.safeCommonMaxOSName == "Sequoia")
+
+        // 4. Blank T2 APxxxxN WITHOUT family -> Ambiguous (Sequoia 15 Air9,1/Pro16,3 vs Tahoe 26 Pro16,1/16,2)
+        let nAmbiguous = TDMHardwareFingerprintEngine.classify(
+            fingerprint: makeFP(ssd: "APPLE SSD AP0512N", controller: "AppleANS2NVMeController"),
+            catalog: catalog
+        )
+        #expect(nAmbiguous.tier == .hardwareAmbiguousOS)
+        #expect(nAmbiguous.safeCommonMaxOSMajor == 15)
+
+        // 5. Blank T2 APxxxxN WITH TB "MacBook Air" -> Exact MacBookAir9,1 (Sequoia 15!)
+        let nAir = TDMHardwareFingerprintEngine.classify(
+            fingerprint: makeFP(ssd: "APPLE SSD AP0256N", controller: "AppleANS2NVMeController", tbName: "MacBook Air"),
+            catalog: catalog
+        )
+        #expect(nAir.tier == .verifiedExact)
+        #expect(nAir.exactModelIdentifier == "MacBookAir9,1")
+
+        // 6. Blank 2016–2017 APxxxxJ -> Ambiguous (Monterey 12 vs Ventura 13)
+        let jAmbiguous = TDMHardwareFingerprintEngine.classify(
+            fingerprint: makeFP(ssd: "APPLE SSD AP0256J", controller: "IONVMeController", tbSpeed: 40),
+            catalog: catalog
+        )
+        #expect(jAmbiguous.tier == .hardwareAmbiguousOS)
+        #expect(jAmbiguous.safeCommonMaxOSMajor == 12)
+
+        // 7. Blank 2015–2017 SMxxxxG -> Uniform Monterey 12
+        let gUniform = TDMHardwareFingerprintEngine.classify(
+            fingerprint: makeFP(ssd: "APPLE SSD SM0256G", controller: "AppleAHCIDiskDriver", tbSpeed: 20),
+            catalog: catalog
+        )
+        #expect(gUniform.tier == .hardwareUniformOS)
+        #expect(gUniform.safeCommonMaxOSMajor == 12)
+
+        // 8. Blank 2013–2014 SDxxxxF -> Uniform Big Sur 11
+        let fUniform = TDMHardwareFingerprintEngine.classify(
+            fingerprint: makeFP(ssd: "APPLE SSD SD0128F", controller: "AppleAHCIDiskDriver", tbSpeed: 20),
+            catalog: catalog
+        )
+        #expect(fUniform.tier == .hardwareUniformOS)
+        #expect(fUniform.safeCommonMaxOSMajor == 11)
+    }
+
+    @Test func v262IBridgeJBoardEFICapsuleAndIncompatibleOSGuardWork() throws {
+        // 1. iBridge2,x and J-BoardConfig extraction (strictly single-model!)
+        #expect(IntelTDMModelDetector.extractUniqueSingleModel(from: "USB Product: iBridge2,12")?.model == "MacBookAir8,2")
+        #expect(IntelTDMModelDetector.extractUniqueSingleModel(from: "USB Product: iBridge2,15")?.model == "MacBookAir9,1")
+        #expect(IntelTDMModelDetector.extractUniqueSingleModel(from: "BoardConfig=J140kAP")?.model == "MacBookAir8,1")
+        #expect(IntelTDMModelDetector.extractUniqueSingleModel(from: "BoardConfig=J152fAP")?.model == "MacBookPro16,1")
+        #expect(IntelTDMModelDetector.extractUniqueSingleModel(from: "iBridge2,12 iBridge2,15") == nil)
+
+        // 2. EFI System Partition firmware capsule parsing
+        let fm = FileManager.default
+        let tempESP = fm.temporaryDirectory.appendingPathComponent("YesRestoreESPTest-\(UUID().uuidString)", isDirectory: true)
+        let fwDir = tempESP.appendingPathComponent("EFI/APPLE/FIRMWARE", isDirectory: true)
+        try fm.createDirectory(at: fwDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempESP) }
+
+        try Data([0x01, 0x02]).write(to: fwDir.appendingPathComponent("MBP142_0167_B00.scap"))
+        let singleHit = IntelTDMModelDetector.inspectEFIFirmwareDirectory(at: tempESP)
+        #expect(singleHit.modelIdentifier == "MacBookPro14,2")
+        #expect(singleHit.source == "EFI Firmware Capsule")
+
+        // Mixed capsules MUST be rejected (strict single-model invariant)
+        try Data([0x03, 0x04]).write(to: fwDir.appendingPathComponent("MBA72_0157_B00.scap"))
+        #expect(IntelTDMModelDetector.inspectEFIFirmwareDirectory(at: tempESP).modelIdentifier == nil)
+
+        // 3. Hard Zero-⊘ Incompatible-OS Guard (Sequoia 15 on Sonoma-max MacBookAir8,2)
+        let air2019 = IntelMacModel(
+            modelIdentifier: "MacBookAir8,2",
+            marketingName: "MacBook Air (Retina, 13-inch, 2019)",
+            family: "MacBook Air",
+            year: 2019,
+            latestOSName: "Sonoma",
+            latestOSMajor: 14,
+            hasT2: true,
+            legacyImageHints: ["Sonoma.dmg"]
+        )
+        let sequoiaImg = OSImageItem(
+            id: "Sequoia.dmg",
+            fileURL: URL(fileURLWithPath: "/tmp/Sequoia.dmg"),
+            fileName: "Sequoia.dmg",
+            sizeBytes: 15_000_000_000,
+            modifiedDate: nil,
+            manifest: nil,
+            inferredOSName: "Sequoia",
+            inferredOSMajor: 15,
+            isUnusedByCatalog: false
+        )
+        let sonomaImg = OSImageItem(
+            id: "Sonoma.dmg",
+            fileURL: URL(fileURLWithPath: "/tmp/Sonoma.dmg"),
+            fileName: "Sonoma.dmg",
+            sizeBytes: 14_000_000_000,
+            modifiedDate: nil,
+            manifest: nil,
+            inferredOSName: "Sonoma",
+            inferredOSMajor: 14,
+            isUnusedByCatalog: false
+        )
+        let badStatus = ModelImageCompatibilityStatus.evaluate(image: sequoiaImg, model: air2019)
+        #expect(badStatus.isIncompatible == true)
+        #expect(badStatus.warningMessage?.contains("Sonoma") == true)
+        #expect(badStatus.warningMessage?.contains("⊘") == true)
+        #expect(ModelImageCompatibilityStatus.evaluate(image: sonomaImg, model: air2019) == .compatible)
+    }
+
+    @Test func v262KnownHardwareCacheAndSerialEEEEDecoderRoundTrip() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("YesRestoreHWCache-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        // 1. Permanent Hardware Cache survives disk erases via SSD Serial & TB Switch UID
+        let cacheURL = tempDir.appendingPathComponent("known_hw.json")
+        let cache1 = KnownHardwareCacheService(storageURL: cacheURL)
+        cache1.remember(
+            modelIdentifier: "MacBookAir8,2",
+            macSerial: "C02ZK1ABLYWG",
+            ssdSerial: "S46NNE0M998877",
+            switchUID: "0x0001000012345678",
+            source: "UnitTest"
+        )
+        let cache2 = KnownHardwareCacheService(storageURL: cacheURL)
+        let bySSD = try #require(cache2.lookup(ssdSerial: "S46NNE0M998877", switchUID: nil))
+        #expect(bySSD.record.modelIdentifier == "MacBookAir8,2")
+        #expect(bySSD.record.aNumber == "A1932")
+        let byUID = try #require(cache2.lookup(ssdSerial: nil, switchUID: "0x0001000012345678"))
+        #expect(byUID.record.modelIdentifier == "MacBookAir8,2")
+
+        // 2. 12-char Intel Serial EEEE offline decoder + Apple XML parser + cache (rejects 10-char M-Series)
+        let eeeeURL = tempDir.appendingPathComponent("eeee.json")
+        let decoder = IntelSerialModelDecoder(cacheURL: eeeeURL)
+        #expect(decoder.decodeOffline(serial: "C02ZK1ABLYWG")?.modelID == "MacBookAir8,2")
+        #expect(decoder.decodeOffline(serial: "FVFC9123MNHP")?.modelID == "MacBookAir9,1")
+        #expect(IntelSerialModelDecoder.extractIntelEEEECode(from: "H02ABC1234") == nil) // 10-char M-Series rejected
+
+        let sampleXML = Data("<root><configCode>MacBook Pro (13-inch, 2017, Four Thunderbolt 3 Ports)</configCode></root>".utf8)
+        #expect(IntelSerialModelDecoder.parseAppleProductXML(sampleXML) == "MacBookPro14,2")
+        decoder.cacheMapping(eeeeCode: "Z999", modelIdentifier: "MacBookPro14,2")
+        let decoder2 = IntelSerialModelDecoder(cacheURL: eeeeURL)
+        #expect(decoder2.decodeOffline(serial: "C02AA1BBZ999")?.modelID == "MacBookPro14,2")
     }
 }

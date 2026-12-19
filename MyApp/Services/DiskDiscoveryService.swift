@@ -253,16 +253,30 @@ nonisolated struct DiskDiscoveryService: Sendable {
         qos: .userInitiated
     )
 
-    nonisolated func discoverDisks(activeImagingDrivePath: String) async -> [ConnectedDiskInfo] {
+    nonisolated func discoverDisks(
+        activeImagingDrivePath: String,
+        intelCatalog: [IntelMacModel] = []
+    ) async -> [ConnectedDiskInfo] {
         await withCheckedContinuation { continuation in
             Self.discoveryQueue.async {
-                let disks = Self.discoverDisksSync(activeImagingDrivePath: activeImagingDrivePath)
+                let catalog: [IntelMacModel]
+                if !intelCatalog.isEmpty {
+                    catalog = intelCatalog
+                } else {
+                    let loader = ModelCatalogService()
+                    let mainModels = loader.loadCatalog(from: .main)
+                    catalog = mainModels.isEmpty ? loader.loadCatalog(from: Bundle(for: AppController.self)) : mainModels
+                }
+                let disks = Self.discoverDisksSync(activeImagingDrivePath: activeImagingDrivePath, intelCatalog: catalog)
                 continuation.resume(returning: disks)
             }
         }
     }
 
-    private nonisolated static func discoverDisksSync(activeImagingDrivePath: String) -> [ConnectedDiskInfo] {
+    private nonisolated static func discoverDisksSync(
+        activeImagingDrivePath: String,
+        intelCatalog: [IntelMacModel]
+    ) -> [ConnectedDiskInfo] {
         guard let listData = Self.runSync("/usr/sbin/diskutil", arguments: ["list", "-plist"]),
               let listPlist = try? PropertyListSerialization.propertyList(from: listData, format: nil) as? [String: Any],
               let wholeDisks = listPlist["WholeDisks"] as? [String],
@@ -376,15 +390,25 @@ nonisolated struct DiskDiscoveryService: Sendable {
             var encryptedVolumeCount = 0
             let isExternalPhysical = !isHostProtectedDisk && !isImagingDrive && !isDiskImage
             var prebootCandidates: [(volID: String, mountPoint: String)] = []
+            var recoveryCandidates: [(volID: String, mountPoint: String)] = []
+            var efiCandidates: [(volID: String, mountPoint: String)] = []
 
             var mountedVolumes: [MountedVolumeInfo] = []
             for child in candidateChildren {
                 guard let volID = child["DeviceIdentifier"] as? String else { continue }
                 let mountPoint = (child["MountPoint"] as? String) ?? ""
                 let rawVolName = child["VolumeName"] as? String
+                let rawContent = (child["Content"] as? String) ?? ""
 
-                if isExternalPhysical, rawVolName == "Preboot" {
-                    prebootCandidates.append((volID: volID, mountPoint: mountPoint))
+                if isExternalPhysical {
+                    if rawVolName == "Preboot" {
+                        prebootCandidates.append((volID: volID, mountPoint: mountPoint))
+                    } else if rawVolName == "Recovery" {
+                        recoveryCandidates.append((volID: volID, mountPoint: mountPoint))
+                    } else if rawContent.caseInsensitiveCompare("EFI") == .orderedSame
+                                || rawVolName?.caseInsensitiveCompare("EFI") == .orderedSame {
+                        efiCandidates.append((volID: volID, mountPoint: mountPoint))
+                    }
                 }
 
                 if isExternalPhysical {
@@ -457,47 +481,145 @@ nonisolated struct DiskDiscoveryService: Sendable {
                 )
             }
 
-            // High-Precision Intel TDM Auto-Model Detection for eligible external/TDM disks
+            // High-Precision Intel TDM Auto-Model Detection (v2.6.2 — Blank-SSD IOKit Ancestor + Zero-⊘ Guard)
             var hwModelHint: String?
             var hwModelSource: String?
             var hwSerialHint: String?
-            let volumeAlreadyFoundModel = mountedVolumes.contains(where: { $0.detectedModelHint != nil })
+            var fingerprint: TDMHardwareFingerprint?
+            var candidateResolution: TDMHardwareCandidateResolution?
 
-            if isExternalPhysical && !volumeAlreadyFoundModel {
-                // Layer 2: Unencrypted APFS Preboot single-board probe (FileVault-safe, rejects PlatformSupport.plist)
-                for preboot in prebootCandidates {
-                    let prebootHit = IntelTDMModelDetector.inspectUnencryptedPrebootVolume(
-                        prebootDeviceID: preboot.volID,
-                        existingMountPoint: preboot.mountPoint
-                    )
-                    if let m = prebootHit.modelIdentifier {
-                        hwModelHint = m
-                        hwModelSource = prebootHit.source
-                        if hwSerialHint == nil { hwSerialHint = prebootHit.serialNumber }
-                        break
+            let volumeModel = mountedVolumes.compactMap(\.detectedModelHint).first
+            let volumeSerial = mountedVolumes.compactMap(\.detectedSerialHint).first
+            let hasInstalledOS = mountedVolumes.contains(where: { $0.detectedOSVersion != nil })
+
+            if isExternalPhysical {
+                // Capture per-disk IORegistry ancestor fingerprint (<5ms, Host-isolated, parallel-safe)
+                let fp = TDMHardwareFingerprintEngine.captureFingerprint(forWholeDisk: wholeID)
+                fingerprint = fp
+                if hwSerialHint == nil, let usbSN = fp.usbSerialNumber, !usbSN.isEmpty {
+                    hwSerialHint = usbSN
+                }
+
+                if volumeModel == nil {
+                    // Layer 2A: Unencrypted APFS Preboot single-board probe (FileVault-safe, rejects PlatformSupport.plist)
+                    for preboot in prebootCandidates {
+                        let prebootHit = IntelTDMModelDetector.inspectUnencryptedPrebootVolume(
+                            prebootDeviceID: preboot.volID,
+                            existingMountPoint: preboot.mountPoint
+                        )
+                        if let m = prebootHit.modelIdentifier {
+                            hwModelHint = m
+                            hwModelSource = prebootHit.source
+                            if hwSerialHint == nil { hwSerialHint = prebootHit.serialNumber }
+                            break
+                        }
+                    }
+
+                    // Layer 2B: Unencrypted APFS Recovery volume (survives Macintosh HD-only erases)
+                    if hwModelHint == nil {
+                        for rec in recoveryCandidates {
+                            let recHit = IntelTDMModelDetector.inspectUnencryptedRecoveryVolume(
+                                recoveryDeviceID: rec.volID,
+                                existingMountPoint: rec.mountPoint
+                            )
+                            if let m = recHit.modelIdentifier {
+                                hwModelHint = m
+                                hwModelSource = recHit.source
+                                break
+                            }
+                        }
+                    }
+
+                    // Layer 2C: EFI System Partition (ESP) firmware update capsules (/EFI/APPLE/FIRMWARE/*.scap)
+                    if hwModelHint == nil {
+                        for efi in efiCandidates {
+                            let efiHit = IntelTDMModelDetector.inspectEFISystemPartition(
+                                efiDeviceID: efi.volID,
+                                existingMountPoint: efi.mountPoint
+                            )
+                            if let m = efiHit.modelIdentifier {
+                                hwModelHint = m
+                                hwModelSource = efiHit.source
+                                break
+                            }
+                        }
+                    }
+
+                    // Layer 1A: Direct per-disk IORegistry ancestor identifiers (iBridge2,x, JxxxAP, Board-ID, Model)
+                    if hwModelHint == nil, fp.directBusIdentifiers.count == 1, let directID = fp.directBusIdentifiers.first {
+                        hwModelHint = directID
+                        hwModelSource = "IOKit Target Bus Descriptor"
+                    }
+
+                    // Layer 1B: USB TDM 12-char Intel Serial Number offline EEEE code decode
+                    if hwModelHint == nil, let sn = hwSerialHint,
+                       let decoded = IntelSerialModelDecoder.shared.decodeOffline(serial: sn) {
+                        hwModelHint = decoded.modelID
+                        hwModelSource = decoded.source
+                    }
+
+                    // Layer 1C: Target-scoped Thunderbolt & USB TDM hardware bus probe (excludes Host Mac!)
+                    if hwModelHint == nil {
+                        let busHit = IntelTDMModelDetector.inspectHardwareBus(
+                            forWholeDisk: wholeID,
+                            busProtocol: busProtocol
+                        )
+                        hwModelHint = busHit.modelIdentifier
+                        hwModelSource = busHit.source
+                        if hwSerialHint == nil { hwSerialHint = busHit.serialNumber }
+                        if hwModelHint == nil, let busSN = busHit.serialNumber,
+                           let decoded = IntelSerialModelDecoder.shared.decodeOffline(serial: busSN) {
+                            hwModelHint = decoded.modelID
+                            hwModelSource = decoded.source
+                        }
+                    }
+
+                    // Layer 0A (v2.6.2): Permanent Hardware Cache lookup by erase-proof SSD Serial or TB Switch UID
+                    if hwModelHint == nil,
+                       let cached = KnownHardwareCacheService.shared.lookup(
+                           ssdSerial: fp.ssdHardwareSerial,
+                           switchUID: fp.thunderboltSwitchUID
+                       ) {
+                        hwModelHint = cached.record.modelIdentifier
+                        hwModelSource = cached.matchedBy
+                        if hwSerialHint == nil { hwSerialHint = cached.record.macSerial }
+                    }
+
+                    // Layer 0B (v2.6.2 Fix): Recent Intel T2 DFU -> TDM Blank-SSD Handoff (30-min TTL)
+                    // Works on BOTH unformatted AND freshly formatted blank APFS SSDs (!hasInstalledOS)!
+                    if hwModelHint == nil,
+                       !hasInstalledOS,
+                       (busProtocol.localizedCaseInsensitiveContains("thunderbolt")
+                        || mediaName.localizedCaseInsensitiveContains("apple ssd")
+                        || fp.isAppleT2Storage),
+                       let handoff = RecentT2DFUHandoffStore.shared.latestFreshRecord() {
+                        hwModelHint = handoff.macModelIdentifier
+                        hwModelSource = "Verified via T2 DFU Handoff (\(handoff.aNumber))"
+                    }
+
+                    // Layer 0C (v2.6.2): Zero-⊘ Candidate-Set Hardware Classifier (SSD Series + Controller + TB Family)
+                    if hwModelHint == nil {
+                        let resolution = TDMHardwareFingerprintEngine.classify(
+                            fingerprint: fp,
+                            catalog: intelCatalog
+                        )
+                        candidateResolution = resolution
+                        if resolution.tier == .verifiedExact, let exactID = resolution.exactModelIdentifier {
+                            hwModelHint = exactID
+                            hwModelSource = resolution.sourceLabel ?? "Hardware Fingerprint"
+                        }
                     }
                 }
 
-                // Layer 1: Target-scoped Thunderbolt & USB TDM hardware bus probe (excludes Host Mac!)
-                if hwModelHint == nil {
-                    let busHit = IntelTDMModelDetector.inspectHardwareBus(
-                        forWholeDisk: wholeID,
-                        busProtocol: busProtocol
+                // Auto-remember verified model against permanent SSD Serial / TB Switch UID so future blank wipes recognize it!
+                if let verifiedModel = volumeModel ?? hwModelHint {
+                    KnownHardwareCacheService.shared.remember(
+                        modelIdentifier: verifiedModel,
+                        macSerial: volumeSerial ?? hwSerialHint,
+                        ssdSerial: fp.ssdHardwareSerial,
+                        switchUID: fp.thunderboltSwitchUID,
+                        source: hwModelSource ?? "Verified TDM Detection"
                     )
-                    hwModelHint = busHit.modelIdentifier
-                    hwModelSource = busHit.source
-                    if hwSerialHint == nil { hwSerialHint = busHit.serialNumber }
-                }
-
-                // Layer 0 (v2.6.0): Recent Intel T2 DFU -> TDM Blank-SSD Handoff (30-min TTL)
-                // If the user just erased/restored BridgeOS on a T2 Mac in Intel T2 DFU mode and rebooted it
-                // into Target Disk Mode with a blank SSD, automatically carry over its exact Intel Mac model!
-                if hwModelHint == nil,
-                   mountedVolumes.isEmpty,
-                   (busProtocol.localizedCaseInsensitiveContains("thunderbolt") || mediaName.localizedCaseInsensitiveContains("apple ssd")),
-                   let handoff = RecentT2DFUHandoffStore.shared.latestFreshRecord() {
-                    hwModelHint = handoff.macModelIdentifier
-                    hwModelSource = "Verified via T2 DFU Handoff (\(handoff.aNumber))"
                 }
             }
 
@@ -520,7 +642,9 @@ nonisolated struct DiskDiscoveryService: Sendable {
                     encryptedVolumeCount: encryptedVolumeCount,
                     hardwareDetectedModelHint: hwModelHint,
                     hardwareDetectedModelSource: hwModelSource,
-                    hardwareDetectedSerialHint: hwSerialHint
+                    hardwareDetectedSerialHint: hwSerialHint,
+                    hardwareFingerprint: fingerprint,
+                    hardwareCandidateResolution: candidateResolution
                 )
             )
         }

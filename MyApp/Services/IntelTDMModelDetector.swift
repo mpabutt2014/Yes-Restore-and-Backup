@@ -120,6 +120,67 @@ nonisolated enum IntelTDMModelDetector {
         "MAC-27AD2F918AE68F61": "MacPro7,1"
     ]
 
+    // MARK: - Verified Apple T2 iBridge2,x & Internal Board-Config (JxxxAP) -> Intel Mac Model Tables
+
+    static let iBridgeToModel: [String: String] = [
+        "IBRIDGE2,1": "iMacPro1,1",
+        "IBRIDGE2,3": "MacBookPro15,1",
+        "IBRIDGE2,4": "MacBookPro15,2",
+        "IBRIDGE2,5": "Macmini8,1",
+        "IBRIDGE2,6": "MacPro7,1",
+        "IBRIDGE2,7": "MacBookPro15,3",
+        "IBRIDGE2,8": "MacBookAir8,1",
+        "IBRIDGE2,10": "MacBookPro15,4",
+        "IBRIDGE2,12": "MacBookAir8,2",
+        "IBRIDGE2,14": "MacBookPro16,1",
+        "IBRIDGE2,15": "MacBookAir9,1",
+        "IBRIDGE2,16": "MacBookPro16,2",
+        "IBRIDGE2,19": "iMac20,1",
+        "IBRIDGE2,20": "iMac20,2",
+        "IBRIDGE2,21": "MacBookPro16,3",
+        "IBRIDGE2,22": "MacBookPro16,4"
+    ]
+
+    static let boardConfigToModel: [String: String] = [
+        "J137AP": "iMacPro1,1",
+        "J680AP": "MacBookPro15,1",
+        "J132AP": "MacBookPro15,2",
+        "J174AP": "Macmini8,1",
+        "J160AP": "MacPro7,1",
+        "J780AP": "MacBookPro15,3",
+        "J140KAP": "MacBookAir8,1",
+        "J213AP": "MacBookPro15,4",
+        "J140AAP": "MacBookAir8,2",
+        "J152FAP": "MacBookPro16,1",
+        "J230KAP": "MacBookAir9,1",
+        "J214KAP": "MacBookPro16,2",
+        "J185AP": "iMac20,1",
+        "J185FAP": "iMac20,2",
+        "J223AP": "MacBookPro16,3",
+        "J215AP": "MacBookPro16,4"
+    ]
+
+    static let efiCapsulePrefixToModel: [String: String] = [
+        "MBA61": "MacBookAir6,1", "MBA62": "MacBookAir6,2",
+        "MBA71": "MacBookAir7,1", "MBA72": "MacBookAir7,2",
+        "MBA81": "MacBookAir8,1", "MBA82": "MacBookAir8,2",
+        "MBA91": "MacBookAir9,1",
+        "MBP111": "MacBookPro11,1", "MBP112": "MacBookPro11,2", "MBP113": "MacBookPro11,3",
+        "MBP114": "MacBookPro11,4", "MBP115": "MacBookPro11,5",
+        "MBP121": "MacBookPro12,1",
+        "MBP131": "MacBookPro13,1", "MBP132": "MacBookPro13,2", "MBP133": "MacBookPro13,3",
+        "MBP141": "MacBookPro14,1", "MBP142": "MacBookPro14,2", "MBP143": "MacBookPro14,3",
+        "MBP151": "MacBookPro15,1", "MBP152": "MacBookPro15,2", "MBP153": "MacBookPro15,3", "MBP154": "MacBookPro15,4",
+        "MBP161": "MacBookPro16,1", "MBP162": "MacBookPro16,2", "MBP163": "MacBookPro16,3", "MBP164": "MacBookPro16,4",
+        "MB91": "MacBook9,1", "MB101": "MacBook10,1",
+        "IM161": "iMac16,1", "IM162": "iMac16,2", "IM171": "iMac17,1",
+        "IM181": "iMac18,1", "IM182": "iMac18,2", "IM183": "iMac18,3",
+        "IM191": "iMac19,1", "IM192": "iMac19,2", "IM201": "iMac20,1", "IM202": "iMac20,2",
+        "IMP11": "iMacPro1,1",
+        "MM71": "Macmini7,1", "MM81": "Macmini8,1",
+        "MP61": "MacPro6,1", "MP71": "MacPro7,1"
+    ]
+
     // MARK: - Verified Apple Bottom-Case A-Number -> Intel Model Identifier Table (2013–2020)
 
     static let aNumberCatalog: [AppleANumberEntry] = [
@@ -226,6 +287,20 @@ nonisolated enum IntelTDMModelDetector {
             }
         }
 
+        if let iBridgeRegex = try? NSRegularExpression(
+            pattern: #"\biBridge2,\d+\b"#,
+            options: [.caseInsensitive]
+        ) {
+            let matches = iBridgeRegex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+            for match in matches {
+                guard let range = Range(match.range, in: text) else { continue }
+                let key = String(text[range]).uppercased()
+                if let resolved = iBridgeToModel[key] {
+                    direct.insert(resolved)
+                }
+            }
+        }
+
         var board: Set<String> = []
         if let boardRegex = try? NSRegularExpression(
             pattern: #"\bMac-[0-9A-Fa-f]{16}\b"#,
@@ -236,6 +311,20 @@ nonisolated enum IntelTDMModelDetector {
                 guard let range = Range(match.range, in: text) else { continue }
                 let candidate = String(text[range])
                 if let resolved = modelIdentifier(forBoardID: candidate) {
+                    board.insert(resolved)
+                }
+            }
+        }
+
+        if let jBoardRegex = try? NSRegularExpression(
+            pattern: #"\bJ\d{3}[A-Za-z]?AP\b"#,
+            options: [.caseInsensitive]
+        ) {
+            let matches = jBoardRegex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+            for match in matches {
+                guard let range = Range(match.range, in: text) else { continue }
+                let key = String(text[range]).uppercased()
+                if let resolved = boardConfigToModel[key] {
                     board.insert(resolved)
                 }
             }
@@ -660,6 +749,89 @@ nonisolated enum IntelTDMModelDetector {
         return .empty
     }
 
+    /// Inspects an external/TDM disk's unencrypted APFS `Recovery` volume when `Preboot` is absent
+    /// (e.g., user erased Macintosh HD in Disk Utility leaving an untouched Recovery volume).
+    static func inspectUnencryptedRecoveryVolume(
+        recoveryDeviceID: String,
+        existingMountPoint: String?
+    ) -> IntelTDMDetectionResult {
+        let hit = inspectUnencryptedPrebootVolume(
+            prebootDeviceID: recoveryDeviceID,
+            existingMountPoint: existingMountPoint
+        )
+        guard let model = hit.modelIdentifier else { return .empty }
+        return IntelTDMDetectionResult(
+            modelIdentifier: model,
+            serialNumber: hit.serialNumber,
+            source: "Recovery Volume (Single-Board)",
+            confidence: .verifiedPreboot
+        )
+    }
+
+    /// Inspects an external/TDM disk's `EFI` System Partition (`diskNs1`, FAT32) read-only for Apple EFI
+    /// firmware update capsules (`/EFI/APPLE/FIRMWARE/MBP142_*.scap` / `*.fd`) that survive OS volume erases.
+    static func inspectEFISystemPartition(
+        efiDeviceID: String,
+        existingMountPoint: String?
+    ) -> IntelTDMDetectionResult {
+        var mountPoint = existingMountPoint ?? ""
+        var mountedByUs = false
+
+        if mountPoint.isEmpty {
+            guard DiskDiscoveryService.runSync("/usr/sbin/diskutil", arguments: ["mount", "readOnly", efiDeviceID]) != nil else {
+                return .empty
+            }
+            if let infoData = DiskDiscoveryService.runSync("/usr/sbin/diskutil", arguments: ["info", "-plist", efiDeviceID]),
+               let dict = try? PropertyListSerialization.propertyList(from: infoData, format: nil) as? [String: Any],
+               let mp = dict["MountPoint"] as? String, !mp.isEmpty {
+                mountPoint = mp
+                mountedByUs = true
+            } else {
+                _ = DiskDiscoveryService.runSync("/usr/sbin/diskutil", arguments: ["unmount", efiDeviceID])
+                return .empty
+            }
+        }
+
+        defer {
+            if mountedByUs {
+                _ = DiskDiscoveryService.runSync("/usr/sbin/diskutil", arguments: ["unmount", efiDeviceID])
+            }
+        }
+
+        return inspectEFIFirmwareDirectory(at: URL(fileURLWithPath: mountPoint))
+    }
+
+    /// Pure testable EFI partition firmware capsule inspector (strictly requires 1 unique model across all capsules).
+    static func inspectEFIFirmwareDirectory(at espRootURL: URL) -> IntelTDMDetectionResult {
+        let fm = FileManager.default
+        let firmwareDir = espRootURL.appendingPathComponent("EFI/APPLE/FIRMWARE", isDirectory: true)
+        guard let files = try? fm.contentsOfDirectory(at: firmwareDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+            return .empty
+        }
+
+        var matchedModels: Set<String> = []
+        for file in files {
+            let ext = file.pathExtension.lowercased()
+            guard ext == "scap" || ext == "fd" || ext == "efi" || ext == "bin" else { continue }
+            let upperName = file.deletingPathExtension().lastPathComponent.uppercased()
+            // Match prefix before first underscore or dot (e.g., MBP142_0167_B00 -> MBP142)
+            let token = upperName.split(whereSeparator: { $0 == "_" || $0 == "-" || $0 == "." }).first.map(String.init) ?? upperName
+            if let resolved = efiCapsulePrefixToModel[token] {
+                matchedModels.insert(resolved)
+            }
+        }
+
+        guard matchedModels.count == 1, let only = matchedModels.first else {
+            return .empty
+        }
+        return IntelTDMDetectionResult(
+            modelIdentifier: only,
+            serialNumber: nil,
+            source: "EFI Firmware Capsule",
+            confidence: .verifiedPreboot
+        )
+    }
+
     // MARK: - Layer 1: Target-Scoped Thunderbolt & USB Hardware Bus Probe (Excludes Host Mac!)
 
     /// Probes macOS IORegistry (`ioreg`) around the specific BSD target disk (`diskN`) and Target Disk Mode
@@ -686,8 +858,11 @@ nonisolated enum IntelTDMModelDetector {
             return parsed
         }
 
-        // 3. For USB-C Target Disk Mode (T2 Intel Macs): inspect ONLY Apple Target Disk Mode USB nodes
-        if busProtocol.localizedCaseInsensitiveContains("usb"),
+        // 3. For USB-C & Thunderbolt Target Disk Mode (T2 Intel Macs often report Thunderbolt/PCIe while exposing USB TDM):
+        // inspect ONLY Apple Target Disk Mode USB nodes (VID 0x05AC / PID 0x1800 / iBridge2,x)
+        if busProtocol.localizedCaseInsensitiveContains("usb")
+            || busProtocol.localizedCaseInsensitiveContains("thunderbolt")
+            || busProtocol.localizedCaseInsensitiveContains("pci"),
            let usbData = DiskDiscoveryService.runSync("/usr/sbin/system_profiler", arguments: ["SPUSBDataType", "-xml"]),
            let parsed = parseUSBTDMHints(plistData: usbData, excludingModels: hostExclusions) {
             return parsed
