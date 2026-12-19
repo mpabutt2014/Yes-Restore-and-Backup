@@ -25,104 +25,7 @@ struct IntelT2DFURestoreView: View {
     private var t2: IntelT2DFUController { controller.intelT2DFU }
 
     var body: some View {
-        ScrollViewReader { scrollProxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    headerSection
-                    internetRecoveryRescueBanner
-                    if !t2.jobs.isEmpty || t2.isDownloadingFirmware || t2.firmwareDownloadResult != nil {
-                        t2LiveProgressHero(scrollProxy: scrollProxy)
-                            .id("t2LiveHeroAnchor")
-                    }
-                    readinessBarCard
-                    autoFirmwareEngineCard
-                    dfuEntryToolsCard
-                    connectedDevicesCard
-                    if let handoff = t2.lastCompletedT2ModelForTDMHandoff {
-                        postDFUTDMHandoffCard(model: handoff)
-                    }
-                    if !t2.jobs.isEmpty {
-                        liveJobsAndConsoleCard
-                            .id("t2LiveConsoleAnchor")
-                    }
-                }
-                .padding(20)
-            }
-            .onChange(of: liveHeroScrollTrigger) { _, _ in
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    scrollProxy.scrollTo("t2LiveHeroAnchor", anchor: .top)
-                }
-            }
-            .onChange(of: t2.isDownloadingFirmware) { _, isDownloading in
-                if isDownloading {
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        scrollProxy.scrollTo("t2LiveHeroAnchor", anchor: .top)
-                    }
-                }
-            }
-        }
-        .navigationTitle("Intel T2 DFU (BridgeOS)")
-        .task {
-            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-                await t2.refreshAll(drivePath: controller.activeDrivePath, checkRemoteFeed: t2.lastFirmwareCheck == nil)
-            }
-        }
-        .fileImporter(
-            isPresented: $showingImportSheet,
-            allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data],
-            allowsMultipleSelection: false
-        ) { result in
-            if case .success(let urls) = result, let first = urls.first {
-                Task { await t2.importLocalIPSW(from: first, drivePath: controller.activeDrivePath) }
-            }
-        }
-        .confirmationDialog(
-            "Confirm Intel T2 DFU Restore?",
-            isPresented: Binding(
-                get: { confirmRestoreDevice != nil },
-                set: { if !$0 { confirmRestoreDevice = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let dev = confirmRestoreDevice {
-                Button("Erase SSD & Restore BridgeOS on \(dev.displayName)", role: .destructive) {
-                    confirmRestoreDevice = nil
-                    liveHeroScrollTrigger += 1
-                    t2.startT2Operation(
-                        for: dev,
-                        operation: .dfuRestore,
-                        ipsw: t2.selectedIPSW,
-                        drivePath: controller.activeDrivePath,
-                        dryRun: controller.dryRunMode
-                    ) {
-                        await controller.refreshAuditLogs()
-                    }
-                }
-            }
-            Button("Cancel", role: .cancel) { confirmRestoreDevice = nil }
-        } message: {
-            Text("T2 DFU Restore flashes fresh Apple BridgeOS firmware and cryptographically wipes the internal SSD. Afterward, hold 'T' to enter Target Disk Mode and restore macOS — your exact Mac model will be auto-selected.")
-        }
-        .confirmationDialog(
-            "Batch Restore All Connected Intel T2 Macs?",
-            isPresented: $confirmBatchRestore,
-            titleVisibility: .visible
-        ) {
-            Button("Erase & Restore All (\(t2.devices.count)) T2 Macs", role: .destructive) {
-                liveHeroScrollTrigger += 1
-                t2.startBatchOperation(
-                    operation: .dfuRestore,
-                    ipsw: t2.selectedIPSW,
-                    drivePath: controller.activeDrivePath,
-                    dryRun: controller.dryRunMode
-                ) {
-                    await controller.refreshAuditLogs()
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Runs parallel ECID-targeted BridgeOS DFU Restore on all connected cfgutil-ready Intel T2 Macs simultaneously.")
-        }
+        bodyWithPrimaryDialogs
         .confirmationDialog(
             "Confirm Intel T2 DFU Revive?",
             isPresented: Binding(
@@ -185,6 +88,111 @@ struct IntelT2DFURestoreView: View {
             }
         } message: { job in
             Text("BridgeOS \(job.operation.displayTitle) on \(job.deviceDisplayName) is running (\(Int(job.progress * 100))% • Elapsed: \(job.formattedElapsed)). Cancelling mid-flash will require re-running T2 DFU Restore.")
+        }
+    }
+
+    private var bodyWithPrimaryDialogs: some View {
+        mainScrollContent
+        .navigationTitle("Intel T2 DFU (BridgeOS)")
+        .task {
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+                await t2.refreshAll(drivePath: controller.activeDrivePath, checkRemoteFeed: t2.lastFirmwareCheck == nil)
+            }
+        }
+        .fileImporter(
+            isPresented: $showingImportSheet,
+            allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data],
+            allowsMultipleSelection: false
+        ) { result in
+            if case .success(let urls) = result, let first = urls.first {
+                Task { await t2.importLocalIPSW(from: first, drivePath: controller.activeDrivePath) }
+            }
+        }
+        .confirmationDialog(
+            "Confirm Intel T2 DFU Restore?",
+            isPresented: Binding(
+                get: { confirmRestoreDevice != nil },
+                set: { if !$0 { confirmRestoreDevice = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let dev = confirmRestoreDevice {
+                Button("Erase SSD & Restore BridgeOS on \(dev.displayName)", role: .destructive) {
+                    confirmRestoreDevice = nil
+                    liveHeroScrollTrigger += 1
+                    t2.startT2Operation(
+                        for: dev,
+                        operation: .dfuRestore,
+                        ipsw: t2.selectedIPSW,
+                        drivePath: controller.activeDrivePath,
+                        dryRun: controller.dryRunMode
+                    ) {
+                        await controller.refreshAuditLogs()
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) { confirmRestoreDevice = nil }
+        } message: {
+            Text("T2 DFU Restore flashes fresh Apple BridgeOS firmware and cryptographically wipes the internal SSD. Afterward, hold 'T' to enter Target Disk Mode and restore macOS — your exact Mac model will be auto-selected.")
+        }
+        .confirmationDialog(
+            "Batch Restore All Connected Intel T2 Macs?",
+            isPresented: $confirmBatchRestore,
+            titleVisibility: .visible
+        ) {
+            Button("Erase & Restore All (\(t2.devices.count)) T2 Macs", role: .destructive) {
+                liveHeroScrollTrigger += 1
+                t2.startBatchOperation(
+                    operation: .dfuRestore,
+                    ipsw: t2.selectedIPSW,
+                    drivePath: controller.activeDrivePath,
+                    dryRun: controller.dryRunMode
+                ) {
+                    await controller.refreshAuditLogs()
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Runs parallel ECID-targeted BridgeOS DFU Restore on all connected cfgutil-ready Intel T2 Macs simultaneously.")
+        }
+    }
+
+    private var mainScrollContent: some View {
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    headerSection
+                    internetRecoveryRescueBanner
+                    if !t2.jobs.isEmpty || t2.isDownloadingFirmware || t2.firmwareDownloadResult != nil {
+                        t2LiveProgressHero(scrollProxy: scrollProxy)
+                            .id("t2LiveHeroAnchor")
+                    }
+                    readinessBarCard
+                    autoFirmwareEngineCard
+                    dfuEntryToolsCard
+                    connectedDevicesCard
+                    if let handoff = t2.lastCompletedT2ModelForTDMHandoff {
+                        postDFUTDMHandoffCard(model: handoff)
+                    }
+                    if !t2.jobs.isEmpty {
+                        liveJobsAndConsoleCard
+                            .id("t2LiveConsoleAnchor")
+                    }
+                }
+                .padding(20)
+            }
+            .onChange(of: liveHeroScrollTrigger) { _, _ in
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    scrollProxy.scrollTo("t2LiveHeroAnchor", anchor: .top)
+                }
+            }
+            .onChange(of: t2.isDownloadingFirmware) { _, isDownloading in
+                if isDownloading {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        scrollProxy.scrollTo("t2LiveHeroAnchor", anchor: .top)
+                    }
+                }
+            }
         }
     }
 

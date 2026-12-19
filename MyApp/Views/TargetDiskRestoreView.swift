@@ -159,45 +159,7 @@ struct TargetDiskRestoreView: View {
     }
 
     var body: some View {
-        mainScrollView
-            .navigationTitle("Target Disk Mode Restore (Intel)")
-            .onAppear(perform: handleViewAppear)
-            .onChange(of: controller.connectedDisks) { _, newDisks in
-                handleConnectedDisksChange(newDisks)
-            }
-            .onChange(of: controller.images) { _, newImages in
-                handleImagesChange(newImages)
-            }
-            .onChange(of: modelSearchText) { _, newQuery in
-                handleModelSearchChange(newQuery)
-            }
-            .onChange(of: serialInput) { _, newSerial in
-                handleSerialInputChange(newSerial)
-            }
-            .onChange(of: selectedDiskIDs) { _, _ in
-                if serialInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    serialDecodeBanner = nil
-                }
-            }
-            .onChange(of: controller.rescuePreselectedDiskID) { _, newDiskID in
-                applyRescuePreselection(diskID: newDiskID, modelID: controller.rescuePreselectedModelID)
-            }
-            .onChange(of: controller.rescuePreselectedModelID) { _, newModelID in
-                applyRescuePreselection(diskID: controller.rescuePreselectedDiskID, modelID: newModelID)
-            }
-            .toolbar { toolbarContent }
-            .alert(eraseAlertTitle, isPresented: $showingEraseConfirmation) {
-                Button("Cancel", role: .cancel) {}
-                Button(eraseConfirmButtonTitle, role: .destructive, action: startConfirmedTDMRestore)
-            } message: {
-                Text(confirmationAlertMessage)
-            }
-            .alert("Clean User Data & Sysprep to 'Hello' Screen", isPresented: $showingSysprepConfirmation) {
-                Button("Cancel", role: .cancel) {}
-                Button(sysprepConfirmButtonTitle, role: .destructive, action: startConfirmedSysprep)
-            } message: {
-                Text(sysprepConfirmationMessage)
-            }
+        bodyWithPrimaryAlerts
             .alert("Repair Intel Boot (Embed apfs.efi + Bless Preboot)", isPresented: $showingRepairBootConfirmation) {
                 Button("Cancel", role: .cancel) {}
                 Button(repairBootConfirmButtonTitle, action: startConfirmedRepairBoot)
@@ -220,6 +182,56 @@ struct TargetDiskRestoreView: View {
                 }
             } message: { job in
                 Text("\(job.title) is currently running (\(Int(job.progress * 100))%). Aborting mid-restore will leave the target SSD partially written and unbootable until restored again.")
+            }
+    }
+
+    private var bodyWithPrimaryAlerts: some View {
+        bodyWithRescueObservers
+            .toolbar { toolbarContent }
+            .alert(eraseAlertTitle, isPresented: $showingEraseConfirmation) {
+                Button("Cancel", role: .cancel) {}
+                Button(eraseConfirmButtonTitle, role: .destructive, action: startConfirmedTDMRestore)
+            } message: {
+                Text(confirmationAlertMessage)
+            }
+            .alert("Clean User Data & Sysprep to 'Hello' Screen", isPresented: $showingSysprepConfirmation) {
+                Button("Cancel", role: .cancel) {}
+                Button(sysprepConfirmButtonTitle, role: .destructive, action: startConfirmedSysprep)
+            } message: {
+                Text(sysprepConfirmationMessage)
+            }
+    }
+
+    private var bodyWithRescueObservers: some View {
+        bodyWithDataObservers
+            .onChange(of: selectedDiskIDs) { _, _ in
+                if serialInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    serialDecodeBanner = nil
+                }
+            }
+            .onChange(of: controller.rescuePreselectedDiskID) { _, newDiskID in
+                applyRescuePreselection(diskID: newDiskID, modelID: controller.rescuePreselectedModelID)
+            }
+            .onChange(of: controller.rescuePreselectedModelID) { _, newModelID in
+                applyRescuePreselection(diskID: controller.rescuePreselectedDiskID, modelID: newModelID)
+            }
+    }
+
+    private var bodyWithDataObservers: some View {
+        mainScrollView
+            .navigationTitle("Target Disk Mode Restore (Intel)")
+            .onAppear(perform: handleViewAppear)
+            .onChange(of: controller.connectedDisks) { _, newDisks in
+                handleConnectedDisksChange(newDisks)
+            }
+            .onChange(of: controller.images) { _, newImages in
+                handleImagesChange(newImages)
+            }
+            .onChange(of: modelSearchText) { _, newQuery in
+                handleModelSearchChange(newQuery)
+            }
+            .onChange(of: serialInput) { _, newSerial in
+                handleSerialInputChange(newSerial)
             }
     }
 
