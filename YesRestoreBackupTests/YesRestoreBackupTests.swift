@@ -475,14 +475,14 @@ struct YesRestoreBackupTests {
         let goodDMG = imgsDir.appendingPathComponent("Sequoia.dmg")
         try Data(repeating: 0x41, count: 1024).write(to: goodDMG)
 
-        let staleBundle = imgsDir.appendingPathComponent(".yes_stage_1234.sparsebundle", isDirectory: true)
+        let staleBundle = imgsDir.appendingPathComponent(".yes_stage_999991.sparsebundle", isDirectory: true)
         try fm.createDirectory(at: staleBundle, withIntermediateDirectories: true)
         try Data(repeating: 0x42, count: 2048).write(to: staleBundle.appendingPathComponent("band0"))
 
-        let staleInstaller = imgsDir.appendingPathComponent(".yes_installer_stage_5678.dmg")
+        let staleInstaller = imgsDir.appendingPathComponent(".yes_installer_stage_999992.dmg")
         try Data(repeating: 0x43, count: 512).write(to: staleInstaller)
 
-        let staleRecompress = imgsDir.appendingPathComponent(".Sequoia_recompress_9999.dmg")
+        let staleRecompress = imgsDir.appendingPathComponent(".Sequoia_recompress_999993.dmg")
         try Data(repeating: 0x44, count: 256).write(to: staleRecompress)
 
         let detected = ImageLibraryAndDownloaderService.findStaleStagingItems(inDrive: tempDrive.path)

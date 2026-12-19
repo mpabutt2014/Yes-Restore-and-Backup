@@ -132,6 +132,40 @@ struct TargetDiskRestoreView: View {
     }
 
     var body: some View {
+        mainScrollView
+            .navigationTitle("Target Disk Mode Restore (Intel)")
+            .onAppear(perform: handleViewAppear)
+            .onChange(of: controller.connectedDisks) { _, newDisks in
+                handleConnectedDisksChange(newDisks)
+            }
+            .onChange(of: controller.images) { _, newImages in
+                handleImagesChange(newImages)
+            }
+            .onChange(of: modelSearchText) { _, newQuery in
+                handleModelSearchChange(newQuery)
+            }
+            .toolbar { toolbarContent }
+            .alert(eraseAlertTitle, isPresented: $showingEraseConfirmation) {
+                Button("Cancel", role: .cancel) {}
+                Button(eraseConfirmButtonTitle, role: .destructive, action: startConfirmedTDMRestore)
+            } message: {
+                Text(confirmationAlertMessage)
+            }
+            .alert("Clean User Data & Sysprep to 'Hello' Screen", isPresented: $showingSysprepConfirmation) {
+                Button("Cancel", role: .cancel) {}
+                Button(sysprepConfirmButtonTitle, role: .destructive, action: startConfirmedSysprep)
+            } message: {
+                Text(sysprepConfirmationMessage)
+            }
+            .alert("Repair Intel Boot (Embed apfs.efi + Bless Preboot)", isPresented: $showingRepairBootConfirmation) {
+                Button("Cancel", role: .cancel) {}
+                Button(repairBootConfirmButtonTitle, action: startConfirmedRepairBoot)
+            } message: {
+                Text(repairBootConfirmationMessage)
+            }
+    }
+
+    private var mainScrollView: some View {
         ScrollViewReader { scrollProxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
@@ -162,153 +196,152 @@ struct TargetDiskRestoreView: View {
                 }
             }
         }
-        .navigationTitle("Target Disk Mode Restore (Intel)")
-        .onAppear {
-            if !didInitializeGuideState {
-                didInitializeGuideState = true
-                isTDMGuideExpanded = controller.tdmCandidateDisks.isEmpty
-            }
-            applyAutomaticTDMDetection(for: controller.externalConnectedDisks)
-        }
-        .onChange(of: controller.connectedDisks) { _, newDisks in
-            let validIDs = Set(newDisks.filter { $0.isTDMTargetAllowed && !controller.runningTargetDiskIDs.contains($0.id) }.map(\.id))
-            selectedDiskIDs.formIntersection(validIDs)
-            perDiskModelIDs = perDiskModelIDs.filter { validIDs.contains($0.key) }
-            perDiskOverrideImageIDs = perDiskOverrideImageIDs.filter { validIDs.contains($0.key) }
-            manuallyEditedModelDiskIDs.formIntersection(validIDs)
-            knownAutoHandledDiskIDs.formIntersection(validIDs)
-            applyAutomaticTDMDetection(for: controller.externalConnectedDisks)
-        }
-        .onChange(of: controller.images) { _, newImages in
-            let validImageIDs = Set(newImages.map(\.id))
-            if let manualID = manualImageID, !validImageIDs.contains(manualID) {
-                manualImageID = nil
-            }
-            perDiskOverrideImageIDs = perDiskOverrideImageIDs.filter { $0.value.isEmpty || validImageIDs.contains($0.value) }
-        }
-        .onChange(of: modelSearchText) { _, newQuery in
-            if !filteredModels.contains(where: { $0.modelIdentifier == selectedModelID }),
-               let first = filteredModels.first {
-                selectedModelID = first.modelIdentifier
-            }
-            let trimmed = newQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty, filteredModels.count == 1, let exact = filteredModels.first {
-                selectedModelID = exact.modelIdentifier
-                for disk in selectedDisks where disk.detectedModelHint == nil {
-                    perDiskModelIDs[disk.id] = exact.modelIdentifier
-                    manuallyEditedModelDiskIDs.insert(disk.id)
-                }
-            }
-        }
-        .toolbar {
-            ToolbarItemGroup {
-                Button {
-                    controller.dryRunMode.toggle()
-                } label: {
-                    Label(
-                        controller.dryRunMode ? "Dry-Run: ON" : "Dry-Run: OFF",
-                        systemImage: controller.dryRunMode ? "shield.checkered" : "shield.lefthalf.filled"
-                    )
-                }
-                .tint(controller.dryRunMode ? .orange : .secondary)
-                .help("Simulates restore commands without erasing target disks.")
+    }
 
-                Button {
-                    Task { await controller.refreshDisks() }
-                } label: {
-                    Label("Rescan Disks", systemImage: "arrow.clockwise")
-                }
-            }
-        }
-        .alert(
-            (hasLockedDiskSelected || forceCompleteSecurityErase)
-                ? "Locked SSD — Confirm Complete Security Erase & Restore"
-                : "Confirm Destructive Erase & Restore",
-            isPresented: $showingEraseConfirmation
-        ) {
-            Button("Cancel", role: .cancel) {}
-            Button(
-                controller.dryRunMode
-                    ? "Run Dry-Run Simulation (\(selectedDisks.count))"
-                    : ((hasLockedDiskSelected || forceCompleteSecurityErase)
-                       ? "Complete Security Erase & Restore (\(selectedDisks.count))"
-                       : "Erase & Restore \(selectedDisks.count == 1 ? "Now" : "\(selectedDisks.count) Macs")"),
-                role: .destructive
-            ) {
-                let assignments = buildTargetAssignments()
-                let options = TDMRestoreOptions(
-                    verifyChecksum: verifyChecksumAfterRestore,
-                    autoEject: autoEjectWhenFinished,
-                    renameToMacintoshHD: renameToMacintoshHD,
-                    notes: notesInput
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItemGroup {
+            Button {
+                controller.dryRunMode.toggle()
+            } label: {
+                Label(
+                    controller.dryRunMode ? "Dry-Run: ON" : "Dry-Run: OFF",
+                    systemImage: controller.dryRunMode ? "shield.checkered" : "shield.lefthalf.filled"
                 )
-                selectedDiskIDs.removeAll()
-                perDiskModelIDs.removeAll()
-                perDiskOverrideImageIDs.removeAll()
-                serialInput = ""
-                notesInput = ""
-                liveTrackerScrollTrigger += 1
-                Task {
-                    await controller.runParallelTDMRestores(
-                        assignments: assignments,
-                        options: options
-                    )
-                }
             }
-        } message: {
-            Text(confirmationAlertMessage)
+            .tint(controller.dryRunMode ? .orange : .secondary)
+            .help("Simulates restore commands without erasing target disks.")
+
+            Button {
+                Task { await controller.refreshDisks() }
+            } label: {
+                Label("Rescan Disks", systemImage: "arrow.clockwise")
+            }
         }
-        .alert(
-            "Clean User Data & Sysprep to 'Hello' Screen",
-            isPresented: $showingSysprepConfirmation
-        ) {
-            Button("Cancel", role: .cancel) {}
-            Button(
-                controller.dryRunMode
-                    ? "Simulate Clean Sysprep (\(selectedDisks.count))"
-                    : "Clean User Data & Sysprep (\(selectedDisks.count == 1 ? "Now" : "\(selectedDisks.count) Macs"))",
-                role: .destructive
-            ) {
-                let targets = selectedDisks
-                let ejectAfter = autoEjectWhenFinished
-                selectedDiskIDs.removeAll()
-                perDiskModelIDs.removeAll()
-                perDiskOverrideImageIDs.removeAll()
-                liveTrackerScrollTrigger += 1
-                Task {
-                    await controller.runTargetDiskSysprep(
-                        disks: targets,
-                        autoEject: ejectAfter
-                    )
-                }
-            }
-        } message: {
-            Text(sysprepConfirmationMessage)
+    }
+
+    private var eraseAlertTitle: String {
+        (hasLockedDiskSelected || forceCompleteSecurityErase)
+            ? "Locked SSD — Confirm Complete Security Erase & Restore"
+            : "Confirm Destructive Erase & Restore"
+    }
+
+    private var eraseConfirmButtonTitle: String {
+        let count = selectedDisks.count
+        if controller.dryRunMode {
+            return "Run Dry-Run Simulation (\(count))"
         }
-        .alert(
-            "Repair Intel Boot (Embed apfs.efi + Bless Preboot)",
-            isPresented: $showingRepairBootConfirmation
-        ) {
-            Button("Cancel", role: .cancel) {}
-            Button(
-                controller.dryRunMode
-                    ? "Simulate Intel Boot Repair (\(selectedDisks.count))"
-                    : "Repair Boot Now (\(selectedDisks.count == 1 ? "5s" : "\(selectedDisks.count) Macs"))"
-            ) {
-                let targets = selectedDisks
-                let ejectAfter = autoEjectWhenFinished
-                selectedDiskIDs.removeAll()
-                perDiskModelIDs.removeAll()
-                perDiskOverrideImageIDs.removeAll()
-                liveTrackerScrollTrigger += 1
-                Task {
-                    for disk in targets {
-                        await controller.repairIntelBoot(disk: disk, autoEject: ejectAfter)
-                    }
-                }
+        if hasLockedDiskSelected || forceCompleteSecurityErase {
+            return "Complete Security Erase & Restore (\(count))"
+        }
+        return count == 1 ? "Erase & Restore Now" : "Erase & Restore \(count) Macs"
+    }
+
+    private var sysprepConfirmButtonTitle: String {
+        let count = selectedDisks.count
+        if controller.dryRunMode {
+            return "Simulate Clean Sysprep (\(count))"
+        }
+        return count == 1 ? "Clean User Data & Sysprep (Now)" : "Clean User Data & Sysprep (\(count) Macs)"
+    }
+
+    private var repairBootConfirmButtonTitle: String {
+        let count = selectedDisks.count
+        if controller.dryRunMode {
+            return "Simulate Intel Boot Repair (\(count))"
+        }
+        return count == 1 ? "Repair Boot Now (5s)" : "Repair Boot Now (\(count) Macs)"
+    }
+
+    private func handleViewAppear() {
+        if !didInitializeGuideState {
+            didInitializeGuideState = true
+            isTDMGuideExpanded = controller.tdmCandidateDisks.isEmpty
+        }
+        applyAutomaticTDMDetection(for: controller.externalConnectedDisks)
+    }
+
+    private func handleConnectedDisksChange(_ newDisks: [ConnectedDiskInfo]) {
+        let validIDs = Set(newDisks.filter { $0.isTDMTargetAllowed && !controller.runningTargetDiskIDs.contains($0.id) }.map(\.id))
+        selectedDiskIDs.formIntersection(validIDs)
+        perDiskModelIDs = perDiskModelIDs.filter { validIDs.contains($0.key) }
+        perDiskOverrideImageIDs = perDiskOverrideImageIDs.filter { validIDs.contains($0.key) }
+        manuallyEditedModelDiskIDs.formIntersection(validIDs)
+        knownAutoHandledDiskIDs.formIntersection(validIDs)
+        applyAutomaticTDMDetection(for: controller.externalConnectedDisks)
+    }
+
+    private func handleImagesChange(_ newImages: [OSImageItem]) {
+        let validImageIDs = Set(newImages.map(\.id))
+        if let manualID = manualImageID, !validImageIDs.contains(manualID) {
+            manualImageID = nil
+        }
+        perDiskOverrideImageIDs = perDiskOverrideImageIDs.filter { $0.value.isEmpty || validImageIDs.contains($0.value) }
+    }
+
+    private func handleModelSearchChange(_ newQuery: String) {
+        if !filteredModels.contains(where: { $0.modelIdentifier == selectedModelID }),
+           let first = filteredModels.first {
+            selectedModelID = first.modelIdentifier
+        }
+        let trimmed = newQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, filteredModels.count == 1, let exact = filteredModels.first {
+            selectedModelID = exact.modelIdentifier
+            for disk in selectedDisks where disk.detectedModelHint == nil {
+                perDiskModelIDs[disk.id] = exact.modelIdentifier
+                manuallyEditedModelDiskIDs.insert(disk.id)
             }
-        } message: {
-            Text(repairBootConfirmationMessage)
+        }
+    }
+
+    private func startConfirmedTDMRestore() {
+        let assignments = buildTargetAssignments()
+        let options = TDMRestoreOptions(
+            verifyChecksum: verifyChecksumAfterRestore,
+            autoEject: autoEjectWhenFinished,
+            renameToMacintoshHD: renameToMacintoshHD,
+            notes: notesInput
+        )
+        selectedDiskIDs.removeAll()
+        perDiskModelIDs.removeAll()
+        perDiskOverrideImageIDs.removeAll()
+        serialInput = ""
+        notesInput = ""
+        liveTrackerScrollTrigger += 1
+        Task {
+            await controller.runParallelTDMRestores(
+                assignments: assignments,
+                options: options
+            )
+        }
+    }
+
+    private func startConfirmedSysprep() {
+        let targets = selectedDisks
+        let ejectAfter = autoEjectWhenFinished
+        selectedDiskIDs.removeAll()
+        perDiskModelIDs.removeAll()
+        perDiskOverrideImageIDs.removeAll()
+        liveTrackerScrollTrigger += 1
+        Task {
+            await controller.runTargetDiskSysprep(
+                disks: targets,
+                autoEject: ejectAfter
+            )
+        }
+    }
+
+    private func startConfirmedRepairBoot() {
+        let targets = selectedDisks
+        let ejectAfter = autoEjectWhenFinished
+        selectedDiskIDs.removeAll()
+        perDiskModelIDs.removeAll()
+        perDiskOverrideImageIDs.removeAll()
+        liveTrackerScrollTrigger += 1
+        Task {
+            for disk in targets {
+                await controller.repairIntelBoot(disk: disk, autoEject: ejectAfter)
+            }
         }
     }
 
@@ -1079,145 +1112,160 @@ struct TargetDiskRestoreView: View {
     }
 
     private func liveRestoreActivityHero(scrollProxy: ScrollViewProxy) -> some View {
-        let displayedJobs = activeOrRecentTDMJobs.filter(\.isRunning).isEmpty
-            ? Array(activeOrRecentTDMJobs.prefix(2))
-            : activeOrRecentTDMJobs.filter(\.isRunning)
+        let runningJobs = activeOrRecentTDMJobs.filter(\.isRunning)
+        let displayedJobs = runningJobs.isEmpty ? Array(activeOrRecentTDMJobs.prefix(2)) : runningJobs
 
         return GroupBox {
             TimelineView(.periodic(from: .now, by: hasRunningTDMJob ? 1 : 30)) { context in
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 8) {
-                        Image(systemName: hasRunningTDMJob ? "waveform.path.ecg" : "checkmark.seal.fill")
-                            .font(.title3)
-                            .foregroundStyle(hasRunningTDMJob ? .blue : .green)
-                        Text(hasRunningTDMJob ? "Live Restore Progress — Real-Time Status" : "Latest Restore Result")
-                            .font(.headline)
-                        if hasRunningTDMJob {
-                            badge("LIVE TELEMETRY", color: .blue)
-                        }
-                        Spacer()
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                scrollProxy.scrollTo("tdmLiveConsoleBottom", anchor: .bottom)
-                            }
-                        } label: {
-                            Label("View Console Log", systemImage: "terminal.fill")
-                        }
-                        .controlSize(.small)
-                    }
-
+                    liveRestoreHeroHeader(scrollProxy: scrollProxy)
                     ForEach(displayedJobs) { job in
-                        let jobState = job.asActiveJobState()
-                        let pctInt = Int(max(0, min(1.0, job.progress)) * 100)
-                        let stageIdx = activeStageIndex(for: job)
-                        let accent: Color = job.didFail ? .red : (job.isRunning ? .blue : .green)
-
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 8) {
-                                Image(systemName: job.isRunning
-                                      ? "bolt.circle.fill"
-                                      : (job.didFail ? "xmark.octagon.fill" : "checkmark.circle.fill"))
-                                    .font(.title3)
-                                    .foregroundStyle(accent)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(job.title)
-                                            .font(.subheadline.bold())
-                                        if job.isDryRun {
-                                            badge("DRY-RUN", color: .orange)
-                                        }
-                                        badge(
-                                            job.isRunning ? "IN PROGRESS" : (job.didFail ? "FAILED" : "SUCCESS"),
-                                            color: accent
-                                        )
-                                    }
-                                    Text(job.isRunning
-                                         ? (job.currentStep.isEmpty ? "Working..." : job.currentStep)
-                                         : (job.lastResultMessage ?? "Completed"))
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(job.didFail ? .red : .primary)
-                                        .lineLimit(2)
-                                }
-
-                                Spacer()
-
-                                VStack(alignment: .trailing, spacing: 2) {
-                                    Text("\(pctInt)%")
-                                        .font(.title2.bold().monospacedDigit())
-                                        .foregroundStyle(accent)
-                                    HStack(spacing: 6) {
-                                        Text("Elapsed: \(jobState.formattedElapsed(now: context.date))")
-                                        if let eta = jobState.formattedETA(now: context.date) {
-                                            Text("• \(eta)")
-                                                .foregroundStyle(.blue)
-                                        }
-                                    }
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                }
-
-                                if job.isRunning {
-                                    let isCancelling = controller.cancellingJobIDs.contains(job.id)
-                                    Button(isCancelling ? "Cancelling…" : "Cancel", role: .destructive) {
-                                        Task { await controller.cancelJob(id: job.id) }
-                                    }
-                                    .controlSize(.small)
-                                    .disabled(isCancelling)
-                                }
-                            }
-
-                            ProgressView(value: job.progress)
-                                .progressViewStyle(.linear)
-                                .tint(accent)
-
-                            // 4-Stage Visual Pipeline Stepper
-                            if job.title.hasPrefix("TDM Restore") {
-                                HStack(spacing: 8) {
-                                    ForEach(Self.tdmRestoreStages) { stage in
-                                        let isDone = stage.id < stageIdx || (!job.isRunning && !job.didFail)
-                                        let isCurrent = job.isRunning && stage.id == stageIdx
-                                        let isFailedHere = job.didFail && stage.id == stageIdx
-                                        let pillColor: Color = isFailedHere
-                                            ? .red
-                                            : (isDone ? .green : (isCurrent ? .blue : .secondary))
-
-                                        HStack(spacing: 5) {
-                                            Image(systemName: isFailedHere
-                                                  ? "xmark.circle.fill"
-                                                  : (isDone ? "checkmark.circle.fill" : (isCurrent ? "arrow.triangle.2.circlepath.circle.fill" : "circle")))
-                                                .font(.caption)
-                                                .foregroundStyle(pillColor)
-                                            Text(stage.title)
-                                                .font(.caption.weight(isCurrent ? .bold : .medium))
-                                                .foregroundStyle(isCurrent || isDone || isFailedHere ? pillColor : .secondary)
-                                                .lineLimit(1)
-                                        }
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .frame(maxWidth: .infinity)
-                                        .background(pillColor.opacity(isCurrent ? 0.16 : (isDone ? 0.10 : 0.05)))
-                                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                                    }
-                                }
-                            }
-                        }
-                        .padding(10)
-                        .background(accent.opacity(0.07))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10)
-                                .stroke(accent.opacity(0.28), lineWidth: 1)
-                        )
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            controller.selectJob(job.id)
-                        }
+                        liveRestoreJobCard(job: job, now: context.date)
                     }
                 }
                 .padding(4)
             }
         }
+    }
+
+    private func liveRestoreHeroHeader(scrollProxy: ScrollViewProxy) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: hasRunningTDMJob ? "waveform.path.ecg" : "checkmark.seal.fill")
+                .font(.title3)
+                .foregroundStyle(hasRunningTDMJob ? .blue : .green)
+            Text(hasRunningTDMJob ? "Live Restore Progress — Real-Time Status" : "Latest Restore Result")
+                .font(.headline)
+            if hasRunningTDMJob {
+                badge("LIVE TELEMETRY", color: .blue)
+            }
+            Spacer()
+            Button {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    scrollProxy.scrollTo("tdmLiveConsoleBottom", anchor: .bottom)
+                }
+            } label: {
+                Label("View Console Log", systemImage: "terminal.fill")
+            }
+            .controlSize(.small)
+        }
+    }
+
+    private func liveRestoreJobCard(job: ParallelJobState, now: Date) -> some View {
+        let jobState = job.asActiveJobState()
+        let pctInt = Int(max(0, min(1.0, job.progress)) * 100)
+        let stageIdx = activeStageIndex(for: job)
+        let accent: Color = job.didFail ? .red : (job.isRunning ? .blue : .green)
+        let statusIcon = job.isRunning
+            ? "bolt.circle.fill"
+            : (job.didFail ? "xmark.octagon.fill" : "checkmark.circle.fill")
+        let statusLabel = job.isRunning ? "IN PROGRESS" : (job.didFail ? "FAILED" : "SUCCESS")
+        let stepLine = job.isRunning
+            ? (job.currentStep.isEmpty ? "Working..." : job.currentStep)
+            : (job.lastResultMessage ?? "Completed")
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: statusIcon)
+                    .font(.title3)
+                    .foregroundStyle(accent)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(job.title)
+                            .font(.subheadline.bold())
+                        if job.isDryRun {
+                            badge("DRY-RUN", color: .orange)
+                        }
+                        badge(statusLabel, color: accent)
+                    }
+                    Text(stepLine)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(job.didFail ? .red : .primary)
+                        .lineLimit(2)
+                }
+
+                Spacer()
+
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("\(pctInt)%")
+                        .font(.title2.bold().monospacedDigit())
+                        .foregroundStyle(accent)
+                    HStack(spacing: 6) {
+                        Text("Elapsed: \(jobState.formattedElapsed(now: now))")
+                        if let eta = jobState.formattedETA(now: now) {
+                            Text("• \(eta)")
+                                .foregroundStyle(.blue)
+                        }
+                    }
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                }
+
+                if job.isRunning {
+                    let isCancelling = controller.cancellingJobIDs.contains(job.id)
+                    Button(isCancelling ? "Cancelling…" : "Cancel", role: .destructive) {
+                        Task { await controller.cancelJob(id: job.id) }
+                    }
+                    .controlSize(.small)
+                    .disabled(isCancelling)
+                }
+            }
+
+            ProgressView(value: job.progress)
+                .progressViewStyle(.linear)
+                .tint(accent)
+
+            if job.title.hasPrefix("TDM Restore") {
+                restoreStagePipeline(job: job, stageIdx: stageIdx)
+            }
+        }
+        .padding(10)
+        .background(accent.opacity(0.07))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(accent.opacity(0.28), lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            controller.selectJob(job.id)
+        }
+    }
+
+    private func restoreStagePipeline(job: ParallelJobState, stageIdx: Int) -> some View {
+        HStack(spacing: 8) {
+            ForEach(Self.tdmRestoreStages) { stage in
+                restoreStagePill(stage: stage, job: job, stageIdx: stageIdx)
+            }
+        }
+    }
+
+    private func restoreStagePill(stage: RestoreStageDescriptor, job: ParallelJobState, stageIdx: Int) -> some View {
+        let isDone = stage.id < stageIdx || (!job.isRunning && !job.didFail)
+        let isCurrent = job.isRunning && stage.id == stageIdx
+        let isFailedHere = job.didFail && stage.id == stageIdx
+        let pillColor: Color = isFailedHere
+            ? .red
+            : (isDone ? .green : (isCurrent ? .blue : .secondary))
+        let iconName = isFailedHere
+            ? "xmark.circle.fill"
+            : (isDone ? "checkmark.circle.fill" : (isCurrent ? "arrow.triangle.2.circlepath.circle.fill" : "circle"))
+        let bgOpacity = isCurrent ? 0.16 : (isDone ? 0.10 : 0.05)
+
+        return HStack(spacing: 5) {
+            Image(systemName: iconName)
+                .font(.caption)
+                .foregroundStyle(pillColor)
+            Text(stage.title)
+                .font(.caption.weight(isCurrent ? .bold : .medium))
+                .foregroundStyle(isCurrent || isDone || isFailedHere ? pillColor : .secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity)
+        .background(pillColor.opacity(bgOpacity))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 
     // MARK: - Active & Recent Parallel TDM Queue
