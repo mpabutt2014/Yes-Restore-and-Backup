@@ -77,6 +77,38 @@ struct YesRestoreBackupApp: App {
                     Task { await controller.refreshPermissions() }
                 }
             }
+
+            CommandMenu("Bench") {
+                Button("Dashboard") { navigate(.dashboard) }
+                    .keyboardShortcut("1", modifiers: .command)
+                Button("Intel Target Disk Restore") { navigate(.tdmRestore) }
+                    .keyboardShortcut("2", modifiers: .command)
+                Button("Intel T2 DFU Restore") { navigate(.intelT2DFU) }
+                    .keyboardShortcut("3", modifiers: .command)
+                Button("Apple Silicon (M-Series)") { navigate(.appleSilicon) }
+                    .keyboardShortcut("4", modifiers: .command)
+                Button("Backup & Images") { navigate(.backupAndImages) }
+                    .keyboardShortcut("5", modifiers: .command)
+                Button("Model Rules") { navigate(.modelRules) }
+                    .keyboardShortcut("6", modifiers: .command)
+                Button("Audit History") { navigate(.auditHistory) }
+                    .keyboardShortcut("7", modifiers: .command)
+
+                Divider()
+
+                Button("Internet Recovery Rescue…") {
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                    controller.internetRecoveryRescue.openWizard(origin: controller.selectedSection == .intelT2DFU ? .intelT2DFU : .tdmRestore, app: controller)
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+
+                Button("Refresh Disks & Devices") {
+                    Task { await controller.refreshAll() }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(controller.isRefreshingDisks)
+            }
         }
 
         MenuBarExtra {
@@ -105,5 +137,11 @@ struct YesRestoreBackupApp: App {
             }
         }
         .menuBarExtraStyle(.window)
+    }
+
+    private func navigate(_ section: AppSection) {
+        controller.selectedSection = section
+        openWindow(id: "main")
+        NSApp.activate(ignoringOtherApps: true)
     }
 }

@@ -10,6 +10,12 @@ import SwiftUI
 struct InternetRecoveryRescueSheet: View {
     @Environment(AppController.self) private var controller
     @State private var showCancelConfirm = false
+    @State private var modelFilterText = ""
+    @State private var showRestoreOptions = false
+    @State private var serialDecodeBanner: String?
+    @State private var dfuTimerPhase: String?
+    @State private var dfuTimerSecondsRemaining: Int = 0
+    @State private var dfuTimerTask: Task<Void, Never>?
 
     private var rescue: InternetRecoveryRescueController {
         controller.internetRecoveryRescue
@@ -34,6 +40,10 @@ struct InternetRecoveryRescueSheet: View {
             footerBar
         }
         .frame(minWidth: 760, idealWidth: 820, maxWidth: 920, minHeight: 620, idealHeight: 680)
+        .onDisappear {
+            dfuTimerTask?.cancel()
+            dfuTimerPhase = nil
+        }
         .confirmationDialog(
             "Cancel Active Internet Recovery Rescue?",
             isPresented: $showCancelConfirm,
@@ -187,21 +197,21 @@ struct InternetRecoveryRescueSheet: View {
     // MARK: - Stage 0: Preflight
 
     private var preflightSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Automated Rescue for Intel Macs Stuck in Internet Recovery (-2003F / -1008F / Globe Loop)")
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Unlock Intel Macs Stuck in Internet Recovery (-2003F / -1008F / Globe Loop)")
                     .font(.headline)
-                Text("This guided workflow unlocks stuck 2018–2020 Intel T2 Macs by flashing BridgeOS in DFU first (automatically pulling exact model identity from the T2 ECID/BDID), then guides you into Target Disk Mode (Hold T) and presents a single confirmation popup with the matched model, compatible macOS DMG, and restore options.")
+                Text("Flashes BridgeOS in DFU (locking exact model from T2 ECID), guides Hold-T Target Disk Mode, then opens one confirmation dialog with the matched macOS DMG.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
-            .padding(14)
+            .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color(nsColor: .controlBackgroundColor))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
 
             // Readiness checklist pills
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 readinessPill(
                     title: "cfgutil CLI",
                     ok: controller.intelT2DFU.readiness?.cfgutilPath != nil,
@@ -215,7 +225,7 @@ struct InternetRecoveryRescueSheet: View {
                 readinessPill(
                     title: "USB-PD VDM",
                     ok: controller.intelT2DFU.readiness?.vdmHelperPath != nil,
-                    detail: controller.intelT2DFU.readiness?.vdmHelperPath != nil ? "Ready (RID \(controller.intelT2DFU.selectedVDMPortRID))" : "Keyboard Fallback"
+                    detail: controller.intelT2DFU.readiness?.vdmHelperPath != nil ? "Ready (RID \(controller.intelT2DFU.selectedVDMPortRID))" : "Key Fallback"
                 )
                 readinessPill(
                     title: "DMG Library",
@@ -226,7 +236,7 @@ struct InternetRecoveryRescueSheet: View {
 
             // DFU Operation Mode selector
             VStack(alignment: .leading, spacing: 8) {
-                Text("Step 1 — Select Intel T2 DFU Action")
+                Text("Step 1 — Intel T2 DFU Action")
                     .font(.subheadline.weight(.semibold))
                 Picker("DFU Mode", selection: Binding(
                     get: { rescue.rescueMode },
@@ -240,7 +250,7 @@ struct InternetRecoveryRescueSheet: View {
 
                 if !controller.intelT2DFU.usbCPorts.isEmpty {
                     HStack(spacing: 8) {
-                        Text("Host USB-C Port for Auto VDM DFU:")
+                        Text("Host USB-C Port (Auto VDM DFU):")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Picker("VDM Port", selection: Binding(
@@ -256,53 +266,17 @@ struct InternetRecoveryRescueSheet: View {
                     }
                 }
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(nsColor: .controlBackgroundColor))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-
-            // Hardware cable & Non-T2 guidance
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "cable.connector.horizontal")
-                    .font(.title3)
-                    .foregroundStyle(.blue)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Cable Tip (Intel T2 Laptops & Desktops)")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Plug a USB-C data or Thunderbolt cable into the front-left USB-C DFU port on T2 MacBooks (closest to the trackpad on MacBook Pro / MacBook Air), or the port nearest Ethernet on iMac Pro / Mac mini / Mac Pro. Avoid charge-only cables.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.blue.opacity(0.08))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .background(Color(nsColor: .controlBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
 
-            // Primary & Non-T2 buttons
-            HStack(spacing: 12) {
-                Button {
-                    rescue.startAutomatedRescue(app: controller)
-                } label: {
-                    Label("Start Automated T2 DFU → TDM Rescue", systemImage: "play.fill")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.orange)
-                .controlSize(.large)
-
-                Button {
-                    rescue.startNonT2SkipDFUWatch(app: controller)
-                } label: {
-                    Label("2013–2017 Non-T2 Mac? Skip DFU → TDM", systemImage: "forward.end.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.vertical, 6)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-            }
+            // Compact Cable Tip
+            InlineNoticeBar(
+                icon: "cable.connector.horizontal",
+                message: "Cable Tip: Plug a USB-C data or Thunderbolt cable into the front-left DFU port on T2 MacBooks (closest to trackpad), or port nearest Ethernet on T2 desktops.",
+                tone: .info
+            )
         }
     }
 
@@ -338,29 +312,69 @@ struct InternetRecoveryRescueSheet: View {
 
             if rescue.vdmUsedFallbackKeyboardGuide {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label("3-Second Intel T2 Keyboard Combo (Auto-Watching Live)", systemImage: "keyboard.fill")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.orange)
-                    Text("1. Ensure the USB-C cable is plugged into the **front-left DFU port** of the target T2 Mac.\n2. Press & hold **Power** for ~1 second, then immediately hold **Right Shift + Left Option + Left Control + Power** together for **3 seconds**.\n3. Release **Power**, keep holding the 3 keys for **7 more seconds** (the target screen stays completely black).\n4. The instant CPID:0x8012 DFU appears on USB, this wizard continues automatically.")
+                    HStack {
+                        Label("3-Second Intel T2 Keyboard Combo (Auto-Watching Live)", systemImage: "keyboard.fill")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        if let phase = dfuTimerPhase {
+                            StatusPill(
+                                text: "\(phase) (\(dfuTimerSecondsRemaining)s)",
+                                color: .orange,
+                                icon: "timer"
+                            )
+                        }
+                    }
+                    Text("1. Plug USB-C into the **front-left DFU port** of the target T2 Mac.\n2. Tap **Power** (~1s), then hold **Right Shift + Left Option + Left Control + Power** together for **3 seconds**.\n3. Release **all 4 keys** (screen stays black). The wizard continues the instant **CPID:0x8012** DFU appears.")
                         .font(.callout)
                 }
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.orange.opacity(0.10))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10)
+                    RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
                         .stroke(Color.orange.opacity(0.35), lineWidth: 1)
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                if controller.intelT2DFU.readiness?.vdmHelperPath != nil && !controller.intelT2DFU.usbCPorts.isEmpty {
+                    Button {
+                        rescue.retryVDMEnterDFU(app: controller)
+                    } label: {
+                        Label(rescue.isSendingVDM ? "Sending VDM…" : "Retry VDM", systemImage: "bolt.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(rescue.isSendingVDM)
+                }
+
+                Button {
+                    startDFUKeyTimer()
+                } label: {
+                    Label(dfuTimerPhase == nil ? "3s Key Timer" : "Restart Timer", systemImage: "timer")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    Task { await controller.intelT2DFU.refreshDevicesAndReadiness() }
+                } label: {
+                    Label("Rescan USB", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Spacer()
+
                 Button {
                     rescue.startNonT2SkipDFUWatch(app: controller)
                 } label: {
-                    Label("This is a 2013–2017 Non-T2 Mac — Skip DFU", systemImage: "forward.fill")
+                    Label("2013–2017 Non-T2 — Skip DFU", systemImage: "forward.fill")
                 }
                 .buttonStyle(.bordered)
+                .controlSize(.small)
             }
         }
     }
@@ -645,22 +659,48 @@ struct InternetRecoveryRescueSheet: View {
             }
 
             // Model & macOS Image Confirmation Card
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Confirm Target Intel Model & macOS DMG Image")
-                    .font(.headline)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Confirm Target Intel Model & macOS DMG Image")
+                        .font(.headline)
+                    Spacer()
+                    if !rescue.isNonT2DirectMode {
+                        StatusPill(text: "T2 Full Security • 30s Wi-Fi on 1st Boot", color: .orange, icon: "shield.lefthalf.filled")
+                    }
+                }
+
+                // Quick A-Number / Model Filter + Serial Auto-Decode
+                HStack(spacing: 8) {
+                    TextField("Filter by A-Number or Year (e.g. A2141, 2019)…", text: $modelFilterText)
+                        .textFieldStyle(.roundedBorder)
+                    TextField("Serial (Optional — Auto-Decodes Model)", text: Binding(
+                        get: { rescue.confirmSerialNumber },
+                        set: { newVal in
+                            rescue.confirmSerialNumber = newVal
+                            decodeRescueSerialIfReady(newVal)
+                        }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                }
+
+                if let serialDecodeBanner {
+                    InlineNoticeBar(icon: "barcode.viewfinder", message: serialDecodeBanner, tone: .success)
+                }
 
                 // Model Picker
+                let filteredModels = filteredConfirmModels(currentSelection: selectedModel)
                 HStack(alignment: .center, spacing: 10) {
                     Text("Intel Model:")
                         .font(.subheadline.weight(.semibold))
-                        .frame(width: 110, alignment: .leading)
+                        .frame(width: 105, alignment: .leading)
                     Picker("Intel Model", selection: Binding(
                         get: { rescue.confirmModelID },
                         set: { rescue.updateConfirmModel($0, app: controller) }
                     )) {
                         Text("— Select Intel Mac Model —").tag("")
-                        ForEach(controller.intelModels) { model in
-                            Text("\(model.modelIdentifier) — \(model.marketingName) (\(model.year) • Max \(model.latestOSName))")
+                        ForEach(filteredModels) { model in
+                            let aTag = IntelTDMModelDetector.aNumber(forModelIdentifier: model.modelIdentifier).map { " [\($0)]" } ?? ""
+                            Text("\(model.modelIdentifier)\(aTag) — \(model.marketingName) (\(model.year) • Max \(model.latestOSName))")
                                 .tag(model.modelIdentifier)
                         }
                     }
@@ -672,7 +712,7 @@ struct InternetRecoveryRescueSheet: View {
                 HStack(alignment: .center, spacing: 10) {
                     Text("macOS Image:")
                         .font(.subheadline.weight(.semibold))
-                        .frame(width: 110, alignment: .leading)
+                        .frame(width: 105, alignment: .leading)
                     Picker("macOS DMG Image", selection: Binding(
                         get: { rescue.confirmImageFileName },
                         set: { rescue.confirmImageFileName = $0 }
@@ -704,53 +744,46 @@ struct InternetRecoveryRescueSheet: View {
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background((compat.isIncompatible ? Color.red : Color.green).opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
                 } else if selectedModel != nil && controller.images.isEmpty {
-                    Label("No macOS .dmg images found in \(controller.activeDrivePath)/imgs. Import or build a macOS DMG first.", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.red)
+                    InlineNoticeBar(
+                        icon: "exclamationmark.triangle.fill",
+                        message: "No macOS .dmg images found in \(controller.activeDrivePath)/imgs. Import or build a macOS DMG first.",
+                        tone: .error
+                    )
                 }
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color(nsColor: .controlBackgroundColor))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
 
-            // Restore Options & QC Metadata
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Restore Options & QC Audit")
-                    .font(.headline)
-
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
-                    GridRow {
-                        Toggle("Force Erase / Wipe SSD (Recommended)", isOn: Binding(
-                            get: { rescue.confirmForceEraseLocked },
-                            set: { rescue.confirmForceEraseLocked = $0 }
-                        ))
-                        Toggle("Auto-Eject Target Disk When Done", isOn: Binding(
-                            get: { rescue.confirmAutoEject },
-                            set: { rescue.confirmAutoEject = $0 }
-                        ))
+            // Collapsible Restore Options & QC Metadata (summary pills shown when collapsed)
+            DisclosureGroup(isExpanded: $showRestoreOptions) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
+                        GridRow {
+                            Toggle("Force Erase / Wipe SSD (Recommended)", isOn: Binding(
+                                get: { rescue.confirmForceEraseLocked },
+                                set: { rescue.confirmForceEraseLocked = $0 }
+                            ))
+                            Toggle("Auto-Eject Target Disk When Done", isOn: Binding(
+                                get: { rescue.confirmAutoEject },
+                                set: { rescue.confirmAutoEject = $0 }
+                            ))
+                        }
+                        GridRow {
+                            Toggle("Rename Volume to \"Macintosh HD\"", isOn: Binding(
+                                get: { rescue.confirmRenameToMacintoshHD },
+                                set: { rescue.confirmRenameToMacintoshHD = $0 }
+                            ))
+                            Toggle("Verify DMG SHA-256 Checksum First", isOn: Binding(
+                                get: { rescue.confirmVerifyChecksum },
+                                set: { rescue.confirmVerifyChecksum = $0 }
+                            ))
+                        }
                     }
-                    GridRow {
-                        Toggle("Rename Volume to \"Macintosh HD\"", isOn: Binding(
-                            get: { rescue.confirmRenameToMacintoshHD },
-                            set: { rescue.confirmRenameToMacintoshHD = $0 }
-                        ))
-                        Toggle("Verify DMG SHA-256 Checksum First", isOn: Binding(
-                            get: { rescue.confirmVerifyChecksum },
-                            set: { rescue.confirmVerifyChecksum = $0 }
-                        ))
-                    }
-                }
-                .font(.subheadline)
-
-                HStack(spacing: 12) {
-                    TextField("Serial Number (Optional)", text: Binding(
-                        get: { rescue.confirmSerialNumber },
-                        set: { rescue.confirmSerialNumber = $0 }
-                    ))
-                    .textFieldStyle(.roundedBorder)
+                    .font(.subheadline)
 
                     TextField("QC Notes", text: Binding(
                         get: { rescue.confirmQCNotes },
@@ -758,31 +791,29 @@ struct InternetRecoveryRescueSheet: View {
                     ))
                     .textFieldStyle(.roundedBorder)
                 }
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(nsColor: .controlBackgroundColor))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-
-            // Explicit T2 Full Security First-Boot Personalization Notice
-            if !rescue.isNonT2DirectMode {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "shield.lefthalf.filled.badge.checkmark")
-                        .font(.title3)
-                        .foregroundStyle(.orange)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Apple T2 Full Security — First-Boot Personalization Notice")
-                            .font(.subheadline.weight(.bold))
-                        Text("Because this Intel T2 Mac was freshly DFU-restored to Apple's default Full Security, its very first boot into the restored macOS may briefly request Wi-Fi/Ethernet (~30s) so Apple can cryptographically personalize the boot volume. This is normal Apple T2 behavior and confirms a genuine clean boot.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                .padding(.top, 8)
+            } label: {
+                HStack(spacing: 6) {
+                    Text("Restore Options & QC Audit")
+                        .font(.subheadline.weight(.semibold))
+                    if rescue.confirmForceEraseLocked {
+                        StatusPill(text: "Force Erase", color: .orange)
+                    }
+                    if rescue.confirmAutoEject {
+                        StatusPill(text: "Auto-Eject", color: .blue)
+                    }
+                    if rescue.confirmRenameToMacintoshHD {
+                        StatusPill(text: "Macintosh HD", color: .secondary)
+                    }
+                    if rescue.confirmVerifyChecksum {
+                        StatusPill(text: "SHA-256", color: .green)
                     }
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.09))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
             }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
         }
     }
 
@@ -916,6 +947,7 @@ struct InternetRecoveryRescueSheet: View {
         HStack(spacing: 10) {
             if rescue.isActive && rescue.stage != .restoringTDM {
                 Button("Cancel Rescue", role: .destructive) {
+                    dfuTimerTask?.cancel()
                     showCancelConfirm = true
                 }
                 .buttonStyle(.bordered)
@@ -924,24 +956,54 @@ struct InternetRecoveryRescueSheet: View {
                     rescue.resetStateForNewSession()
                 }
                 .buttonStyle(.bordered)
+
+                if rescue.stage == .failed && rescue.identity?.dfuCompletedAt != nil {
+                    Button {
+                        rescue.resumeWaitingForTDM(app: controller)
+                    } label: {
+                        Label("Retry Hold-T TDM (Skip DFU)", systemImage: "externaldrive.connected.to.line.below")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+                }
+            } else if rescue.stage == .preflight {
+                Button("Close") {
+                    rescue.isSheetPresented = false
+                }
+                .buttonStyle(.bordered)
             }
 
             Spacer()
 
             switch rescue.stage {
             case .preflight:
-                Button("Close") {
-                    rescue.isSheetPresented = false
+                Button {
+                    rescue.startNonT2SkipDFUWatch(app: controller)
+                } label: {
+                    Label("2013–2017 Non-T2? Skip DFU → TDM", systemImage: "forward.end.fill")
                 }
                 .buttonStyle(.bordered)
+
+                Button {
+                    rescue.startAutomatedRescue(app: controller)
+                } label: {
+                    Label("Start Automated T2 DFU → TDM Rescue", systemImage: "play.fill")
+                        .font(.callout.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.large)
             case .confirmingRestore:
                 let compat = rescue.confirmCompatibilityStatus(in: controller)
-                let canConfirm = rescue.detectedTDMDisk != nil
-                    && rescue.selectedConfirmModel(in: controller) != nil
-                    && rescue.selectedConfirmImage(in: controller) != nil
-                    && (compat?.isIncompatible != true)
+                let confirmBlockReason = confirmationBlockReason(compat: compat)
+                let canConfirm = confirmBlockReason == nil
+
+                if let reason = confirmBlockReason {
+                    StatusPill(text: reason, color: .orange, icon: "exclamationmark.triangle.fill")
+                }
+
                 Button("Back to TDM Watcher") {
-                    rescue.stage = .waitingForTDM
+                    rescue.resumeWaitingForTDM(app: controller)
                 }
                 .buttonStyle(.bordered)
 
@@ -1037,24 +1099,94 @@ struct InternetRecoveryRescueSheet: View {
     }
 
     private func consolePreviewBox(lines: [String]) -> some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 2) {
-                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                    Text(line)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.primary.opacity(0.88))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
+                        Text(line)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(ConsoleFormatting.lineColor(for: line, darkTheme: false))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .id(idx)
+                    }
+                }
+                .padding(10)
+            }
+            .onChange(of: lines.count) { _, newCount in
+                guard newCount > 0 else { return }
+                proxy.scrollTo(newCount - 1, anchor: .bottom)
+            }
+            .onAppear {
+                if !lines.isEmpty {
+                    proxy.scrollTo(lines.count - 1, anchor: .bottom)
                 }
             }
-            .padding(10)
         }
         .frame(height: 170)
         .background(Color(nsColor: .textBackgroundColor))
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
                 .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+    }
+
+    // MARK: - Local UX Helpers
+
+    private func filteredConfirmModels(currentSelection: IntelMacModel?) -> [IntelMacModel] {
+        let trimmed = modelFilterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return controller.intelModels }
+        var matches = IntelTDMModelDetector.lookupModels(query: trimmed, in: controller.intelModels)
+        if let current = currentSelection, !matches.contains(where: { $0.modelIdentifier == current.modelIdentifier }) {
+            matches.insert(current, at: 0)
+        }
+        return matches
+    }
+
+    private func confirmationBlockReason(compat: ModelImageCompatibilityStatus?) -> String? {
+        if rescue.detectedTDMDisk == nil { return "No target TDM disk" }
+        if rescue.selectedConfirmModel(in: controller) == nil { return "Select an Intel model" }
+        if rescue.selectedConfirmImage(in: controller) == nil { return "No compatible DMG" }
+        if compat?.isIncompatible == true { return "Incompatible image (⊘)" }
+        return nil
+    }
+
+    private func decodeRescueSerialIfReady(_ rawSerial: String) {
+        let trimmed = rawSerial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard trimmed.count == 12,
+              IntelSerialModelDecoder.extractIntelEEEECode(from: trimmed) != nil else {
+            if trimmed.isEmpty {
+                serialDecodeBanner = nil
+            }
+            return
+        }
+        Task {
+            guard let hit = await controller.decodeIntelSerialToModel(trimmed) else { return }
+            guard rescue.confirmSerialNumber.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == trimmed else { return }
+            rescue.updateConfirmModel(hit.modelID, app: controller)
+            let aTag = IntelTDMModelDetector.aNumber(forModelIdentifier: hit.modelID).map { " (\($0))" } ?? ""
+            serialDecodeBanner = "Decoded Serial → \(hit.modelID)\(aTag) (\(hit.source))"
+        }
+    }
+
+    private func startDFUKeyTimer() {
+        dfuTimerTask?.cancel()
+        dfuTimerTask = Task { @MainActor in
+            dfuTimerPhase = "Hold 4 Keys (R-Shift+L-Opt+L-Ctrl+Power)"
+            for sec in stride(from: 3, through: 1, by: -1) {
+                guard !Task.isCancelled else { return }
+                dfuTimerSecondsRemaining = sec
+                try? await Task.sleep(for: .seconds(1))
+            }
+            dfuTimerPhase = "Release ALL Keys — Wait for DFU"
+            for sec in stride(from: 5, through: 1, by: -1) {
+                guard !Task.isCancelled else { return }
+                dfuTimerSecondsRemaining = sec
+                try? await Task.sleep(for: .seconds(1))
+            }
+            dfuTimerPhase = nil
+            dfuTimerSecondsRemaining = 0
+        }
     }
 }

@@ -31,24 +31,18 @@ struct AppUpdaterView: View {
             .padding(20)
         }
         .navigationTitle("Auto App Updater")
-        .toolbar {
-            ToolbarItemGroup {
-                Button {
-                    Task { await controller.checkForUpdates(userInitiated: true) }
-                } label: {
-                    Label("Check Now", systemImage: "arrow.triangle.2.circlepath")
-                }
-                .disabled(isBusyUpdating)
-            }
-        }
     }
 
     private var currentVersionCard: some View {
         GroupBox {
             HStack(spacing: 14) {
-                Image(systemName: "arrow.down.app.fill")
-                    .font(.system(size: 36))
-                    .foregroundStyle(.blue)
+                Image("AppLogo")
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: 48, height: 48)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(AppMetadata.appName)
@@ -68,7 +62,14 @@ struct AppUpdaterView: View {
                 Button {
                     Task { await controller.checkForUpdates(userInitiated: true) }
                 } label: {
-                    Label("Check for Updates", systemImage: "arrow.clockwise")
+                    if case .checking = controller.updateStatus {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Checking…")
+                        }
+                    } else {
+                        Label("Check for Updates", systemImage: "arrow.clockwise")
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(isBusyUpdating)
@@ -116,28 +117,34 @@ struct AppUpdaterView: View {
             GroupBox("Update Available — Version \(release.version)") {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Label("Source: \(release.sourceLabel)", systemImage: release.isLocalBundle ? "externaldrive.fill" : "globe")
-                            .font(.caption.bold())
-                            .foregroundStyle(.blue)
+                        StatusPill(
+                            text: "Source: \(release.sourceLabel)",
+                            color: .blue,
+                            icon: release.isLocalBundle ? "externaldrive.fill" : "globe"
+                        )
                         if let sha = release.expectedSHA256, !sha.isEmpty {
-                            Label("SHA-256 Verified", systemImage: "checkmark.shield.fill")
-                                .font(.caption.bold())
-                                .foregroundStyle(.green)
+                            StatusPill(text: "SHA-256 Verified", color: .green, icon: "checkmark.shield.fill")
                         }
                         Spacer()
                     }
 
-                    Text(release.releaseNotes)
-                        .font(.callout)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(nsColor: .textBackgroundColor))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    ScrollView {
+                        Text(release.releaseNotes)
+                            .font(.callout)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                    }
+                    .frame(maxHeight: 160)
+                    .background(Color(nsColor: .textBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
 
                     if controller.hasAnyActiveOperation {
-                        Label("Wait for all active TDM, Intel T2 DFU, M-Series DFU, Rescue, or Sync jobs to finish before installing an update.", systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
+                        InlineNoticeBar(
+                            icon: "exclamationmark.triangle.fill",
+                            message: "Wait for all active TDM, Intel T2 DFU, M-Series DFU, Rescue, or Sync jobs to finish before installing an update.",
+                            tone: .warning
+                        )
                     }
 
                     HStack {
@@ -216,6 +223,11 @@ struct AppUpdaterView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    Button("Retry") {
+                        Task { await controller.checkForUpdates(userInitiated: true) }
+                    }
+                    .controlSize(.small)
+                    .disabled(isBusyUpdating)
                 }
                 .padding(6)
             }
@@ -243,9 +255,15 @@ struct AppUpdaterView: View {
                         .frame(width: 145, alignment: .trailing)
                     TextField("https://.../update.json or GitHub Releases API URL", text: $controller.updateFeedURL)
                         .textFieldStyle(.roundedBorder)
+                    if controller.updateFeedURL != AppUpdateService.defaultFeedURL {
+                        Button("Reset Default") {
+                            controller.updateFeedURL = AppUpdateService.defaultFeedURL
+                        }
+                        .controlSize(.small)
+                    }
                 }
 
-                Text("Supports both custom update.json manifests (with SHA-256 checksum enforcement) and standard GitHub Releases API URLs (https://api.github.com/repos/<owner>/<repo>/releases/latest). Also automatically checks your imaging drive (\(controller.activeDrivePath)) for newer offline builds.")
+                Text("Supports custom update.json manifests (with SHA-256 checksum enforcement), GitHub Releases API URLs, and offline builds on \(controller.activeDrivePath).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -264,21 +282,32 @@ struct AppUpdaterView: View {
 
     private var offlineUpdateCard: some View {
         GroupBox("Offline Package Update (No Internet Required)") {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Install from Local .zip, .dmg, or .app")
-                        .font(.subheadline.bold())
-                    Text("Safely extracts, validates Contents/Info.plist, atomically replaces the current app (preserving a rollback backup during swap), fixes +x CLI permissions, and relaunches automatically.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Install from Local .zip, .dmg, or .app")
+                            .font(.subheadline.bold())
+                        Text("Extracts, validates Contents/Info.plist, atomically replaces the app (with rollback backup), repairs +x CLI permissions, and relaunches automatically.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        controller.installOfflineUpdatePackage()
+                    } label: {
+                        Label("Choose Package…", systemImage: "folder.badge.plus")
+                    }
+                    .disabled(isBusyUpdating || controller.hasAnyActiveOperation)
+                    .help(controller.hasAnyActiveOperation ? "Wait for active bench operations to finish before installing an offline update." : "Install local .zip, .dmg, or .app update")
                 }
-                Spacer()
-                Button {
-                    controller.installOfflineUpdatePackage()
-                } label: {
-                    Label("Choose Package…", systemImage: "folder.badge.plus")
+
+                if controller.hasAnyActiveOperation {
+                    InlineNoticeBar(
+                        icon: "hourglass",
+                        message: "Offline update is paused while an active restore, backup, DFU, or sync job is running.",
+                        tone: .warning
+                    )
                 }
-                .disabled(isBusyUpdating || controller.hasAnyActiveOperation)
             }
             .padding(8)
         }

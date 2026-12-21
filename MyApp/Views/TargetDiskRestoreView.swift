@@ -36,9 +36,10 @@ struct TargetDiskRestoreView: View {
     @State private var showingRepairBootConfirmation: Bool = false
     @State private var pendingCancelTDMJob: ParallelJobState?
 
-    // Collapsible TDM Quick Guide & Live Activity auto-scroll
-    @State private var isTDMGuideExpanded: Bool = true
-    @State private var didInitializeGuideState: Bool = false
+    // Compact progressive-disclosure & live-scroll UI state
+    @State private var showingTDMGuidePopover: Bool = false
+    @State private var showFallbackModelSection: Bool = false
+    @State private var consoleExpandTrigger: Int = 0
     @State private var liveTrackerScrollTrigger: Int = 0
     @State private var serialDecodeBanner: String?
 
@@ -238,28 +239,29 @@ struct TargetDiskRestoreView: View {
     private var mainScrollView: some View {
         ScrollViewReader { scrollProxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    instructionsBanner
+                VStack(alignment: .leading, spacing: 14) {
+                    compactReadinessStrips
                         .id("tdmLiveTrackerTop")
-                    internetRecoveryRescueBanner
                     if !activeOrRecentTDMJobs.isEmpty {
                         liveRestoreActivityHero(scrollProxy: scrollProxy)
                     }
-                    #if arch(arm64)
-                    appleSiliconHostBanner
-                    #endif
-                    tdmQuickGuideSection
                     diskSelectionSection
-                    modelAndImageSection
                     restoreOptionsAndQCSection
-                    actionRow
-                    if activeOrRecentTDMJobs.count > 1 {
-                        parallelQueueSection
-                    }
-                    LiveConsoleView(controller: controller)
-                        .id("tdmLiveConsoleBottom")
+                    modelAndImageSection
+                    LiveConsoleView(
+                        controller: controller,
+                        collapsibleWhenIdle: true,
+                        showProgressHero: activeOrRecentTDMJobs.isEmpty,
+                        externalExpandTrigger: consoleExpandTrigger
+                    )
+                    .id("tdmLiveConsoleBottom")
                 }
-                .padding(20)
+                .padding(18)
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                StickyBottomActionBar {
+                    actionRow
+                }
             }
             .onChange(of: liveTrackerScrollTrigger) { _, _ in
                 withAnimation(.easeInOut(duration: 0.25)) {
@@ -272,6 +274,27 @@ struct TargetDiskRestoreView: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItemGroup {
+            Button {
+                controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
+            } label: {
+                Label(
+                    controller.internetRecoveryRescue.isActive ? "Active Rescue…" : "Rescue Stuck Mac",
+                    systemImage: "wand.and.stars.inverse"
+                )
+            }
+            .tint(.pink)
+            .help("Automated DFU → ECID Lock → Target Disk Mode rescue for Macs stuck on Internet Recovery globe / -2003F / -1008F.")
+
+            Button {
+                showingTDMGuidePopover.toggle()
+            } label: {
+                Label("TDM Guide", systemImage: "questionmark.circle")
+            }
+            .help("How to enter Target Disk Mode & cable/FileVault tips")
+            .popover(isPresented: $showingTDMGuidePopover, arrowEdge: .bottom) {
+                tdmQuickGuidePopoverContent
+            }
+
             Button {
                 controller.dryRunMode.toggle()
             } label: {
@@ -325,9 +348,8 @@ struct TargetDiskRestoreView: View {
     }
 
     private func handleViewAppear() {
-        if !didInitializeGuideState {
-            didInitializeGuideState = true
-            isTDMGuideExpanded = controller.tdmCandidateDisks.isEmpty
+        if globalResolvedImage == nil || useManualImageOverride {
+            showFallbackModelSection = true
         }
         applyAutomaticTDMDetection(for: controller.externalConnectedDisks)
         applyRescuePreselection(diskID: controller.rescuePreselectedDiskID, modelID: controller.rescuePreselectedModelID)
@@ -534,205 +556,108 @@ struct TargetDiskRestoreView: View {
         """
     }
 
-    private var instructionsBanner: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "bolt.horizontal.circle.fill")
-                .font(.title2)
-                .foregroundStyle(.blue)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Intel Mac Target Disk Mode & External Hard Drive / SSD Restore")
-                    .font(.headline)
-                Text("Connect 1–4 Intel Macs in Target Disk Mode (Thunderbolt) OR External USB/Thunderbolt Hard Drives & SSDs. Assign any Golden Master .dmg per disk for a 3–5 minute 'Hello'-screen restore (works from both Apple Silicon & Intel Host Macs).")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    badge("Host MacBook Protected & Hidden", color: .green)
-                    badge(
-                        controller.isZeroPromptAccessActive ? "Zero-Prompt Access: ON" : "Tip: Enable Zero-Prompt in Permissions",
-                        color: controller.isZeroPromptAccessActive ? .green : .orange
-                    )
-                }
-                .padding(.top, 2)
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.blue.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
+    // MARK: - Compact Readiness & Active Rescue Strips (Hidden When Healthy)
 
-    private var internetRecoveryRescueBanner: some View {
-        let rescueActive = controller.internetRecoveryRescue.isActive
-        return HStack(spacing: 14) {
-            Image(systemName: "wand.and.stars.inverse")
-                .font(.title2.bold())
-                .foregroundStyle(.white)
-                .frame(width: 40, height: 40)
-                .background(
-                    LinearGradient(
-                        colors: [Color.orange, Color.pink],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(rescueActive
-                     ? "Internet Recovery Rescue Active — \(controller.internetRecoveryRescue.stage.title)"
-                     : "Internet Recovery Stuck Devices (Automated DFU → TDM)")
-                    .font(.subheadline.bold())
-                Text("Mac stuck on Internet Recovery globe / -2003F / -1008F? Click to auto-DFU restore BridgeOS, pull exact model from DFU ECID, watch Target Disk Mode, and confirm model, macOS DMG & restore options in one popup.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            Button {
-                controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
-            } label: {
-                Label(
-                    rescueActive ? "Open Active Rescue" : "Internet Recovery Stuck Devices",
-                    systemImage: rescueActive ? "arrow.up.forward.app.fill" : "wand.and.stars"
-                )
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.pink)
-            .controlSize(.regular)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.pink.opacity(0.08))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.pink.opacity(0.24), lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-
-    #if arch(arm64)
-    private var appleSiliconHostBanner: some View {
+    @ViewBuilder
+    private var compactReadinessStrips: some View {
         let fdaGranted = controller.managedPermissions.first(where: { $0.id == .fullDiskAccess })?.state == .granted
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                Image(systemName: "cpu.fill")
-                    .font(.title3)
-                    .foregroundStyle(fdaGranted ? .green : .orange)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Apple Silicon Host (M-Series) — Cross-Arch Intel Mode Active")
-                        .font(.subheadline.weight(.semibold))
-                    Text("APFS-only restore with --no-personalization enabled and arm64 Host Preboot Cryptexes copy blocked to protect Intel (x86_64) targets.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+
+        VStack(alignment: .leading, spacing: 8) {
+            if controller.internetRecoveryRescue.isActive {
+                InlineNoticeBar(
+                    icon: "wand.and.stars.inverse",
+                    message: "Internet Recovery Rescue Active — \(controller.internetRecoveryRescue.stage.title)",
+                    tint: .pink
+                ) {
+                    Button("Open Active Rescue") {
+                        controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.pink)
+                    .controlSize(.small)
                 }
-                Spacer()
-                badge(fdaGranted ? "Full Disk Access: ON" : "Full Disk Access: Needed", color: fdaGranted ? .green : .orange)
             }
 
-            HStack(spacing: 10) {
-                Image(systemName: fdaGranted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                    .foregroundStyle(fdaGranted ? .green : .orange)
-                Text(
-                    fdaGranted
-                        ? "Direct DMG streaming ready. Keep Thunderbolt accessories allowed and your Mac unlocked during restore. Native fallback: boot Intel Mac into Recovery (Cmd+R) and run \(controller.activeDrivePath)/macdeploy."
-                        : "Enable Full Disk Access for direct DMG streaming (if enabled from an older build, remove '-' and re-add '+' Yes Restore & Backup in System Settings). Native fallback: boot Intel Mac into Recovery (Cmd+R) and run \(controller.activeDrivePath)/macdeploy."
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                Spacer()
-                if !fdaGranted {
+            if !fdaGranted {
+                InlineNoticeBar(
+                    icon: "exclamationmark.triangle.fill",
+                    message: "Full Disk Access recommended for direct DMG streaming & audit logs on \(controller.activeDrivePath).",
+                    tint: .orange
+                ) {
                     Button("Open Full Disk Access") {
                         controller.openFullDiskAccessSettings()
                     }
                     .controlSize(.small)
                 }
             }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background((fdaGranted ? Color.green : Color.orange).opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-    #endif
 
-    // MARK: - Collapsible Target Disk Mode Quick Guide
-
-    private var tdmQuickGuideSection: some View {
-        GroupBox {
-            DisclosureGroup(isExpanded: $isTDMGuideExpanded) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Divider()
-
-                    guideRow(
-                        icon: "power",
-                        tint: .blue,
-                        title: "Standard or Flashing '?' Folder Intel Mac",
-                        detail: "Shut the target Intel Mac completely off (hold Power 6–10 seconds). Connect a Thunderbolt cable to this Host Mac, then press Power and immediately hold the 'T' key until the Thunderbolt/USB symbol appears on screen. Works even on a wiped SSD or flashing '?' folder."
-                    )
-
-                    guideRow(
-                        icon: "cable.connector.horizontal",
-                        tint: .purple,
-                        title: "Use a Thunderbolt 3 / 4 / 5 Cable (Not a Charging Cable)",
-                        detail: "Standard USB-C power/charging cables do NOT carry Target Disk Mode. Use a Thunderbolt 3/4/5 data cable (or Apple Thunderbolt 3-to-2 adapter for 2013–2015 Intel Macs)."
-                    )
-
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: "checkmark.shield.fill")
-                            .foregroundStyle(.green)
-                            .frame(width: 20)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Host Mac: 'Allow accessories to connect'")
-                                .font(.subheadline.weight(.semibold))
-                            Text("If macOS asks whether to allow the Thunderbolt accessory, click Allow. For high-volume imaging stations, set 'Allow accessories to connect' to Always in Privacy & Security.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("Open Privacy & Security") {
-                            controller.openPrivacyAndSecuritySettings()
-                        }
-                        .controlSize(.small)
+            if !controller.isZeroPromptAccessActive {
+                InlineNoticeBar(
+                    icon: "key.fill",
+                    message: "Zero-Prompt Access is OFF — enable once in Permissions so TDM restores never prompt for your password.",
+                    tint: .orange
+                ) {
+                    Button("Setup Zero-Prompt") {
+                        controller.selectedSection = .permissions
                     }
-
-                    guideRow(
-                        icon: "lock.open.trianglebadge.exclamationmark.fill",
-                        tint: .orange,
-                        title: "Locked FileVault SSDs & Firmware Tips",
-                        detail: "If macOS prompts for a disk password on a FileVault-locked SSD, click Cancel — no password or Recovery Key is needed. Select the disk below and run Complete Security Erase & Restore. If a padlock asks for a Firmware Password, unlock it first (or plug in a wired USB keyboard if the built-in 'T' key is broken). Fallback: boot Recovery (Cmd + R) and run \(controller.activeDrivePath)/macdeploy."
-                    )
-                }
-                .padding(.top, 6)
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "book.closed.fill")
-                        .foregroundStyle(.blue)
-                    Text("How to Put an Intel Mac into Target Disk Mode (Quick Guide)")
-                        .font(.headline)
-                    Spacer()
-                    if controller.tdmCandidateDisks.isEmpty {
-                        badge("Waiting for Target Disk", color: .orange)
-                    } else {
-                        badge("\(controller.tdmCandidateDisks.count) Target(s) Ready", color: .green)
-                    }
+                    .controlSize(.small)
                 }
             }
-            .padding(4)
         }
+    }
+
+    private var tdmQuickGuidePopoverContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Target Disk Mode Quick Guide")
+                .font(.headline)
+
+            Divider()
+
+            guideRow(
+                icon: "power",
+                tint: .blue,
+                title: "Enter Target Disk Mode (Intel Mac)",
+                detail: "Shut the Intel Mac completely off (hold Power 6–10s). Connect a Thunderbolt cable, press Power, and hold 'T' until the Thunderbolt/USB symbol appears."
+            )
+
+            guideRow(
+                icon: "cable.connector.horizontal",
+                tint: .purple,
+                title: "Use Thunderbolt 3 / 4 / 5 Cable",
+                detail: "Standard USB-C charging cables do NOT carry TDM. Use a Thunderbolt data cable (or Apple TB3-to-TB2 adapter for 2013–2015 Macs)."
+            )
+
+            guideRow(
+                icon: "lock.open.trianglebadge.exclamationmark.fill",
+                tint: .orange,
+                title: "FileVault-Locked SSDs & Recovery Fallback",
+                detail: "If macOS prompts for a disk password, click Cancel — no password needed; select the disk and run Complete Security Erase & Restore. Fallback: Recovery (Cmd+R) → \(controller.activeDrivePath)/macdeploy."
+            )
+
+            HStack {
+                Spacer()
+                Button("Open Privacy & Security") {
+                    controller.openPrivacyAndSecuritySettings()
+                }
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 440)
     }
 
     private func guideRow(icon: String, tint: Color, title: String, detail: String) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: icon)
                 .foregroundStyle(tint)
-                .frame(width: 20)
+                .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(.subheadline.weight(.semibold))
                 Text(detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -743,8 +668,9 @@ struct TargetDiskRestoreView: View {
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
-                    Text("1. Select Target Disk(s) — Auto-Detect TDM Model & Latest OS")
+                    Text("1. Select Target Disk(s)")
                         .font(.headline)
+                    StatusPill(text: "Host Mac Protected", icon: "lock.shield.fill", tint: .green)
                     Spacer()
                     Toggle("Auto-Select Thunderbolt TDM", isOn: $autoSelectNewTDMDisks)
                         .toggleStyle(.checkbox)
@@ -766,6 +692,43 @@ struct TargetDiskRestoreView: View {
                     }
                 }
                 .padding(.bottom, 2)
+
+                HStack(spacing: 8) {
+                    TextField("Quick Identify: Type A-Number (A2179) or scan 12-char Serial…", text: $modelSearchText)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                    TextField("Scan Serial (QC + Auto-Model)…", text: $serialInput)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .frame(maxWidth: 210)
+                        .disabled(selectedDisks.count > 1)
+                    Button {
+                        Task {
+                            if let hit = await controller.probeBlankT2ModelViaUSB() {
+                                selectedModelID = hit.modelID
+                                for disk in selectedDisks {
+                                    perDiskModelIDs[disk.id] = hit.modelID
+                                    manuallyEditedModelDiskIDs.insert(disk.id)
+                                    controller.rememberConfirmedTDMModel(hit.modelID, for: disk)
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(
+                            controller.isProbingBlankT2Model ? "Probing…" : "Probe Blank T2",
+                            systemImage: "wave.3.right.circle.fill"
+                        )
+                    }
+                    .controlSize(.small)
+                    .disabled(controller.isProbingBlankT2Model)
+                    .help("Read-only USB CPID:8012 / BDID hardware probe to identify a wiped Intel T2 Mac automatically.")
+                }
+
+                if let banner = serialDecodeBanner {
+                    Text(banner)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.green)
+                }
 
                 if controller.externalConnectedDisks.isEmpty {
                     HStack(spacing: 8) {
@@ -1100,7 +1063,7 @@ struct TargetDiskRestoreView: View {
             if autoSelectNewTDMDisks && disk.isThunderbolt && !knownAutoHandledDiskIDs.contains(disk.id) {
                 knownAutoHandledDiskIDs.insert(disk.id)
                 selectDisk(disk)
-                isTDMGuideExpanded = false
+                showingTDMGuidePopover = false
             }
         }
 
@@ -1119,8 +1082,11 @@ struct TargetDiskRestoreView: View {
     // MARK: - 2. Default Model & Image Selection
 
     private var modelAndImageSection: some View {
-        GroupBox("2. Default Intel Mac Model & Automatic Latest OS Image") {
-            VStack(alignment: .leading, spacing: 12) {
+        GroupBox {
+            DisclosureGroup(isExpanded: $showFallbackModelSection) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Divider()
+                        .padding(.vertical, 2)
                 HStack {
                     TextField("Enter bottom-case A-Number (e.g. A2179, A2141) or Model (MacBookAir9,1)…", text: $modelSearchText)
                         .textFieldStyle(.roundedBorder)
@@ -1225,147 +1191,121 @@ struct TargetDiskRestoreView: View {
                     .background(Color.orange.opacity(0.1))
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Text("Default Fallback Model & Global DMG Override")
+                        .font(.subheadline.weight(.semibold))
+                    if let img = globalResolvedImage {
+                        StatusPill(text: useManualImageOverride ? "Override: \(img.fileName)" : "Auto: \(img.displayOS)", tint: useManualImageOverride ? .orange : .green)
+                    } else {
+                        StatusPill(text: "No Compatible DMG", tint: .orange)
+                    }
+                    Spacer()
+                }
             }
-            .padding(6)
+            .padding(4)
         }
     }
 
-    // MARK: - 3. Safety, Verification, Handoff & QC Metadata
+    // MARK: - 2. Safety, Verification, Handoff & QC Metadata
 
     private var restoreOptionsAndQCSection: some View {
-        GroupBox("3. Restore Safety, Verification & QC Audit Metadata") {
+        GroupBox("2. Restore Options & QC Notes") {
             VStack(alignment: .leading, spacing: 10) {
-                Toggle(isOn: $forceCompleteSecurityErase) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Complete Security Erase (No Password / No Recovery Key)")
-                            .font(.subheadline.weight(.medium))
-                        Text("Destroys FileVault-locked APFS containers and wipes partition tables before restoring. Always enabled automatically for locked disks.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Toggle(isOn: $verifyChecksumAfterRestore) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Verify Checksum After Restore (Strict QA)")
-                            .font(.subheadline.weight(.medium))
-                        Text("Runs full ASR block verification on checksummed images (UDZO/ULFO). Legacy raw UDRW images without a UDIF checksum automatically switch to --noverify.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                #if !arch(arm64)
-                if let fda = controller.managedPermissions.first(where: { $0.id == .fullDiskAccess }),
-                   fda.state != .granted {
-                    HStack(spacing: 8) {
-                        Image(systemName: "lock.shield")
-                            .foregroundStyle(.orange)
-                        Text("Tip: Grant Full Disk Access in System Settings so root restores can stream DMGs and write audit CSVs directly on \(controller.activeDrivePath).")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Open Full Disk Access") {
-                            controller.openFullDiskAccessSettings()
-                        }
-                        .controlSize(.small)
-                    }
-                    .padding(8)
-                    .background(Color.orange.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
-                #endif
-
-                HStack(spacing: 24) {
+                LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 8) {
+                    Toggle("Complete Security Erase (No Password)", isOn: $forceCompleteSecurityErase)
+                        .help("Destroys FileVault-locked APFS containers and wipes partition tables before restoring. Always enabled automatically for locked disks.")
+                    Toggle("Verify Checksum After Restore (Strict QA)", isOn: $verifyChecksumAfterRestore)
+                        .help("Runs full ASR block verification on checksummed UDZO/ULFO images. Legacy UDRW images automatically switch to --noverify.")
                     Toggle("Auto-Eject Target Disk When Finished", isOn: $autoEjectWhenFinished)
-                    Toggle("Ensure Restored Volume Named \"Macintosh HD\"", isOn: $renameToMacintoshHD)
+                    Toggle("Rename Restored Volume to \"Macintosh HD\"", isOn: $renameToMacintoshHD)
                 }
                 .font(.subheadline)
 
-                Divider()
-
-                HStack(spacing: 14) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(selectedDisks.count > 1 ? "Serial Number (Auto per disk in batch mode)" : "Scanned Serial Number")
-                            .font(.caption.bold())
-                            .foregroundStyle(.secondary)
-                        TextField("Scan barcode or type 12-char Serial (auto-detects Intel model)…", text: $serialInput)
-                            .textFieldStyle(.roundedBorder)
-                            .disabled(selectedDisks.count > 1)
-                        if let banner = serialDecodeBanner {
-                            Text(banner)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.green)
-                        }
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Technician QC Notes")
-                            .font(.caption.bold())
-                            .foregroundStyle(.secondary)
-                        TextField("e.g. Battery replaced, screen clean, Grade A", text: $notesInput)
-                            .textFieldStyle(.roundedBorder)
-                    }
+                HStack(spacing: 10) {
+                    Text("QC Notes:")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                    TextField("e.g. Battery replaced, screen clean, Grade A", text: $notesInput)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
                 }
             }
-            .padding(6)
+            .padding(4)
         }
     }
 
     // MARK: - Action Row
 
     private var actionRow: some View {
-        HStack {
+        HStack(spacing: 8) {
             if hasAnyIncompatibleOSWarning {
-                Label("Zero-⊘ Guard: Selected DMG exceeds the Mac's maximum supported macOS. Switch to a compatible image before restoring.", systemImage: "nosign")
-                    .font(.caption)
+                Label("Zero-⊘ Guard: DMG exceeds Mac's max supported macOS.", systemImage: "nosign")
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(.red)
+                    .lineLimit(2)
             } else if hasAnyAmbiguousUnconfirmedDisk {
-                Label("Confirm blank Mac model above (e.g. Air vs Pro) or scan Serial barcode so the exact compatible macOS is selected.", systemImage: "exclamationmark.shield.fill")
-                    .font(.caption)
+                Label("Confirm blank Mac model above or scan Serial to enable Restore.", systemImage: "exclamationmark.shield.fill")
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(.orange)
+                    .lineLimit(2)
             } else if hasCapacityWarning {
-                Label("Capacity Guard: One or more selected disks are smaller than the assigned DMG image.", systemImage: "xmark.octagon.fill")
-                    .font(.caption)
+                Label("Capacity Guard: Selected disk is smaller than the assigned DMG.", systemImage: "xmark.octagon.fill")
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(.red)
+                    .lineLimit(2)
             } else if hasLockedDiskSelected {
-                Label("Locked FileVault SSD detected — Complete Security Erase will run automatically.", systemImage: "lock.trianglebadge.exclamationmark.fill")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            } else if hasAnyT2Selected {
-                Label("T2 Mac (TDM): If target boots to Internet Recovery, hold Cmd+R → Startup Security Utility → Medium/No Security (or restore in Recovery for Full Security).", systemImage: "info.circle")
-                    .font(.caption)
+                Label("FileVault-locked SSD: Complete Security Erase runs automatically.", systemImage: "lock.trianglebadge.exclamationmark.fill")
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(.orange)
+                    .lineLimit(2)
+            } else if hasAnyT2Selected {
+                Label("T2 Mac (TDM): Use Medium/No Security in Startup Security Utility if prompted.", systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            } else if selectedDisks.isEmpty {
+                Text("Select a target disk above to enable restore actions.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Label("\(selectedDisks.count) target\(selectedDisks.count == 1 ? "" : "s") ready", systemImage: "checkmark.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.green)
             }
-            Spacer()
+
+            Spacer(minLength: 6)
+
             Button {
                 showingRepairBootConfirmation = true
             } label: {
                 let count = selectedDisks.count
                 let repairLabel = controller.dryRunMode
-                    ? (count > 1 ? "Simulate Boot Repair (\(count))" : "Simulate Boot Repair")
-                    : (count > 1 ? "Repair Intel Boot (\(count))" : "Repair Intel Boot (apfs.efi + Bless)")
+                    ? (count > 1 ? "Sim Boot Repair (\(count))" : "Sim Boot Repair")
+                    : (count > 1 ? "Repair Boot (\(count))" : "Repair Boot (5s)")
                 Label(repairLabel, systemImage: "wrench.and.screwdriver.fill")
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.bordered)
             .tint(.teal)
             .disabled(selectedDisks.isEmpty)
-            .help("Fixes flashing '?' folder & missing Option (⌥) Boot Picker drive on already-restored 2013–2017 Intel Macs in ~5 seconds without erasing macOS.")
+            .help("Fixes flashing '?' folder & missing Option (⌥) Boot Picker drive on 2013–2017 Intel Macs in ~5 seconds without erasing macOS.")
 
             Button {
                 showingSysprepConfirmation = true
             } label: {
                 let count = selectedDisks.count
                 let sysprepLabel = controller.dryRunMode
-                    ? (count > 1 ? "Simulate Sysprep (\(count))" : "Simulate Sysprep (Dry-Run)")
-                    : (count > 1 ? "Clean User Data & Sysprep (\(count))" : "Clean User Data & Sysprep (Hello Screen)")
+                    ? (count > 1 ? "Sim Sysprep (\(count))" : "Sim Sysprep")
+                    : (count > 1 ? "Sysprep Hello (\(count))" : "Sysprep to Hello")
                 Label(sysprepLabel, systemImage: "sparkles")
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.bordered)
             .tint(.purple)
             .disabled(selectedDisks.isEmpty || hasLockedDiskSelected)
             .help(hasLockedDiskSelected
                   ? "Sysprep requires an unlocked macOS volume. For FileVault-locked SSDs, use Complete Security Erase & Restore."
-                  : "Deletes all existing user accounts & user home data on the selected restored Mac(s) and resets Setup Assistant to the fresh 'Hello' screen without erasing macOS.")
+                  : "Deletes existing user accounts & home data and resets Setup Assistant to the 'Hello' screen without erasing macOS.")
 
             Button {
                 showingEraseConfirmation = true
@@ -1373,12 +1313,12 @@ struct TargetDiskRestoreView: View {
                 let count = selectedDisks.count
                 let labelText: String = {
                     if controller.dryRunMode {
-                        return count > 1 ? "Simulate Parallel TDM Restore (\(count))" : "Simulate TDM Restore (Dry-Run)"
+                        return count > 1 ? "Simulate Restore (\(count))" : "Simulate Restore"
                     }
                     if hasLockedDiskSelected || forceCompleteSecurityErase {
-                        return count > 1 ? "Complete Security Erase & Restore (\(count) Parallel)" : "Complete Security Erase & Restore"
+                        return count > 1 ? "Security Erase & Restore (\(count))" : "Security Erase & Restore"
                     }
-                    return count > 1 ? "Erase & Restore Selected (\(count) Parallel)" : "Erase & Restore Target Mac"
+                    return count > 1 ? "Erase & Restore (\(count) Parallel)" : "Erase & Restore"
                 }()
                 Label(labelText, systemImage: "bolt.fill")
             }
@@ -1436,81 +1376,12 @@ struct TargetDiskRestoreView: View {
             accentColor: .blue,
             items: items,
             onViewConsole: {
+                consoleExpandTrigger += 1
                 withAnimation(.easeInOut(duration: 0.25)) {
                     scrollProxy.scrollTo("tdmLiveConsoleBottom", anchor: .bottom)
                 }
             }
         )
-    }
-
-    // MARK: - Active & Recent Parallel TDM Queue
-
-    private var parallelQueueSection: some View {
-        GroupBox("Active & Recent TDM Restore Queue (\(activeOrRecentTDMJobs.count))") {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                VStack(spacing: 8) {
-                    ForEach(activeOrRecentTDMJobs) { job in
-                        let jobState = job.asActiveJobState()
-                        let isSelected = controller.selectedJobID == job.id
-                        HStack(spacing: 10) {
-                            Image(systemName: job.isRunning
-                                  ? "gearshape.2.fill"
-                                  : (job.didFail ? "xmark.circle.fill" : "checkmark.circle.fill"))
-                                .foregroundStyle(job.isRunning ? .blue : (job.didFail ? .red : .green))
-
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(job.title)
-                                        .font(.subheadline.bold())
-                                    if job.isDryRun {
-                                        badge("DRY-RUN", color: .orange)
-                                    }
-                                    Spacer()
-                                    Text(jobState.formattedElapsed(now: context.date))
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                    if let eta = jobState.formattedETA(now: context.date) {
-                                        Text("• \(eta)")
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.blue)
-                                    }
-                                    Text("\(Int(job.progress * 100))%")
-                                        .font(.caption.bold().monospacedDigit())
-                                }
-                                ProgressView(value: job.progress)
-                                    .progressViewStyle(.linear)
-                                    .tint(job.didFail ? .red : .accentColor)
-                                Text(job.isRunning ? job.currentStep : (job.lastResultMessage ?? "Finished"))
-                                    .font(.caption)
-                                    .foregroundStyle(job.didFail ? .red : .secondary)
-                                    .lineLimit(1)
-                            }
-
-                            if job.isRunning {
-                                let isCancelling = controller.cancellingJobIDs.contains(job.id)
-                                Button(isCancelling ? "Cancelling…" : "Cancel", role: .destructive) {
-                                    if job.isDryRun {
-                                        Task { await controller.cancelJob(id: job.id) }
-                                    } else {
-                                        pendingCancelTDMJob = job
-                                    }
-                                }
-                                .controlSize(.small)
-                                .disabled(isCancelling)
-                            }
-                        }
-                        .padding(8)
-                        .background(isSelected ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.06))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            controller.selectJob(job.id)
-                        }
-                    }
-                }
-                .padding(4)
-            }
-        }
     }
 
     private func badge(_ text: String, color: Color) -> some View {

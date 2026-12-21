@@ -150,9 +150,23 @@ struct ExternalDestinationPickerSheet: View {
 struct DeployAndTwoWaySyncSheet: View {
     @Bindable var controller: AppController
     @Environment(\.dismiss) private var dismiss
+    @State private var hideIdenticalItems: Bool = true
+    @State private var includeAppAndCLIDeploy: Bool = true
+
+    private func displayedSyncItems(in plan: SyncPlan) -> [SyncPlanItem] {
+        hideIdenticalItems ? plan.items.filter { $0.action != .alreadyInSync } : plan.items
+    }
+
+    private func setAllActionableItemsSelected(_ selected: Bool) {
+        guard var plan = controller.syncPlan else { return }
+        for i in plan.items.indices where plan.items[i].action != .alreadyInSync {
+            plan.items[i].isSelected = selected
+        }
+        controller.syncPlan = plan
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             // Header
             HStack(spacing: 12) {
                 Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
@@ -174,6 +188,10 @@ struct DeployAndTwoWaySyncSheet: View {
                 .disabled(controller.isSyncingImages)
             }
 
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
             // Endpoints Summary Bar
             HStack(spacing: 12) {
                 endpointPill(
@@ -292,24 +310,50 @@ struct DeployAndTwoWaySyncSheet: View {
                     Spacer()
                 }
 
-                // Scrollable Item Diff Table
-                GroupBox("Sync Queue (\(plan.items.count) item(s) scanned • Zero Auto-Delete)") {
-                    if plan.items.isEmpty {
-                        Text("No matching DMG, IPSW, or Installer files found in the selected categories on either Host Mac or External Drive.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, minHeight: 110)
-                    } else {
-                        ScrollView {
+                // Scrollable Item Diff Table with Hide Identical & Select All/None
+                let visibleItems = displayedSyncItems(in: plan)
+                let actionableCount = plan.items.filter { $0.action != .alreadyInSync }.count
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text("Sync Queue (\(actionableCount) to transfer • Zero Auto-Delete)")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            if plan.alreadyInSyncCount > 0 {
+                                Toggle("Hide Identical (\(plan.alreadyInSyncCount))", isOn: $hideIdenticalItems)
+                                    .toggleStyle(.checkbox)
+                                    .font(.caption)
+                            }
+                            if actionableCount > 0 && !controller.isSyncingImages {
+                                Button("All") { setAllActionableItemsSelected(true) }
+                                    .controlSize(.mini)
+                                Button("None") { setAllActionableItemsSelected(false) }
+                                    .controlSize(.mini)
+                            }
+                        }
+
+                        if plan.items.isEmpty {
+                            Text("No matching DMG, IPSW, or Installer files found in the selected categories on either Host Mac or External Drive.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, minHeight: 90)
+                        } else if visibleItems.isEmpty {
+                            HStack(spacing: 8) {
+                                Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
+                                Text("All \(plan.alreadyInSyncCount) file(s) are already identical between Host Mac and External Drive.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 70)
+                        } else {
                             VStack(spacing: 6) {
-                                ForEach(plan.items) { item in
+                                ForEach(visibleItems) { item in
                                     syncItemRow(item: item)
                                 }
                             }
-                            .padding(4)
                         }
-                        .frame(minHeight: 150, maxHeight: 230)
                     }
+                    .padding(4)
                 }
             }
 
@@ -394,20 +438,23 @@ struct DeployAndTwoWaySyncSheet: View {
                 )
             }
 
+                }
+                .padding(.vertical, 2)
+            }
+
+            Divider()
+
             // Action Footer
             HStack(spacing: 10) {
-                if controller.isSyncingImages {
-                    Button(role: .destructive) {
-                        controller.cancelSync()
-                    } label: {
-                        Label("Cancel Sync", systemImage: "stop.circle.fill")
-                    }
-                } else {
-                    Button("Close") {
-                        dismiss()
-                    }
-                    .keyboardShortcut(.cancelAction)
+                Button(controller.isSyncingImages ? "Hide" : "Close") {
+                    dismiss()
                 }
+                .keyboardShortcut(.cancelAction)
+
+                Toggle("Deploy App & CLI", isOn: $includeAppAndCLIDeploy)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .disabled(controller.isSyncingImages)
 
                 Spacer()
 
@@ -416,28 +463,25 @@ struct DeployAndTwoWaySyncSheet: View {
                 Button {
                     Task { await controller.runDeployAndSync(deployAppAndCLI: true, runImageSync: false) }
                 } label: {
-                    Label("Deploy App & CLI Only", systemImage: "square.and.arrow.down")
+                    Label("Deploy App Only", systemImage: "square.and.arrow.down")
                 }
                 .disabled(controller.isSyncingImages || controller.isPlanningSync || (controller.syncPlan?.selfSyncBlockedReason != nil))
 
                 Button {
-                    Task { await controller.runDeployAndSync(deployAppAndCLI: false, runImageSync: true) }
+                    let deployToo = includeAppAndCLIDeploy
+                    Task { await controller.runDeployAndSync(deployAppAndCLI: deployToo, runImageSync: true) }
                 } label: {
-                    Label("Sync Images Only", systemImage: "arrow.triangle.2.circlepath")
-                }
-                .disabled(!canRunSync)
-
-                Button {
-                    Task { await controller.runDeployAndSync(deployAppAndCLI: true, runImageSync: true) }
-                } label: {
-                    Label("Deploy & Sync Now", systemImage: "checkmark.circle.fill")
+                    Label(
+                        includeAppAndCLIDeploy ? "Deploy & Sync Now" : "Sync Images Now",
+                        systemImage: includeAppAndCLIDeploy ? "checkmark.circle.fill" : "arrow.triangle.2.circlepath"
+                    )
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!canRunSync)
             }
         }
         .padding(20)
-        .frame(width: 780)
+        .frame(minWidth: 760, idealWidth: 780, maxWidth: 860, minHeight: 540, idealHeight: 650, maxHeight: 740)
         .onChange(of: controller.syncDirection) { _, _ in
             Task { await controller.refreshSyncPlan() }
         }
@@ -740,6 +784,25 @@ struct MasterDriveBuilderSheet: View {
                 }
             }
 
+            // Pinned live partition budget bar so changes inside ScrollView are always visible
+            if let disk = selectedDisk, disk.sizeBytes > 0 {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Live Partition Layout — \(disk.deviceNode) (\(disk.formattedSize))")
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        Button("Auto-Fit Recommended Sizes") {
+                            autoFitAllSlots()
+                        }
+                        .controlSize(.mini)
+                    }
+                    visualPartitionBar
+                }
+                .padding(10)
+                .background(Color(nsColor: .controlBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+            }
+
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     // 1. Target Disk & Budget
@@ -776,10 +839,6 @@ struct MasterDriveBuilderSheet: View {
                                             .frame(width: 80)
                                     }
                                 }
-                            }
-
-                            if let disk = selectedDisk, disk.sizeBytes > 0 {
-                                visualPartitionBar
                             }
                         }
                         .padding(6)
@@ -961,44 +1020,43 @@ struct MasterDriveBuilderSheet: View {
                         .padding(6)
                     }
 
-                    // Validation & Collision Guards
-                    if let collision = sourceCollisionError {
-                        HStack(spacing: 8) {
-                            Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
-                            Text(collision).font(.caption.bold()).foregroundStyle(.red)
-                        }
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.red.opacity(0.10))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                    } else {
-                        HStack(spacing: 8) {
-                            Image(systemName: spaceSummary.isValid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                .foregroundStyle(spaceSummary.isValid ? .green : .red)
-                            Text(spaceSummary.validationMessage)
-                                .font(.caption)
-                                .foregroundStyle(spaceSummary.isValid ? Color.primary : Color.red)
-                        }
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background((spaceSummary.isValid ? Color.green : Color.red).opacity(0.08))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                    }
+                }
+            }
+            .frame(minHeight: 280, maxHeight: 420)
 
-                    if !controller.dryRunMode {
-                        HStack(spacing: 10) {
-                            Image(systemName: "exclamationmark.shield.fill")
-                                .foregroundStyle(.red)
-                            Text("Destructive Whole-Disk Format: Type ERASE to confirm wiping \(selectedDisk?.deviceNode ?? "the selected disk"):")
-                                .font(.caption.bold())
-                            TextField("ERASE", text: $eraseConfirmText)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 90)
-                        }
+            Divider()
+
+            // Pinned Validation, Active-Op Notice & ERASE Confirmation Gate (always visible above footer)
+            VStack(alignment: .leading, spacing: 8) {
+                if controller.hasAnyActiveOperation {
+                    InlineNoticeBar(
+                        icon: "hourglass",
+                        message: "Another bench operation is currently running — wait for it to finish before formatting a Master Drive.",
+                        tone: .warning
+                    )
+                } else if let collision = sourceCollisionError {
+                    InlineNoticeBar(icon: "xmark.octagon.fill", message: collision, tone: .error)
+                } else {
+                    InlineNoticeBar(
+                        icon: spaceSummary.isValid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                        message: spaceSummary.validationMessage,
+                        tone: spaceSummary.isValid ? .success : .error
+                    )
+                }
+
+                if !controller.dryRunMode {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .foregroundStyle(.red)
+                        Text("Destructive Whole-Disk Format — Type ERASE to confirm wiping \(selectedDisk?.deviceNode ?? "selected disk"):")
+                            .font(.caption.bold())
+                        TextField("ERASE", text: $eraseConfirmText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 90)
+                        Spacer()
                     }
                 }
             }
-            .frame(maxHeight: 500)
 
             // Footer
             HStack {
@@ -1174,9 +1232,39 @@ struct BatchExistingPartitionInstallersSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                Spacer()
+                if !candidateVolumes.isEmpty && !controller.masterInstallers.isEmpty {
+                    Button("Auto-Match") {
+                        autoMatchPartitionsByName()
+                    }
+                    .controlSize(.small)
+                    .help("Automatically match partition names (e.g. Sequoia, Ventura) to detected macOS installers.")
+                }
+                if !validPairs.isEmpty {
+                    Button("Clear") {
+                        assignments.removeAll()
+                    }
+                    .controlSize(.small)
+                }
             }
 
             Divider()
+
+            if controller.hasAnyActiveOperation {
+                InlineNoticeBar(
+                    icon: "hourglass",
+                    message: "Another bench operation is currently running — wait for it to finish before starting a batch flash.",
+                    tone: .warning
+                )
+            }
+
+            if !candidateVolumes.isEmpty && controller.masterInstallers.isEmpty {
+                InlineNoticeBar(
+                    icon: "info.circle.fill",
+                    message: "No local macOS installers detected yet. Click 'Add Installer…' below or download installers in Backup & Images.",
+                    tone: .info
+                )
+            }
 
             if candidateVolumes.isEmpty {
                 Text("No eligible external partitions found (your active imaging volume is automatically protected). Create partitions first or use the Whole-Disk Master Drive Builder.")
@@ -1272,6 +1360,20 @@ struct BatchExistingPartitionInstallersSheet: View {
         .frame(width: 680)
         .onAppear {
             Task { await controller.prepareMasterDriveBuilder() }
+        }
+    }
+
+    private func autoMatchPartitionsByName() {
+        let keywords = ["tahoe", "sequoia", "sonoma", "ventura", "monterey", "big sur", "bigsur", "catalina", "mojave", "high sierra"]
+        for vol in candidateVolumes {
+            let volLower = vol.volumeName.lowercased()
+            if let matchedKey = keywords.first(where: { volLower.contains($0) }),
+               let inst = controller.masterInstallers.first(where: {
+                   $0.displayName.lowercased().contains(matchedKey)
+                   || $0.partitionName.lowercased().contains(matchedKey.replacingOccurrences(of: " ", with: ""))
+               }) {
+                assignments[vol.mountPoint] = inst.sourcePath
+            }
         }
     }
 }

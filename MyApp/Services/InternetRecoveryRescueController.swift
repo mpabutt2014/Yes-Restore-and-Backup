@@ -425,7 +425,35 @@ final class InternetRecoveryRescueController {
         }
     }
 
-    // MARK: - Stage 4 Manual Controls
+    // MARK: - Stage 1 & Stage 4 Manual Controls
+
+    func retryVDMEnterDFU(app: AppController) {
+        guard !isSendingVDM, !app.intelT2DFU.hasRunningJob else { return }
+        Task {
+            isSendingVDM = true
+            statusDetail = "Retrying USB-PD VDM Force-DFU trigger on Host Port RID \(app.intelT2DFU.selectedVDMPortRID)..."
+            await app.intelT2DFU.runVDMAction(.enterDFU)
+            vdmAttemptNote = app.intelT2DFU.vdmStatusBanner
+            isSendingVDM = false
+            await app.intelT2DFU.refreshDevicesAndReadiness()
+        }
+    }
+
+    func resumeWaitingForTDM(app: AppController) {
+        workflowTask?.cancel()
+        errorMessage = nil
+        tdmDiskCrossCheckWarning = nil
+        detectedTDMDisk = nil
+        ambiguousBlankDisks = []
+        tdmWatchSeconds = 0
+        baselineDiskIDs = Set(app.tdmCandidateDisks.map(\.id))
+        stage = .waitingForTDM
+        statusDetail = "Hold the 'T' key on the target Intel Mac as it powers on until the Thunderbolt/USB Target Disk icon appears. Watching disks every 2s..."
+        workflowTask = Task { [weak self] in
+            guard let self else { return }
+            await self.watchForTDMDisk(app: app)
+        }
+    }
 
     func sendOptionalVDMReboot(app: AppController) {
         guard !isSendingVDM, !app.intelT2DFU.hasRunningJob else { return }

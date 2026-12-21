@@ -17,7 +17,9 @@ struct IntelT2DFURestoreView: View {
     @State private var confirmReviveDevice: IntelT2Device?
     @State private var pendingDeleteIPSW: IPSWImageInfo?
     @State private var confirmBatchRestore = false
+    @State private var showDFUKeyGuide = false
     @State private var showPortReference = false
+    @State private var showLocalIPSWs = false
     @State private var portSearchText = ""
     @State private var liveHeroScrollTrigger = 0
     @State private var pendingCancelJob: IntelT2JobState?
@@ -94,6 +96,37 @@ struct IntelT2DFURestoreView: View {
     private var bodyWithPrimaryDialogs: some View {
         mainScrollContent
         .navigationTitle("Intel T2 DFU (BridgeOS)")
+        .toolbar {
+            ToolbarItemGroup {
+                Button {
+                    controller.internetRecoveryRescue.openWizard(origin: .intelT2DFU, app: controller)
+                } label: {
+                    Label(
+                        controller.internetRecoveryRescue.isActive ? "Active Rescue…" : "Rescue Stuck Mac",
+                        systemImage: "wand.and.stars.inverse"
+                    )
+                }
+                .tint(.pink)
+                .help("Automated T2 DFU → ECID Lock → TDM Rescue Wizard for Macs stuck on Internet Recovery globe / -2003F / -1008F.")
+
+                Button {
+                    controller.dryRunMode.toggle()
+                } label: {
+                    Label(
+                        controller.dryRunMode ? "Dry-Run: ON" : "Dry-Run: OFF",
+                        systemImage: controller.dryRunMode ? "shield.checkered" : "shield.lefthalf.filled"
+                    )
+                }
+                .tint(controller.dryRunMode ? .orange : .secondary)
+
+                Button {
+                    Task { await t2.refreshAll(drivePath: controller.activeDrivePath, checkRemoteFeed: false) }
+                } label: {
+                    Label(t2.isScanningDevices ? "Scanning…" : "Refresh T2", systemImage: "arrow.clockwise")
+                }
+                .disabled(t2.isScanningDevices)
+            }
+        }
         .task {
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                 await t2.refreshAll(drivePath: controller.activeDrivePath, checkRemoteFeed: t2.lastFirmwareCheck == nil)
@@ -160,26 +193,38 @@ struct IntelT2DFURestoreView: View {
     private var mainScrollContent: some View {
         ScrollViewReader { scrollProxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    headerSection
-                    internetRecoveryRescueBanner
-                    if !t2.jobs.isEmpty || t2.isDownloadingFirmware || t2.firmwareDownloadResult != nil {
-                        t2LiveProgressHero(scrollProxy: scrollProxy)
-                            .id("t2LiveHeroAnchor")
+                VStack(alignment: .leading, spacing: 14) {
+                    compactReadinessStrip
+                        .id("t2LiveHeroAnchor")
+                    if controller.internetRecoveryRescue.isActive {
+                        InlineNoticeBar(
+                            icon: "wand.and.stars.inverse",
+                            message: "Internet Recovery Rescue Active — \(controller.internetRecoveryRescue.stage.title)",
+                            tint: .pink
+                        ) {
+                            Button("Open Active Rescue") {
+                                controller.internetRecoveryRescue.openWizard(origin: .intelT2DFU, app: controller)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.pink)
+                            .controlSize(.small)
+                        }
                     }
-                    readinessBarCard
-                    autoFirmwareEngineCard
-                    dfuEntryToolsCard
-                    connectedDevicesCard
                     if let handoff = t2.lastCompletedT2ModelForTDMHandoff {
                         postDFUTDMHandoffCard(model: handoff)
                     }
+                    if !t2.jobs.isEmpty || t2.isDownloadingFirmware || t2.firmwareDownloadResult != nil {
+                        t2LiveProgressHero(scrollProxy: scrollProxy)
+                    }
+                    connectedDevicesCard
+                    dfuEntryToolsCard
+                    autoFirmwareEngineCard
                     if !t2.jobs.isEmpty {
                         liveJobsAndConsoleCard
                             .id("t2LiveConsoleAnchor")
                     }
                 }
-                .padding(20)
+                .padding(18)
             }
             .onChange(of: liveHeroScrollTrigger) { _, _ in
                 withAnimation(.easeInOut(duration: 0.25)) {
@@ -290,190 +335,73 @@ struct IntelT2DFURestoreView: View {
         )
     }
 
-    // MARK: - Header
+    // MARK: - Compact Readiness Strip (1-Line When Healthy)
 
-    private var headerSection: some View {
-        HStack(alignment: .center, spacing: 14) {
-            Image(systemName: "cpu.fill")
-                .font(.system(size: 30))
-                .foregroundStyle(.orange)
-                .frame(width: 48, height: 48)
-                .background(Color.orange.opacity(0.14))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text("Intel T2 DFU Restore & Revive (BridgeOS)")
-                        .font(.title3.bold())
-                    Text("16 T2 Models • CPID 0x8012")
-                        .font(.caption.bold())
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(Color.orange.opacity(0.16))
-                        .foregroundStyle(.orange)
-                        .clipShape(Capsule())
+    private var compactReadinessStrip: some View {
+        let r = t2.readiness
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                StatusPill(
+                    text: (r?.cfgutilPath != nil) ? "cfgutil Ready" : "Install Apple Configurator",
+                    icon: (r?.cfgutilPath != nil) ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                    tint: (r?.cfgutilPath != nil) ? .green : .orange
+                )
+                StatusPill(
+                    text: (r?.tssReachable == true) ? "TSS Online" : "TSS Offline",
+                    icon: (r?.tssReachable == true) ? "network" : "wifi.slash",
+                    tint: (r?.tssReachable == true) ? .green : .red
+                )
+                StatusPill(
+                    text: controller.isZeroPromptAccessActive ? "Zero-Prompt ON" : "Standard Auth",
+                    icon: controller.isZeroPromptAccessActive ? "bolt.shield.fill" : "lock.shield",
+                    tint: controller.isZeroPromptAccessActive ? .green : .secondary
+                )
+                StatusPill(text: "16 T2 Models • CPID 0x8012", icon: "cpu.fill", tint: .orange)
+                Spacer()
+                if r?.appleConfiguratorAppRunning == true {
+                    Button {
+                        Task { await t2.quitAppleConfiguratorApp() }
+                    } label: {
+                        Label("Quit Configurator GUI", systemImage: "xmark.circle.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
                 }
-                Text("Strictly isolated to Intel Macs with Apple T2 Security Chip (iBridge2,1–2,22). Auto-checks, downloads & selects latest Apple BridgeOS IPSW, and hands off blank SSDs directly to Intel TDM Restore.")
+            }
+
+            if let msg = t2.statusMessage, !msg.isEmpty {
+                Text(msg)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-
-            Spacer()
-
-            HStack(spacing: 8) {
-                Toggle("Dry-Run", isOn: $controller.dryRunMode)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-
-                Button {
-                    Task { await t2.refreshAll(drivePath: controller.activeDrivePath, checkRemoteFeed: false) }
-                } label: {
-                    Label(t2.isScanningDevices ? "Scanning..." : "Refresh T2", systemImage: "arrow.clockwise")
-                }
-                .disabled(t2.isScanningDevices)
-            }
-        }
-    }
-
-    // MARK: - Automated Internet Recovery Stuck Mac Rescue CTA
-
-    private var internetRecoveryRescueBanner: some View {
-        let rescueActive = controller.internetRecoveryRescue.isActive
-        return GroupBox {
-            HStack(spacing: 14) {
-                Image(systemName: "wand.and.stars.inverse")
-                    .font(.title2.bold())
-                    .foregroundStyle(.white)
-                    .frame(width: 40, height: 40)
-                    .background(
-                        LinearGradient(
-                            colors: [Color.orange, Color.pink],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(rescueActive
-                         ? "Internet Recovery Rescue Active — \(controller.internetRecoveryRescue.stage.title)"
-                         : "Internet Recovery Stuck Devices (Automated DFU → TDM)")
-                        .font(.subheadline.bold())
-                    Text("Stuck on Globe / -2003F / -1008F? Auto-enters T2 DFU, locks exact model from ECID, restores BridgeOS, guides Hold-T TDM, and opens a single Confirmation Popup for model, macOS DMG & restore options.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
-
-                Button {
-                    controller.internetRecoveryRescue.openWizard(origin: .intelT2DFU, app: controller)
-                } label: {
-                    Label(
-                        rescueActive ? "Open Active Rescue" : "Internet Recovery Stuck Devices",
-                        systemImage: rescueActive ? "arrow.up.forward.app.fill" : "wand.and.stars"
-                    )
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.pink)
-                .controlSize(.regular)
-            }
-            .padding(6)
-        }
-    }
-
-    // MARK: - Readiness Bar
-
-    private var readinessBarCard: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    let r = t2.readiness
-                    statusPill(
-                        icon: (r?.cfgutilPath != nil) ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
-                        label: (r?.cfgutilPath != nil) ? "cfgutil Ready" : "Install Apple Configurator",
-                        color: (r?.cfgutilPath != nil) ? .green : .orange
-                    )
-                    statusPill(
-                        icon: (r?.tssReachable == true) ? "network" : "wifi.slash",
-                        label: (r?.tssReachable == true) ? "Apple TSS Online" : "TSS Offline",
-                        color: (r?.tssReachable == true) ? .green : .red
-                    )
-                    statusPill(
-                        icon: controller.isZeroPromptAccessActive ? "bolt.shield.fill" : "lock.shield",
-                        label: controller.isZeroPromptAccessActive ? "Zero-Prompt Active" : "Standard Auth",
-                        color: controller.isZeroPromptAccessActive ? .green : .secondary
-                    )
-                    statusPill(
-                        icon: "shield.checkered",
-                        label: "Host MacBook Protected",
-                        color: .green
-                    )
-                    Spacer()
-                    if r?.appleConfiguratorAppRunning == true {
-                        Button {
-                            Task { await t2.quitAppleConfiguratorApp() }
-                        } label: {
-                            Label("Quit Configurator GUI", systemImage: "xmark.circle.fill")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .controlSize(.small)
-                    }
-                }
-                if let msg = t2.statusMessage, !msg.isEmpty {
-                    Text(msg)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(6)
-        } label: {
-            Label("Bench Readiness (Intel T2 Isolated)", systemImage: "checklist")
-                .font(.headline)
         }
     }
 
     // MARK: - Built-In Auto-Firmware Engine Card (BridgeOS)
 
     private var autoFirmwareEngineCard: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
+        let needsDownload = t2.lastFirmwareCheck?.updateAvailable == true || t2.localIPSWs.isEmpty
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 8) {
-                            Text("Selected BridgeOS Firmware:")
-                                .font(.subheadline.bold())
+                            Text("BridgeOS Firmware")
+                                .font(.headline)
                             if let sel = t2.selectedIPSW {
-                                Label("\(sel.displayLabel) (Auto-Selected)", systemImage: "checkmark.seal.fill")
-                                    .font(.caption.bold())
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Color.green.opacity(0.16))
-                                    .foregroundStyle(.green)
-                                    .clipShape(Capsule())
+                                StatusPill(text: "\(sel.displayLabel) • Ready", icon: "checkmark.seal.fill", tint: .green)
                             } else {
-                                Label("No Local BridgeOS IPSW Yet", systemImage: "arrow.down.circle")
-                                    .font(.caption.bold())
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Color.orange.opacity(0.16))
-                                    .foregroundStyle(.orange)
-                                    .clipShape(Capsule())
+                                StatusPill(text: "Download Required", icon: "arrow.down.circle", tint: .orange)
                             }
                         }
 
                         if let check = t2.lastFirmwareCheck {
-                            HStack(spacing: 8) {
-                                Text(check.statusSummary)
-                                    .font(.caption)
-                                    .foregroundStyle(check.updateAvailable ? .orange : .secondary)
-                                Text("• Source: \(check.feedSourceLabel)")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
+                            Text("\(check.statusSummary) • \(check.feedSourceLabel)")
+                                .font(.caption)
+                                .foregroundStyle(check.updateAvailable ? .orange : .secondary)
                         } else {
-                            Text("Stores verified Universal T2 BridgeOS IPSWs (~740 MB) in \(controller.activeDrivePath)/ipsw/intel-t2/ and auto-selects the newest release.")
+                            Text("Auto-selects the newest verified BridgeOS IPSW (~740 MB) in \(controller.activeDrivePath)/ipsw/intel-t2/.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -481,122 +409,89 @@ struct IntelT2DFURestoreView: View {
 
                     Spacer()
 
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         Button {
                             Task { await t2.checkForLatestBridgeOSFirmware(drivePath: controller.activeDrivePath) }
                         } label: {
-                            Label(t2.isCheckingFirmware ? "Checking..." : "Check Latest", systemImage: "arrow.triangle.2.circlepath")
+                            Label(t2.isCheckingFirmware ? "Checking…" : "Check", systemImage: "arrow.triangle.2.circlepath")
                         }
+                        .controlSize(.small)
                         .disabled(t2.isCheckingFirmware || t2.isDownloadingFirmware)
 
-                        Button {
-                            Task { await t2.downloadLatestAndAutoSelect(drivePath: controller.activeDrivePath) }
-                        } label: {
-                            Label(
-                                t2.isDownloadingFirmware
-                                    ? "Downloading..."
-                                    : (t2.lastFirmwareCheck?.updateAvailable == true || t2.localIPSWs.isEmpty
-                                        ? "Download Latest & Auto-Select"
-                                        : "Re-Verify Latest"),
-                                systemImage: "arrow.down.circle.fill"
-                            )
+                        if needsDownload {
+                            Button {
+                                Task { await t2.downloadLatestAndAutoSelect(drivePath: controller.activeDrivePath) }
+                            } label: {
+                                Label(t2.isDownloadingFirmware ? "Downloading…" : "Download Latest", systemImage: "arrow.down.circle.fill")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.small)
+                            .disabled(t2.isDownloadingFirmware || t2.isCheckingFirmware)
+                        } else {
+                            Button {
+                                Task { await t2.downloadLatestAndAutoSelect(drivePath: controller.activeDrivePath) }
+                            } label: {
+                                Label("Re-Verify", systemImage: "arrow.clockwise.circle")
+                            }
+                            .controlSize(.small)
+                            .disabled(t2.isDownloadingFirmware || t2.isCheckingFirmware)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .disabled(t2.isDownloadingFirmware || t2.isCheckingFirmware)
 
                         Button {
                             showingImportSheet = true
                         } label: {
-                            Label("Import .ipsw", systemImage: "square.and.arrow.down")
+                            Label("Import", systemImage: "square.and.arrow.down")
                         }
+                        .controlSize(.small)
                         .disabled(t2.isDownloadingFirmware)
                     }
                 }
 
-                if t2.isDownloadingFirmware {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(t2.firmwareDownloadStep)
-                                .font(.caption.bold())
-                            Spacer()
-                            Text("\(Int(t2.firmwareDownloadProgress * 100))%")
-                                .font(.caption.monospacedDigit())
-                            Button("Cancel", role: .destructive) {
-                                t2.cancelFirmwareDownload()
-                            }
-                            .buttonStyle(.borderless)
-                            .font(.caption)
-                        }
-                        ProgressView(value: t2.firmwareDownloadProgress)
-                            .tint(.orange)
-                    }
-                    .padding(10)
-                    .background(Color.orange.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                } else if let dlResult = t2.firmwareDownloadResult {
-                    HStack(spacing: 6) {
-                        Image(systemName: t2.firmwareDownloadDidFail ? "xmark.octagon.fill" : "checkmark.circle.fill")
-                            .foregroundStyle(t2.firmwareDownloadDidFail ? .red : .green)
-                        Text(dlResult)
-                            .font(.caption)
-                            .foregroundStyle(t2.firmwareDownloadDidFail ? .red : .primary)
-                    }
-                }
-
                 if !t2.localIPSWs.isEmpty {
-                    Divider()
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Local Verified BridgeOS IPSWs (\(t2.localIPSWs.count)) — \(controller.activeDrivePath)/ipsw/intel-t2/")
-                            .font(.caption.bold())
-                            .foregroundStyle(.secondary)
-                        ForEach(t2.localIPSWs) { ipsw in
-                            let isSelected = (t2.selectedIPSW?.id == ipsw.id)
-                            HStack(spacing: 10) {
-                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(isSelected ? .green : .secondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(ipsw.displayLabel)
-                                        .font(.callout.weight(isSelected ? .semibold : .regular))
-                                    Text("\(ipsw.fileName) • \(ipsw.formattedSize)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                }
-                                Spacer()
-                                if !isSelected {
-                                    Button("Select") {
-                                        t2.selectedIPSWID = ipsw.id
+                    DisclosureGroup("Manage Local BridgeOS IPSWs (\(t2.localIPSWs.count))", isExpanded: $showLocalIPSWs) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Divider().padding(.vertical, 2)
+                            ForEach(t2.localIPSWs) { ipsw in
+                                let isSelected = (t2.selectedIPSW?.id == ipsw.id)
+                                HStack(spacing: 10) {
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(isSelected ? .green : .secondary)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(ipsw.displayLabel)
+                                            .font(.callout.weight(isSelected ? .semibold : .regular))
+                                        Text("\(ipsw.fileName) • \(ipsw.formattedSize)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
                                     }
-                                    .controlSize(.small)
-                                } else {
-                                    Text("ACTIVE")
-                                        .font(.caption2.bold())
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.green.opacity(0.18))
-                                        .foregroundStyle(.green)
-                                        .clipShape(Capsule())
+                                    Spacer()
+                                    if !isSelected {
+                                        Button("Select") {
+                                            t2.selectedIPSWID = ipsw.id
+                                        }
+                                        .controlSize(.small)
+                                    } else {
+                                        StatusPill(text: "ACTIVE", tint: .green)
+                                    }
+                                    Button(role: .destructive) {
+                                        pendingDeleteIPSW = ipsw
+                                    } label: {
+                                        Image(systemName: "trash")
+                                    }
+                                    .disabled(t2.hasRunningJob)
+                                    .buttonStyle(.borderless)
+                                    .help("Delete BridgeOS IPSW")
                                 }
-                                Button(role: .destructive) {
-                                    pendingDeleteIPSW = ipsw
-                                } label: {
-                                    Image(systemName: "trash")
-                                }
-                                .disabled(t2.hasRunningJob)
-                                .buttonStyle(.borderless)
-                                .help("Delete BridgeOS IPSW")
+                                .padding(.vertical, 2)
                             }
-                            .padding(.vertical, 3)
                         }
                     }
+                    .font(.caption.weight(.semibold))
                 }
             }
             .padding(6)
-        } label: {
-            Label("Built-In Auto-Firmware Engine (Apple BridgeOS)", systemImage: "arrow.down.doc.fill")
-                .font(.headline)
         }
     }
 
@@ -604,42 +499,61 @@ struct IntelT2DFURestoreView: View {
 
     private var dfuEntryToolsCard: some View {
         GroupBox {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
                     if !t2.usbCPorts.isEmpty {
                         Picker("Host USB-C Port", selection: Bindable(t2).selectedVDMPortRID) {
                             ForEach(t2.usbCPorts) { port in
                                 Text(port.displayLabel).tag(port.rid)
                             }
                         }
-                        .frame(maxWidth: 320)
+                        .labelsHidden()
+                        .frame(maxWidth: 260)
                     }
 
                     Button {
                         Task { await t2.runVDMAction(.enterDFU) }
                     } label: {
                         Label(
-                            t2.isRunningVDMAction ? "Triggering..." : "Put T2 Mac into DFU (1-Click)",
+                            t2.isRunningVDMAction ? "Triggering…" : "Put T2 into DFU (1-Click)",
                             systemImage: "bolt.circle.fill"
                         )
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .tint(.indigo)
                     .disabled(t2.isRunningVDMAction || t2.hasRunningJob || t2.readiness?.vdmHelperPath == nil)
 
                     Button {
                         Task { await t2.runVDMAction(.rebootTarget) }
                     } label: {
-                        Label("Restart Target Mac", systemImage: "restart.circle")
+                        Label("Restart", systemImage: "restart.circle")
                     }
                     .disabled(t2.isRunningVDMAction || t2.hasRunningJob || t2.readiness?.vdmHelperPath == nil)
+
+                    if t2.dfuCountdownActive {
+                        Text("HOLD 3s: \(t2.dfuCountdownSeconds)")
+                            .font(.subheadline.monospacedDigit().bold())
+                            .foregroundStyle(.orange)
+                        Button("Stop") { t2.stopT2Countdown() }
+                            .controlSize(.small)
+                    } else if t2.dfuCountdownDetected {
+                        StatusPill(text: "T2 DFU Detected!", icon: "checkmark.circle.fill", tint: .green)
+                    } else {
+                        Button {
+                            t2.startT2LaptopDFUCountdown()
+                        } label: {
+                            Label("3s Timer", systemImage: "timer")
+                        }
+                        .controlSize(.small)
+                        .help("Start 3-second T2 keyboard combo countdown timer")
+                    }
 
                     Spacer()
 
                     Button {
-                        withAnimation { showPortReference.toggle() }
+                        withAnimation(.easeInOut(duration: 0.16)) { showDFUKeyGuide.toggle() }
                     } label: {
-                        Label(showPortReference ? "Hide 16-Model Port Guide" : "16-Model T2 DFU Port Guide", systemImage: "cable.connector.horizontal")
+                        Label(showDFUKeyGuide ? "Hide Guide" : "Key & Port Guide", systemImage: "cable.connector.horizontal")
                     }
                     .controlSize(.small)
                 }
@@ -658,83 +572,68 @@ struct IntelT2DFURestoreView: View {
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background((t2.vdmStatusIsError ? Color.orange : Color.green).opacity(0.10))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
                 }
 
-                Divider()
-
-                HStack(alignment: .top, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label("T2 Laptops (MacBook Pro / Air 2018–2020)", systemImage: "laptopcomputer")
-                            .font(.caption.bold())
-                        Text("1. Plug standard USB-C cable into left front-most port (closest to palm rest).\n2. Shut down -> Tap Power -> Hold Left Control + Left Option + Right Shift + Power for 3 seconds (screen stays black).")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label("T2 Desktops (iMac 2020, iMac Pro, Mac mini 2018, Mac Pro 2019)", systemImage: "desktopcomputer")
-                            .font(.caption.bold())
-                        Text("1. Plug USB-C cable into rightmost rear port (or top port farthest from Power on Mac Pro Tower).\n2. Unplug power -> Hold Power button -> Plug power back in while holding Power 3–10 seconds.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    VStack(alignment: .trailing, spacing: 6) {
-                        if t2.dfuCountdownActive {
-                            Text("HOLD 3s: \(t2.dfuCountdownSeconds)")
-                                .font(.title3.monospacedDigit().bold())
-                                .foregroundStyle(.orange)
-                            Button("Stop") { t2.stopT2Countdown() }
-                                .controlSize(.small)
-                        } else if t2.dfuCountdownDetected {
-                            Label("T2 DFU Detected!", systemImage: "checkmark.circle.fill")
-                                .font(.caption.bold())
-                                .foregroundStyle(.green)
-                        } else {
-                            Button {
-                                t2.startT2LaptopDFUCountdown()
-                            } label: {
-                                Label("3s T2 Countdown", systemImage: "timer")
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-                }
-
-                if showPortReference {
+                if showDFUKeyGuide {
                     Divider()
-                    TextField("Filter by model ID, A-Number (e.g. A2179), iBridge2, or BDID…", text: $portSearchText)
-                        .textFieldStyle(.roundedBorder)
-                    let filtered = t2.models.filter { m in
-                        portSearchText.isEmpty
-                            || m.macModelIdentifier.localizedCaseInsensitiveContains(portSearchText)
-                            || m.iBridgeIdentifier.localizedCaseInsensitiveContains(portSearchText)
-                            || m.marketingName.localizedCaseInsensitiveContains(portSearchText)
-                            || m.aNumber.localizedCaseInsensitiveContains(portSearchText)
-                            || m.bdidHex.localizedCaseInsensitiveContains(portSearchText)
-                    }
-                    ForEach(filtered) { m in
-                        HStack {
-                            Text(m.macModelIdentifier)
-                                .font(.caption.monospaced().bold())
-                                .frame(width: 115, alignment: .leading)
-                            Text(m.aNumber)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.orange)
-                                .frame(width: 55, alignment: .leading)
-                            Text("\(m.iBridgeIdentifier) (\(m.bdidHex))")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                                .frame(width: 120, alignment: .leading)
-                            Text(m.dfuPortLocation)
+
+                    HStack(alignment: .top, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("T2 Laptops (MacBook Pro / Air 2018–2020)", systemImage: "laptopcomputer")
+                                .font(.caption.bold())
+                            Text("1. Plug USB-C data cable into left front-most port (closest to palm rest).\n2. Shut down → Press Power once → Immediately hold Left Control + Left Option + Right Shift + Power for 3s, then release Power and keep holding the 3 keys for 7s (screen stays black).")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
-                            Spacer()
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("T2 Desktops (iMac 2020, iMac Pro, Mac mini 2018, Mac Pro 2019)", systemImage: "desktopcomputer")
+                                .font(.caption.bold())
+                            Text("1. Plug USB-C data cable into rightmost rear port (or top port farthest from Power on Mac Pro).\n2. Unplug power → Hold Power button → Plug power back in while holding Power 3–10 seconds.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
+
+                    DisclosureGroup("16-Model T2 DFU Port Reference", isExpanded: $showPortReference) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            TextField("Filter by model ID, A-Number (e.g. A2179), iBridge2, or BDID…", text: $portSearchText)
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                            let filtered = t2.models.filter { m in
+                                portSearchText.isEmpty
+                                    || m.macModelIdentifier.localizedCaseInsensitiveContains(portSearchText)
+                                    || m.iBridgeIdentifier.localizedCaseInsensitiveContains(portSearchText)
+                                    || m.marketingName.localizedCaseInsensitiveContains(portSearchText)
+                                    || m.aNumber.localizedCaseInsensitiveContains(portSearchText)
+                                    || m.bdidHex.localizedCaseInsensitiveContains(portSearchText)
+                            }
+                            ForEach(filtered) { m in
+                                HStack {
+                                    Text(m.macModelIdentifier)
+                                        .font(.caption.monospaced().bold())
+                                        .frame(width: 115, alignment: .leading)
+                                    Text(m.aNumber)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.orange)
+                                        .frame(width: 55, alignment: .leading)
+                                    Text("\(m.iBridgeIdentifier) (\(m.bdidHex))")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 120, alignment: .leading)
+                                    Text(m.dfuPortLocation)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                }
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
+                    .font(.caption.weight(.semibold))
                 }
             }
             .padding(6)
@@ -844,6 +743,13 @@ struct IntelT2DFURestoreView: View {
                                 }
                                 .disabled(!canExecuteDFU)
 
+                                let disableHint: String = {
+                                    if t2.readiness?.cfgutilPath == nil { return "Install Apple Configurator (cfgutil) to run DFU Restore." }
+                                    if t2.readiness?.appleConfiguratorAppRunning == true { return "Quit Apple Configurator GUI above before flashing." }
+                                    if t2.readiness?.tssReachable == false { return "Apple TSS signing server is unreachable (internet required)." }
+                                    if device.detectedViaNativeUSBOnly { return "Waiting for cfgutil USB enumeration — click Refresh T2 or reconnect cable." }
+                                    return "Flash fresh Apple BridgeOS firmware & wipe internal SSD."
+                                }()
                                 Button {
                                     confirmRestoreDevice = device
                                 } label: {
@@ -852,6 +758,7 @@ struct IntelT2DFURestoreView: View {
                                 .buttonStyle(.borderedProminent)
                                 .tint(.orange)
                                 .disabled(!canExecuteDFU)
+                                .help(disableHint)
                             }
                         }
                         .padding(10)
@@ -968,6 +875,7 @@ struct IntelT2DFURestoreView: View {
                     completedAt: job.completedAt,
                     accentColor: .orange,
                     showAwakeBadge: job.isRunning,
+                    showProgressHero: false,
                     onCancel: job.isRunning ? {
                         if job.isDryRun {
                             t2.cancelJob(job)

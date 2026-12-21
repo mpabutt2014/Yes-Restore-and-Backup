@@ -19,6 +19,10 @@ struct AppleSiliconRestoreView: View {
     @State private var selectedECIDs: Set<String> = []
     @State private var selectedIPSWID: String = "__APPLE_LATEST__"
     @State private var isRescueGuideExpanded: Bool = false
+    @State private var showHostReadinessDetails: Bool = false
+    @State private var showIPSWLibrary: Bool = false
+    @State private var showWorkflowA: Bool = false
+    @State private var showWorkflowB: Bool = false
     @State private var guideModelID: String = "MacBookAir10,1"
     @State private var guideSearchText: String = ""
     @State private var showingRestoreConfirm: Bool = false
@@ -66,66 +70,88 @@ struct AppleSiliconRestoreView: View {
     }
 
     var body: some View {
-        ScrollViewReader { scrollProxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    headerBanner
-                        .id("mSeriesTopAnchor")
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Picker("M-Series Mode", selection: Binding(
+                    get: { mSeries.selectedTab },
+                    set: { mSeries.selectedTab = $0 }
+                )) {
+                    Text("DFU Restore & Rescue").tag(AppleSiliconTab.dfuRestore)
+                    Text("Clean User Data (OOBE)").tag(AppleSiliconTab.oobeDataClear)
+                    Text("No-DFU Host OS Cache").tag(AppleSiliconTab.noDFUHostCache)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
 
-                    Picker("M-Series Mode", selection: Binding(
-                        get: { mSeries.selectedTab },
-                        set: { mSeries.selectedTab = $0 }
-                    )) {
-                        ForEach(AppleSiliconTab.allCases) { tab in
-                            Text(tab.rawValue).tag(tab)
-                        }
-                    }
-                    .pickerStyle(.segmented)
+                if mSeries.hasAnyDeviceInIBootRecovery {
+                    StatusPill(text: "! iBoot Recovery", icon: "exclamationmark.triangle.fill", tint: .orange)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .background(.regularMaterial)
 
-                    if let msg = mSeries.statusMessage {
-                        HStack(spacing: 8) {
-                            Image(systemName: "info.circle.fill")
-                                .foregroundStyle(.blue)
-                            Text(msg)
-                                .font(.callout)
-                                .textSelection(.enabled)
-                            Spacer()
-                            Button("Dismiss") {
-                                mSeries.statusMessage = nil
+            Divider()
+
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Color.clear.frame(height: 0).id("mSeriesTopAnchor")
+
+                        if let msg = mSeries.statusMessage {
+                            InlineNoticeBar(icon: "info.circle.fill", message: msg, tint: .blue) {
+                                Button("Dismiss") { mSeries.statusMessage = nil }
+                                    .buttonStyle(.borderless)
+                                    .font(.caption)
                             }
-                            .buttonStyle(.borderless)
-                            .font(.caption)
                         }
-                        .padding(10)
-                        .background(Color.blue.opacity(0.08))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                    }
 
-                    switch mSeries.selectedTab {
-                    case .dfuRestore:
-                        dfuRestoreSection(scrollProxy: scrollProxy)
-                    case .oobeDataClear:
-                        oobeDataClearSection(scrollProxy: scrollProxy)
-                    case .noDFUHostCache:
-                        noDFUHostCacheSection
+                        switch mSeries.selectedTab {
+                        case .dfuRestore:
+                            dfuRestoreSection(scrollProxy: scrollProxy)
+                        case .oobeDataClear:
+                            oobeDataClearSection(scrollProxy: scrollProxy)
+                        case .noDFUHostCache:
+                            noDFUHostCacheSection
+                        }
                     }
+                    .padding(18)
                 }
-                .padding(20)
-            }
-            .onChange(of: liveHeroScrollTrigger) { _, _ in
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    scrollProxy.scrollTo("mSeriesLiveHeroAnchor", anchor: .top)
-                }
-            }
-            .onChange(of: mSeries.isDownloadingIPSW) { _, isDownloading in
-                if isDownloading {
+                .onChange(of: liveHeroScrollTrigger) { _, _ in
                     withAnimation(.easeInOut(duration: 0.25)) {
                         scrollProxy.scrollTo("mSeriesLiveHeroAnchor", anchor: .top)
+                    }
+                }
+                .onChange(of: mSeries.isDownloadingIPSW) { _, isDownloading in
+                    if isDownloading {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            scrollProxy.scrollTo("mSeriesLiveHeroAnchor", anchor: .top)
+                        }
                     }
                 }
             }
         }
         .navigationTitle("Apple Silicon (M-Series)")
+        .toolbar {
+            ToolbarItemGroup {
+                Button {
+                    controller.dryRunMode.toggle()
+                } label: {
+                    Label(
+                        controller.dryRunMode ? "Dry-Run: ON" : "Dry-Run: OFF",
+                        systemImage: controller.dryRunMode ? "shield.checkered" : "shield.lefthalf.filled"
+                    )
+                }
+                .tint(controller.dryRunMode ? .orange : .secondary)
+
+                Button {
+                    Task { await mSeries.refreshAll(drivePath: controller.activeDrivePath) }
+                } label: {
+                    Label(mSeries.isScanningDevices ? "Scanning…" : "Refresh All", systemImage: "arrow.clockwise")
+                }
+                .disabled(mSeries.isScanningDevices)
+            }
+        }
         .sheet(isPresented: $showingSavedLogsSheet) {
             SavedJobLogsSheet(controller: controller)
         }
@@ -260,67 +286,24 @@ struct AppleSiliconRestoreView: View {
         }
     }
 
-    // MARK: - Header Banner
-
-    private var headerBanner: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "cpu.fill")
-                .font(.system(size: 28))
-                .foregroundStyle(.indigo)
-                .frame(width: 44, height: 44)
-                .background(Color.indigo.opacity(0.12))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Text("Apple Silicon (M-Series) Restore & Rescue")
-                        .font(.title3.bold())
-                    pill("M1 – M4 ONLY", color: .indigo)
-                    if mSeries.hasAnyDeviceInIBootRecovery {
-                        pill("! iBoot Recovery Detected", color: .orange)
-                    }
-                }
-                Text("Strictly isolated M-Series engine: 1-Click USB-PD DFU/Restart, ! Recovery Rescue, Parallel IPSW Restore, and No-DFU Host OS Cache.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            Toggle("Dry-Run", isOn: $controller.dryRunMode)
-                .toggleStyle(.switch)
-                .controlSize(.small)
-
-            Button {
-                Task { await mSeries.refreshAll(drivePath: controller.activeDrivePath) }
-            } label: {
-                Label("Refresh All", systemImage: "arrow.clockwise")
-            }
-            .disabled(mSeries.isScanningDevices)
-        }
-        .padding(14)
-        .background(.regularMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
     // MARK: - TAB 1: WITH DFU MODE
 
     private func dfuRestoreSection(scrollProxy: ScrollViewProxy) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
+            hostReadinessCard
+                .id("mSeriesLiveHeroAnchor")
             if !mSeries.jobs.isEmpty || mSeries.isDownloadingIPSW || mSeries.ipswDownloadResult != nil {
                 mSeriesLiveProgressHero(scrollProxy: scrollProxy)
-                    .id("mSeriesLiveHeroAnchor")
             }
-            hostReadinessCard
-            autoFirmwareEngineCard
-            vdmHardwareControlCard
             connectedDevicesCard
-            iBootRecoveryAndDFURescueCard
             ipswSelectionAndActionCard
+            vdmHardwareControlCard
             if !mSeries.jobs.isEmpty {
                 activeJobsAndConsoleCard
                     .id("mSeriesLiveConsoleAnchor")
             }
+            iBootRecoveryAndDFURescueCard
+            autoFirmwareEngineCard
             ipswLibraryAndDownloaderCard
         }
     }
@@ -487,32 +470,10 @@ struct AppleSiliconRestoreView: View {
                                 systemImage: "arrow.down.circle.fill"
                             )
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .tint(.indigo)
                         .disabled(mSeries.isDownloadingIPSW || mSeries.isCheckingFirmware)
                     }
-                }
-
-                if mSeries.isDownloadingIPSW {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(mSeries.ipswDownloadStep)
-                                .font(.caption.bold())
-                            Spacer()
-                            Text("\(Int(mSeries.ipswDownloadProgress * 100))%")
-                                .font(.caption.monospacedDigit())
-                            Button("Cancel", role: .destructive) {
-                                mSeries.cancelIPSWDownload()
-                            }
-                            .buttonStyle(.borderless)
-                            .font(.caption)
-                        }
-                        ProgressView(value: mSeries.ipswDownloadProgress)
-                            .tint(.indigo)
-                    }
-                    .padding(8)
-                    .background(Color.indigo.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
             }
             .padding(6)
@@ -524,138 +485,160 @@ struct AppleSiliconRestoreView: View {
 
     // MARK: - Host Readiness Card
 
+    private var hostReadinessHasIssues: Bool {
+        guard let r = mSeries.readiness else { return false }
+        return !r.isCfgutilReady
+            || r.appleConfiguratorAppRunning
+            || !r.tssReachable
+            || !r.hasRecommendedHostFreeSpace
+            || r.configuratorCache.hasCachedFiles
+    }
+
     private var hostReadinessCard: some View {
         let r = mSeries.readiness
+        let expandedBinding = Binding<Bool>(
+            get: { showHostReadinessDetails || hostReadinessHasIssues },
+            set: { showHostReadinessDetails = $0 }
+        )
         return GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 195), spacing: 8, alignment: .leading)],
-                    alignment: .leading,
-                    spacing: 8
-                ) {
-                    statusPill(
-                        ok: r?.isCfgutilReady ?? false,
-                        okText: r?.cfgutilVersion ?? "cfgutil Ready",
-                        badText: "Apple Configurator (cfgutil) Missing"
-                    )
-                    statusPill(
-                        ok: !(r?.appleConfiguratorAppRunning ?? false),
-                        okText: "Configurator GUI Closed",
-                        badText: "Configurator GUI Running (Conflict!)"
-                    )
-                    statusPill(
-                        ok: r?.tssReachable ?? false,
-                        okText: "Apple TSS (gs.apple.com) Reachable",
-                        badText: "Apple TSS Offline / Blocked"
-                    )
-                    statusPill(
-                        ok: r?.hasRecommendedHostFreeSpace ?? true,
-                        okText: "Host SSD Free: \(r?.formattedHostFreeSpace ?? "…") (≥ 60 GB)",
-                        badText: "Low Host SSD: \(r?.formattedHostFreeSpace ?? "…") (< 60 GB!)"
-                    )
-                    statusPill(
-                        ok: r?.isNativeVDMReady ?? false,
-                        okText: "1-Click VDM Engine Ready",
-                        badText: (r?.isAppleSiliconHost ?? false) ? "VDM Helper Missing" : "Intel Host (Manual DFU Only)"
-                    )
-                }
-
-                if r?.isCfgutilReady == false {
-                    HStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text("Install Apple Configurator (free from Apple) to enable automated ECID-targeted DFU Restore & Revive.")
-                            .font(.caption)
-                        Spacer()
-                        Button("Open Mac App Store") {
-                            mSeries.openAppleConfiguratorInAppStore()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+            DisclosureGroup(isExpanded: expandedBinding) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Divider().padding(.vertical, 2)
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 195), spacing: 8, alignment: .leading)],
+                        alignment: .leading,
+                        spacing: 8
+                    ) {
+                        statusPill(
+                            ok: r?.isCfgutilReady ?? false,
+                            okText: r?.cfgutilVersion ?? "cfgutil Ready",
+                            badText: "Apple Configurator (cfgutil) Missing"
+                        )
+                        statusPill(
+                            ok: !(r?.appleConfiguratorAppRunning ?? false),
+                            okText: "Configurator GUI Closed",
+                            badText: "Configurator GUI Running (Conflict!)"
+                        )
+                        statusPill(
+                            ok: r?.tssReachable ?? false,
+                            okText: "Apple TSS (gs.apple.com) Reachable",
+                            badText: "Apple TSS Offline / Blocked"
+                        )
+                        statusPill(
+                            ok: r?.hasRecommendedHostFreeSpace ?? true,
+                            okText: "Host SSD Free: \(r?.formattedHostFreeSpace ?? "…") (≥ 60 GB)",
+                            badText: "Low Host SSD: \(r?.formattedHostFreeSpace ?? "…") (< 60 GB!)"
+                        )
+                        statusPill(
+                            ok: r?.isNativeVDMReady ?? false,
+                            okText: "1-Click VDM Engine Ready",
+                            badText: (r?.isAppleSiliconHost ?? false) ? "VDM Helper Missing" : "Intel Host (Manual DFU Only)"
+                        )
                     }
-                    .padding(8)
-                    .background(Color.orange.opacity(0.1))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
 
-                if r?.appleConfiguratorAppRunning == true {
-                    HStack(spacing: 10) {
-                        Image(systemName: "bolt.slash.fill")
-                            .foregroundStyle(.orange)
-                        Text("Apple Configurator GUI is open and can lock USB DFU devices (Error 21 / 4042). Quit it before restoring.")
-                            .font(.caption)
-                        Spacer()
-                        Button("Quit Apple Configurator") {
-                            Task { await mSeries.quitAppleConfiguratorGUIAndRefresh() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .controlSize(.small)
-                    }
-                    .padding(8)
-                    .background(Color.orange.opacity(0.1))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
-
-                if let r, (!r.hasRecommendedHostFreeSpace || r.configuratorCache.hasCachedFiles) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: r.hasRecommendedHostFreeSpace ? "externaldrive.badge.timemachine" : "internaldrive.trianglebadge.exclamationmark")
-                                .foregroundStyle(r.hasRecommendedHostFreeSpace ? .indigo : .orange)
-                            VStack(alignment: .leading, spacing: 2) {
-                                if !r.hasRecommendedHostFreeSpace {
-                                    Text("Low Host SSD Space: \(r.formattedHostFreeSpace) free (< 60 GB recommended for 20–24 GB IPSW extraction).")
-                                        .font(.caption.bold())
-                                }
-                                if r.configuratorCache.hasCachedFiles {
-                                    Text("Apple Configurator Firmware cache is holding \(r.configuratorCache.formattedTotalSize) on your Host SSD (\(r.configuratorCache.macIPSWCount) Mac IPSW, \(r.configuratorCache.otherFileCount) other). Moving Mac IPSWs to \(controller.activeDrivePath)/ipsw speeds up restores 2–3× and frees internal SSD space.")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
+                    if r?.isCfgutilReady == false {
+                        InlineNoticeBar(
+                            icon: "exclamationmark.triangle.fill",
+                            message: "Install Apple Configurator (free from Apple) to enable automated ECID-targeted DFU Restore & Revive.",
+                            tint: .orange
+                        ) {
+                            Button("Open Mac App Store") {
+                                mSeries.openAppleConfiguratorInAppStore()
                             }
-                            Spacer()
-                        }
-                        HStack(spacing: 8) {
-                            if r.configuratorCache.hasMacIPSWs {
-                                Button {
-                                    Task { await mSeries.moveConfiguratorMacIPSWsToDrive(drivePath: controller.activeDrivePath) }
-                                } label: {
-                                    Label("Move Mac IPSW to Drive", systemImage: "arrow.right.doc.on.clipboard")
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.indigo)
-                                .controlSize(.small)
-                                .disabled(mSeries.isManagingConfiguratorCache || mSeries.hasRunningJob)
-                            }
-                            if r.configuratorCache.hasCachedFiles {
-                                Button {
-                                    Task { await mSeries.clearConfiguratorFirmwareCache(drivePath: controller.activeDrivePath) }
-                                } label: {
-                                    Label("Clear Configurator Cache (\(r.configuratorCache.formattedTotalSize))", systemImage: "trash")
-                                }
-                                .buttonStyle(.bordered)
-                                .tint(.orange)
-                                .controlSize(.small)
-                                .disabled(mSeries.isManagingConfiguratorCache || mSeries.hasRunningJob)
-                            }
-                            Button {
-                                mSeries.openPrivacyAndSecuritySettings()
-                            } label: {
-                                Label("Allow Accessories → Always", systemImage: "lock.shield")
-                            }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(.borderedProminent)
                             .controlSize(.small)
                         }
                     }
-                    .padding(10)
-                    .background((r.hasRecommendedHostFreeSpace ? Color.indigo : Color.orange).opacity(0.1))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                    if r?.appleConfiguratorAppRunning == true {
+                        InlineNoticeBar(
+                            icon: "bolt.slash.fill",
+                            message: "Apple Configurator GUI is open and can lock USB DFU devices (Error 21 / 4042). Quit it before restoring.",
+                            tint: .orange
+                        ) {
+                            Button("Quit Apple Configurator") {
+                                Task { await mSeries.quitAppleConfiguratorGUIAndRefresh() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    if let r, (!r.hasRecommendedHostFreeSpace || r.configuratorCache.hasCachedFiles) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: r.hasRecommendedHostFreeSpace ? "externaldrive.badge.timemachine" : "internaldrive.trianglebadge.exclamationmark")
+                                    .foregroundStyle(r.hasRecommendedHostFreeSpace ? .indigo : .orange)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    if !r.hasRecommendedHostFreeSpace {
+                                        Text("Low Host SSD Space: \(r.formattedHostFreeSpace) free (< 60 GB recommended for IPSW extraction).")
+                                            .font(.caption.bold())
+                                    }
+                                    if r.configuratorCache.hasCachedFiles {
+                                        Text("Apple Configurator cache holds \(r.configuratorCache.formattedTotalSize) on Host SSD (\(r.configuratorCache.macIPSWCount) Mac IPSW). Moving to \(controller.activeDrivePath)/ipsw speeds restores and frees space.")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                            }
+                            HStack(spacing: 8) {
+                                if r.configuratorCache.hasMacIPSWs {
+                                    Button {
+                                        Task { await mSeries.moveConfiguratorMacIPSWsToDrive(drivePath: controller.activeDrivePath) }
+                                    } label: {
+                                        Label("Move Mac IPSW to Drive", systemImage: "arrow.right.doc.on.clipboard")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(.indigo)
+                                    .controlSize(.small)
+                                    .disabled(mSeries.isManagingConfiguratorCache || mSeries.hasRunningJob)
+                                }
+                                if r.configuratorCache.hasCachedFiles {
+                                    Button {
+                                        Task { await mSeries.clearConfiguratorFirmwareCache(drivePath: controller.activeDrivePath) }
+                                    } label: {
+                                        Label("Clear Cache (\(r.configuratorCache.formattedTotalSize))", systemImage: "trash")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(.orange)
+                                    .controlSize(.small)
+                                    .disabled(mSeries.isManagingConfiguratorCache || mSeries.hasRunningJob)
+                                }
+                                Button {
+                                    mSeries.openPrivacyAndSecuritySettings()
+                                } label: {
+                                    Label("Allow Accessories → Always", systemImage: "lock.shield")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(10)
+                        .background((r.hasRecommendedHostFreeSpace ? Color.indigo : Color.orange).opacity(0.09))
+                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+                    }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: hostReadinessHasIssues ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
+                        .foregroundStyle(hostReadinessHasIssues ? .orange : .green)
+                    Text("Host Pre-Flight")
+                        .font(.subheadline.weight(.semibold))
+                    if hostReadinessHasIssues {
+                        StatusPill(text: "Attention Required", tint: .orange)
+                    } else {
+                        StatusPill(
+                            text: "Ready • \(r?.formattedHostFreeSpace ?? "…") free • VDM \((r?.isNativeVDMReady ?? false) ? "OK" : "Manual")",
+                            tint: .green
+                        )
+                    }
+                    StatusPill(text: "M1 – M4 ONLY", tint: .indigo)
+                    Spacer()
                 }
             }
             .padding(4)
-        } label: {
-            Label("Host Mac Pre-Flight Readiness", systemImage: "checkmark.shield")
-                .font(.headline)
         }
     }
 
@@ -1164,29 +1147,9 @@ struct AppleSiliconRestoreView: View {
                             systemImage: "wand.and.stars"
                         )
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .tint(.indigo)
                     .disabled(selectedDevices.isEmpty || selectedHasIPSWMismatch || (!controller.dryRunMode && mSeries.readiness?.isCfgutilReady != true))
-
-                    Button {
-                        let targets = selectedDevices
-                        let ipsw = selectedLocalIPSW
-                        liveHeroScrollTrigger += 1
-                        Task {
-                            await mSeries.runDFUBatch(
-                                devices: targets,
-                                operation: .dfuRestore,
-                                ipsw: ipsw,
-                                drivePath: controller.activeDrivePath,
-                                dryRun: true,
-                                onAuditUpdated: {}
-                            )
-                        }
-                    } label: {
-                        Label("Dry-Run Preview", systemImage: "play.circle")
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(selectedDevices.isEmpty)
 
                     Spacer()
 
@@ -1278,6 +1241,7 @@ struct AppleSiliconRestoreView: View {
                             completedAt: activeJob.completedAt,
                             accentColor: .indigo,
                             showAwakeBadge: mSeries.hasRunningJob,
+                            showProgressHero: false,
                             savedLogsCount: controller.savedJobLogs.count,
                             onOpenSavedLogs: {
                                 Task { await controller.refreshSavedJobLogs() }
@@ -1364,8 +1328,14 @@ struct AppleSiliconRestoreView: View {
     // MARK: - Local IPSW Library & Official Apple IPSW Downloader
 
     private var ipswLibraryAndDownloaderCard: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 12) {
+        let expandedBinding = Binding<Bool>(
+            get: { showIPSWLibrary || mSeries.localIPSWs.isEmpty || mSeries.isDownloadingIPSW },
+            set: { showIPSWLibrary = $0 }
+        )
+        return GroupBox {
+            DisclosureGroup(isExpanded: expandedBinding) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Divider().padding(.vertical, 2)
                 HStack {
                     Text("Local Folder: \(controller.activeDrivePath)/ipsw")
                         .font(.caption)
@@ -1469,6 +1439,7 @@ struct AppleSiliconRestoreView: View {
                         completedAt: mSeries.ipswDownloadCompletedAt,
                         accentColor: .indigo,
                         showAwakeBadge: mSeries.isDownloadingIPSW,
+                        showProgressHero: false,
                         savedLogsCount: controller.savedJobLogs.count,
                         onOpenSavedLogs: {
                             Task { await controller.refreshSavedJobLogs() }
@@ -1511,11 +1482,19 @@ struct AppleSiliconRestoreView: View {
                         .padding(.vertical, 2)
                     }
                 }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Label("Apple Silicon IPSW Library & Official Downloader", systemImage: "externaldrive.badge.icloud")
+                        .font(.headline)
+                    StatusPill(
+                        text: "\(mSeries.localIPSWs.count) Local IPSW\(mSeries.localIPSWs.count == 1 ? "" : "s")",
+                        tint: mSeries.localIPSWs.isEmpty ? .orange : .indigo
+                    )
+                    Spacer()
+                }
             }
             .padding(4)
-        } label: {
-            Label("Apple Silicon IPSW Library & Official Downloader", systemImage: "externaldrive.badge.icloud")
-                .font(.headline)
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDroppedIPSWs(providers)
@@ -1945,8 +1924,8 @@ struct AppleSiliconRestoreView: View {
                     }
                 }
 
-                // Action Buttons
-                HStack(spacing: 10) {
+                // Compact Action Bar (Primary + Cache Tools Menu — Zero Horizontal Overflow)
+                HStack(spacing: 8) {
                     Button {
                         Task { await mSeries.toggleContentCache() }
                     } label: {
@@ -1962,43 +1941,49 @@ struct AppleSiliconRestoreView: View {
                     Button {
                         Task { await mSeries.fixThunderboltBridgeCaching() }
                     } label: {
-                        Label("Fix Thunderbolt Bridge NAT", systemImage: "network")
+                        Label("Fix Bridge NAT", systemImage: "network")
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .tint(.indigo)
-                    .disabled(mSeries.isUpdatingContentCache)
-
-                    Button {
-                        Task { await mSeries.moveContentCacheToDrive(controller.activeDrivePath) }
-                    } label: {
-                        Label("Move Cache to Drive", systemImage: "externaldrive.fill")
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(mSeries.isUpdatingContentCache)
-
-                    Button {
-                        Task { await mSeries.flushSharedContentCache() }
-                    } label: {
-                        Label("Flush Shared Cache", systemImage: "trash")
-                    }
-                    .buttonStyle(.bordered)
                     .disabled(mSeries.isUpdatingContentCache)
 
                     Spacer()
 
-                    Button {
-                        mSeries.openInternetSharingSettings()
+                    Menu {
+                        Button {
+                            Task { await mSeries.moveContentCacheToDrive(controller.activeDrivePath) }
+                        } label: {
+                            Label("Move Cache to Drive (\(controller.activeDrivePath))", systemImage: "externaldrive.fill")
+                        }
+                        .disabled(mSeries.isUpdatingContentCache)
+
+                        Button(role: .destructive) {
+                            Task { await mSeries.flushSharedContentCache() }
+                        } label: {
+                            Label("Flush Shared Cache", systemImage: "trash")
+                        }
+                        .disabled(mSeries.isUpdatingContentCache)
+
+                        Divider()
+
+                        Button {
+                            mSeries.openInternetSharingSettings()
+                        } label: {
+                            Label("Open Internet Sharing Settings…", systemImage: "gear")
+                        }
                     } label: {
-                        Label("Internet Sharing Settings", systemImage: "gear")
+                        Label("Cache Tools", systemImage: "ellipsis.circle")
                     }
-                    .buttonStyle(.bordered)
+                    .controlSize(.small)
 
                     Button {
                         Task { await mSeries.refreshContentCacheStatus() }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
+                    .controlSize(.small)
                     .disabled(mSeries.isUpdatingContentCache)
+                    .help("Refresh Content Caching status")
                 }
             }
             .padding(4)
@@ -2040,39 +2025,43 @@ struct AppleSiliconRestoreView: View {
 
     private var withoutDFUWorkflowACard: some View {
         GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Use this when the M-Series Mac already boots into macOS and you want a 100% clean factory 'Hello' screen in ~2 minutes without reinstalling the OS.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                stepLine("1", "On the target M-Series Mac, open System Settings → General → Transfer or Reset.")
-                stepLine("2", "Click 'Erase All Content and Settings' and authenticate with the admin password.")
-                stepLine("3", "Apple's hardware Secure Enclave destroys the APFS encryption keys, keeps the Sealed System Volume intact, and reboots cleanly straight to the 'Hello' Setup Assistant.")
+            DisclosureGroup(isExpanded: $showWorkflowA) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Divider().padding(.vertical, 2)
+                    Text("Use when the M-Series Mac already boots into macOS and you want a clean factory 'Hello' screen in ~2 minutes without reinstalling macOS.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    stepLine("1", "On the target M-Series Mac, open System Settings → General → Transfer or Reset.")
+                    stepLine("2", "Click 'Erase All Content and Settings' and authenticate with the admin password.")
+                    stepLine("3", "Secure Enclave destroys encryption keys, keeps the Sealed System Volume intact, and reboots cleanly to 'Hello'.")
+                }
+            } label: {
+                Label("Guide A — Instant Clean Wipe to 'Hello' (Bootable M-Series Mac)", systemImage: "sparkles")
+                    .font(.subheadline.weight(.semibold))
             }
             .padding(4)
-        } label: {
-            Label("Workflow A — Instant Clean Wipe to 'Hello' Screen (Bootable M-Series Mac)", systemImage: "sparkles")
-                .font(.headline)
         }
     }
 
     private var withoutDFUWorkflowBCard: some View {
         GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Use this when you want a fresh clean macOS installation without DFU mode, without a USB stick, and without a .app installer — accelerated by the Host OS Cache Accelerator above.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                stepLine("1", "On THIS Host Mac: Click 'Start Content Caching' and 'Fix Thunderbolt Bridge NAT' above, then open Internet Sharing Settings and share your internet connection to 'Thunderbolt Bridge'.")
-                stepLine("2", "Connect a USB-C / Thunderbolt cable between this Host Mac and the Target M-Series Mac.")
-                stepLine("3", "Power off the Target Mac, then press & HOLD the Power button until 'Loading startup options' appears → click Options → Continue.")
-                stepLine("4", "To wipe a locked/previous-owner Mac cleanly: In the menu bar click Recovery Assistant → Erase Mac… → Erase Mac (reboots cleanly to Recovery).")
-                stepLine("5", "Click 'Reinstall macOS' — the Target Mac automatically discovers this Host's Content Cache over Thunderbolt Bridge and downloads macOS locally at high speed, finishing at the clean 'Hello' screen.")
+            DisclosureGroup(isExpanded: $showWorkflowB) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Divider().padding(.vertical, 2)
+                    Text("Clean macOS reinstall without DFU, USB, or .app installer — accelerated by Host Content Caching above.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    stepLine("1", "Start Content Caching & Fix Bridge NAT above, then share your internet to 'Thunderbolt Bridge' in Internet Sharing Settings.")
+                    stepLine("2", "Connect a USB-C / Thunderbolt cable between Host and Target M-Series Mac.")
+                    stepLine("3", "Power off Target Mac, then press & HOLD Power until 'Loading startup options' → Options → Continue.")
+                    stepLine("4", "Optional wipe: Menu bar → Recovery Assistant → Erase Mac… → Erase Mac.")
+                    stepLine("5", "Click 'Reinstall macOS' — downloads locally over Thunderbolt Bridge at high speed and finishes at 'Hello'.")
+                }
+            } label: {
+                Label("Guide B — Clean macOS Reinstall via Recovery + Host Cache (No DFU)", systemImage: "arrow.down.circle.fill")
+                    .font(.subheadline.weight(.semibold))
             }
             .padding(4)
-        } label: {
-            Label("Workflow B — Clean macOS Reinstall via Recovery + Host OS Cache (No DFU)", systemImage: "arrow.down.circle.fill")
-                .font(.headline)
         }
     }
 

@@ -28,6 +28,20 @@ struct AuditHistoryView: View {
         )
     }
 
+    private var hasActiveFilters: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || statusFilter != .all
+            || modeFilter != .all
+            || dateFilter != .allTime
+    }
+
+    private func resetFilters() {
+        searchText = ""
+        statusFilter = .all
+        modeFilter = .all
+        dateFilter = .allTime
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             kpiStrip
@@ -39,19 +53,19 @@ struct AuditHistoryView: View {
 
                 Picker("Mode", selection: $modeFilter) {
                     ForEach(AuditModeFilter.allCases) { f in
-                        Text(f.rawValue).tag(f)
+                        Text("Mode: \(f.rawValue)").tag(f)
                     }
                 }
                 .labelsHidden()
-                .frame(width: 142)
+                .frame(width: 155)
 
                 Picker("Status", selection: $statusFilter) {
                     ForEach(AuditStatusFilter.allCases) { f in
-                        Text(f.rawValue).tag(f)
+                        Text("Status: \(f.rawValue)").tag(f)
                     }
                 }
                 .labelsHidden()
-                .frame(width: 96)
+                .frame(width: 122)
 
                 Picker("Date", selection: $dateFilter) {
                     ForEach(AuditDateFilter.allCases) { f in
@@ -60,19 +74,33 @@ struct AuditHistoryView: View {
                 }
                 .labelsHidden()
                 .frame(width: 118)
+
+                if hasActiveFilters {
+                    Button("Reset") {
+                        resetFilters()
+                    }
+                    .controlSize(.small)
+                }
             }
             .padding(.horizontal, 20)
 
             if filteredEntries.isEmpty {
-                ContentUnavailableView(
-                    controller.auditEntries.isEmpty ? "No Audit Logs Yet" : "No Matching Audit Records",
-                    systemImage: "list.bullet.clipboard",
-                    description: Text(
-                        controller.auditEntries.isEmpty
-                            ? "Restore and Backup QC records logged by Target Disk Mode, Recovery Mode, or ASR Backup will appear here from \(controller.activeDrivePath)/logs/restore_history.csv."
-                            : "Try clearing the search text or mode/status/date filters."
+                ContentUnavailableView {
+                    Label(
+                        controller.auditEntries.isEmpty ? "No Audit Logs Yet" : "No Matching Audit Records",
+                        systemImage: "list.bullet.clipboard"
                     )
-                )
+                } description: {
+                    Text(
+                        controller.auditEntries.isEmpty
+                            ? "Restore and Backup QC records logged by Target Disk Mode, Intel T2 DFU, Apple Silicon DFU, or ASR Backup will appear here from \(controller.activeDrivePath)/logs/restore_history.csv."
+                            : "No audit records match your current search or filter settings."
+                    )
+                } actions: {
+                    if hasActiveFilters {
+                        Button("Reset Filters") { resetFilters() }
+                    }
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(filteredEntries) { entry in
@@ -82,13 +110,7 @@ struct AuditHistoryView: View {
                                 .foregroundStyle(entry.isSuccess ? .green : .red)
                             Text("\(entry.modelID) — \(entry.modelName)")
                                 .font(.subheadline.bold())
-                            Text(entry.mode.uppercased())
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(modeTint(for: entry.mode).opacity(0.16))
-                                .foregroundStyle(modeTint(for: entry.mode))
-                                .clipShape(Capsule())
+                            StatusPill(text: entry.mode.uppercased(), color: modeTint(for: entry.mode))
                             Spacer()
                             Text(entry.timestamp)
                                 .font(.caption.monospacedDigit())
@@ -102,20 +124,16 @@ struct AuditHistoryView: View {
                             .help("Export printable 1-page PDF Quality Control Certificate")
                         }
 
-                        HStack(spacing: 14) {
-                            Text("Serial: \(entry.serial)")
-                            Text("Image: \(entry.image)")
-                            Text("Duration: \(entry.formattedDuration)")
-                            Text("SMART: \(entry.smart)")
-                            Text("Battery: \(entry.batteryCycles)")
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        Text("Serial: \(entry.serial)  •  Image: \(entry.image)  •  Duration: \(entry.formattedDuration)  •  SMART: \(entry.smart)  •  Battery: \(entry.batteryCycles)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
 
                         if !entry.notes.isEmpty {
                             Text("Notes: \(entry.notes)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
                         }
                     }
                     .padding(.vertical, 4)
@@ -186,7 +204,7 @@ struct AuditHistoryView: View {
             kpiTile(
                 title: "Avg Duration",
                 value: stats.totalCount > 0 ? stats.formattedAverageDuration : "—",
-                subtitle: "Per Intel Mac operation",
+                subtitle: "Per completed operation",
                 icon: "timer",
                 tint: .teal
             )
@@ -211,6 +229,6 @@ struct AuditHistoryView: View {
         }
         .padding(10)
         .background(.quaternary.opacity(0.35))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
     }
 }

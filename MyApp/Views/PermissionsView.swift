@@ -9,6 +9,10 @@ import SwiftUI
 
 struct PermissionsView: View {
     @Bindable var controller: AppController
+    @AppStorage("yesrb.usbAccessoriesConfirmed") private var usbAccessoriesConfirmed: Bool = false
+    @State private var showRevokeConfirm: Bool = false
+    @State private var isRefreshingPermissions: Bool = false
+    @State private var showBenchChecklist: Bool = false
 
     private var summary: (granted: Int, total: Int) {
         PermissionManagerService.computeReadinessSummary(items: controller.managedPermissions)
@@ -20,24 +24,17 @@ struct PermissionsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 16) {
                 readinessHeaderCard
                 oneTimeZeroPromptCard
 
                 if let msg = controller.permissionStatusMessage {
-                    HStack(spacing: 8) {
-                        Image(systemName: "info.circle.fill")
-                            .foregroundStyle(.blue)
-                        Text(msg)
-                            .font(.callout)
-                        Spacer()
-                        Button("Dismiss") { controller.permissionStatusMessage = nil }
-                            .buttonStyle(.borderless)
-                            .font(.caption)
-                    }
-                    .padding(10)
-                    .background(Color.blue.opacity(0.1))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    InlineNoticeBar(
+                        icon: "info.circle.fill",
+                        message: msg,
+                        tone: .info,
+                        onDismiss: { controller.permissionStatusMessage = nil }
+                    )
                 }
 
                 VStack(spacing: 10) {
@@ -60,11 +57,35 @@ struct PermissionsView: View {
                 }
 
                 Button {
-                    Task { await controller.refreshPermissions() }
+                    Task {
+                        isRefreshingPermissions = true
+                        await controller.refreshPermissions()
+                        isRefreshingPermissions = false
+                    }
                 } label: {
-                    Label("Re-Check All", systemImage: "arrow.clockwise")
+                    if isRefreshingPermissions {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.small)
+                            Text("Checking…")
+                        }
+                    } else {
+                        Label("Re-Check All", systemImage: "arrow.clockwise")
+                    }
                 }
+                .disabled(isRefreshingPermissions)
             }
+        }
+        .confirmationDialog(
+            "Revoke One-Time Zero-Prompt Access?",
+            isPresented: $showRevokeConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Revoke Root Runner", role: .destructive) {
+                Task { await controller.revokeZeroPromptAccess() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removes the root-owned helper rule. Future backups, restores, and boot repairs will prompt for your macOS administrator password each time.")
         }
         .task {
             await controller.refreshPermissions()
@@ -118,18 +139,15 @@ struct PermissionsView: View {
                         HStack(spacing: 8) {
                             Text("One-Time Zero-Prompt Access")
                                 .font(.headline)
-                            Text(active ? "ACTIVE — ZERO PROMPTS" : "NOT ENABLED")
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background((active ? Color.green : Color.orange).opacity(0.16))
-                                .foregroundStyle(active ? .green : .orange)
-                                .clipShape(Capsule())
+                            StatusPill(
+                                text: active ? "ACTIVE — ZERO PROMPTS" : "NOT ENABLED",
+                                color: active ? .green : .orange
+                            )
                         }
                         Text(
                             active
-                            ? "All TDM restores, backups, EFI Boot repairs, VDM DFU restarts, and Content Cache actions run silently with zero password prompts while keeping Full Disk Access."
-                            : "Enter your macOS admin password ONCE to install our root-owned, visudo-validated whitelisted runner. You will never be prompted for a password during backup or restore again."
+                            ? "All TDM restores, backups, EFI Boot repairs, VDM DFU restarts, and Content Cache actions run silently with zero password prompts."
+                            : "Enter your macOS admin password ONCE to install our root-owned, visudo-validated whitelisted runner."
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -137,7 +155,7 @@ struct PermissionsView: View {
                     Spacer()
                     if active {
                         Button(role: .destructive) {
-                            Task { await controller.revokeZeroPromptAccess() }
+                            showRevokeConfirm = true
                         } label: {
                             Label(controller.isConfiguringZeroPrompt ? "Revoking…" : "Revoke Access", systemImage: "xmark.shield")
                         }
@@ -158,31 +176,36 @@ struct PermissionsView: View {
 
                 Divider()
 
-                HStack(spacing: 16) {
+                HStack(spacing: 12) {
                     setupStepBadge(
                         step: "1",
                         title: "Full Disk Access",
                         done: fdaGranted,
-                        actionTitle: "Open Settings"
+                        actionTitle: fdaGranted ? nil : "Open Settings",
+                        doneLabel: "Granted"
                     ) {
                         controller.openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
                     }
+
                     setupStepBadge(
                         step: "2",
                         title: "Zero-Prompt Root",
                         done: active,
-                        actionTitle: active ? "Verified" : "Enable Now"
+                        actionTitle: active ? nil : "Enable Now",
+                        doneLabel: "Verified Active"
                     ) {
-                        if !active {
-                            Task { await controller.enableZeroPromptAccess() }
-                        }
+                        Task { await controller.enableZeroPromptAccess() }
                     }
+
                     setupStepBadge(
                         step: "3",
                         title: "USB Accessories: Always",
-                        done: false,
-                        actionTitle: "Verify in Privacy Settings"
+                        done: usbAccessoriesConfirmed,
+                        actionTitle: usbAccessoriesConfirmed ? "Open Settings" : "Open & Mark Set",
+                        doneLabel: nil,
+                        isAdvisory: !usbAccessoriesConfirmed
                     ) {
+                        usbAccessoriesConfirmed = true
                         controller.openPrivacyAndSecuritySettings()
                     }
                 }
@@ -195,13 +218,16 @@ struct PermissionsView: View {
         step: String,
         title: String,
         done: Bool,
-        actionTitle: String,
+        actionTitle: String?,
+        doneLabel: String?,
+        isAdvisory: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
-        HStack(spacing: 8) {
+        let accent: Color = done ? .green : (isAdvisory ? .blue : .orange)
+        return HStack(spacing: 8) {
             ZStack {
                 Circle()
-                    .fill(done ? Color.green.opacity(0.2) : Color.orange.opacity(0.18))
+                    .fill(accent.opacity(0.18))
                     .frame(width: 24, height: 24)
                 if done {
                     Image(systemName: "checkmark")
@@ -210,21 +236,28 @@ struct PermissionsView: View {
                 } else {
                     Text(step)
                         .font(.caption.bold())
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(accent)
                 }
             }
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
                     .font(.caption.bold())
-                Button(actionTitle, action: action)
-                    .buttonStyle(.link)
-                    .font(.caption2)
+                    .lineLimit(1)
+                if let actionTitle {
+                    Button(actionTitle, action: action)
+                        .buttonStyle(.link)
+                        .font(.caption2)
+                } else if let doneLabel {
+                    Text(doneLabel)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.green)
+                }
             }
             Spacer(minLength: 0)
         }
         .padding(8)
         .background(.quaternary.opacity(0.35))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
     }
 
     private func permissionCard(for item: ManagedPermissionItem) -> some View {
@@ -238,13 +271,7 @@ struct PermissionsView: View {
                 HStack(spacing: 8) {
                     Text(item.title)
                         .font(.subheadline.bold())
-                    Text(item.state.rawValue)
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(color(for: item.state).opacity(0.16))
-                        .foregroundStyle(color(for: item.state))
-                        .clipShape(Capsule())
+                    StatusPill(text: item.state.rawValue, color: color(for: item.state))
                 }
                 Text(item.subtitle)
                     .font(.caption)
@@ -311,20 +338,26 @@ struct PermissionsView: View {
         }
         .padding(12)
         .background(.quaternary.opacity(0.35))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
     }
 
     private var usbAndFdaGuidanceCard: some View {
-        GroupBox("One-Time Bench Setup Checklist") {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("1. Full Disk Access: Click 'Open Settings' above, drag 'Yes Restore & Backup.app' into Full Disk Access, and toggle ON (one time only).")
-                Text("2. Zero-Prompt Root Access: Click 'Enable One-Time Access' above once. We install a root-owned whitelisted runner at /Library/PrivilegedHelperTools/com.muzammal.yes-restore-backup.runner with a visudo-validated rule — revoke anytime in 1 click.")
-                Text("3. Zero USB Popups (Apple Silicon Host): In System Settings → Privacy & Security → 'Allow accessories to connect', choose 'Always' so plugging in target Macs never shows a macOS 'Allow accessory?' popup.")
+        GroupBox {
+            DisclosureGroup(isExpanded: $showBenchChecklist) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("• Full Disk Access: Click 'Open Settings', drag 'Yes Restore & Backup.app' into Full Disk Access, and toggle ON (one time only).")
+                    Text("• Zero-Prompt Root Runner: Installed at /Library/PrivilegedHelperTools/com.muzammal.yes-restore-backup.runner with a visudo-validated rule — revoke anytime in 1 click.")
+                    Text("• Apple Silicon Host USB Accessories: In Privacy & Security → 'Allow accessories to connect', choose 'Always' so plugging in target Macs never pauses on an approval prompt.")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 6)
+            } label: {
+                Label("How One-Time Bench Permissions Work", systemImage: "questionmark.circle")
+                    .font(.subheadline.weight(.semibold))
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(6)
+            .padding(4)
         }
     }
 
@@ -340,7 +373,7 @@ struct PermissionsView: View {
     private func color(for state: PermissionGrantState) -> Color {
         switch state {
         case .granted: return .green
-        case .notDetermined: return .blue
+        case .notDetermined: return .secondary
         case .actionRequired: return .orange
         case .unavailable: return .secondary
         }

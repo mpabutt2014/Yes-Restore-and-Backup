@@ -119,6 +119,38 @@ nonisolated enum ConsoleFormatting {
         }
         return lines.filter { matches(line: $0.text, filter: filter, searchText: searchText) }
     }
+
+    static func lineColor(for text: String, darkTheme: Bool, accentColor: Color = .blue) -> Color {
+        let sev = severity(for: text)
+        if darkTheme {
+            switch sev {
+            case .error: return Color(red: 1.0, green: 0.42, blue: 0.42)
+            case .warning: return Color(red: 1.0, green: 0.74, blue: 0.30)
+            case .success: return Color(red: 0.35, green: 0.90, blue: 0.52)
+            case .milestone: return Color(red: 0.42, green: 0.76, blue: 1.0)
+            case .info: return TerminalTheme.darkForeground
+            }
+        } else {
+            switch sev {
+            case .error: return .red
+            case .warning: return .orange
+            case .success: return .green
+            case .milestone: return accentColor
+            case .info: return .primary
+            }
+        }
+    }
+
+    static func lineWeight(for text: String) -> Font.Weight {
+        switch severity(for: text) {
+        case .error, .milestone, .success:
+            return .semibold
+        case .warning:
+            return .medium
+        case .info:
+            return .regular
+        }
+    }
 }
 
 // MARK: - Shared Bench-Readable Live Console Surface (Intel + Apple Silicon)
@@ -139,6 +171,7 @@ struct ConsoleTerminalView: View {
     let completedAt: Date?
     let accentColor: Color
     let showAwakeBadge: Bool
+    let showProgressHero: Bool
     let savedLogsCount: Int?
     let onOpenSavedLogs: (() -> Void)?
     let onCancel: (() -> Void)?
@@ -154,7 +187,9 @@ struct ConsoleTerminalView: View {
     @State private var searchText: String = ""
     @State private var showRawOutput: Bool = false
     @State private var showingPopOutSheet: Bool = false
+    @State private var showingDisplayPopover: Bool = false
     @State private var copiedConfirmation: Bool = false
+    @State private var exportedConfirmation: Bool = false
     @State private var scrollToBottomTrigger: Int = 0
 
     init(
@@ -173,6 +208,7 @@ struct ConsoleTerminalView: View {
         completedAt: Date? = nil,
         accentColor: Color = .blue,
         showAwakeBadge: Bool = false,
+        showProgressHero: Bool = true,
         savedLogsCount: Int? = nil,
         onOpenSavedLogs: (() -> Void)? = nil,
         onCancel: (() -> Void)? = nil,
@@ -194,6 +230,7 @@ struct ConsoleTerminalView: View {
         self.completedAt = completedAt
         self.accentColor = accentColor
         self.showAwakeBadge = showAwakeBadge
+        self.showProgressHero = showProgressHero
         self.savedLogsCount = savedLogsCount
         self.onOpenSavedLogs = onOpenSavedLogs
         self.onCancel = onCancel
@@ -212,6 +249,10 @@ struct ConsoleTerminalView: View {
         return lines
     }
 
+    private var isFilterActive: Bool {
+        logFilter != .all || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var displayedLines: [ConsoleLine] {
         ConsoleFormatting.filteredLines(activeSourceLines, filter: logFilter, searchText: searchText)
     }
@@ -223,19 +264,19 @@ struct ConsoleTerminalView: View {
         }
     }
 
-    private var showProgressHero: Bool {
-        isRunning || resultMessage != nil || progress > 0
+    private var shouldRenderProgressHero: Bool {
+        showProgressHero && (isRunning || resultMessage != nil || progress > 0)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             headerBar
 
-            if showProgressHero {
+            if shouldRenderProgressHero {
                 activeStepHeroBanner
             }
 
-            controlsToolbar
+            controlsToolbar(isPoppedOut: false)
 
             terminalScrollBox(minHeight: heightMode.minHeight, maxHeight: heightMode.maxHeight)
         }
@@ -263,17 +304,11 @@ struct ConsoleTerminalView: View {
             }
 
             if isDryRun && (isRunning || !activeSourceLines.isEmpty) {
-                badgePill("DRY-RUN", color: .orange)
+                StatusPill(text: "DRY-RUN", tint: .orange)
             }
 
             if showAwakeBadge {
-                Label("Awake", systemImage: "bolt.shield.fill")
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.green.opacity(0.18))
-                    .foregroundStyle(.green)
-                    .clipShape(Capsule())
+                StatusPill(text: "Awake", icon: "bolt.shield.fill", tint: .green)
                     .help("Host Mac sleep is automatically prevented via IOKit while jobs are running.")
             }
 
@@ -292,18 +327,22 @@ struct ConsoleTerminalView: View {
                     onOpenSavedLogs()
                 } label: {
                     if let savedLogsCount {
-                        Label("Saved Logs (\(savedLogsCount))", systemImage: "clock.arrow.circlepath")
+                        Label("Logs (\(savedLogsCount))", systemImage: "clock.arrow.circlepath")
                     } else {
                         Label("Saved Logs", systemImage: "clock.arrow.circlepath")
                     }
                 }
                 .controlSize(.small)
+                .help("Browse archived job logs")
             }
 
             Button {
-                copyConsoleToPasteboard()
+                copyConsoleToPasteboard(filteredOnly: isFilterActive)
             } label: {
-                Label(copiedConfirmation ? "Copied!" : "Copy", systemImage: copiedConfirmation ? "checkmark" : "doc.on.doc")
+                Label(
+                    copiedConfirmation ? "Copied!" : (isFilterActive ? "Copy Filtered" : "Copy"),
+                    systemImage: copiedConfirmation ? "checkmark" : "doc.on.doc"
+                )
             }
             .controlSize(.small)
             .disabled(activeSourceLines.isEmpty)
@@ -311,7 +350,7 @@ struct ConsoleTerminalView: View {
             Button {
                 exportConsoleToFile()
             } label: {
-                Label("Export", systemImage: "square.and.arrow.up")
+                Label(exportedConfirmation ? "Saved!" : "Export", systemImage: exportedConfirmation ? "checkmark" : "square.and.arrow.up")
             }
             .controlSize(.small)
             .disabled(activeSourceLines.isEmpty)
@@ -334,7 +373,7 @@ struct ConsoleTerminalView: View {
             let statusHeadline = isRunning
                 ? (currentStep.isEmpty ? "Working…" : currentStep)
                 : (resultMessage ?? (currentStep.isEmpty ? "Completed" : currentStep))
-            let pctInt = Int(max(0, min(1.0, progress)) * 100)
+            let pctInt = Int((max(0, min(1.0, progress)) * 100.0).rounded())
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -352,13 +391,22 @@ struct ConsoleTerminalView: View {
 
                     Spacer()
 
-                    if let elapsed = formattedElapsed(now: context.date) {
+                    if let elapsed = OperationStageMapper.formatElapsed(
+                        startedAt: startedAt,
+                        completedAt: isRunning ? nil : completedAt,
+                        now: context.date
+                    ) {
                         Label(elapsed, systemImage: "timer")
                             .font(.system(size: 13, weight: .medium, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
 
-                    if let eta = formattedETA(now: context.date) {
+                    if let eta = OperationStageMapper.formatETA(
+                        startedAt: startedAt,
+                        progress: progress,
+                        isRunning: isRunning,
+                        now: context.date
+                    ) {
                         Text("• \(eta)")
                             .font(.system(size: 13, weight: .semibold, design: .monospaced))
                             .foregroundStyle(accentColor)
@@ -375,49 +423,18 @@ struct ConsoleTerminalView: View {
             }
             .padding(10)
             .background(heroTint.opacity(0.08))
-            .clipShape(RoundedRectangle(cornerRadius: 9))
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 9)
+                RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
                     .stroke(heroTint.opacity(0.25), lineWidth: 1)
             )
         }
     }
 
-    // MARK: - Font Zoom, Theme, Filter, Height & Pop-Out Toolbar
+    // MARK: - Compact, Non-Overflowing Console Toolbar
 
-    private var controlsToolbar: some View {
+    private func controlsToolbar(isPoppedOut: Bool) -> some View {
         HStack(spacing: 8) {
-            // Font size zoom controls
-            HStack(spacing: 3) {
-                Button {
-                    storedFontSize = ConsoleFormatting.clampedFontSize(fontSize - ConsoleFormatting.fontStep)
-                } label: {
-                    Text("A−")
-                        .font(.caption.bold())
-                }
-                .controlSize(.small)
-                .disabled(fontSize <= ConsoleFormatting.minFontSize)
-                .help("Decrease console font size")
-
-                Text("\(Int(fontSize)) pt")
-                    .font(.caption.monospacedDigit().weight(.semibold))
-                    .frame(minWidth: 34)
-                    .foregroundStyle(.secondary)
-
-                Button {
-                    storedFontSize = ConsoleFormatting.clampedFontSize(fontSize + ConsoleFormatting.fontStep)
-                } label: {
-                    Text("A+")
-                        .font(.caption.bold())
-                }
-                .controlSize(.small)
-                .disabled(fontSize >= ConsoleFormatting.maxFontSize)
-                .help("Increase console font size")
-            }
-
-            Divider().frame(height: 16)
-
-            // Filter picker
             Picker("Filter", selection: $logFilter) {
                 ForEach(ConsoleLogFilter.allCases) { f in
                     if f == .warningsAndErrors && errorAndWarnCount > 0 {
@@ -430,24 +447,40 @@ struct ConsoleTerminalView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .controlSize(.small)
-            .frame(maxWidth: 280)
+            .frame(maxWidth: 265)
 
-            // Inline search
-            TextField("Filter text…", text: $searchText)
-                .textFieldStyle(.roundedBorder)
-                .controlSize(.small)
-                .frame(minWidth: 110, maxWidth: 170)
+            HStack(spacing: 4) {
+                TextField("Filter log…", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .frame(minWidth: 110, maxWidth: 175)
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear search filter")
+                }
+            }
+
+            if isFilterActive && !activeSourceLines.isEmpty {
+                Text("\(displayedLines.count)/\(activeSourceLines.count)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
 
             if let rawLines, !rawLines.isEmpty {
                 Toggle("Raw", isOn: $showRawOutput)
                     .toggleStyle(.checkbox)
                     .controlSize(.small)
-                    .help("Show untouched raw cfgutil output instead of clean formatted milestones.")
+                    .help("Show untouched raw cfgutil output instead of formatted milestones.")
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            // Auto-scroll toggle
             Button {
                 autoScrollEnabled.toggle()
                 if autoScrollEnabled {
@@ -455,7 +488,7 @@ struct ConsoleTerminalView: View {
                 }
             } label: {
                 Label(
-                    autoScrollEnabled ? "Auto-Scroll" : "Paused",
+                    autoScrollEnabled ? "Follow" : "Paused",
                     systemImage: autoScrollEnabled ? "arrow.down.to.line.circle.fill" : "pause.circle"
                 )
             }
@@ -473,41 +506,80 @@ struct ConsoleTerminalView: View {
                 .help("Jump to latest line")
             }
 
-            // Theme toggle
             Button {
-                useDarkTerminal.toggle()
+                showingDisplayPopover.toggle()
             } label: {
-                Image(systemName: useDarkTerminal ? "moon.fill" : "sun.max.fill")
+                Image(systemName: "textformat.size")
             }
             .controlSize(.small)
-            .help(useDarkTerminal ? "Dark High-Contrast Terminal (click for System theme)" : "System Terminal Theme (click for Dark High-Contrast)")
+            .help("Console display options (font size, theme\(isPoppedOut ? "" : ", height"))")
+            .popover(isPresented: $showingDisplayPopover, arrowEdge: .bottom) {
+                displayOptionsPopover(isPoppedOut: isPoppedOut)
+            }
 
-            // Height toggle
-            Button {
-                heightMode = (heightMode == .standard) ? .tall : .standard
-            } label: {
-                Image(systemName: heightMode == .standard ? "arrow.up.and.down.text.horizontal" : "rectangle.compress.vertical")
+            if !isPoppedOut {
+                Button {
+                    showingPopOutSheet = true
+                } label: {
+                    Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
+                }
+                .controlSize(.small)
+                .help("Open full-height live console view")
             }
-            .controlSize(.small)
-            .help(heightMode == .standard ? "Expand console height" : "Return to standard height")
-
-            // Pop-out large sheet
-            Button {
-                showingPopOutSheet = true
-            } label: {
-                Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
-            }
-            .controlSize(.small)
-            .help("Open full-height live console view")
         }
+    }
+
+    private func displayOptionsPopover(isPoppedOut: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Console Display")
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 8) {
+                Text("Font Size")
+                    .font(.caption)
+                Spacer()
+                Button("A−") {
+                    storedFontSize = ConsoleFormatting.clampedFontSize(fontSize - ConsoleFormatting.fontStep)
+                }
+                .controlSize(.small)
+                .disabled(fontSize <= ConsoleFormatting.minFontSize)
+
+                Text("\(Int(fontSize)) pt")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .frame(minWidth: 34)
+
+                Button("A+") {
+                    storedFontSize = ConsoleFormatting.clampedFontSize(fontSize + ConsoleFormatting.fontStep)
+                }
+                .controlSize(.small)
+                .disabled(fontSize >= ConsoleFormatting.maxFontSize)
+            }
+
+            Toggle("Dark High-Contrast Theme", isOn: $useDarkTerminal)
+                .font(.caption)
+                .controlSize(.small)
+
+            if !isPoppedOut {
+                Picker("Height", selection: $heightMode) {
+                    ForEach(ConsoleHeightMode.allCases, id: \.self) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+            }
+        }
+        .padding(12)
+        .frame(width: 230)
     }
 
     // MARK: - Terminal Output ScrollView
 
     private func terminalScrollBox(minHeight: CGFloat, maxHeight: CGFloat) -> some View {
         let terminalBg: Color = useDarkTerminal
-            ? Color(red: 0.067, green: 0.078, blue: 0.094) // #111418 crisp dark terminal
-            : Color(nsColor: .textBackgroundColor)
+            ? TerminalTheme.darkBackground
+            : TerminalTheme.lightBackground
         let borderColor: Color = useDarkTerminal
             ? Color.white.opacity(0.14)
             : Color.secondary.opacity(0.28)
@@ -523,8 +595,8 @@ struct ConsoleTerminalView: View {
                     } else {
                         ForEach(displayedLines) { line in
                             Text(line.text)
-                                .font(.system(size: fontSize, weight: lineWeight(for: line.text), design: .monospaced))
-                                .foregroundStyle(lineColor(for: line.text))
+                                .font(.system(size: fontSize, weight: ConsoleFormatting.lineWeight(for: line.text), design: .monospaced))
+                                .foregroundStyle(ConsoleFormatting.lineColor(for: line.text, darkTheme: useDarkTerminal, accentColor: accentColor))
                                 .lineSpacing(3)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -536,9 +608,9 @@ struct ConsoleTerminalView: View {
             }
             .frame(minHeight: minHeight, maxHeight: maxHeight)
             .background(terminalBg)
-            .clipShape(RoundedRectangle(cornerRadius: 9))
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 9)
+                RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
                     .stroke(borderColor, lineWidth: 1)
             )
             .onChange(of: displayedLines.last?.id) { _, lastID in
@@ -566,15 +638,21 @@ struct ConsoleTerminalView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                if isRunning, let onCancel {
+                    Button(isCancelling ? "Cancelling…" : "Cancel", role: .destructive) {
+                        onCancel()
+                    }
+                    .disabled(isCancelling)
+                }
                 Button {
-                    copyConsoleToPasteboard()
+                    copyConsoleToPasteboard(filteredOnly: false)
                 } label: {
-                    Label(copiedConfirmation ? "Copied!" : "Copy All", systemImage: "doc.on.doc")
+                    Label(copiedConfirmation ? "Copied!" : "Copy All", systemImage: copiedConfirmation ? "checkmark" : "doc.on.doc")
                 }
                 Button {
                     exportConsoleToFile()
                 } label: {
-                    Label("Export .log", systemImage: "square.and.arrow.up")
+                    Label(exportedConfirmation ? "Saved!" : "Export .log", systemImage: exportedConfirmation ? "checkmark" : "square.and.arrow.up")
                 }
                 Button("Close") {
                     showingPopOutSheet = false
@@ -582,11 +660,11 @@ struct ConsoleTerminalView: View {
                 .keyboardShortcut(.cancelAction)
             }
 
-            if showProgressHero {
+            if isRunning || resultMessage != nil || progress > 0 {
                 activeStepHeroBanner
             }
 
-            controlsToolbar
+            controlsToolbar(isPoppedOut: true)
 
             terminalScrollBox(minHeight: 460, maxHeight: .infinity)
         }
@@ -594,60 +672,11 @@ struct ConsoleTerminalView: View {
         .frame(minWidth: 900, minHeight: 640)
     }
 
-    // MARK: - Color, Weight, Timing & Actions
+    // MARK: - Actions
 
-    private func lineWeight(for text: String) -> Font.Weight {
-        switch ConsoleFormatting.severity(for: text) {
-        case .error, .milestone, .success:
-            return .semibold
-        case .warning:
-            return .medium
-        case .info:
-            return .regular
-        }
-    }
-
-    private func lineColor(for text: String) -> Color {
-        let sev = ConsoleFormatting.severity(for: text)
-        if useDarkTerminal {
-            switch sev {
-            case .error: return Color(red: 1.0, green: 0.42, blue: 0.42)       // crisp coral red
-            case .warning: return Color(red: 1.0, green: 0.74, blue: 0.30)     // bright amber
-            case .success: return Color(red: 0.35, green: 0.90, blue: 0.52)    // vivid green
-            case .milestone: return Color(red: 0.42, green: 0.76, blue: 1.0)   // sky blue
-            case .info: return Color(red: 0.91, green: 0.93, blue: 0.96)       // soft crisp white
-            }
-        } else {
-            switch sev {
-            case .error: return .red
-            case .warning: return .orange
-            case .success: return .green
-            case .milestone: return accentColor
-            case .info: return .primary
-            }
-        }
-    }
-
-    private func formattedElapsed(now: Date) -> String? {
-        guard let startedAt else { return nil }
-        let end = isRunning ? now : (completedAt ?? now)
-        let seconds = max(0, Int(end.timeIntervalSince(startedAt)))
-        return String(format: "%dm %02ds", seconds / 60, seconds % 60)
-    }
-
-    private func formattedETA(now: Date) -> String? {
-        guard isRunning, let startedAt, progress >= 0.06, progress < 0.99 else { return nil }
-        let elapsed = now.timeIntervalSince(startedAt)
-        guard elapsed >= 4 else { return nil }
-        let remaining = max(1, Int((elapsed / progress) - elapsed))
-        if remaining >= 3600 {
-            return String(format: "~%dh %dm left", remaining / 3600, (remaining % 3600) / 60)
-        }
-        return String(format: "~%dm %02ds left", remaining / 60, remaining % 60)
-    }
-
-    private func copyConsoleToPasteboard() {
-        let fullText = activeSourceLines.map(\.text).joined(separator: "\n")
+    private func copyConsoleToPasteboard(filteredOnly: Bool) {
+        let source = filteredOnly ? displayedLines : activeSourceLines
+        let fullText = source.map(\.text).joined(separator: "\n")
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(fullText, forType: .string)
         copiedConfirmation = true
@@ -669,17 +698,13 @@ struct ConsoleTerminalView: View {
         panel.nameFieldStringValue = "\(slug.isEmpty ? "YesRestoreBackup" : slug)_console.log"
         if panel.runModal() == .OK, let dest = panel.url {
             let fullText = activeSourceLines.map(\.text).joined(separator: "\n") + "\n"
-            try? fullText.write(to: dest, atomically: true, encoding: .utf8)
+            if (try? fullText.write(to: dest, atomically: true, encoding: .utf8)) != nil {
+                exportedConfirmation = true
+                Task {
+                    try? await Task.sleep(for: .seconds(1.8))
+                    exportedConfirmation = false
+                }
+            }
         }
-    }
-
-    private func badgePill(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.caption2.bold())
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.2))
-            .foregroundStyle(color)
-            .clipShape(Capsule())
     }
 }

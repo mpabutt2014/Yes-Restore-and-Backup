@@ -18,6 +18,8 @@ private enum DashboardActiveSheet: String, Identifiable {
 
 struct DashboardView: View {
     @Bindable var controller: AppController
+    @State private var showPreflightDetails = false
+    @State private var consoleExpandTrigger = 0
 
     private var activeSheetBinding: Binding<DashboardActiveSheet?> {
         Binding(
@@ -37,21 +39,36 @@ struct DashboardView: View {
         )
     }
 
+    private var preflightIssueCount: Int {
+        controller.preflightChecks.filter { $0.severity != .ok }.count
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                headerSection
+            VStack(alignment: .leading, spacing: 14) {
+                benchStatusStrip
                 kpiGrid
-                hostWorkspaceCard
-                driveAndDeployCard
+                unifiedWorkspaceAndDriveCard
                 preflightSection
-                LiveConsoleView(controller: controller)
+                LiveConsoleView(
+                    controller: controller,
+                    collapsibleWhenIdle: true,
+                    externalExpandTrigger: consoleExpandTrigger
+                )
             }
-            .padding(20)
+            .padding(18)
         }
         .navigationTitle("Dashboard")
         .toolbar {
             ToolbarItemGroup {
+                Button {
+                    controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
+                } label: {
+                    Label("Rescue Stuck Mac", systemImage: "wand.and.stars.inverse")
+                }
+                .tint(.pink)
+                .help("Automated Internet Recovery Rescue Wizard (DFU → ECID Lock → TDM Restore)")
+
                 Button {
                     controller.dryRunMode.toggle()
                 } label: {
@@ -82,61 +99,66 @@ struct DashboardView: View {
                 BatchExistingPartitionInstallersSheet(controller: controller)
             }
         }
-    }
-
-    private var headerSection: some View {
-        HStack(alignment: .center, spacing: 14) {
-            Image("AppLogo")
-                .resizable()
-                .interpolation(.high)
-                .scaledToFit()
-                .frame(width: 54, height: 54)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(AppMetadata.appName)
-                    .font(.largeTitle.bold())
-                Text("\(AppMetadata.targetArchitecture) • v\(AppUpdateService.currentAppVersion) • Developed by \(AppMetadata.author)")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+        .onChange(of: preflightIssueCount) { _, issues in
+            if issues > 0 {
+                showPreflightDetails = true
             }
-            Spacer()
-            HStack(spacing: 8) {
-                Button {
-                    controller.selectedSection = .permissions
-                } label: {
-                    Label(
-                        controller.isZeroPromptAccessActive ? "Zero-Prompt: ON" : "Setup Zero-Prompt",
-                        systemImage: controller.isZeroPromptAccessActive ? "checkmark.shield.fill" : "key.fill"
-                    )
-                    .font(.caption.bold())
-                }
-                .buttonStyle(.bordered)
-                .tint(controller.isZeroPromptAccessActive ? .green : .orange)
-                .help("Configure One-Time Zero-Prompt Access so backups and restores never ask for a password again.")
-
-                Label("Host Protected", systemImage: "lock.shield.fill")
-                    .font(.caption.bold())
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(Color.green.opacity(0.14))
-                    .foregroundStyle(.green)
-                    .clipShape(Capsule())
-                    .help("This Host MacBook is permanently protected & hidden from Restore, Backup, and OOBE wiping modes.")
+        }
+        .onAppear {
+            if preflightIssueCount > 0 {
+                showPreflightDetails = true
             }
-            Button {
-                Task { await controller.runQuickHardwareInfoCLI() }
-            } label: {
-                Label("Run CLI Self-Test", systemImage: "terminal")
-            }
-            .disabled(controller.hasAnyActiveOperation)
         }
     }
 
+    // MARK: - Compact Bench Status Strip
+
+    private var benchStatusStrip: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Bench Overview")
+                    .font(.title2.bold())
+                Text("\(AppMetadata.targetArchitecture) • v\(AppUpdateService.currentAppVersion) • Click any tile below to jump straight to work")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                controller.selectedSection = .permissions
+            } label: {
+                Label(
+                    controller.isZeroPromptAccessActive ? "Zero-Prompt: ON" : "Setup Zero-Prompt",
+                    systemImage: controller.isZeroPromptAccessActive ? "checkmark.shield.fill" : "key.fill"
+                )
+                .font(.caption.bold())
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .tint(controller.isZeroPromptAccessActive ? .green : .orange)
+            .help("Configure One-Time Zero-Prompt Access so backups and restores never ask for a password again.")
+
+            StatusPill(text: "Host Protected", icon: "lock.shield.fill", tint: .green)
+                .help("This Host MacBook is permanently protected & hidden from Restore, Backup, and OOBE wiping modes.")
+
+            Button {
+                consoleExpandTrigger += 1
+                Task { await controller.runQuickHardwareInfoCLI() }
+            } label: {
+                Label("Self-Test", systemImage: "terminal")
+            }
+            .controlSize(.small)
+            .disabled(controller.hasAnyActiveOperation)
+            .help("Run quick macdeploy CLI hardware & environment self-test")
+        }
+    }
+
+    // MARK: - Interactive KPI Grid
+
     private var kpiGrid: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 185), spacing: 12)], spacing: 12) {
-            statCard(
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 185), spacing: 10)], spacing: 10) {
+            DashboardStatCard(
                 title: "Intel TDM Targets",
                 value: "\(controller.tdmCandidateDisks.count)",
                 subtitle: controller.isRefreshingDisks
@@ -144,97 +166,109 @@ struct DashboardView: View {
                     : "\(controller.thunderboltTDMDisks.count) Thunderbolt • Host hidden",
                 icon: "bolt.horizontal.circle.fill",
                 tint: controller.tdmCandidateDisks.isEmpty ? .secondary : .blue,
-                destination: .tdmRestore
-            )
-            statCard(
+                isHighlighted: !controller.tdmCandidateDisks.isEmpty
+            ) {
+                controller.selectedSection = .tdmRestore
+            }
+
+            DashboardStatCard(
                 title: "Intel T2 DFU Macs",
                 value: "\(controller.intelT2DFU.devices.count)",
                 subtitle: controller.intelT2DFU.selectedIPSW.map { "BridgeOS \($0.productVersion ?? $0.displayLabel) ready" }
                     ?? "Auto-Firmware BridgeOS ready",
                 icon: "cpu.fill",
                 tint: controller.intelT2DFU.devices.isEmpty ? .orange.opacity(0.8) : .orange,
-                destination: .intelT2DFU
-            )
-            statCard(
+                isHighlighted: !controller.intelT2DFU.devices.isEmpty
+            ) {
+                controller.selectedSection = .intelT2DFU
+            }
+
+            DashboardStatCard(
                 title: "Apple Silicon DFU",
                 value: "\(controller.appleSilicon.devices.count)",
                 subtitle: controller.appleSilicon.localIPSWs.first.map { "macOS \($0.productVersion ?? $0.displayLabel) IPSW ready" }
                     ?? "M1–M4 Auto-Firmware ready",
                 icon: "cpu",
                 tint: controller.appleSilicon.devices.isEmpty ? .indigo.opacity(0.8) : .indigo,
-                destination: .appleSilicon
-            )
-            statCard(
+                isHighlighted: !controller.appleSilicon.devices.isEmpty
+            ) {
+                controller.selectedSection = .appleSilicon
+            }
+
+            DashboardStatCard(
                 title: "macOS DMG Images",
                 value: "\(controller.images.count)",
                 subtitle: "\(controller.images.filter { !$0.isUnusedByCatalog }.count) active • \(controller.missingRequiredOSVersions.count) missing tiers",
                 icon: "opticaldiscdrive.fill",
                 tint: .purple,
-                destination: .backupAndImages
-            )
-            statCard(
+                isHighlighted: false
+            ) {
+                controller.selectedSection = .backupAndImages
+            }
+
+            DashboardStatCard(
                 title: "Mapped Mac Models",
                 value: "\(controller.intelModels.count + controller.intelT2DFU.models.count + controller.appleSilicon.models.count)",
                 subtitle: "\(controller.intelModels.count) Intel • \(controller.intelT2DFU.models.count) T2 • \(controller.appleSilicon.models.count) M-Series",
                 icon: "laptopcomputer",
                 tint: .green,
-                destination: .modelRules
-            )
-            statCard(
+                isHighlighted: false
+            ) {
+                controller.selectedSection = .modelRules
+            }
+
+            DashboardStatCard(
                 title: "Local DFU IPSWs",
                 value: "\(controller.appleSilicon.localIPSWs.count + controller.intelT2DFU.localIPSWs.count)",
                 subtitle: "\(controller.appleSilicon.localIPSWs.count) M-Series • \(controller.intelT2DFU.localIPSWs.count) T2 BridgeOS",
                 icon: "arrow.down.doc.fill",
                 tint: .teal,
-                destination: .intelT2DFU
-            )
+                isHighlighted: false
+            ) {
+                controller.selectedSection = controller.appleSilicon.localIPSWs.count >= controller.intelT2DFU.localIPSWs.count
+                    ? .appleSilicon
+                    : .intelT2DFU
+            }
         }
     }
 
-    // MARK: - Host Mac Setup & Dual Workspace Switcher (v2.4.0)
+    // MARK: - Unified Active Workspace & External Bench Drive Card
 
-    private var hostWorkspaceCard: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 12) {
-                    Image(systemName: "macbook")
+    private var unifiedWorkspaceAndDriveCard: some View {
+        let hostStatus = controller.hostWorkspaceStatus
+        let needsHostSetup = !(hostStatus?.isInitialized ?? false) || !(hostStatus?.isAppInApplications ?? false)
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: controller.activeWorkspaceMode == .hostMac ? "macbook" : "externaldrive.fill")
                         .font(.title2)
-                        .foregroundStyle(.indigo)
+                        .foregroundStyle(controller.activeWorkspaceMode == .hostMac ? .indigo : .blue)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            Text("Host Mac Setup & Local Workspace")
+                        HStack(spacing: 6) {
+                            Text("Active Workspace & Bench Drive")
                                 .font(.headline)
-                            if let st = controller.hostWorkspaceStatus {
-                                Text(st.isInitialized ? "READY" : "NOT INITIALIZED")
-                                    .font(.caption2.bold())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background((st.isInitialized ? Color.green : Color.orange).opacity(0.16))
-                                    .foregroundStyle(st.isInitialized ? .green : .orange)
-                                    .clipShape(Capsule())
-                                if st.isAppInApplications {
-                                    Text("In /Applications")
-                                        .font(.caption2.bold())
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1)
-                                        .background(Color.blue.opacity(0.14))
-                                        .foregroundStyle(.blue)
-                                        .clipShape(Capsule())
-                                }
+                            StatusPill(
+                                text: controller.activeWorkspaceMode == .hostMac ? "HOST MAC" : "EXTERNAL DRIVE",
+                                tint: controller.activeWorkspaceMode == .hostMac ? .indigo : .blue
+                            )
+                            if let hostStatus {
+                                StatusPill(
+                                    text: hostStatus.isInitialized ? "Host Ready" : "Host Setup Needed",
+                                    tint: hostStatus.isInitialized ? .green : .orange
+                                )
                             }
                         }
-                        Text(controller.hostWorkspacePath)
+
+                        Text("Active: \(controller.activeDrivePath)  •  External: \(controller.externalDrivePath)")
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
-                        if let st = controller.hostWorkspaceStatus {
-                            Text("\(st.dmgCount) DMG(s) • \(st.ipswCount) IPSW(s) • \(st.installerCount) Installer(s) • \(st.formattedAvailable) free on Host")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
 
-                    Spacer()
+                    Spacer(minLength: 6)
 
                     Picker("Active Workspace", selection: Binding(
                         get: { controller.activeWorkspaceMode },
@@ -248,85 +282,23 @@ struct DashboardView: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 210)
+                    .frame(width: 205)
                     .disabled(controller.hasAnyActiveOperation)
-                    .help("Switch the active library between your local Host Mac Workspace and your External Imaging Drive.")
-
-                    Button("Change…") {
-                        controller.pickHostWorkspaceFolder()
-                    }
-                    .disabled(controller.hasAnyActiveOperation)
-
-                    Button {
-                        controller.openHostWorkspaceInFinder()
-                    } label: {
-                        Image(systemName: "folder")
-                    }
-                    .help("Open Host Mac Workspace in Finder")
-
-                    Button {
-                        Task { await controller.setupOnHostMac(installToApplications: true, switchToHost: false) }
-                    } label: {
-                        Label(
-                            controller.isSettingUpHost ? "Setting Up…" : "Setup on Host Mac",
-                            systemImage: "macbook.and.arrow.down"
-                        )
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.indigo)
-                    .disabled(controller.hasAnyActiveOperation || controller.isSettingUpHost)
-                }
-            }
-            .padding(6)
-        }
-    }
-
-    // MARK: - External Drive, Two-Way Sync & Whole-Disk Master Builder Card
-
-    private var driveAndDeployCard: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .center, spacing: 10) {
-                    Image(systemName: "externaldrive.fill")
-                        .font(.title2)
-                        .foregroundStyle(.blue)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            Text("Active Library & External Imaging Drive")
-                                .font(.headline)
-                            Text(controller.activeWorkspaceMode == .hostMac ? "USING HOST MAC" : "USING EXTERNAL DRIVE")
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background((controller.activeWorkspaceMode == .hostMac ? Color.indigo : Color.blue).opacity(0.15))
-                                .foregroundStyle(controller.activeWorkspaceMode == .hostMac ? .indigo : .blue)
-                                .clipShape(Capsule())
-                        }
-                        Text("Active: \(controller.activeDrivePath)  |  External Target: \(controller.externalDrivePath)")
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    Spacer()
-                    Button("Choose Drive…") {
-                        controller.pickDriveFolder()
-                    }
-                    .disabled(controller.hasAnyActiveOperation)
+                    .help("Switch active library between your local Host Mac Workspace and External Imaging Drive.")
                 }
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Button {
                         Task { await controller.beginDeployAndSyncFlow() }
                     } label: {
                         Label(
-                            controller.isSyncingImages ? "Syncing…" : "Deploy & Sync (Host ↔ Drive)",
+                            controller.isSyncingImages ? "Syncing…" : "Deploy & Sync",
                             systemImage: "arrow.triangle.2.circlepath.circle.fill"
                         )
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(controller.hasAnyActiveOperation || controller.isDeploying)
+                    .help("Two-way sync images, IPSWs, and bench tools between Host Mac and External Drive")
 
                     Button {
                         controller.showExternalPickerSheet = false
@@ -337,32 +309,79 @@ struct DashboardView: View {
                     } label: {
                         Label("Master Drive Builder", systemImage: "externaldrive.fill.badge.plus")
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .tint(.purple)
                     .disabled(controller.hasAnyActiveOperation)
 
-                    Button {
-                        controller.showExternalPickerSheet = false
-                        controller.showDeploySyncSheet = false
-                        controller.showMasterDriveBuilderSheet = false
-                        controller.showBatchInstallersSheet = true
-                        Task { await controller.prepareMasterDriveBuilder() }
-                    } label: {
-                        Label("Batch Installers", systemImage: "square.stack.3d.up")
+                    if needsHostSetup {
+                        Button {
+                            Task { await controller.setupOnHostMac(installToApplications: true, switchToHost: false) }
+                        } label: {
+                            Label(
+                                controller.isSettingUpHost ? "Setting Up…" : "Setup on Host Mac",
+                                systemImage: "macbook.and.arrow.down"
+                            )
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.indigo)
+                        .disabled(controller.hasAnyActiveOperation || controller.isSettingUpHost)
                     }
-                    .disabled(controller.hasAnyActiveOperation)
 
                     Spacer()
 
-                    Button {
-                        Task { await controller.deployEngineToDrive() }
-                    } label: {
-                        Label(
-                            controller.isDeploying ? "Deploying…" : "Deploy App & CLI Only",
-                            systemImage: "square.and.arrow.down.on.square"
-                        )
+                    Button("Choose Drive…") {
+                        controller.pickDriveFolder()
                     }
-                    .disabled(controller.hasAnyActiveOperation || controller.isDeploying)
+                    .controlSize(.small)
+                    .disabled(controller.hasAnyActiveOperation)
+
+                    Menu {
+                        Button {
+                            controller.showExternalPickerSheet = false
+                            controller.showDeploySyncSheet = false
+                            controller.showMasterDriveBuilderSheet = false
+                            controller.showBatchInstallersSheet = true
+                            Task { await controller.prepareMasterDriveBuilder() }
+                        } label: {
+                            Label("Batch Flash Existing Partitions…", systemImage: "square.stack.3d.up")
+                        }
+                        .disabled(controller.hasAnyActiveOperation)
+
+                        Button {
+                            Task { await controller.deployEngineToDrive() }
+                        } label: {
+                            Label(
+                                controller.isDeploying ? "Deploying…" : "Deploy App & CLI Only",
+                                systemImage: "square.and.arrow.down.on.square"
+                            )
+                        }
+                        .disabled(controller.hasAnyActiveOperation || controller.isDeploying)
+
+                        Divider()
+
+                        Button {
+                            Task { await controller.setupOnHostMac(installToApplications: true, switchToHost: false) }
+                        } label: {
+                            Label("Re-Run Host Mac Setup (/Applications)", systemImage: "macbook.and.arrow.down")
+                        }
+                        .disabled(controller.hasAnyActiveOperation || controller.isSettingUpHost)
+
+                        Button {
+                            controller.pickHostWorkspaceFolder()
+                        } label: {
+                            Label("Change Host Workspace Folder…", systemImage: "folder.badge.gearshape")
+                        }
+                        .disabled(controller.hasAnyActiveOperation)
+
+                        Button {
+                            controller.openHostWorkspaceInFinder()
+                        } label: {
+                            Label("Open Host Workspace in Finder", systemImage: "folder")
+                        }
+                    } label: {
+                        Label("Drive Tools", systemImage: "ellipsis.circle")
+                    }
+                    .controlSize(.small)
                 }
 
                 if let breakdown = controller.storageBreakdown, breakdown.isMounted, breakdown.totalBytes > 0 {
@@ -381,9 +400,9 @@ struct DashboardView: View {
         let staleFrac = min(max(Double(breakdown.staleStagingBytes) / total, 0), 1)
         let otherFrac = min(max(Double(breakdown.otherUsedBytes) / total, 0), 1)
 
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 7) {
             HStack {
-                Text("Active Workspace Storage Breakdown")
+                Text("Storage Breakdown")
                     .font(.caption.bold())
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -419,11 +438,11 @@ struct DashboardView: View {
                 }
                 .clipShape(Capsule())
             }
-            .frame(height: 10)
+            .frame(height: 8)
 
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
                 storageLegendDot(color: .blue, label: "Active DMGs: \(breakdown.formattedActiveImages)")
-                storageLegendDot(color: .orange, label: "Unused DMGs: \(breakdown.formattedUnusedImages)")
+                storageLegendDot(color: .orange, label: "Unused: \(breakdown.formattedUnusedImages)")
                 if breakdown.hasStaleStagingFiles {
                     storageLegendDot(color: .red, label: "Stale Temp: \(breakdown.formattedStaleStaging)")
                 }
@@ -449,7 +468,7 @@ struct DashboardView: View {
     }
 
     private func storageLegendDot(color: Color, label: String) -> some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             Circle()
                 .fill(color)
                 .frame(width: 7, height: 7)
@@ -459,85 +478,72 @@ struct DashboardView: View {
         }
     }
 
+    // MARK: - Progressive-Disclosure Environment Diagnostics
+
     private var preflightSection: some View {
-        GroupBox("Environment & Self-Diagnostics (Zero External Dependencies)") {
-            VStack(alignment: .leading, spacing: 8) {
-                if controller.preflightChecks.isEmpty {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("Running environment diagnostics…")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 6)
-                } else {
-                    ForEach(controller.preflightChecks) { check in
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: iconForSeverity(check.severity))
-                                .foregroundStyle(colorForSeverity(check.severity))
-                                .frame(width: 18)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(check.title)
-                                    .font(.subheadline.weight(.semibold))
-                                Text(check.detail)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if check.title.contains("Full Disk Access") && check.severity != .ok {
-                                Button("Open Settings") {
-                                    controller.openFullDiskAccessSettings()
+        GroupBox {
+            DisclosureGroup(isExpanded: $showPreflightDetails) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Divider()
+                        .padding(.vertical, 4)
+                    if controller.preflightChecks.isEmpty {
+                        HStack(spacing: 10) {
+                            ProgressView().controlSize(.small)
+                            Text("Running environment diagnostics…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        ForEach(controller.preflightChecks) { check in
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: iconForSeverity(check.severity))
+                                    .foregroundStyle(colorForSeverity(check.severity))
+                                    .frame(width: 18)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(check.title)
+                                        .font(.subheadline.weight(.semibold))
+                                    Text(check.detail)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
                                 }
-                                .controlSize(.small)
+                                Spacer()
+                                if check.title.contains("Full Disk Access") && check.severity != .ok {
+                                    Button("Open Settings") {
+                                        controller.openFullDiskAccessSettings()
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+                            if check.id != controller.preflightChecks.last?.id {
+                                Divider()
                             }
                         }
-                        if check.id != controller.preflightChecks.last?.id {
-                            Divider()
-                        }
                     }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    if controller.preflightChecks.isEmpty {
+                        ProgressView().controlSize(.mini)
+                        Text("Checking bench environment…")
+                            .font(.subheadline.weight(.semibold))
+                    } else if preflightIssueCount == 0 {
+                        Image(systemName: "checkmark.seal.fill")
+                            .foregroundStyle(.green)
+                        Text("Environment & Self-Diagnostics")
+                            .font(.subheadline.weight(.semibold))
+                        StatusPill(text: "All \(controller.preflightChecks.count) Checks Passed", tint: .green)
+                    } else {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("Environment & Self-Diagnostics")
+                            .font(.subheadline.weight(.semibold))
+                        StatusPill(text: "\(preflightIssueCount) Attention", tint: .orange)
+                    }
+                    Spacer()
                 }
             }
             .padding(6)
         }
-    }
-
-    private func statCard(
-        title: String,
-        value: String,
-        subtitle: String,
-        icon: String,
-        tint: Color,
-        destination: AppSection? = nil
-    ) -> some View {
-        Button {
-            if let destination {
-                controller.selectedSection = destination
-            }
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Image(systemName: icon)
-                        .font(.title3)
-                        .foregroundStyle(tint)
-                    Spacer()
-                    Text(value)
-                        .font(.title.bold().monospacedDigit())
-                }
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .background(.quaternary.opacity(0.4))
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-        }
-        .buttonStyle(.plain)
     }
 
     private func iconForSeverity(_ severity: CheckSeverity) -> String {
@@ -554,5 +560,56 @@ struct DashboardView: View {
         case .warning: return .orange
         case .error: return .red
         }
+    }
+}
+
+private struct DashboardStatCard: View {
+    let title: String
+    let value: String
+    let subtitle: String
+    let icon: String
+    let tint: Color
+    let isHighlighted: Bool
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Image(systemName: icon)
+                        .font(.title3)
+                        .foregroundStyle(tint)
+                    Spacer()
+                    Text(value)
+                        .font(.title.bold().monospacedDigit())
+                        .foregroundStyle(isHighlighted ? tint : .primary)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .opacity(isHovering ? 1 : 0.45)
+                }
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous)
+                    .fill(isHighlighted ? tint.opacity(isHovering ? 0.14 : 0.08) : Color.secondary.opacity(isHovering ? 0.14 : 0.09))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous)
+                    .stroke(isHighlighted ? tint.opacity(0.35) : (isHovering ? Color.secondary.opacity(0.3) : Color.secondary.opacity(0.12)), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
     }
 }

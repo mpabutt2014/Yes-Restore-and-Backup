@@ -33,9 +33,25 @@ struct ContentView: View {
                 }
             }
             .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 215, ideal: 240, max: 275)
+            .navigationSplitViewColumnWidth(min: 215, ideal: 238, max: 270)
             .safeAreaInset(edge: .bottom) {
                 VStack(alignment: .leading, spacing: 6) {
+                    if controller.hasAnyActiveOperation {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("\(max(1, controller.totalRunningOperationsCount)) Active Operation\(controller.totalRunningOperationsCount == 1 ? "" : "s")")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.orange)
+                            Spacer(minLength: 2)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                                .fill(Color.orange.opacity(0.12))
+                        )
+                    }
                     Divider()
                     HStack(spacing: 8) {
                         Image("AppLogo")
@@ -43,7 +59,7 @@ struct ContentView: View {
                             .interpolation(.high)
                             .scaledToFit()
                             .frame(width: 28, height: 28)
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
                         VStack(alignment: .leading, spacing: 1) {
                             Text("\(AppMetadata.appName) v\(AppUpdateService.currentAppVersion)")
                                 .font(.caption.bold())
@@ -84,18 +100,23 @@ struct ContentView: View {
             }
             .safeAreaInset(edge: .top, spacing: 0) {
                 if let banner = controller.statusBanner {
+                    let bannerTone = statusBannerTone(for: banner)
                     HStack(spacing: 8) {
-                        Image(systemName: "info.circle.fill")
-                            .foregroundStyle(.blue)
+                        Image(systemName: bannerTone.icon)
+                            .foregroundStyle(bannerTone.color)
                         Text(banner)
                             .font(.callout)
                             .textSelection(.enabled)
+                            .lineLimit(2)
                         Spacer()
-                        Button("Dismiss") {
+                        Button {
                             controller.statusBanner = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.borderless)
-                        .font(.caption)
+                        .help("Dismiss notification")
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
@@ -120,9 +141,16 @@ struct ContentView: View {
 
     private func sidebarRow(_ section: AppSection) -> some View {
         Label {
-            HStack {
+            HStack(spacing: 5) {
                 Text(section.rawValue)
-                Spacer()
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                if isSectionActive(section) {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 6, height: 6)
+                        .help("Active operation running in this section")
+                }
                 if section == .tdmRestore && !controller.tdmCandidateDisks.isEmpty {
                     badge("\(controller.tdmCandidateDisks.count)", color: .blue)
                 } else if section == .intelT2DFU && !controller.intelT2DFU.devices.isEmpty {
@@ -139,6 +167,34 @@ struct ContentView: View {
             Image(systemName: section.systemImage)
         }
         .tag(section)
+    }
+
+    private func isSectionActive(_ section: AppSection) -> Bool {
+        switch section {
+        case .tdmRestore:
+            return controller.runningJobs.contains { $0.category == .tdmRestore }
+        case .intelT2DFU:
+            return !controller.intelT2DFU.runningJobs.isEmpty || controller.intelT2DFU.isDownloadingFirmware
+        case .appleSilicon:
+            return !controller.appleSilicon.runningJobs.isEmpty || controller.appleSilicon.isDownloadingIPSW || controller.appleSilicon.isRunningOOBE
+        case .backupAndImages:
+            return controller.runningJobs.contains { $0.category == .backup || $0.category == .download || $0.category == .maintenance }
+        case .dashboard:
+            return controller.isSyncingImages
+        default:
+            return false
+        }
+    }
+
+    private func statusBannerTone(for text: String) -> (icon: String, color: Color) {
+        let low = text.lowercased()
+        if low.contains("failed") || low.contains("error") || low.contains("blocked") || low.contains("cannot") {
+            return ("exclamationmark.triangle.fill", .orange)
+        }
+        if low.contains("succeeded") || low.contains("completed") || low.contains("verified") || low.contains("ready") || low.contains("copied") || low.contains("enabled") {
+            return ("checkmark.circle.fill", .green)
+        }
+        return ("info.circle.fill", .blue)
     }
 
     private func badge(_ text: String, color: Color) -> some View {

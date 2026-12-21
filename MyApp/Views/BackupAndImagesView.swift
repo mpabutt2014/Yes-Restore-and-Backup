@@ -67,6 +67,10 @@ struct BackupAndImagesView: View {
     // Local Installers & USB Builder state
     @State private var isInstallerDropTargeted: Bool = false
     @State private var showMasterWorkflowGuide: Bool = false
+    @State private var librarySearchText: String = ""
+    @State private var showBackupPipelineSteps: Bool = false
+    @State private var showDirectMasterURL: Bool = false
+    @State private var consoleExpandTick: Int = 0
 
     // Consolidated modal & alert state
     @State private var activeSheet: BackupSheet?
@@ -135,6 +139,43 @@ struct BackupAndImagesView: View {
         return "direct-\(derivedName)"
     }
 
+    private var filteredImages: [OSImageItem] {
+        let q = librarySearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return controller.images }
+        return controller.images.filter {
+            $0.fileName.localizedCaseInsensitiveContains(q)
+                || $0.displayOS.localizedCaseInsensitiveContains(q)
+                || ($0.manifest?.compressionFormat.localizedCaseInsensitiveContains(q) ?? false)
+        }
+    }
+
+    private var activeTabDisplayedJobs: [ParallelJobState] {
+        let relevant: [ParallelJobState] = {
+            switch controller.selectedBackupTab {
+            case .library:
+                return controller.jobs.filter { $0.category == .backup || $0.category == .download }.reversed()
+            case .capture:
+                return backupQueueJobs
+            case .masterDownloader:
+                return downloadQueueJobs
+            case .installerBuilder:
+                return installerQueueJobs
+            }
+        }()
+        let running = relevant.filter(\.isRunning)
+        return running.isEmpty ? Array(relevant.prefix(2)) : running
+    }
+
+    private func autoSelectSingleIntelVolumeIfNeeded() {
+        guard selectedSourceVolumeIDs.isEmpty, eligibleIdleIntelVolumes.count == 1,
+              let only = eligibleIdleIntelVolumes.first else { return }
+        selectedSourceVolumeIDs = [only.id]
+        if let ver = only.detectedOSVersion {
+            let major = ver.split(separator: ".").first.map(String.init) ?? "macOS"
+            backupFileName = "Intel_macOS_\(major)_\(ver).dmg"
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             Picker("Backup & Images Mode", selection: $controller.selectedBackupTab) {
@@ -163,8 +204,13 @@ struct BackupAndImagesView: View {
                             installerBuilderSection
                         }
 
-                        LiveConsoleView(controller: controller)
-                            .id("backupLiveConsoleAnchor")
+                        LiveConsoleView(
+                            controller: controller,
+                            collapsibleWhenIdle: true,
+                            showProgressHero: activeTabDisplayedJobs.isEmpty,
+                            externalExpandTrigger: consoleExpandTick
+                        )
+                        .id("backupLiveConsoleAnchor")
                     }
                     .padding(20)
                 }
@@ -210,14 +256,22 @@ struct BackupAndImagesView: View {
                 if controller.officialInstallers.isEmpty {
                     await controller.refreshOfficialInstallers()
                 }
-            } else if controller.selectedBackupTab == .masterDownloader,
-                      !controller.masterFeedURL.isEmpty,
-                      controller.masterFeedItems.isEmpty {
-                await controller.refreshMasterFeed()
+            } else if controller.selectedBackupTab == .masterDownloader {
+                if controller.masterFeedItems.isEmpty {
+                    showDirectMasterURL = true
+                }
+                if !controller.masterFeedURL.isEmpty && controller.masterFeedItems.isEmpty {
+                    await controller.refreshMasterFeed()
+                }
+            } else if controller.selectedBackupTab == .capture {
+                autoSelectSingleIntelVolumeIfNeeded()
             }
         }
         .onChange(of: controller.mountedIntelSourceVolumes.map(\.id)) { _, validIDs in
             selectedSourceVolumeIDs.formIntersection(Set(validIDs))
+            if controller.selectedBackupTab == .capture {
+                autoSelectSingleIntelVolumeIfNeeded()
+            }
         }
         .onChange(of: controller.masterFeedItems.map(\.id)) { _, validIDs in
             selectedMasterFeedIDs.formIntersection(Set(validIDs))
@@ -388,6 +442,28 @@ struct BackupAndImagesView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
+            if controller.images.count > 5 {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    TextField("Filter \(controller.images.count) .dmg images by filename, macOS version, or format…", text: $librarySearchText)
+                        .textFieldStyle(.plain)
+                    if !librarySearchText.isEmpty {
+                        Button {
+                            librarySearchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color(nsColor: .controlBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+            }
+
             VStack(spacing: 8) {
                 if controller.images.isEmpty {
                     ContentUnavailableView(
@@ -396,8 +472,17 @@ struct BackupAndImagesView: View {
                         description: Text("Drop a .dmg here, capture an Intel Mac in Backup & Capture, or download an official macOS installer.")
                     )
                     .frame(minHeight: 160)
+                } else if filteredImages.isEmpty {
+                    ContentUnavailableView {
+                        Label("No Matching .dmg Images", systemImage: "magnifyingglass")
+                    } description: {
+                        Text("No images match '\(librarySearchText)'.")
+                    } actions: {
+                        Button("Clear Search") { librarySearchText = "" }
+                    }
+                    .frame(minHeight: 120)
                 } else {
-                    ForEach(controller.images) { img in
+                    ForEach(filteredImages) { img in
                         HStack(spacing: 12) {
                             Image(systemName: "externaldrive.fill")
                                 .font(.title3)
@@ -448,12 +533,6 @@ struct BackupAndImagesView: View {
                                     controller.revealImageInFinder(img)
                                 } label: {
                                     Label("Reveal in Finder", systemImage: "folder")
-                                }
-
-                                Button {
-                                    activeSheet = .inspectManifest(img)
-                                } label: {
-                                    Label("Inspect Manifest & SHA-256", systemImage: "doc.text.magnifyingglass")
                                 }
 
                                 Divider()
@@ -522,18 +601,26 @@ struct BackupAndImagesView: View {
         let spaceReport = controller.backupSpaceReport(for: selectedSourceVolumes)
 
         return VStack(alignment: .leading, spacing: 14) {
-            GroupBox("Error-Proof Multi-Mac Parallel ASR Backup Pipeline") {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Select 1 or multiple mounted Intel macOS volumes to capture in parallel (1 Admin prompt, isolated per-job staging):")
-                        .font(.subheadline.weight(.medium))
-                    Text("1. Verifies Intel (x86_64) & Sequoia 15.2 check  •  2. Purges local snapshots  •  3. Creates isolated GPT APFS staging bundle (-nospotlight)  •  4. Replicates via asr (--toSnapshot UUID) + optional non-destructive OOBE strip  •  5. Converts to ULFO/UDZO DMG with live % progress  •  6. Runs asr imagescan --nostream, writes .json manifest & logs to Audit History.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(6)
+            if !spaceReport.isMounted || !spaceReport.hasEnoughSpace {
+                spaceGuardBanner(report: spaceReport, label: "Pre-Flight Capture Space Guard (\(max(1, selectedSourceVolumes.count)) Volume(s))")
             }
 
-            spaceGuardBanner(report: spaceReport, label: "Pre-Flight Capture Space Guard (\(max(1, selectedSourceVolumes.count)) Volume(s))")
+            DisclosureGroup(isExpanded: $showBackupPipelineSteps) {
+                Text("1. Verifies Intel (x86_64) & Sequoia 15.2 check  •  2. Purges local snapshots  •  3. Creates isolated GPT APFS staging bundle (-nospotlight)  •  4. Replicates via asr (--toSnapshot UUID) + optional non-destructive OOBE strip  •  5. Converts to ULFO/UDZO DMG with live % progress  •  6. Runs asr imagescan --nostream, writes .json manifest & logs to Audit History.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 4)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .foregroundStyle(.purple)
+                    Text("Multi-Mac Parallel ASR Backup Pipeline (1 Admin prompt, isolated staging)")
+                        .font(.subheadline.weight(.medium))
+                }
+            }
+            .padding(10)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
 
             GroupBox {
                 VStack(alignment: .leading, spacing: 8) {
@@ -698,8 +785,15 @@ struct BackupAndImagesView: View {
                 .padding(6)
             }
 
-            HStack {
-                Text("Overwrite protection is active: you will be prompted before replacing any existing .dmg with the same filename.")
+            HStack(spacing: 10) {
+                if spaceReport.isMounted && spaceReport.hasEnoughSpace {
+                    StatusPill(
+                        text: "\(spaceReport.formattedAvailable) free (need ~\(spaceReport.formattedRequired))",
+                        color: .green,
+                        icon: "checkmark.shield.fill"
+                    )
+                }
+                Text("Overwrite protection active.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -716,15 +810,12 @@ struct BackupAndImagesView: View {
                     Label(text, systemImage: "externaldrive.badge.plus")
                 }
                 .buttonStyle(.borderedProminent)
+                .controlSize(.large)
                 .disabled(
                     selectedSourceVolumes.isEmpty
                     || (selectedSourceVolumes.count == 1 && !isCustomBackupFilenameValid)
                     || (!controller.dryRunMode && !spaceReport.hasEnoughSpace)
                 )
-            }
-
-            if !backupQueueJobs.isEmpty {
-                jobQueueCard(title: "Active & Recent Backup Queue (\(backupQueueJobs.count))", jobs: backupQueueJobs)
             }
         }
     }
@@ -787,26 +878,33 @@ struct BackupAndImagesView: View {
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
-                Image(systemName: "bolt.shield.fill")
-                    .font(.title3)
-                    .foregroundStyle(.blue)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("True 'Hello'-Screen Golden Master .dmg Downloader")
-                        .font(.headline)
-                    Text("Downloads genuine 3–5 minute ASR-ready Golden Master .dmg images directly into \(controller.activeDrivePath)/imgs with resumable streaming, SHA-256 verification, and automatic asr imagescan.")
+                    HStack(spacing: 8) {
+                        Text("Golden Master .dmg Downloader")
+                            .font(.headline)
+                        if spaceReport.isMounted && spaceReport.hasEnoughSpace {
+                            StatusPill(text: "\(spaceReport.formattedAvailable) free", color: .green, icon: "checkmark.shield.fill")
+                        }
+                    }
+                    Text("Resumable streaming into \(controller.activeDrivePath)/imgs with SHA-256 verification and automatic asr imagescan.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button {
+                    controller.importLocalMasterDMGs()
+                } label: {
+                    Label("Import Local Master .dmg…", systemImage: "folder.badge.plus")
+                }
+                .help("Copy an already-captured Golden Master .dmg (and optional .json manifest) from local storage into \(controller.activeDrivePath)/imgs.")
             }
-            .padding(10)
-            .background(Color.blue.opacity(0.08))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
 
-            spaceGuardBanner(
-                report: spaceReport,
-                label: "Pre-Flight Master Download Space Guard (\(max(1, selectedMasterFeedItems.count)) Image(s))"
-            )
+            if !spaceReport.isMounted || !spaceReport.hasEnoughSpace {
+                spaceGuardBanner(
+                    report: spaceReport,
+                    label: "Pre-Flight Master Download Space Guard (\(max(1, selectedMasterFeedItems.count)) Image(s))"
+                )
+            }
 
             if !controller.missingRequiredOSVersions.isEmpty {
                 HStack(spacing: 8) {
@@ -976,70 +1074,67 @@ struct BackupAndImagesView: View {
                 .padding(6)
             }
 
-            // 2. Direct Master .dmg URL or Local Master File Import
-            GroupBox("2. Direct Master .dmg URL or Local Storage Import") {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("Master URL:")
-                            .frame(width: 90, alignment: .trailing)
-                        TextField("https://.../Sequoia_15_Intel_Hello.dmg  or  /Volumes/Share/Master.dmg", text: $directMasterURL)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                    HStack {
-                        Text("Filename:")
-                            .frame(width: 90, alignment: .trailing)
-                        TextField("Optional custom filename (auto-detected from URL)", text: $directMasterFileName)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                    HStack {
-                        Text("SHA-256:")
-                            .frame(width: 90, alignment: .trailing)
-                        TextField("Optional SHA-256 hex checksum for strict verification", text: $directMasterSHA)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                    HStack {
-                        Button {
-                            controller.importLocalMasterDMGs()
-                        } label: {
-                            Label("Import Local Master .dmg…", systemImage: "folder.badge.plus")
+            // 2. Direct Master .dmg URL (collapsible once feed is loaded)
+            GroupBox {
+                DisclosureGroup(isExpanded: Binding(
+                    get: { showDirectMasterURL || controller.masterFeedItems.isEmpty },
+                    set: { showDirectMasterURL = $0 }
+                )) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Master URL:")
+                                .frame(width: 90, alignment: .trailing)
+                            TextField("https://.../Sequoia_15_Intel_Hello.dmg  or  /Volumes/Share/Master.dmg", text: $directMasterURL)
+                                .textFieldStyle(.roundedBorder)
                         }
-                        .help("Copy an already-captured Golden Master .dmg (and optional .json manifest) from local storage into \(controller.activeDrivePath)/imgs.")
-
-                        Spacer()
-
-                        let isDirectBusy = controller.runningMasterDownloadIDs.contains(directMasterDerivedID)
-                        Button {
-                            let url = directMasterURL
-                            let name = directMasterFileName
-                            let sha = directMasterSHA
-                            Task {
-                                await controller.downloadDirectMasterURL(
-                                    urlString: url,
-                                    fileName: name.isEmpty ? nil : name,
-                                    expectedSHA256: sha.isEmpty ? nil : sha
+                        HStack {
+                            Text("Filename:")
+                                .frame(width: 90, alignment: .trailing)
+                            TextField("Optional custom filename (auto-detected from URL)", text: $directMasterFileName)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        HStack {
+                            Text("SHA-256:")
+                                .frame(width: 90, alignment: .trailing)
+                            TextField("Optional SHA-256 hex checksum for strict verification", text: $directMasterSHA)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        HStack {
+                            Spacer()
+                            let isDirectBusy = controller.runningMasterDownloadIDs.contains(directMasterDerivedID)
+                            Button {
+                                let url = directMasterURL
+                                let name = directMasterFileName
+                                let sha = directMasterSHA
+                                Task {
+                                    await controller.downloadDirectMasterURL(
+                                        urlString: url,
+                                        fileName: name.isEmpty ? nil : name,
+                                        expectedSHA256: sha.isEmpty ? nil : sha
+                                    )
+                                }
+                            } label: {
+                                Label(
+                                    isDirectBusy
+                                        ? "Downloading…"
+                                        : (controller.dryRunMode ? "Simulate Direct Download" : "Download Master .dmg → Drive"),
+                                    systemImage: "arrow.down.to.line.circle.fill"
                                 )
                             }
-                        } label: {
-                            Label(
+                            .buttonStyle(.borderedProminent)
+                            .disabled(
                                 isDirectBusy
-                                    ? "Downloading…"
-                                    : (controller.dryRunMode ? "Simulate Direct Download" : "Download Master .dmg → Drive"),
-                                systemImage: "arrow.down.to.line.circle.fill"
+                                || directMasterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || (!controller.dryRunMode && !controller.downloadSpaceReport(count: 1).hasEnoughSpace)
                             )
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(
-                            isDirectBusy
-                            || directMasterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || (!controller.dryRunMode && !controller.downloadSpaceReport(count: 1).hasEnoughSpace)
-                        )
                     }
+                    .padding(.top, 8)
+                } label: {
+                    Text("2. Direct Master .dmg URL")
+                        .font(.subheadline.weight(.semibold))
                 }
-                .padding(6)
-            }
-
-            if !downloadQueueJobs.isEmpty {
-                jobQueueCard(title: "Active & Recent Download Queue (\(downloadQueueJobs.count))", jobs: downloadQueueJobs)
+                .padding(4)
             }
         }
     }
@@ -1259,9 +1354,7 @@ struct BackupAndImagesView: View {
                 }
             }
 
-            if !installerQueueJobs.isEmpty {
-                jobQueueCard(title: "Active & Recent Installer & External Drive Jobs (\(installerQueueJobs.count))", jobs: installerQueueJobs)
-            }
+
         }
     }
 
@@ -1362,6 +1455,7 @@ struct BackupAndImagesView: View {
                 accentColor: accent,
                 items: displayed.map { makeBackupHeroItem(for: $0, accent: accent) },
                 onViewConsole: {
+                    consoleExpandTick += 1
                     withAnimation(.easeInOut(duration: 0.25)) {
                         scrollProxy.scrollTo("backupLiveConsoleAnchor", anchor: .bottom)
                     }
@@ -1400,23 +1494,6 @@ struct BackupAndImagesView: View {
             onCancel: job.isRunning ? { Task { await controller.cancelJob(id: job.id) } } : nil,
             onSelect: { controller.selectJob(job.id) }
         )
-    }
-
-    private func jobQueueCard(title: String, jobs: [ParallelJobState]) -> some View {
-        let accent: Color = (jobs.first?.category == .backup) ? .purple : .blue
-        return GroupBox(title) {
-            TimelineView(.periodic(from: .now, by: jobs.contains(where: \.isRunning) ? 1 : 30)) { context in
-                VStack(spacing: 10) {
-                    ForEach(jobs) { job in
-                        OperationProgressHeroCard(
-                            item: makeBackupHeroItem(for: job, accent: accent),
-                            now: context.date
-                        )
-                    }
-                }
-                .padding(4)
-            }
-        }
     }
 
     private func spaceGuardBanner(report: DriveSpaceReport, label: String) -> some View {
@@ -1816,6 +1893,21 @@ private struct BootableUSBSheet: View {
         }
         .padding(18)
         .frame(minWidth: 560, minHeight: 390)
+        .onAppear {
+            if selectedDiskID == nil && availableDisks.count == 1 {
+                selectedDiskID = availableDisks.first?.id
+            }
+            if selectedVolumeID == nil && availablePartitionVolumes.count == 1 {
+                selectedVolumeID = availablePartitionVolumes.first?.id
+            }
+        }
+        .onChange(of: targetScope) { _, scope in
+            if scope == .wholeDisk && selectedDiskID == nil && availableDisks.count == 1 {
+                selectedDiskID = availableDisks.first?.id
+            } else if scope == .singlePartition && selectedVolumeID == nil && availablePartitionVolumes.count == 1 {
+                selectedVolumeID = availablePartitionVolumes.first?.id
+            }
+        }
         .alert(
             "Confirm Erase & Create Bootable Installer",
             isPresented: Binding(
@@ -2187,6 +2279,21 @@ private struct InstallOSToDiskSheet: View {
         }
         .padding(18)
         .frame(minWidth: 620, minHeight: 500)
+        .onAppear {
+            if selectedDiskID == nil && availableDisks.count == 1 {
+                selectedDiskID = availableDisks.first?.id
+            }
+            if selectedVolumeID == nil && availablePartitionVolumes.count == 1 {
+                selectedVolumeID = availablePartitionVolumes.first?.id
+            }
+        }
+        .onChange(of: targetScope) { _, scope in
+            if scope == .wholeDisk && selectedDiskID == nil && availableDisks.count == 1 {
+                selectedDiskID = availableDisks.first?.id
+            } else if scope == .singlePartition && selectedVolumeID == nil && availablePartitionVolumes.count == 1 {
+                selectedVolumeID = availablePartitionVolumes.first?.id
+            }
+        }
         .alert(
             "Confirm External Drive Operation",
             isPresented: Binding(

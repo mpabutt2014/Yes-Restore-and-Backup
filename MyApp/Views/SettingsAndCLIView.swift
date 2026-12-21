@@ -10,6 +10,9 @@ import SwiftUI
 
 struct SettingsAndCLIView: View {
     @Bindable var controller: AppController
+    @State private var cliSearchText: String = ""
+    @State private var copiedCommandID: String?
+    @State private var expandedGroups: Set<String> = ["Restore & Boot Repair"]
 
     private var bundledCLIPath: String {
         Bundle.main.url(forResource: "macdeploy", withExtension: "sh")?.path ?? "Not found"
@@ -27,159 +30,308 @@ struct SettingsAndCLIView: View {
         quoted(controller.activeDrivePath)
     }
 
+    private struct CLICommandItem: Identifiable {
+        let id: String
+        let label: String
+        let command: String
+    }
+
+    private struct CLICommandGroup: Identifiable {
+        let id: String
+        let icon: String
+        let items: [CLICommandItem]
+    }
+
+    private var cliGroups: [CLICommandGroup] {
+        [
+            CLICommandGroup(
+                id: "Restore & Boot Repair",
+                icon: "bolt.horizontal.circle",
+                items: [
+                    CLICommandItem(id: "menu", label: "Interactive Recovery Menu", command: driveCLI),
+                    CLICommandItem(id: "auto-restore", label: "Auto-Restore Latest OS", command: "\(driveCLI) restore --yes"),
+                    CLICommandItem(id: "tdm", label: "TDM Restore + Locked Erase & Strict Verify", command: "sudo \(driveCLI) tdm --disk /dev/diskN --model MacBookPro16,1 --force-erase-locked --verify --yes"),
+                    CLICommandItem(id: "repair-boot", label: "Repair Intel Boot (5s apfs.efi Jumpstart + Bless — Fixes '?' Folder)", command: "sudo \(driveCLI) repair-intel-boot --disk /dev/diskN --yes"),
+                    CLICommandItem(id: "info", label: "Hardware & OS Diagnostics", command: "\(driveCLI) info")
+                ]
+            ),
+            CLICommandGroup(
+                id: "Backup, Sysprep & OOBE",
+                icon: "externaldrive.badge.plus",
+                items: [
+                    CLICommandItem(id: "backup", label: "ASR Backup Capture (Clean OOBE in Image)", command: "sudo \(driveCLI) backup --drive \(driveQuoted) --source \"/Volumes/Macintosh HD\" --out \(quoted("\(controller.activeDrivePath)/imgs/Sequoia_Master.dmg")) --format ULFO --clean-oobe --yes"),
+                    CLICommandItem(id: "sysprep", label: "Safe 'Hello' Screen Sysprep (On Target Mac)", command: "sudo \(driveCLI) sysprep --shutdown"),
+                    CLICommandItem(id: "reset-oobe", label: "Remote OOBE Reset (Mounted Volume)", command: "sudo \(driveCLI) reset-oobe --volume \"/Volumes/Macintosh HD\" --yes"),
+                    CLICommandItem(id: "recompress", label: "Re-compress DMG (ULFO / UDZO + ASR Scan)", command: "\(driveCLI) recompress --image \(quoted("\(controller.activeDrivePath)/imgs/Sequoia.dmg")) --format ULFO")
+                ]
+            ),
+            CLICommandGroup(
+                id: "Installers, USB & Master Drive",
+                icon: "internaldrive.fill",
+                items: [
+                    CLICommandItem(id: "master-drive", label: "Automated Master Multi-Boot Bench Drive Builder", command: "sudo \(driveCLI) build-master-drive --disk /dev/diskN --plan /path/to/plan.tsv --yes"),
+                    CLICommandItem(id: "fetch-master", label: "Download Verified Master Restore DMG (Resumable)", command: "\(driveCLI) fetch-master --url https://your-host/Sequoia_Master.dmg --drive \(driveQuoted)"),
+                    CLICommandItem(id: "fetch-inst", label: "Download Official Apple Installer (.app Only)", command: "\(driveCLI) fetch-installer --version 15.4"),
+                    CLICommandItem(id: "install-gui", label: "Prepare External Hard Drive & Open macOS Installer (SIP-Safe GUI)", command: "\(driveCLI) install-os --installer \"/Applications/Install macOS Sequoia.app\" --disk /dev/diskN --mode gui --volume-name \"Macintosh HD\" --yes"),
+                    CLICommandItem(id: "install-cli", label: "Direct Headless CLI Install to External Hard Drive (startosinstall)", command: "sudo \(driveCLI) install-os --installer \"/path/to/InstallAssistant.pkg\" --disk /dev/diskN --mode cli --volume-name \"Macintosh HD\" --yes"),
+                    CLICommandItem(id: "usb-whole", label: "Bootable External Drive / USB (Whole Disk)", command: "sudo \(driveCLI) create-usb --installer \"/Applications/Install macOS Monterey.app\" --disk /dev/diskN --yes"),
+                    CLICommandItem(id: "usb-part", label: "Bootable Installer on Single External Partition", command: "sudo \(driveCLI) create-usb --installer \"/Applications/Install macOS Monterey.app\" --volume \"/Volumes/MyPartition\" --yes"),
+                    CLICommandItem(id: "bundled", label: "Bundled CLI Inside .app", command: quoted(bundledCLIPath))
+                ]
+            )
+        ]
+    }
+
+    private func filteredItems(for group: CLICommandGroup) -> [CLICommandItem] {
+        let q = cliSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return group.items }
+        return group.items.filter {
+            $0.label.localizedCaseInsensitiveContains(q) || $0.command.localizedCaseInsensitiveContains(q)
+        }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                GroupBox("General Configuration & Dual Workspace") {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Text("Host Mac Workspace:")
-                                .frame(width: 165, alignment: .trailing)
-                            Text(controller.hostWorkspacePath)
-                                .font(.system(.body, design: .monospaced))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer()
-                            Button("Change…") { controller.pickHostWorkspaceFolder() }
-                                .disabled(controller.hasRunningJob || controller.isSyncingImages)
-                        }
-
-                        HStack {
-                            Text("External Imaging Drive:")
-                                .frame(width: 165, alignment: .trailing)
-                            Text(controller.externalDrivePath)
-                                .font(.system(.body, design: .monospaced))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer()
-                            Button("Change…") { controller.pickDriveFolder() }
-                                .disabled(controller.hasRunningJob || controller.isSyncingImages)
-                        }
-
-                        HStack {
-                            Text("Active Library:")
-                                .frame(width: 165, alignment: .trailing)
-                            Picker("Active Library", selection: Binding(
-                                get: { controller.activeWorkspaceMode },
-                                set: { mode in Task { await controller.switchActiveWorkspace(to: mode) } }
-                            )) {
-                                ForEach(WorkspaceMode.allCases) { mode in
-                                    Text(mode.rawValue).tag(mode)
-                                }
-                            }
-                            .labelsHidden()
-                            .pickerStyle(.segmented)
-                            .frame(width: 240)
-                            .disabled(controller.hasRunningJob || controller.isSyncingImages)
-                            Spacer()
-                        }
-
-                        Divider()
-
-                        HStack {
-                            Text("Default DMG Format:")
-                                .frame(width: 165, alignment: .trailing)
-                            Picker("Default Format", selection: $controller.defaultFormat) {
-                                ForEach(DMGCompressionFormat.allCases) { fmt in
-                                    Text(fmt.displayLabel).tag(fmt)
-                                }
-                            }
-                            .labelsHidden()
-                        }
-
-                        HStack {
-                            Text("Saved Job Logs:")
-                                .frame(width: 165, alignment: .trailing)
-                            Text("\(controller.savedJobLogs.count) archived run(s)")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button {
-                                controller.openSavedJobLogsFolder()
-                            } label: {
-                                Label("Open Logs Folder", systemImage: "folder")
-                            }
-                        }
-
-                        HStack {
-                            Text("Zero-Prompt Access:")
-                                .frame(width: 165, alignment: .trailing)
-                            Text(controller.isZeroPromptAccessActive ? "Active (zero password prompts during backup/restore)" : "Not enabled (prompts per job)")
-                                .font(.callout)
-                                .foregroundStyle(controller.isZeroPromptAccessActive ? .green : .orange)
-                            Spacer()
-                            Button(controller.isZeroPromptAccessActive ? "Manage…" : "Enable One-Time…") {
-                                controller.selectedSection = .permissions
-                            }
-                        }
-
-                        Toggle("Dry-Run Safe Simulation Mode (simulates destructive commands without altering disks)", isOn: $controller.dryRunMode)
-                    }
-                    .padding(8)
-                }
-
-                GroupBox("macOS Recovery & Host Terminal Quick Reference (Intel Macs)") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("After deploying to your External Drive, boot any Intel Mac (2013–2020) into macOS Recovery (Command + R), open Terminal, and run:")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-
-                        commandRow(label: "Interactive Recovery Menu", command: driveCLI)
-                        commandRow(label: "Auto-Restore Latest OS", command: "\(driveCLI) restore --yes")
-                        commandRow(label: "TDM Restore + Locked Erase & Strict Verify", command: "sudo \(driveCLI) tdm --disk /dev/diskN --model MacBookPro16,1 --force-erase-locked --verify --yes")
-                        commandRow(label: "Repair Intel Boot (5s apfs.efi Jumpstart + Bless — Fixes '?' Folder)", command: "sudo \(driveCLI) repair-intel-boot --disk /dev/diskN --yes")
-                        commandRow(label: "Automated Master Multi-Boot Bench Drive Builder", command: "sudo \(driveCLI) build-master-drive --disk /dev/diskN --plan /path/to/plan.tsv --yes")
-                        commandRow(label: "ASR Backup Capture (Clean OOBE in Image)", command: "sudo \(driveCLI) backup --drive \(driveQuoted) --source \"/Volumes/Macintosh HD\" --out \(quoted("\(controller.activeDrivePath)/imgs/Sequoia_Master.dmg")) --format ULFO --clean-oobe --yes")
-                        commandRow(label: "Hardware & OS Diagnostics", command: "\(driveCLI) info")
-                        commandRow(label: "Safe 'Hello' Screen Sysprep (On Target Mac)", command: "sudo \(driveCLI) sysprep --shutdown")
-                        commandRow(label: "Remote OOBE Reset (Mounted Volume)", command: "sudo \(driveCLI) reset-oobe --volume \"/Volumes/Macintosh HD\" --yes")
-                        commandRow(label: "Re-compress DMG (ULFO / UDZO + ASR Scan)", command: "\(driveCLI) recompress --image \(quoted("\(controller.activeDrivePath)/imgs/Sequoia.dmg")) --format ULFO")
-                        commandRow(label: "Download Verified Master Restore DMG (Resumable)", command: "\(driveCLI) fetch-master --url https://your-host/Sequoia_Master.dmg --drive \(driveQuoted)")
-                        commandRow(label: "Download Official Apple Installer (.app Only)", command: "\(driveCLI) fetch-installer --version 15.4")
-                        commandRow(label: "Prepare External Hard Drive & Open macOS Installer (SIP-Safe GUI)", command: "\(driveCLI) install-os --installer \"/Applications/Install macOS Sequoia.app\" --disk /dev/diskN --mode gui --volume-name \"Macintosh HD\" --yes")
-                        commandRow(label: "Direct Headless CLI Install to External Hard Drive (startosinstall)", command: "sudo \(driveCLI) install-os --installer \"/path/to/InstallAssistant.pkg\" --disk /dev/diskN --mode cli --volume-name \"Macintosh HD\" --yes")
-                        commandRow(label: "Bootable External Drive / USB (Whole Disk)", command: "sudo \(driveCLI) create-usb --installer \"/Applications/Install macOS Monterey.app\" --disk /dev/diskN --yes")
-                        commandRow(label: "Bootable Installer on Single External Partition", command: "sudo \(driveCLI) create-usb --installer \"/Applications/Install macOS Monterey.app\" --volume \"/Volumes/MyPartition\" --yes")
-                        commandRow(label: "Bundled CLI Inside .app", command: quoted(bundledCLIPath))
-                    }
-                    .padding(8)
-                }
-
-                GroupBox("About \(AppMetadata.appName)") {
-                    HStack(alignment: .center, spacing: 14) {
-                        Image("AppLogo")
-                            .resizable()
-                            .interpolation(.high)
-                            .scaledToFit()
-                            .frame(width: 56, height: 56)
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .shadow(color: .black.opacity(0.15), radius: 3, y: 1)
-
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text("\(AppMetadata.appName) — Version \(AppUpdateService.currentAppVersion)")
-                                .font(.headline)
-                            Text("Developed by \(AppMetadata.author)")
-                                .font(.subheadline.weight(.semibold))
-                            Text("Standalone Intel Mac (x86_64) & Apple Silicon (M-Series) Deployment Workbench: Mixed-Model Parallel Target Disk Mode Restore with Native Intel apfs.efi Jumpstart Embedding, Host↔Drive Two-Way Image Sync, Automated Master Multi-Boot Bench Drive Builder, Parallel ASR Backup Capture, Apple Silicon DFU/VDM & Host Cache, Locked SSD Security Erase & Batch PDF QC Reporting Engine. Zero third-party dependencies.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-                }
+                generalConfigCard
+                cliReferenceCard
+                aboutCard
             }
             .padding(20)
         }
         .navigationTitle("Settings & CLI Reference")
     }
 
-    private func commandRow(label: String, command: String) -> some View {
-        HStack {
+    private var generalConfigCard: some View {
+        GroupBox("General Configuration & Dual Workspace") {
+            VStack(alignment: .leading, spacing: 12) {
+                if controller.hasAnyActiveOperation {
+                    InlineNoticeBar(
+                        icon: "lock.fill",
+                        message: "Workspace paths and active library are locked while a bench operation is running.",
+                        tone: .warning
+                    )
+                }
+
+                HStack(spacing: 8) {
+                    Text("Host Mac Workspace:")
+                        .frame(width: 160, alignment: .trailing)
+                    Text(controller.hostWorkspacePath)
+                        .font(.system(.callout, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: controller.hostWorkspacePath)])
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Reveal Host Workspace in Finder")
+                    Button("Change…") { controller.pickHostWorkspaceFolder() }
+                        .disabled(controller.hasAnyActiveOperation)
+                }
+
+                HStack(spacing: 8) {
+                    Text("External Imaging Drive:")
+                        .frame(width: 160, alignment: .trailing)
+                    Text(controller.externalDrivePath)
+                        .font(.system(.callout, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: controller.externalDrivePath)])
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Reveal External Drive in Finder")
+                    Button("Change…") { controller.pickDriveFolder() }
+                        .disabled(controller.hasAnyActiveOperation)
+                }
+
+                HStack(spacing: 8) {
+                    Text("Active Library:")
+                        .frame(width: 160, alignment: .trailing)
+                    Picker("Active Library", selection: Binding(
+                        get: { controller.activeWorkspaceMode },
+                        set: { mode in Task { await controller.switchActiveWorkspace(to: mode) } }
+                    )) {
+                        ForEach(WorkspaceMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 240)
+                    .disabled(controller.hasAnyActiveOperation)
+                    Spacer()
+                }
+
+                Divider()
+
+                HStack(spacing: 8) {
+                    Text("Default DMG Format:")
+                        .frame(width: 160, alignment: .trailing)
+                    Picker("Default Format", selection: $controller.defaultFormat) {
+                        ForEach(DMGCompressionFormat.allCases) { fmt in
+                            Text(fmt.displayLabel).tag(fmt)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 320)
+                    Spacer()
+                }
+
+                HStack(spacing: 8) {
+                    Text("Saved Job Logs:")
+                        .frame(width: 160, alignment: .trailing)
+                    Text("\(controller.savedJobLogs.count) archived run(s)")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        controller.openSavedJobLogsFolder()
+                    } label: {
+                        Label("Open Logs Folder", systemImage: "folder")
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text("Zero-Prompt Access:")
+                        .frame(width: 160, alignment: .trailing)
+                    StatusPill(
+                        text: controller.isZeroPromptAccessActive ? "Active (Zero Prompts)" : "Not Enabled",
+                        color: controller.isZeroPromptAccessActive ? .green : .orange
+                    )
+                    Spacer()
+                    Button(controller.isZeroPromptAccessActive ? "Manage…" : "Enable One-Time…") {
+                        controller.selectedSection = .permissions
+                    }
+                }
+
+                Divider()
+
+                HStack(spacing: 10) {
+                    Toggle("Dry-Run Safe Simulation Mode (simulates destructive commands without altering disks)", isOn: $controller.dryRunMode)
+                    Spacer()
+                    if controller.dryRunMode {
+                        StatusPill(text: "SIMULATION ACTIVE", color: .orange, icon: "shield.checkered")
+                    }
+                }
+            }
+            .padding(8)
+        }
+    }
+
+    private var cliReferenceCard: some View {
+        let isSearching = !cliSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("macOS Recovery & Host Terminal Quick Reference")
+                            .font(.headline)
+                        Text("Boot any Intel Mac (2013–2020) into Recovery (⌘R), open Terminal, and run:")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("Search CLI commands…", text: $cliSearchText)
+                            .textFieldStyle(.plain)
+                            .frame(width: 180)
+                        if !cliSearchText.isEmpty {
+                            Button { cliSearchText = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color(nsColor: .textBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                }
+
+                ForEach(cliGroups) { group in
+                    let items = filteredItems(for: group)
+                    if !items.isEmpty {
+                        DisclosureGroup(
+                            isExpanded: Binding(
+                                get: { isSearching || expandedGroups.contains(group.id) },
+                                set: { expanded in
+                                    if expanded { expandedGroups.insert(group.id) } else { expandedGroups.remove(group.id) }
+                                }
+                            )
+                        ) {
+                            VStack(spacing: 6) {
+                                ForEach(items) { item in
+                                    commandRow(item: item)
+                                }
+                            }
+                            .padding(.top, 6)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: group.icon)
+                                    .foregroundStyle(Color.accentColor)
+                                Text(group.id)
+                                    .font(.subheadline.weight(.semibold))
+                                Text("(\(items.count))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(8)
+                        .background(Color.secondary.opacity(0.05))
+                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                    }
+                }
+            }
+            .padding(6)
+        }
+    }
+
+    private var aboutCard: some View {
+        GroupBox("About \(AppMetadata.appName)") {
+            HStack(alignment: .center, spacing: 14) {
+                Image("AppLogo")
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: 56, height: 56)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .shadow(color: .black.opacity(0.15), radius: 3, y: 1)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("\(AppMetadata.appName) — Version \(AppUpdateService.currentAppVersion)")
+                        .font(.headline)
+                    Text("Developed by \(AppMetadata.author)")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Standalone Intel Mac (x86_64) & Apple Silicon (M-Series) Deployment Workbench: Mixed-Model Parallel Target Disk Mode Restore with Native Intel apfs.efi Jumpstart Embedding, Automated Internet Recovery Rescue, Host↔Drive Two-Way Image Sync, Master Multi-Boot Bench Drive Builder, Parallel ASR Backup Capture, Apple Silicon DFU/VDM & Host Cache, Locked SSD Security Erase & Batch PDF QC Reporting Engine. Zero third-party dependencies.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
+        }
+    }
+
+    private func commandRow(item: CLICommandItem) -> some View {
+        let isCopied = copiedCommandID == item.id
+        return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(label)
+                Text(item.label)
                     .font(.caption.bold())
-                Text(command)
+                Text(item.command)
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
@@ -187,15 +339,28 @@ struct SettingsAndCLIView: View {
             Spacer()
             Button {
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(command, forType: .string)
+                NSPasteboard.general.setString(item.command, forType: .string)
+                copiedCommandID = item.id
+                Task {
+                    try? await Task.sleep(for: .seconds(1.6))
+                    if copiedCommandID == item.id {
+                        copiedCommandID = nil
+                    }
+                }
             } label: {
-                Image(systemName: "doc.on.doc")
+                if isCopied {
+                    Label("Copied", systemImage: "checkmark")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.green)
+                } else {
+                    Image(systemName: "doc.on.doc")
+                }
             }
             .buttonStyle(.borderless)
             .help("Copy command")
         }
         .padding(8)
         .background(Color(nsColor: .textBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 }

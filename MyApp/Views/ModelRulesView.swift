@@ -80,6 +80,26 @@ struct ModelRulesView: View {
         }
     }
 
+    private var hasActiveFilters: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedFamily != "All"
+    }
+
+    private var shownCount: Int {
+        switch selectedPlatform {
+        case .intel: return filteredIntelModels.count
+        case .intelT2DFU: return filteredT2Models.count
+        case .appleSilicon: return filteredMSeriesModels.count
+        }
+    }
+
+    private var totalCount: Int {
+        switch selectedPlatform {
+        case .intel: return controller.intelModels.count
+        case .intelT2DFU: return controller.intelT2DFU.models.count
+        case .appleSilicon: return controller.appleSilicon.models.count
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Picker("Architecture", selection: $selectedPlatform) {
@@ -93,7 +113,7 @@ struct ModelRulesView: View {
                 selectedFamily = "All"
             }
 
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 TextField(searchPlaceholder, text: $searchText)
                     .textFieldStyle(.roundedBorder)
 
@@ -103,6 +123,19 @@ struct ModelRulesView: View {
                     }
                 }
                 .frame(width: 170)
+
+                Text("Showing \(shownCount) of \(totalCount)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                if hasActiveFilters {
+                    Button("Clear") {
+                        searchText = ""
+                        selectedFamily = "All"
+                    }
+                    .controlSize(.small)
+                }
             }
             .padding(.horizontal, 20)
 
@@ -115,7 +148,32 @@ struct ModelRulesView: View {
                 appleSiliconRulesList
             }
         }
-        .navigationTitle(navigationTitleText)
+        .navigationTitle("Model Rules")
+        .toolbar {
+            ToolbarItemGroup {
+                if selectedPlatform == .intel && !controller.modelOverrides.isEmpty {
+                    Button {
+                        Task {
+                            for key in Array(controller.modelOverrides.keys) {
+                                await controller.setOverride(imageName: nil, forModelID: key)
+                            }
+                        }
+                    } label: {
+                        Label("Reset Overrides (\(controller.modelOverrides.count))", systemImage: "arrow.uturn.backward")
+                    }
+                }
+
+                Button {
+                    Task {
+                        await controller.refreshImages()
+                        await controller.appleSilicon.refreshLocalIPSWs(drivePath: controller.activeDrivePath)
+                        await controller.intelT2DFU.refreshAll(drivePath: controller.activeDrivePath, checkRemoteFeed: false)
+                    }
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+            }
+        }
         .task {
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                 if controller.appleSilicon.localIPSWs.isEmpty {
@@ -139,246 +197,225 @@ struct ModelRulesView: View {
         }
     }
 
-    private var navigationTitleText: String {
-        switch selectedPlatform {
-        case .intel:
-            return "Model Rules — Intel (\(filteredIntelModels.count))"
-        case .intelT2DFU:
-            return "Model Rules — Intel T2 DFU (\(filteredT2Models.count))"
-        case .appleSilicon:
-            return "Model Rules — Apple Silicon (\(filteredMSeriesModels.count))"
+    private var emptySearchView: some View {
+        ContentUnavailableView {
+            Label("No Matching Models", systemImage: "magnifyingglass")
+        } description: {
+            Text("No \(selectedPlatform.rawValue) match your current search or family filter.")
+        } actions: {
+            Button("Clear Filters") {
+                searchText = ""
+                selectedFamily = "All"
+            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - Intel Macs Rules List
 
+    @ViewBuilder
     private var intelRulesList: some View {
-        List(filteredIntelModels) { model in
-            let matched = controller.bestImage(for: model)
-            let overrideName = controller.modelOverrides[model.modelIdentifier]
-            let isUsingOverride = (overrideName != nil && matched?.fileName == overrideName)
+        if filteredIntelModels.isEmpty {
+            emptySearchView
+        } else {
+            List(filteredIntelModels) { model in
+                let matched = controller.bestImage(for: model)
+                let overrideName = controller.modelOverrides[model.modelIdentifier]
+                let isUsingOverride = (overrideName != nil && matched?.fileName == overrideName)
 
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(model.modelIdentifier)
-                            .font(.system(.subheadline, design: .monospaced).bold())
-                        if let aNum = IntelTDMModelDetector.aNumber(forModelIdentifier: model.modelIdentifier) {
-                            Text(aNum)
-                                .font(.caption2.monospaced().bold())
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Color.blue.opacity(0.14))
-                                .foregroundStyle(.blue)
-                                .clipShape(Capsule())
-                        }
-                        if model.hasT2 {
-                            Text("T2")
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Color.orange.opacity(0.18))
-                                .foregroundStyle(.orange)
-                                .clipShape(Capsule())
-                        }
-                    }
-                    Text(model.marketingName)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
-
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text(model.latestOSLabel)
-                        .font(.subheadline.weight(.medium))
-                    if let matched {
-                        Text(isUsingOverride ? "Override: \(matched.fileName)" : "Auto: \(matched.fileName)")
-                            .font(.caption)
-                            .foregroundStyle(isUsingOverride ? .blue : .green)
-                        if let overrideName, !isUsingOverride {
-                            Text("Override missing (\(overrideName)) — falling back to Auto")
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                        }
-                    } else if let overrideName {
-                        Text("Override missing in imgs/: \(overrideName)")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    } else {
-                        Text("Missing image in imgs/")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                }
-
-                Menu {
-                    Button {
-                        Task { await controller.setOverride(imageName: nil, forModelID: model.modelIdentifier) }
-                    } label: {
-                        if overrideName == nil {
-                            Label("Auto-Match Latest Supported OS", systemImage: "checkmark")
-                        } else {
-                            Text("Auto-Match Latest Supported OS")
-                        }
-                    }
-                    if !controller.images.isEmpty {
-                        Divider()
-                        ForEach(controller.images) { img in
-                            let compat = ModelImageCompatibilityStatus.evaluate(image: img, model: model)
-                            Button {
-                                Task { await controller.setOverride(imageName: img.fileName, forModelID: model.modelIdentifier) }
-                            } label: {
-                                if overrideName == img.fileName {
-                                    Label("\(img.fileName) (\(img.displayOS))", systemImage: "checkmark")
-                                } else if compat.isIncompatible {
-                                    Text("⊘ \(img.fileName) (\(img.displayOS) — Incompatible)")
-                                } else {
-                                    Text("\(img.fileName) (\(img.displayOS))")
-                                }
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(model.modelIdentifier)
+                                .font(.system(.subheadline, design: .monospaced).bold())
+                            if let aNum = IntelTDMModelDetector.aNumber(forModelIdentifier: model.modelIdentifier) {
+                                StatusPill(text: aNum, color: .blue)
                             }
-                            .disabled(compat.isIncompatible)
+                            if model.hasT2 {
+                                StatusPill(text: "T2", color: .orange)
+                            }
+                        }
+                        Text(model.marketingName)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(model.latestOSLabel)
+                            .font(.subheadline.weight(.medium))
+                        if let matched {
+                            Text(isUsingOverride ? "Override: \(matched.fileName)" : "Auto: \(matched.fileName)")
+                                .font(.caption)
+                                .foregroundStyle(isUsingOverride ? .blue : .green)
+                            if let overrideName, !isUsingOverride {
+                                Text("Override missing (\(overrideName)) — falling back to Auto")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            }
+                        } else if let overrideName {
+                            Text("Override missing in imgs/: \(overrideName)")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        } else {
+                            Text("Missing image in imgs/")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
                         }
                     }
-                } label: {
-                    Label("Rule", systemImage: "slider.horizontal.3")
+
+                    Menu {
+                        Button {
+                            Task { await controller.setOverride(imageName: nil, forModelID: model.modelIdentifier) }
+                        } label: {
+                            if overrideName == nil {
+                                Label("Auto-Match Latest Supported OS", systemImage: "checkmark")
+                            } else {
+                                Text("Auto-Match Latest Supported OS")
+                            }
+                        }
+                        if !controller.images.isEmpty {
+                            Divider()
+                            ForEach(controller.images) { img in
+                                let compat = ModelImageCompatibilityStatus.evaluate(image: img, model: model)
+                                Button {
+                                    Task { await controller.setOverride(imageName: img.fileName, forModelID: model.modelIdentifier) }
+                                } label: {
+                                    if overrideName == img.fileName {
+                                        Label("\(img.fileName) (\(img.displayOS))", systemImage: "checkmark")
+                                    } else if compat.isIncompatible {
+                                        Text("⊘ \(img.fileName) (\(img.displayOS) — Incompatible)")
+                                    } else {
+                                        Text("\(img.fileName) (\(img.displayOS))")
+                                    }
+                                }
+                                .disabled(compat.isIncompatible)
+                            }
+                        }
+                    } label: {
+                        Label("Rule", systemImage: "slider.horizontal.3")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .frame(width: 72)
                 }
-                .menuStyle(.borderlessButton)
-                .frame(width: 72)
+                .padding(.vertical, 4)
             }
-            .padding(.vertical, 4)
+            .listStyle(.inset)
         }
-        .listStyle(.inset)
     }
 
     // MARK: - Intel T2 DFU (16 Official T2 Models)
 
+    @ViewBuilder
     private var intelT2RulesList: some View {
-        List(filteredT2Models) { model in
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(model.macModelIdentifier)
-                            .font(.system(.subheadline, design: .monospaced).bold())
-                        Text(model.iBridgeIdentifier)
-                            .font(.caption2.monospaced().bold())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Color.orange.opacity(0.18))
-                            .foregroundStyle(.orange)
-                            .clipShape(Capsule())
-                        Text(model.aNumber)
-                            .font(.caption2.monospaced().bold())
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.blue.opacity(0.14))
-                            .foregroundStyle(.blue)
-                            .clipShape(Capsule())
-                        Text("BDID \(model.bdidHex)")
-                            .font(.caption2.monospaced())
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.secondary.opacity(0.14))
-                            .foregroundStyle(.secondary)
-                            .clipShape(Capsule())
-                    }
-                    Text(model.marketingName)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 4) {
-                        Image(systemName: "cable.connector.horizontal")
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                        Text("T2 DFU Port: \(model.dfuPortLocation)")
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                    }
-                }
-
-                Spacer()
-
-                VStack(alignment: .trailing, spacing: 3) {
-                    Text("macOS \(model.latestMacOSName) (\(model.latestMacOSMajor))")
-                        .font(.subheadline.weight(.medium))
-                    if let t2IPSW = controller.intelT2DFU.selectedIPSW {
-                        Text("BridgeOS: \(t2IPSW.displayLabel)")
-                            .font(.caption)
-                            .foregroundStyle(.green)
-                    } else {
-                        Text("Uses Latest Signed BridgeOS (Apple)")
+        if filteredT2Models.isEmpty {
+            emptySearchView
+        } else {
+            List(filteredT2Models) { model in
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(model.macModelIdentifier)
+                                .font(.system(.subheadline, design: .monospaced).bold())
+                            StatusPill(text: model.iBridgeIdentifier, color: .orange)
+                            StatusPill(text: model.aNumber, color: .blue)
+                            StatusPill(text: "BDID \(model.bdidHex)", color: .secondary)
+                        }
+                        Text(model.marketingName)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        HStack(spacing: 4) {
+                            Image(systemName: "cable.connector.horizontal")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                            Text("T2 DFU Port: \(model.dfuPortLocation)")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+
+                    Spacer()
+
+                    VStack(alignment: .trailing, spacing: 3) {
+                        Text("macOS \(model.latestMacOSName) (\(model.latestMacOSMajor))")
+                            .font(.subheadline.weight(.medium))
+                        if let t2IPSW = controller.intelT2DFU.selectedIPSW {
+                            Text("BridgeOS: \(t2IPSW.displayLabel)")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        } else {
+                            Text("Uses Latest Signed BridgeOS (Apple)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
+                .padding(.vertical, 4)
             }
-            .padding(.vertical, 4)
+            .listStyle(.inset)
         }
-        .listStyle(.inset)
     }
 
     // MARK: - Apple Silicon (M-Series) Rules & Apple 120694 DFU Port Catalog
 
+    @ViewBuilder
     private var appleSiliconRulesList: some View {
-        List(filteredMSeriesModels) { model in
-            let compatibleIPSWs = controller.appleSilicon.localIPSWs.filter {
-                $0.supports(deviceType: model.modelIdentifier) == true
-            }
-
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(model.modelIdentifier)
-                            .font(.system(.subheadline, design: .monospaced).bold())
-                        Text(model.chipFamily)
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Color.indigo.opacity(0.18))
-                            .foregroundStyle(.indigo)
-                            .clipShape(Capsule())
-                        Text(model.isLaptop ? "Laptop" : "Desktop")
-                            .font(.caption2)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.secondary.opacity(0.14))
-                            .foregroundStyle(.secondary)
-                            .clipShape(Capsule())
-                    }
-                    Text(model.marketingName)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 4) {
-                        Image(systemName: "cable.connector.horizontal")
-                            .font(.caption2)
-                            .foregroundStyle(.indigo)
-                        Text("DFU Port: \(model.dfuPortLocation)")
-                            .font(.caption2)
-                            .foregroundStyle(.indigo)
-                    }
+        if filteredMSeriesModels.isEmpty {
+            emptySearchView
+        } else {
+            List(filteredMSeriesModels) { model in
+                let compatibleIPSWs = controller.appleSilicon.localIPSWs.filter {
+                    $0.supports(deviceType: model.modelIdentifier) == true
                 }
 
-                Spacer()
-
-                VStack(alignment: .trailing, spacing: 3) {
-                    Text("Min macOS \(model.minOSMajor)+")
-                        .font(.subheadline.weight(.medium))
-                    if let firstMatch = compatibleIPSWs.first {
-                        Text("Local IPSW: \(firstMatch.displayLabel)")
-                            .font(.caption)
-                            .foregroundStyle(.green)
-                    } else if controller.appleSilicon.localIPSWs.isEmpty {
-                        Text("Uses Latest Signed IPSW (Apple)")
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(model.modelIdentifier)
+                                .font(.system(.subheadline, design: .monospaced).bold())
+                            StatusPill(text: model.chipFamily, color: .indigo)
+                            StatusPill(text: model.isLaptop ? "Laptop" : "Desktop", color: .secondary)
+                        }
+                        Text(model.marketingName)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                    } else {
-                        Text("Download Newer Signed IPSW")
+                        HStack(spacing: 4) {
+                            Image(systemName: "cable.connector.horizontal")
+                                .font(.caption2)
+                                .foregroundStyle(.indigo)
+                            Text("DFU Port: \(model.dfuPortLocation)")
+                                .font(.caption2)
+                                .foregroundStyle(.indigo)
+                        }
+                    }
+
+                    Spacer()
+
+                    VStack(alignment: .trailing, spacing: 3) {
+                        Text("Min macOS \(model.minOSMajor)+")
+                            .font(.subheadline.weight(.medium))
+                        if let firstMatch = compatibleIPSWs.first {
+                            Text("Local IPSW: \(firstMatch.displayLabel)")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        } else if controller.appleSilicon.localIPSWs.isEmpty {
+                            Text("Uses Latest Signed IPSW (Apple)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Button("Download Newer Signed IPSW →") {
+                                controller.selectedSection = .appleSilicon
+                            }
+                            .buttonStyle(.link)
                             .font(.caption)
                             .foregroundStyle(.orange)
+                        }
                     }
                 }
+                .padding(.vertical, 4)
             }
-            .padding(.vertical, 4)
+            .listStyle(.inset)
         }
-        .listStyle(.inset)
     }
 }

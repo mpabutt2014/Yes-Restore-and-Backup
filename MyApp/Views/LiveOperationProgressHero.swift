@@ -63,13 +63,13 @@ struct LiveOperationProgressHeroSection: View {
     var body: some View {
         GroupBox {
             TimelineView(.periodic(from: .now, by: hasRunning ? 1 : 30)) { context in
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
                     heroHeader
                     ForEach(items) { item in
                         OperationProgressHeroCard(item: item, now: context.date)
                     }
                 }
-                .padding(4)
+                .padding(6)
             }
         }
     }
@@ -82,26 +82,16 @@ struct LiveOperationProgressHeroSection: View {
             Text(hasRunning ? runningTitle : completedTitle)
                 .font(.headline)
             if hasRunning {
-                heroBadge("LIVE TELEMETRY", color: accentColor)
+                StatusPill(text: "LIVE TELEMETRY", tint: accentColor)
             }
             Spacer()
             if let onViewConsole {
                 Button(action: onViewConsole) {
-                    Label("View Console Log", systemImage: "terminal.fill")
+                    Label("View Console", systemImage: "terminal.fill")
                 }
                 .controlSize(.small)
             }
         }
-    }
-
-    private func heroBadge(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.caption2.bold())
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.16))
-            .foregroundStyle(color)
-            .clipShape(Capsule())
     }
 }
 
@@ -110,6 +100,8 @@ struct LiveOperationProgressHeroSection: View {
 struct OperationProgressHeroCard: View {
     let item: OperationHeroItem
     let now: Date
+
+    @State private var isHovering = false
 
     private var clampedProgress: Double {
         max(0.0, min(1.0, item.progress))
@@ -141,6 +133,7 @@ struct OperationProgressHeroCard: View {
     var body: some View {
         let accent = displayAccent
         let pctInt = Int((clampedProgress * 100.0).rounded())
+        let interactive = item.onSelect != nil
 
         VStack(alignment: .leading, spacing: 10) {
             topRow(accent: accent, pctInt: pctInt)
@@ -162,13 +155,18 @@ struct OperationProgressHeroCard: View {
             }
         }
         .padding(10)
-        .background(accent.opacity(0.07))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .background(accent.opacity(interactive && isHovering ? 0.11 : 0.07))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(accent.opacity(0.28), lineWidth: 1)
+            RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous)
+                .stroke(accent.opacity(interactive && isHovering ? 0.45 : 0.28), lineWidth: 1)
         )
         .contentShape(Rectangle())
+        .onHover { hovering in
+            if interactive {
+                isHovering = hovering
+            }
+        }
         .onTapGesture {
             item.onSelect?()
         }
@@ -186,9 +184,9 @@ struct OperationProgressHeroCard: View {
                         .font(.subheadline.bold())
                         .lineLimit(1)
                     if item.isDryRun {
-                        pillBadge("DRY-RUN", color: .orange)
+                        StatusPill(text: "DRY-RUN", tint: .orange)
                     }
-                    pillBadge(statusLabel, color: accent)
+                    StatusPill(text: statusLabel, tint: accent)
                 }
                 Text(item.subtitle.isEmpty ? (item.isRunning ? "Working..." : "Completed") : item.subtitle)
                     .font(.system(size: 13, weight: .semibold))
@@ -233,7 +231,7 @@ struct OperationProgressHeroCard: View {
     }
 
     private var stagePipelineRow: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             ForEach(item.stages) { stage in
                 stagePill(stage: stage)
             }
@@ -252,7 +250,7 @@ struct OperationProgressHeroCard: View {
             : (isDone ? "checkmark.circle.fill" : (isCurrent ? "arrow.triangle.2.circlepath.circle.fill" : "circle"))
         let bgOpacity = isCurrent ? 0.16 : (isDone ? 0.10 : 0.05)
 
-        return HStack(spacing: 5) {
+        return HStack(spacing: 4) {
             Image(systemName: iconName)
                 .font(.caption)
                 .foregroundStyle(pillColor)
@@ -261,11 +259,12 @@ struct OperationProgressHeroCard: View {
                 .foregroundStyle(isCurrent || isDone || isFailedHere ? pillColor : .secondary)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 7)
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity)
         .background(pillColor.opacity(bgOpacity))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+        .help(stage.title)
     }
 
     private func targetScreenHintStrip(_ text: String, accent: Color) -> some View {
@@ -285,7 +284,7 @@ struct OperationProgressHeroCard: View {
         .padding(.horizontal, 9)
         .padding(.vertical, 6)
         .background(accent.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 7))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
     }
 
     private func waitCoachStrip(_ coach: OperationHeroGuidanceBanner) -> some View {
@@ -293,7 +292,7 @@ struct OperationProgressHeroCard: View {
             switch coach.severity {
             case .info: return item.accentColor
             case .amber: return .orange
-            case .warning: return .orange
+            case .warning: return .red
             }
         }()
         return HStack(alignment: .top, spacing: 7) {
@@ -314,21 +313,11 @@ struct OperationProgressHeroCard: View {
         .padding(.horizontal, 9)
         .padding(.vertical, 6)
         .background(tint.opacity(coach.severity == .warning ? 0.14 : 0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 7))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 7)
+            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
                 .stroke(tint.opacity(coach.severity == .info ? 0.15 : 0.35), lineWidth: 1)
         )
-    }
-
-    private func pillBadge(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.caption2.bold())
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.16))
-            .foregroundStyle(color)
-            .clipShape(Capsule())
     }
 }
 
