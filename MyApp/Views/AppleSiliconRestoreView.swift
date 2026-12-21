@@ -70,66 +70,93 @@ struct AppleSiliconRestoreView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Picker("M-Series Mode", selection: Binding(
-                    get: { mSeries.selectedTab },
-                    set: { mSeries.selectedTab = $0 }
-                )) {
-                    Text("DFU Restore & Rescue").tag(AppleSiliconTab.dfuRestore)
-                    Text("Clean User Data (OOBE)").tag(AppleSiliconTab.oobeDataClear)
-                    Text("No-DFU Host OS Cache").tag(AppleSiliconTab.noDFUHostCache)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-
-                if mSeries.hasAnyDeviceInIBootRecovery {
-                    StatusPill(text: "! iBoot Recovery", icon: "exclamationmark.triangle.fill", tint: .orange)
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .background(.regularMaterial)
-
-            Divider()
-
-            ScrollViewReader { scrollProxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Color.clear.frame(height: 0).id("mSeriesTopAnchor")
-
-                        if let msg = mSeries.statusMessage {
-                            InlineNoticeBar(icon: "info.circle.fill", message: msg, tint: .blue) {
-                                Button("Dismiss") { mSeries.statusMessage = nil }
-                                    .buttonStyle(.borderless)
-                                    .font(.caption)
-                            }
+        contentWithJobAlerts
+            .alert("Delete Local IPSW?", isPresented: Binding(
+                get: { pendingDeleteIPSW != nil },
+                set: { if !$0 { pendingDeleteIPSW = nil } }
+            )) {
+                Button("Cancel", role: .cancel) { pendingDeleteIPSW = nil }
+                Button("Delete", role: .destructive) {
+                    if let ipsw = pendingDeleteIPSW {
+                        if selectedIPSWID == ipsw.id {
+                            selectedIPSWID = "__APPLE_LATEST__"
                         }
+                        pendingDeleteIPSW = nil
+                        Task { await mSeries.deleteIPSW(ipsw, drivePath: controller.activeDrivePath) }
+                    }
+                }
+            } message: {
+                Text("Permanently delete \(pendingDeleteIPSW?.fileName ?? "this IPSW") from \(controller.activeDrivePath)/ipsw?")
+            }
+    }
 
-                        switch mSeries.selectedTab {
-                        case .dfuRestore:
-                            dfuRestoreSection(scrollProxy: scrollProxy)
-                        case .oobeDataClear:
-                            oobeDataClearSection(scrollProxy: scrollProxy)
-                        case .noDFUHostCache:
-                            noDFUHostCacheSection
+    private var pinnedTabHeader: some View {
+        HStack(spacing: 10) {
+            Picker("M-Series Mode", selection: Binding(
+                get: { mSeries.selectedTab },
+                set: { mSeries.selectedTab = $0 }
+            )) {
+                Text("DFU Restore & Rescue").tag(AppleSiliconTab.dfuRestore)
+                Text("Clean User Data (OOBE)").tag(AppleSiliconTab.oobeDataClear)
+                Text("No-DFU Host OS Cache").tag(AppleSiliconTab.noDFUHostCache)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            if mSeries.hasAnyDeviceInIBootRecovery {
+                StatusPill(text: "! iBoot Recovery", icon: "exclamationmark.triangle.fill", tint: .orange)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(.regularMaterial)
+    }
+
+    private var mainScrollContent: some View {
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Color.clear.frame(height: 0).id("mSeriesTopAnchor")
+
+                    if let msg = mSeries.statusMessage {
+                        InlineNoticeBar(icon: "info.circle.fill", message: msg, tint: .blue) {
+                            Button("Dismiss") { mSeries.statusMessage = nil }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
                         }
                     }
-                    .padding(18)
+
+                    switch mSeries.selectedTab {
+                    case .dfuRestore:
+                        dfuRestoreSection(scrollProxy: scrollProxy)
+                    case .oobeDataClear:
+                        oobeDataClearSection(scrollProxy: scrollProxy)
+                    case .noDFUHostCache:
+                        noDFUHostCacheSection
+                    }
                 }
-                .onChange(of: liveHeroScrollTrigger) { _, _ in
+                .padding(18)
+            }
+            .onChange(of: liveHeroScrollTrigger) { _, _ in
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    scrollProxy.scrollTo("mSeriesLiveHeroAnchor", anchor: .top)
+                }
+            }
+            .onChange(of: mSeries.isDownloadingIPSW) { _, isDownloading in
+                if isDownloading {
                     withAnimation(.easeInOut(duration: 0.25)) {
                         scrollProxy.scrollTo("mSeriesLiveHeroAnchor", anchor: .top)
                     }
                 }
-                .onChange(of: mSeries.isDownloadingIPSW) { _, isDownloading in
-                    if isDownloading {
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            scrollProxy.scrollTo("mSeriesLiveHeroAnchor", anchor: .top)
-                        }
-                    }
-                }
             }
+        }
+    }
+
+    private var baseWorkbenchView: some View {
+        VStack(spacing: 0) {
+            pinnedTabHeader
+            Divider()
+            mainScrollContent
         }
         .navigationTitle("Apple Silicon (M-Series)")
         .toolbar {
@@ -155,135 +182,134 @@ struct AppleSiliconRestoreView: View {
         .sheet(isPresented: $showingSavedLogsSheet) {
             SavedJobLogsSheet(controller: controller)
         }
-        .task {
-            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-                await mSeries.refreshAll(drivePath: controller.activeDrivePath)
-                if mSeries.lastFirmwareCheck == nil {
-                    await mSeries.checkForLatestMacOSFirmware(drivePath: controller.activeDrivePath)
+    }
+
+    private var contentWithLifecycle: some View {
+        baseWorkbenchView
+            .task {
+                if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+                    await mSeries.refreshAll(drivePath: controller.activeDrivePath)
+                    if mSeries.lastFirmwareCheck == nil {
+                        await mSeries.checkForLatestMacOSFirmware(drivePath: controller.activeDrivePath)
+                    }
+                    if let autoID = mSeries.autoSelectedIPSWID ?? mSeries.localIPSWs.first?.id,
+                       selectedIPSWID == "__APPLE_LATEST__" {
+                        selectedIPSWID = autoID
+                    }
+                    if mSeries.hasAnyDeviceInIBootRecovery {
+                        isRescueGuideExpanded = true
+                    }
                 }
-                if let autoID = mSeries.autoSelectedIPSWID ?? mSeries.localIPSWs.first?.id,
-                   selectedIPSWID == "__APPLE_LATEST__" {
-                    selectedIPSWID = autoID
+            }
+            .onChange(of: mSeries.autoSelectedIPSWID) { _, newAutoID in
+                if let newAutoID, !newAutoID.isEmpty {
+                    selectedIPSWID = newAutoID
                 }
-                if mSeries.hasAnyDeviceInIBootRecovery {
+            }
+            .onChange(of: mSeries.devices) { _, newDevices in
+                let validECIDs = Set(newDevices.map(\.ecid))
+                selectedECIDs = selectedECIDs.intersection(validECIDs)
+                if selectedECIDs.isEmpty, newDevices.count == 1, let only = newDevices.first {
+                    selectedECIDs.insert(only.ecid)
+                }
+                if newDevices.contains(where: \.isStuckInIBootRecovery) {
                     isRescueGuideExpanded = true
                 }
             }
-        }
-        .onChange(of: mSeries.autoSelectedIPSWID) { _, newAutoID in
-            if let newAutoID, !newAutoID.isEmpty {
-                selectedIPSWID = newAutoID
-            }
-        }
-        .onChange(of: mSeries.devices) { _, newDevices in
-            let validECIDs = Set(newDevices.map(\.ecid))
-            selectedECIDs = selectedECIDs.intersection(validECIDs)
-            if selectedECIDs.isEmpty, newDevices.count == 1, let only = newDevices.first {
-                selectedECIDs.insert(only.ecid)
-            }
-            if newDevices.contains(where: \.isStuckInIBootRecovery) {
-                isRescueGuideExpanded = true
-            }
-        }
-        .alert("DFU Restore — Erase & Install Clean macOS ('Hello' Screen)", isPresented: $showingRestoreConfirm) {
-            Button("Cancel", role: .cancel) {}
-            Button(
-                "Erase & DFU Restore (\(selectedDevices.count) Mac\(selectedDevices.count == 1 ? "" : "s"))",
-                role: .destructive
-            ) {
-                let targets = selectedDevices
-                let ipsw = selectedLocalIPSW
-                liveHeroScrollTrigger += 1
-                Task {
-                    await mSeries.runDFUBatch(
-                        devices: targets,
-                        operation: .dfuRestore,
-                        ipsw: ipsw,
-                        drivePath: controller.activeDrivePath,
-                        dryRun: controller.dryRunMode,
-                        onAuditUpdated: { await controller.refreshAuditLogs() }
-                    )
-                }
-            }
-        } message: {
-            let names = selectedDevices.map { "\($0.displayName) (\($0.bootState.rawValue), ECID \($0.ecid))" }.joined(separator: "\n")
-            let ipswDesc = selectedLocalIPSW?.fileName ?? "Latest Signed macOS IPSW from Apple"
-            let etaNote = selectedLocalIPSW != nil
-                ? "Typical duration: ~10–15 min (Local IPSW). Live progress tracks every Apple AMRestore step (DFU → ASR macOS Stream → Cryptex1 → RecoveryOS → Seal)."
-                : "Typical duration: ~20–40 min (downloads ~15 GB from Apple before flashing). Live progress tracks every Apple AMRestore step."
-            let recoveryWarning = selectedHasIBootRecovery
-                ? "\n\n⚠️ WARNING: One or more selected Macs are in ! iBoot Recovery (Not True DFU). If Restore fails with Error 4042, use 'Put Mac into DFU (1-Click)' first!"
-                : ""
-            let lowSpaceWarning: String = {
-                guard let r = mSeries.readiness, !r.hasRecommendedHostFreeSpace else { return "" }
-                return "\n\n⚠️ LOW HOST SSD SPACE: Only \(r.formattedHostFreeSpace) free on this Host Mac (< 60 GB recommended). Free space or click 'Move Mac IPSW to Drive' first to avoid slowdowns or stalls."
-            }()
-            Text("This will COMPLETELY ERASE all data and reflash firmware + clean macOS ('Hello' screen) on:\n\n\(names)\n\nImage: \(ipswDesc)\n\(etaNote)\(recoveryWarning)\(lowSpaceWarning)\n\nDo NOT unplug the USB-C cable during restore.")
-        }
-        .alert("DFU Revive — Repair Firmware & RecoveryOS", isPresented: $showingReviveConfirm) {
-            Button("Cancel", role: .cancel) {}
-            Button("Start DFU Revive (\(selectedDevices.count) Mac\(selectedDevices.count == 1 ? "" : "s"))") {
-                let targets = selectedDevices
-                let ipsw = selectedLocalIPSW
-                liveHeroScrollTrigger += 1
-                Task {
-                    await mSeries.runDFUBatch(
-                        devices: targets,
-                        operation: .dfuRevive,
-                        ipsw: ipsw,
-                        drivePath: controller.activeDrivePath,
-                        dryRun: controller.dryRunMode,
-                        onAuditUpdated: { await controller.refreshAuditLogs() }
-                    )
-                }
-            }
-        } message: {
-            let names = selectedDevices.map { "\($0.displayName) (ECID \($0.ecid))" }.joined(separator: "\n")
-            Text("Revive repairs Apple Silicon firmware and RecoveryOS while attempting to preserve existing user data on:\n\n\(names)\n\n(Note: Revive does NOT wipe user data to the 'Hello' screen.)")
-        }
-        .alert(
-            "Abort Active M-Series DFU Restore?",
-            isPresented: Binding(
-                get: { pendingCancelJob != nil },
-                set: { if !$0 { pendingCancelJob = nil } }
-            ),
-            presenting: pendingCancelJob
-        ) { job in
-            Button("Keep Running (Recommended)", role: .cancel) { pendingCancelJob = nil }
-            Button("Force Cancel Restore", role: .destructive) {
-                let id = job.id
-                pendingCancelJob = nil
-                mSeries.cancelJob(id: id)
-            }
-        } message: { job in
-            let elapsed = OperationStageMapper.formatElapsed(startedAt: job.startedAt, completedAt: nil, now: Date()) ?? "running"
-            Text("Restore for \(job.deviceLabel) is actively running (\(Int(job.progress * 100))% • Elapsed: \(elapsed)). Cancelling mid-flash can leave the target Mac at the ! Recovery screen until you re-run DFU Restore.")
-        }
-        .alert("Abort All Active M-Series DFU Restores?", isPresented: $showingCancelAllConfirm) {
-            Button("Keep Running (Recommended)", role: .cancel) {}
-            Button("Force Cancel All", role: .destructive) {
-                mSeries.cancelAllActive()
-            }
-        } message: {
-            Text("This will immediately terminate all active cfgutil DFU restore processes. Interrupted Macs may boot to the ! Recovery screen until restored again.")
-        }
-        .alert("Delete Local IPSW?", isPresented: Binding(
-            get: { pendingDeleteIPSW != nil },
-            set: { if !$0 { pendingDeleteIPSW = nil } }
-        )) {
-            Button("Cancel", role: .cancel) { pendingDeleteIPSW = nil }
-            Button("Delete", role: .destructive) {
-                if let ipsw = pendingDeleteIPSW {
-                    if selectedIPSWID == ipsw.id {
-                        selectedIPSWID = "__APPLE_LATEST__"
+    }
+
+    private var restoreConfirmMessage: String {
+        let names = selectedDevices.map { "\($0.displayName) (\($0.bootState.rawValue), ECID \($0.ecid))" }.joined(separator: "\n")
+        let ipswDesc = selectedLocalIPSW?.fileName ?? "Latest Signed macOS IPSW from Apple"
+        let etaNote = selectedLocalIPSW != nil
+            ? "Typical duration: ~10–15 min (Local IPSW). Live progress tracks every Apple AMRestore step (DFU → ASR macOS Stream → Cryptex1 → RecoveryOS → Seal)."
+            : "Typical duration: ~20–40 min (downloads ~15 GB from Apple before flashing). Live progress tracks every Apple AMRestore step."
+        let recoveryWarning = selectedHasIBootRecovery
+            ? "\n\n⚠️ WARNING: One or more selected Macs are in ! iBoot Recovery (Not True DFU). If Restore fails with Error 4042, use 'Put Mac into DFU (1-Click)' first!"
+            : ""
+        let lowSpaceWarning: String = {
+            guard let r = mSeries.readiness, !r.hasRecommendedHostFreeSpace else { return "" }
+            return "\n\n⚠️ LOW HOST SSD SPACE: Only \(r.formattedHostFreeSpace) free on this Host Mac (< 60 GB recommended). Free space or click 'Move Mac IPSW to Drive' first to avoid slowdowns or stalls."
+        }()
+        return "This will COMPLETELY ERASE all data and reflash firmware + clean macOS ('Hello' screen) on:\n\n\(names)\n\nImage: \(ipswDesc)\n\(etaNote)\(recoveryWarning)\(lowSpaceWarning)\n\nDo NOT unplug the USB-C cable during restore."
+    }
+
+    private var contentWithDFUAlerts: some View {
+        contentWithLifecycle
+            .alert("DFU Restore — Erase & Install Clean macOS ('Hello' Screen)", isPresented: $showingRestoreConfirm) {
+                Button("Cancel", role: .cancel) {}
+                Button(
+                    "Erase & DFU Restore (\(selectedDevices.count) Mac\(selectedDevices.count == 1 ? "" : "s"))",
+                    role: .destructive
+                ) {
+                    let targets = selectedDevices
+                    let ipsw = selectedLocalIPSW
+                    liveHeroScrollTrigger += 1
+                    Task {
+                        await mSeries.runDFUBatch(
+                            devices: targets,
+                            operation: .dfuRestore,
+                            ipsw: ipsw,
+                            drivePath: controller.activeDrivePath,
+                            dryRun: controller.dryRunMode,
+                            onAuditUpdated: { await controller.refreshAuditLogs() }
+                        )
                     }
-                    pendingDeleteIPSW = nil
-                    Task { await mSeries.deleteIPSW(ipsw, drivePath: controller.activeDrivePath) }
                 }
+            } message: {
+                Text(restoreConfirmMessage)
             }
-        } message: {
-            Text("Permanently delete \(pendingDeleteIPSW?.fileName ?? "this IPSW") from \(controller.activeDrivePath)/ipsw?")
-        }
+            .alert("DFU Revive — Repair Firmware & RecoveryOS", isPresented: $showingReviveConfirm) {
+                Button("Cancel", role: .cancel) {}
+                Button("Start DFU Revive (\(selectedDevices.count) Mac\(selectedDevices.count == 1 ? "" : "s"))") {
+                    let targets = selectedDevices
+                    let ipsw = selectedLocalIPSW
+                    liveHeroScrollTrigger += 1
+                    Task {
+                        await mSeries.runDFUBatch(
+                            devices: targets,
+                            operation: .dfuRevive,
+                            ipsw: ipsw,
+                            drivePath: controller.activeDrivePath,
+                            dryRun: controller.dryRunMode,
+                            onAuditUpdated: { await controller.refreshAuditLogs() }
+                        )
+                    }
+                }
+            } message: {
+                let names = selectedDevices.map { "\($0.displayName) (ECID \($0.ecid))" }.joined(separator: "\n")
+                Text("Revive repairs Apple Silicon firmware and RecoveryOS while attempting to preserve existing user data on:\n\n\(names)\n\n(Note: Revive does NOT wipe user data to the 'Hello' screen.)")
+            }
+    }
+
+    private var contentWithJobAlerts: some View {
+        contentWithDFUAlerts
+            .alert(
+                "Abort Active M-Series DFU Restore?",
+                isPresented: Binding(
+                    get: { pendingCancelJob != nil },
+                    set: { if !$0 { pendingCancelJob = nil } }
+                ),
+                presenting: pendingCancelJob
+            ) { job in
+                Button("Keep Running (Recommended)", role: .cancel) { pendingCancelJob = nil }
+                Button("Force Cancel Restore", role: .destructive) {
+                    let id = job.id
+                    pendingCancelJob = nil
+                    mSeries.cancelJob(id: id)
+                }
+            } message: { job in
+                let elapsed = OperationStageMapper.formatElapsed(startedAt: job.startedAt, completedAt: nil, now: Date()) ?? "running"
+                Text("Restore for \(job.deviceLabel) is actively running (\(Int(job.progress * 100))% • Elapsed: \(elapsed)). Cancelling mid-flash can leave the target Mac at the ! Recovery screen until you re-run DFU Restore.")
+            }
+            .alert("Abort All Active M-Series DFU Restores?", isPresented: $showingCancelAllConfirm) {
+                Button("Keep Running (Recommended)", role: .cancel) {}
+                Button("Force Cancel All", role: .destructive) {
+                    mSeries.cancelAllActive()
+                }
+            } message: {
+                Text("This will immediately terminate all active cfgutil DFU restore processes. Interrupted Macs may boot to the ! Recovery screen until restored again.")
+            }
     }
 
     // MARK: - TAB 1: WITH DFU MODE
