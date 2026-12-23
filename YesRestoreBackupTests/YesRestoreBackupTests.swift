@@ -938,7 +938,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.7.1\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.7.2\""))
         #expect(scriptSource.contains("whole_disk_node()"))
         #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
@@ -1011,7 +1011,7 @@ struct YesRestoreBackupTests {
         let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         #expect(recoverySource.hasPrefix("#!/bin/bash"))
-        #expect(recoverySource.contains("ENGINE_VERSION=\"2.7.1\""))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"2.7.2\""))
         #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
         #expect(!recoverySource.contains("exec /bin/zsh"))
         #expect(!recoverySource.contains("${0:A"))
@@ -1314,7 +1314,7 @@ struct YesRestoreBackupTests {
         #expect(rc == 0)
         let lines = outLock.withLock { $0 }
         #expect(lines.contains(where: { $0.contains("47 models mapped") }))
-        #expect(lines.contains(where: { $0.contains("v2.7.1") }))
+        #expect(lines.contains(where: { $0.contains("v2.7.2") }))
     }
 
     @Test func imageLibrarySelfImportSafetyRenameTraversalAndSHA256() async throws {
@@ -1589,7 +1589,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.7.1\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.7.2\""))
         #expect(macdeploySrc.contains("block_clone_apfs_gpt_fallback()"))
         #expect(macdeploySrc.contains("find_apfs_system_volume_in_container()"))
         #expect(macdeploySrc.contains("find_apfs_data_volume_in_container()"))
@@ -1598,7 +1598,7 @@ struct YesRestoreBackupTests {
         #expect(macdeploySrc.contains("dmg_is_udrw"))
         #expect(!macdeploySrc.contains("${synth_dev:+/dev/$synth_dev}${synth_dev:-none}"))
 
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.7.1\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.7.2\""))
         #expect(recoverySrc.contains("/bin/dd if=\"/dev/r${phys_id}\" of=\"/dev/r${target_id}\" bs=4m"))
         #expect(recoverySrc.contains("diskutil apfs resizeContainer"))
         #expect(recoverySrc.contains("GUID_partition_scheme"))
@@ -1621,8 +1621,8 @@ struct YesRestoreBackupTests {
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         // 1. Both scripts are bumped to 2.2.9 and prefer non-destructive -shadow attach before -readonly
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.7.1\""))
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.7.1\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.7.2\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.7.2\""))
         let shadowIdx = try #require(macdeploySrc.range(of: "-shadow \"$shadow_file\" -nomount")?.lowerBound)
         let readonlyIdx = try #require(macdeploySrc.range(of: "-readonly -nomount", range: shadowIdx..<macdeploySrc.endIndex)?.lowerBound)
         #expect(shadowIdx < readonlyIdx)
@@ -1674,7 +1674,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
 
         // 1. Verify subcommand & version exist
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.7.1\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.7.2\""))
         #expect(macdeploySrc.contains("cmd_sysprep_target()"))
         #expect(macdeploySrc.contains("sysprep-target) cmd_sysprep_target"))
 
@@ -3138,7 +3138,7 @@ struct YesRestoreBackupTests {
     }
 
     @Test func v260T2DFUtoTDMBlankSSDHandoffStoreRoundTripsAndAppMetadataIs260() throws {
-        #expect(AppMetadata.baseVersion == "2.7.1")
+        #expect(AppMetadata.baseVersion == "2.7.2")
 
         RecentT2DFUHandoffStore.shared.clearAll()
         defer { RecentT2DFUHandoffStore.shared.clearAll() }
@@ -4014,5 +4014,94 @@ struct YesRestoreBackupTests {
         #expect(rescue.stage == .preflight)
         #expect(rescue.isActive == false)
         #expect(rescue.isSheetPresented == false)
+    }
+
+    @Test func offlineUserHashGeneratorDefaultsValidationAndPBKDF2Format() throws {
+        // Default preset must match admin / hello, Admin ON, Skip Setup Assistant ON
+        let defaults = TargetUserProvisioningConfig.defaultPreset
+        #expect(defaults.normalizedUsername == "admin")
+        #expect(defaults.normalizedFullName == "Admin")
+        #expect(defaults.password == "hello")
+        #expect(defaults.isAdmin == true)
+        #expect(defaults.skipSetupAssistant == true)
+        #expect(defaults.hideFromLoginWindow == false)
+        #expect(defaults.conflictPolicy == .skipIfExists)
+        #expect(OfflineUserHashGenerator.validate(config: defaults) == nil)
+
+        // Username validation guards
+        #expect(OfflineUserHashGenerator.validateUsername("admin") == nil)
+        #expect(OfflineUserHashGenerator.validateUsername("tech.ops_01") == nil)
+        #expect(OfflineUserHashGenerator.validateUsername("") != nil)
+        #expect(OfflineUserHashGenerator.validateUsername("Admin") != nil)
+        #expect(OfflineUserHashGenerator.validateUsername("root") != nil)
+        #expect(OfflineUserHashGenerator.validateUsername("daemon") != nil)
+        #expect(OfflineUserHashGenerator.validateUsername("nobody") != nil)
+        #expect(OfflineUserHashGenerator.validateUsername("bad user") != nil)
+        #expect(OfflineUserHashGenerator.validateUsername("../escape") != nil)
+        #expect(OfflineUserHashGenerator.validateUsername("_system") != nil)
+        #expect(OfflineUserHashGenerator.validatePassword("") != nil)
+        #expect(OfflineUserHashGenerator.validatePassword("hello") == nil)
+
+        // PBKDF2-SHA512 Apple SALTED-SHA512-PBKDF2 binary plist structure & verification
+        let payloadData = try OfflineUserHashGenerator.generateShadowHashPayloadPlist(password: "hello")
+        #expect(OfflineUserHashGenerator.verifyShadowHashPayload(payloadData, matchesPassword: "hello") == true)
+        #expect(OfflineUserHashGenerator.verifyShadowHashPayload(payloadData, matchesPassword: "wrong") == false)
+
+        let top = try #require(PropertyListSerialization.propertyList(from: payloadData, format: nil) as? [String: Any])
+        let hashArray = try #require(top["ShadowHashData"] as? [Data])
+        #expect(hashArray.count == 1)
+        let inner = try #require(PropertyListSerialization.propertyList(from: hashArray[0], format: nil) as? [String: Any])
+        let pbkdf = try #require(inner["SALTED-SHA512-PBKDF2"] as? [String: Any])
+        let salt = try #require(pbkdf["salt"] as? Data)
+        let entropy = try #require(pbkdf["entropy"] as? Data)
+        let iterations = try #require(pbkdf["iterations"] as? Int)
+        #expect(salt.count == 32)
+        #expect(entropy.count == 128)
+        #expect(iterations >= 50_000)
+
+        // Ephemeral temp file must be created with strict 0600 permissions
+        let tempURL = try OfflineUserHashGenerator.writeTemporaryShadowHashPayload(password: "hello")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+        let perms = try #require(attrs[.posixPermissions] as? NSNumber)
+        #expect((perms.intValue & 0o777) == 0o600)
+        let diskBytes = try Data(contentsOf: tempURL)
+        #expect(OfflineUserHashGenerator.verifyShadowHashPayload(diskBytes, matchesPassword: "hello") == true)
+    }
+
+    @Test func targetDiskAddUserScriptSafetyAndStageMapper() throws {
+        // Verify OperationStageMapper maps Add Local Admin/User jobs to 5 stages
+        let stages = OperationStageMapper.tdmStages(forTitle: "Add Local Admin ('admin') -> disk4")
+        #expect(stages.count == 5)
+        #expect(OperationStageMapper.tdmStageIndex(title: "Add Local Admin ('admin') -> disk4", step: "Checking Host Protection", progress: 0.10, isRunning: true, didFail: false) == 0)
+        #expect(OperationStageMapper.tdmStageIndex(title: "Add Local Admin ('admin') -> disk4", step: "Scanning existing accounts & allocating safe UID", progress: 0.25, isRunning: true, didFail: false) == 1)
+        #expect(OperationStageMapper.tdmStageIndex(title: "Add Local Admin ('admin') -> disk4", step: "Writing offline DSLocal user record", progress: 0.45, isRunning: true, didFail: false) == 2)
+        #expect(OperationStageMapper.tdmStageIndex(title: "Add Local Admin ('admin') -> disk4", step: "Preparing home directory", progress: 0.72, isRunning: true, didFail: false) == 3)
+        #expect(OperationStageMapper.tdmStageIndex(title: "Add Local Admin ('admin') -> disk4", step: "Verifying DSLocal integrity", progress: 0.92, isRunning: true, didFail: false) == 4)
+        #expect(OperationStageMapper.tdmStageIndex(title: "Add Local Admin ('admin') -> disk4", step: "Local user 'admin' ready!", progress: 1.0, isRunning: false, didFail: false) == 5)
+
+        // Verify macdeploy.sh add-user subcommand exists, is non-destructive, and enforces safety guards
+        let scriptURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("MyApp/Resources/macdeploy.sh")
+        let script = try String(contentsOf: scriptURL, encoding: .utf8)
+        let startRange = try #require(script.range(of: "cmd_add_user() {"))
+        let endRange = try #require(script.range(of: "# Subcommand: repair-intel-boot", range: startRange.upperBound..<script.endIndex))
+        let addUserBody = String(script[startRange.lowerBound..<endRange.lowerBound])
+
+        #expect(script.contains("add-user) cmd_add_user \"$@\" ;;"))
+        #expect(addUserBody.contains("HOST PROTECTION BLOCK"))
+        #expect(addUserBody.contains("FILEVAULT LOCKED"))
+        #expect(addUserBody.contains("enableOwnership"))
+        #expect(addUserBody.contains("plutil -lint"))
+        #expect(addUserBody.contains("SALTED-SHA512-PBKDF2"))
+        #expect(addUserBody.contains("ADD_USER"))
+        #expect(addUserBody.contains("--on-exists"))
+        #expect(addUserBody.contains("reset-password"))
+        // Strictly non-destructive: cmd_add_user must NEVER erase disks, run asr, or rm -rf
+        #expect(!addUserBody.contains("eraseDisk"))
+        #expect(!addUserBody.contains("asr restore"))
+        #expect(!addUserBody.contains("rm -rf"))
     }
 }

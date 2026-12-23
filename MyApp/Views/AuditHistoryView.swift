@@ -175,6 +175,7 @@ struct AuditHistoryView: View {
         if lower.contains("m_series") || lower.contains("apple_silicon") || lower.contains("dfu") { return .indigo }
         if lower.contains("recovery") { return .purple }
         if lower.contains("backup") { return .teal }
+        if lower.contains("add_user") { return .indigo }
         return .accentColor
     }
 

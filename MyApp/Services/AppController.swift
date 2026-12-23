@@ -1490,6 +1490,92 @@ final class AppController {
         await refreshDisks()
     }
 
+    /// Non-destructive offline local user provisioning on one or more unlocked Target Disk Mode drives.
+    /// Computes an Apple-native PBKDF2-SHA512 ShadowHashData payload in memory (never passing plaintext
+    /// passwords on the command line or writing them to logs) and applies it via `macdeploy.sh add-user`.
+    func runTargetDiskAddUser(
+        disks: [ConnectedDiskInfo],
+        config: TargetUserProvisioningConfig
+    ) async {
+        if let validationError = OfflineUserHashGenerator.validate(config: config) {
+            statusBanner = validationError
+            return
+        }
+
+        let eligible = disks.filter {
+            $0.isTDMTargetAllowed && !$0.isFileVaultLocked && !runningTargetDiskIDs.contains($0.id)
+        }
+        guard !eligible.isEmpty else {
+            statusBanner = "Select at least one unlocked Target Disk Mode drive before adding a local user."
+            return
+        }
+
+        let username = config.normalizedUsername
+        let fullName = config.normalizedFullName
+        let password = config.password
+        let isDryRun = dryRunMode
+
+        var tempPayloadURLs: [URL] = []
+        defer {
+            for url in tempPayloadURLs {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+
+        var batchItems: [BatchJobRequest] = []
+        for disk in eligible {
+            var args = [
+                "add-user",
+                "--disk", disk.deviceNode,
+                "--drive", activeDrivePath,
+                "--username", username,
+                "--full-name", fullName,
+                "--on-exists", config.conflictPolicy.rawValue,
+                config.isAdmin ? "--admin" : "--standard",
+                config.skipSetupAssistant ? "--skip-oobe" : "--keep-oobe",
+                "--yes"
+            ]
+
+            if config.hideFromLoginWindow {
+                args.append("--hide")
+            }
+            if !config.autoEject {
+                args.append("--no-eject")
+            }
+
+            if isDryRun {
+                args.append("--dry-run")
+            } else {
+                do {
+                    // Generate an independent cryptographic salt & PBKDF2-SHA512 payload per target disk off the main actor.
+                    let payloadURL = try await Task.detached(priority: .userInitiated) {
+                        try OfflineUserHashGenerator.writeTemporaryShadowHashPayload(password: password)
+                    }.value
+                    tempPayloadURLs.append(payloadURL)
+                    args.append(contentsOf: ["--hash-plist", payloadURL.path])
+                } catch {
+                    statusBanner = "Failed to prepare secure password hash: \(error.localizedDescription)"
+                    return
+                }
+            }
+
+            let roleTag = config.isAdmin ? "Admin" : "User"
+            batchItems.append(
+                BatchJobRequest(
+                    title: "Add Local \(roleTag) ('\(username)') -> \(disk.deviceIdentifier)",
+                    arguments: args,
+                    category: .tdmRestore,
+                    resourceKey: disk.id,
+                    targetDiskID: disk.id
+                )
+            )
+        }
+
+        await executeEngineBatch(items: batchItems, requiresAdmin: !isDryRun)
+        await refreshDisks()
+        await refreshAuditLogs()
+    }
+
     // MARK: - Multi-Version Parallel Official Apple macOS Downloader (Single Admin Prompt)
 
     func downloadAndBuildOfficialDMG(installer: OfficialInstallerItem, format: DMGCompressionFormat) async {

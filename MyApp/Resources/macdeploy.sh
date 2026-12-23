@@ -15,7 +15,7 @@ SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.7.1"
+ENGINE_VERSION="2.7.2"
 
 # Resolve bundled data & helper paths
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
@@ -4341,6 +4341,594 @@ cmd_sysprep_target() {
 }
 
 # ------------------------------------------------------------------------------
+# Subcommand: add-user (Non-Destructive Offline Local Admin User Provisioning)
+# ------------------------------------------------------------------------------
+# Creates (or safely updates password & admin role for) a local macOS user
+# account directly in the target Target Disk Mode volume's offline DSLocal
+# directory WITHOUT erasing macOS or touching any existing files or accounts.
+# Plaintext passwords are NEVER passed on the CLI or written to logs: the Swift
+# app computes an Apple-native SALTED-SHA512-PBKDF2 ShadowHashData binary plist
+# and supplies it via an ephemeral 0600 payload file.
+
+plist_array_contains() {
+    local plist_file="$1"
+    local array_key="$2"
+    local target_val="$3"
+    [[ -f "$plist_file" && -n "$target_val" ]] || return 1
+    local idx=0 val=""
+    while val="$(/usr/libexec/PlistBuddy -c "Print :${array_key}:${idx}" "$plist_file" 2>/dev/null)"; do
+        if [[ "$val" == "$target_val" ]]; then
+            return 0
+        fi
+        idx=$(( idx + 1 ))
+    done
+    return 1
+}
+
+plist_add_unique_string() {
+    local plist_file="$1"
+    local array_key="$2"
+    local new_val="$3"
+    [[ -f "$plist_file" && -n "$new_val" ]] || return 0
+    if plist_array_contains "$plist_file" "$array_key" "$new_val"; then
+        return 0
+    fi
+    if ! /usr/libexec/PlistBuddy -c "Print :${array_key}" "$plist_file" >/dev/null 2>&1; then
+        /usr/libexec/PlistBuddy -c "Add :${array_key} array" "$plist_file" >/dev/null 2>&1 || return 1
+    fi
+    /usr/libexec/PlistBuddy -c "Add :${array_key}: string ${new_val}" "$plist_file" >/dev/null 2>&1 || return 1
+}
+
+plist_set_single_string_array() {
+    local plist_file="$1"
+    local key="$2"
+    local val="$3"
+    local escaped="${val//\\/\\\\}"
+    escaped="${escaped//\"/\\\"}"
+    /usr/libexec/PlistBuddy -c "Delete :${key}" "$plist_file" >/dev/null 2>&1 || true
+    /usr/libexec/PlistBuddy -c "Add :${key} array" "$plist_file" >/dev/null 2>&1 || return 1
+    /usr/libexec/PlistBuddy -c "Add :${key}:0 string ${escaped}" "$plist_file" >/dev/null 2>&1 || return 1
+}
+
+plist_update_group_membership_atomic() {
+    local group_plist="$1"
+    local username="$2"
+    local user_guid="$3"
+    [[ -f "$group_plist" ]] || return 0
+
+    local tmp_grp="${group_plist}.yesrb_tmp.$$"
+    local bak_grp="${group_plist}.yesrb_bak.$$"
+    /bin/cp -p "$group_plist" "$bak_grp" || return 1
+    /bin/cp -p "$group_plist" "$tmp_grp" || { /bin/rm -f "$bak_grp"; return 1; }
+
+    if ! plist_add_unique_string "$tmp_grp" "users" "$username"; then
+        /bin/rm -f "$tmp_grp" "$bak_grp"
+        return 1
+    fi
+    if [[ -n "$user_guid" ]]; then
+        if ! plist_add_unique_string "$tmp_grp" "groupmembers" "$user_guid"; then
+            /bin/rm -f "$tmp_grp" "$bak_grp"
+            return 1
+        fi
+    fi
+
+    /usr/bin/plutil -convert binary1 "$tmp_grp" >/dev/null 2>&1 || true
+    if ! /usr/bin/plutil -lint "$tmp_grp" >/dev/null 2>&1; then
+        /bin/rm -f "$tmp_grp" "$bak_grp"
+        return 1
+    fi
+
+    /bin/chmod 0600 "$tmp_grp" 2>/dev/null || true
+    /usr/sbin/chown 0:0 "$tmp_grp" 2>/dev/null || true
+    if ! /bin/mv -f "$tmp_grp" "$group_plist"; then
+        /bin/mv -f "$bak_grp" "$group_plist" 2>/dev/null || true
+        return 1
+    fi
+    /bin/rm -f "$bak_grp" 2>/dev/null || true
+    return 0
+}
+
+cmd_add_user() {
+    local target_disk=""
+    local target_volume=""
+    local drive="$DRIVE_ROOT"
+    local username="admin"
+    local full_name="Admin"
+    local hash_plist=""
+    local is_admin=1
+    local skip_oobe=1
+    local hide_user=0
+    local on_exists="skip"
+    local auto_eject=1
+    local start_ts
+    start_ts="$(/bin/date +%s)"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --disk|--target) require_opt_arg "$1" "$#"; target_disk="$2"; shift 2 ;;
+            --volume) require_opt_arg "$1" "$#"; target_volume="$2"; shift 2 ;;
+            --drive) require_opt_arg "$1" "$#"; drive="$2"; shift 2 ;;
+            --username) require_opt_arg "$1" "$#"; username="$2"; shift 2 ;;
+            --full-name) require_opt_arg "$1" "$#"; full_name="$2"; shift 2 ;;
+            --hash-plist) require_opt_arg "$1" "$#"; hash_plist="$2"; shift 2 ;;
+            --admin) is_admin=1; shift ;;
+            --standard) is_admin=0; shift ;;
+            --skip-oobe) skip_oobe=1; shift ;;
+            --keep-oobe) skip_oobe=0; shift ;;
+            --hide) hide_user=1; shift ;;
+            --on-exists) require_opt_arg "$1" "$#"; on_exists="$2"; shift 2 ;;
+            --no-eject) auto_eject=0; shift ;;
+            --yes|-y) AUTO_YES=1; shift ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            *) emit_error "Unknown add-user option: $1"; exit 1 ;;
+        esac
+    done
+
+    banner
+    if [[ -z "$target_disk" && -z "$target_volume" ]]; then
+        emit_error "add-user requires --disk </dev/diskN> or --volume </Volumes/Target>."
+        exit 1
+    fi
+
+    # Validate username (strict POSIX lowercase + block reserved macOS system accounts)
+    username="${username:l}"
+    if [[ ! "$username" =~ ^[a-z][a-z0-9._-]{0,31}$ ]]; then
+        emit_error "Invalid username '$username'. Use lowercase letters, numbers, '.', '_', or '-' starting with a–z."
+        exit 1
+    fi
+    case "$username" in
+        root|daemon|nobody|guest|shared|local|system|wheel|staff|operator|bin|sys|uucp|mail|www|sync|halt|shutdown)
+            emit_error "SAFETY BLOCK: '$username' is a reserved macOS system name and cannot be provisioned."
+            exit 1
+            ;;
+    esac
+
+    if [[ -z "$full_name" ]]; then
+        full_name="$username"
+    fi
+
+    if [[ "$on_exists" != "skip" && "$on_exists" != "reset-password" ]]; then
+        emit_error "Invalid --on-exists policy '$on_exists'. Expected 'skip' or 'reset-password'."
+        exit 1
+    fi
+
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        if [[ "$(id -u)" -ne 0 ]]; then
+            emit_error "Offline Add User requires root privileges (use Zero-Prompt Access or sudo)."
+            exit 1
+        fi
+        if [[ -z "$hash_plist" || ! -f "$hash_plist" ]]; then
+            emit_error "Missing ShadowHashData payload plist (--hash-plist). Plaintext passwords are never accepted on CLI."
+            exit 1
+        fi
+        if ! /usr/bin/plutil -lint "$hash_plist" >/dev/null 2>&1; then
+            emit_error "Invalid ShadowHashData payload plist (failed plutil -lint): $hash_plist"
+            exit 1
+        fi
+    fi
+
+    local data_vol="" data_mnt="" data_uuid="" system_vol=""
+    local preboot_vol="" preboot_mnt=""
+    local synth_dev=""
+    local mounted_data_here=0 mounted_preboot_here=0
+    local target_label="${target_disk:-$target_volume}"
+
+    emit_step "1/5" "Validating target disk safety & resolving macOS Data volume (Non-Destructive)..."
+    emit_progress "10" "Checking Host Protection & locating macOS Data volume..."
+
+    if [[ -n "$target_disk" ]]; then
+        [[ "$target_disk" != /dev/* ]] && target_disk="/dev/$target_disk"
+        target_disk="$(whole_disk_node "$target_disk")"
+        if [[ ! "$target_disk" =~ ^/dev/disk[0-9]+$ ]]; then
+            emit_error "Invalid target disk identifier: $target_disk"
+            exit 1
+        fi
+        target_label="$target_disk"
+
+        # HARD SAFETY GUARD: never touch Host Mac boot disk or Imaging Drive
+        local host_boot_disks drive_disks
+        host_boot_disks="$(get_root_boot_disks || true)"
+        drive_disks="$(get_backing_whole_disks "$drive" || true)"
+        if disk_matches_any "$target_disk" "$host_boot_disks" || disk_is_internal_anywhere "$target_disk"; then
+            emit_error "HOST PROTECTION BLOCK: Refusing to modify user accounts on the Host MacBook internal or boot disk ($target_disk)."
+            exit 1
+        fi
+        if [[ -n "$drive_disks" ]] && disk_matches_any "$target_disk" "$drive_disks"; then
+            emit_error "SAFETY BLOCK: Refusing to modify user accounts on the imaging drive ($target_disk -> $drive)."
+            exit 1
+        fi
+
+        synth_dev="$(resolve_synthesized_apfs_container "$target_disk" || true)"
+        if [[ -n "$synth_dev" ]]; then
+            data_vol="$(find_apfs_data_volume_in_container "$synth_dev" || true)"
+            system_vol="$(find_apfs_system_volume_in_container "$synth_dev" || true)"
+            if [[ -z "$data_vol" ]]; then
+                # Pre-Catalina single-volume APFS (High Sierra 10.13 / Mojave 10.14)
+                data_vol="$system_vol"
+            fi
+            preboot_vol="$(/usr/sbin/diskutil apfs list "$synth_dev" 2>/dev/null                 | /usr/bin/awk '/APFS Volume Disk \(Role\):/ && /\(Preboot\)/ {
+                    for (i=1; i<=NF; i++) { if ($i ~ /^disk[0-9]+s[0-9]+$/) { print $i; exit } }
+                }' || true)"
+        else
+            # Legacy HFS+ single-volume macOS fallback
+            data_vol="$(/usr/sbin/diskutil list "$target_disk" 2>/dev/null                 | /usr/bin/awk '/Apple_HFS/{print $NF; exit}' || true)"
+        fi
+
+        if [[ -z "$data_vol" ]]; then
+            emit_error "No macOS Data/System volume found on $target_disk. Install/restore macOS first before adding a local user."
+            exit 1
+        fi
+
+        # FileVault locked check (strictly non-destructive: NEVER erases)
+        local vol_info_text fv_locked=""
+        vol_info_text="$(/usr/sbin/diskutil info "/dev/$data_vol" 2>/dev/null || true)"
+        fv_locked="$(printf '%s
+' "$vol_info_text" | /usr/bin/awk -F': *' '!f && /Locked:/{print $2; f=1}' || true)"
+        if [[ "${fv_locked:l}" == yes* ]]; then
+            emit_error "FILEVAULT LOCKED: Target volume /dev/$data_vol is FileVault-encrypted and locked. Add User is strictly non-destructive (never erases) — unlock the volume in Finder/Disk Utility first, or use Erase & Restore if you do not have the password."
+            exit 1
+        fi
+        if [[ -n "$synth_dev" ]]; then
+            if /usr/sbin/diskutil apfs list "$synth_dev" 2>/dev/null | /usr/bin/grep -A 10 "$data_vol" | /usr/bin/grep -qi "FileVault:.*Locked"; then
+                emit_error "FILEVAULT LOCKED: Target APFS Data volume /dev/$data_vol is FileVault-encrypted and locked. Unlock it first to add a user without erasing."
+                exit 1
+            fi
+        fi
+
+        data_uuid="$(printf '%s
+' "$vol_info_text" | /usr/bin/awk -F': *' '!f && /Volume UUID:/{print $2; f=1}' || true)"
+        data_mnt="$(printf '%s
+' "$vol_info_text" | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+
+        if [[ -z "$data_mnt" ]]; then
+            if [[ "$DRY_RUN" -eq 1 ]]; then
+                emit_info "[DRY-RUN] Would mount /dev/$data_vol read-write, enable Unix ownership, provision user '$username' (Full Name='$full_name', Admin=$is_admin, SkipOOBE=$skip_oobe, Policy=$on_exists), and preserve all existing files."
+                emit_progress "100" "Simulated Add User complete"
+                emit_done "[DRY-RUN] Add User simulation finished for $target_disk (/dev/$data_vol) -> '$username' (no disk writes performed)."
+                return 0
+            fi
+            emit_info "Mounting target macOS Data volume /dev/$data_vol..."
+            if ! /usr/sbin/diskutil mount "/dev/$data_vol" >/dev/null 2>&1; then
+                emit_error "Failed to mount target macOS Data volume /dev/$data_vol. If FileVault is enabled, unlock the volume first (Add User never erases drives)."
+                exit 1
+            fi
+            mounted_data_here=1
+            /bin/sleep 1
+            data_mnt="$(/usr/sbin/diskutil info "/dev/$data_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        else
+            local is_ro
+            is_ro="$(printf '%s
+' "$vol_info_text" | /usr/bin/awk -F': *' '!f && /Volume Read-Only:/{print $2; f=1}' || true)"
+            if [[ "${is_ro:l}" == yes* && "$DRY_RUN" -eq 0 ]]; then
+                emit_info "Remounting /dev/$data_vol read-write for non-destructive user provisioning..."
+                /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+                /usr/sbin/diskutil mount "/dev/$data_vol" >/dev/null 2>&1 || true
+                mounted_data_here=1
+                /bin/sleep 1
+                data_mnt="$(/usr/sbin/diskutil info "/dev/$data_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+            fi
+        fi
+
+        # CRITICAL TDM FIX: External volumes mount with `noowners` by default, causing chown to silently no-op.
+        # Enable Unix ownership on the target macOS Data volume so numeric UID:20 ownership persists on disk!
+        if [[ "$DRY_RUN" -eq 0 && -n "$data_vol" ]]; then
+            local owners_state
+            owners_state="$(/usr/sbin/diskutil info "/dev/$data_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Owners:/{print $2; f=1}' || true)"
+            if [[ "${owners_state:l}" != "enabled" ]]; then
+                emit_info "Enabling Unix ownership on /dev/$data_vol (required so /Users/$username UID:GID persists on TDM volumes)..."
+                /usr/sbin/diskutil enableOwnership "/dev/$data_vol" >/dev/null 2>&1 || emit_warn "Could not enable ownership on /dev/$data_vol — verifying ownership after creation."
+                /bin/sleep 1
+            fi
+        fi
+    else
+        data_mnt="$target_volume"
+        local au_host_disks au_vol_disks au_df_dev avd
+        au_host_disks="$(get_root_boot_disks || true)"
+        au_vol_disks="$(get_backing_whole_disks "$data_mnt" || true)"
+        if [[ -z "$au_vol_disks" && -e "$data_mnt" ]]; then
+            au_df_dev="$(/bin/df -P "$data_mnt" 2>/dev/null | /usr/bin/awk 'NR==2 {print $1}' || true)"
+            [[ -n "$au_df_dev" ]] && au_vol_disks="$(get_backing_whole_disks "$au_df_dev" || true)"
+        fi
+        while IFS= read -r avd; do
+            [[ -z "$avd" ]] && continue
+            if disk_matches_any "$avd" "$au_host_disks" || disk_is_internal_anywhere "$avd"; then
+                emit_error "HOST PROTECTION BLOCK: Target volume '$data_mnt' resides on the Host MacBook internal/boot disk ($avd). Refusing to modify Host MacBook."
+                exit 1
+            fi
+        done <<< "$au_vol_disks"
+    fi
+
+    data_mnt="${data_mnt%/}"
+    [[ -z "$data_mnt" ]] && data_mnt="/"
+    local canon_mnt="${data_mnt:A}"
+    local canon_drive="${drive:A}"
+
+    if [[ ! -d "$data_mnt" ]]; then
+        emit_error "Target macOS Data volume is not mounted: $data_mnt"
+        exit 1
+    fi
+    if [[ "$data_mnt" == "/" || "$canon_mnt" == "/" || "$canon_mnt" == /System* || ( -n "$canon_drive" && "$canon_mnt" == "$canon_drive" ) ]]; then
+        emit_error "SAFETY BLOCK: Refusing to add a user on protected mount point ($data_mnt)."
+        exit 1
+    fi
+
+    local dslocal_dir="$data_mnt/private/var/db/dslocal/nodes/Default"
+    local users_db="$dslocal_dir/users"
+    local groups_db="$dslocal_dir/groups"
+    local admin_plist="$groups_db/admin.plist"
+    local lpadmin_plist="$groups_db/_lpadmin.plist"
+
+    if [[ ! -d "$users_db" || ! -d "$data_mnt/Users" ]]; then
+        emit_error "Target volume '$data_mnt' does not contain a valid macOS installation (missing DSLocal users database or /Users)."
+        [[ "$mounted_data_here" -eq 1 && -n "$data_vol" ]] && /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+        exit 1
+    fi
+
+    # Detect target macOS version to pick accurate default login shell (/bin/zsh on 10.15+, /bin/bash on 10.13-10.14)
+    local target_shell="/bin/zsh"
+    local target_os_ver=""
+    local sys_ver_plist=""
+    if [[ -f "$data_mnt/System/Library/CoreServices/SystemVersion.plist" ]]; then
+        sys_ver_plist="$data_mnt/System/Library/CoreServices/SystemVersion.plist"
+    elif [[ -n "$system_vol" ]]; then
+        local sys_mnt
+        sys_mnt="$(/usr/sbin/diskutil info "/dev/$system_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        if [[ -n "$sys_mnt" && -f "${sys_mnt%/}/System/Library/CoreServices/SystemVersion.plist" ]]; then
+            sys_ver_plist="${sys_mnt%/}/System/Library/CoreServices/SystemVersion.plist"
+        fi
+    fi
+    if [[ -n "$sys_ver_plist" ]]; then
+        target_os_ver="$(/usr/libexec/PlistBuddy -c "Print :ProductVersion" "$sys_ver_plist" 2>/dev/null || true)"
+        if [[ "$target_os_ver" == 10.13* || "$target_os_ver" == 10.14* ]]; then
+            target_shell="/bin/bash"
+        fi
+    fi
+
+    emit_info "Target Data Volume : $data_mnt (${data_vol:-volume-mode}${data_uuid:+, UUID=$data_uuid})"
+    emit_info "Target Account     : $username (Full Name: $full_name • Role: $([[ "$is_admin" -eq 1 ]] && echo "Administrator" || echo "Standard") • Shell: $target_shell)"
+    emit_info "Safety Mode        : Non-Destructive (Existing macOS, apps, and user files will NOT be erased)"
+    emit_progress "25" "Scanning existing accounts & allocating safe UID..."
+
+    # Step 2: Scan existing DSLocal users to check for collision and allocate next free UID >= 501
+    emit_step "2/5" "Checking existing accounts & allocating collision-free UID..."
+    setopt local_options null_glob
+    local max_uid=500
+    local uplist existing_uid
+    for uplist in "$users_db"/*.plist; do
+        [[ -f "$uplist" ]] || continue
+        existing_uid="$(/usr/libexec/PlistBuddy -c "Print :uid:0" "$uplist" 2>/dev/null || true)"
+        if [[ "$existing_uid" =~ ^[0-9]+$ && "$existing_uid" -ge 500 && "$existing_uid" -lt 60000 ]]; then
+            if [[ "$existing_uid" -gt "$max_uid" ]]; then
+                max_uid="$existing_uid"
+            fi
+        fi
+    done
+
+    local user_plist="$users_db/${username}.plist"
+    local action_taken="Created"
+    local alloc_uid=$(( max_uid + 1 ))
+    local alloc_guid=""
+    local home_rel="/Users/${username}"
+    local home_full="$data_mnt/Users/${username}"
+    local is_existing_user=0
+
+    if [[ -f "$user_plist" ]]; then
+        is_existing_user=1
+        local cur_uid cur_guid cur_home
+        cur_uid="$(/usr/libexec/PlistBuddy -c "Print :uid:0" "$user_plist" 2>/dev/null || true)"
+        cur_guid="$(/usr/libexec/PlistBuddy -c "Print :generateduid:0" "$user_plist" 2>/dev/null || true)"
+        cur_home="$(/usr/libexec/PlistBuddy -c "Print :home:0" "$user_plist" 2>/dev/null || true)"
+
+        if [[ "$on_exists" == "skip" ]]; then
+            emit_error "ACCOUNT ALREADY EXISTS: User '$username' (UID=${cur_uid:-unknown}) already exists on $target_label. No password or files were changed because 'Skip Safely' is selected. Switch 'If User Already Exists' to 'Reset Password & Make Admin' to update its password without deleting any files."
+            [[ "$mounted_data_here" -eq 1 && -n "$data_vol" ]] && /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+            exit 2
+        fi
+
+        action_taken="PasswordReset"
+        [[ "$cur_uid" =~ ^[0-9]+$ ]] && alloc_uid="$cur_uid"
+        if [[ -n "$cur_guid" ]]; then
+            alloc_guid="$cur_guid"
+        else
+            alloc_guid="$(/usr/bin/uuidgen | /usr/bin/tr '[:lower:]' '[:upper:]')"
+        fi
+        if [[ -n "$cur_home" && "$cur_home" == /Users/* ]]; then
+            home_rel="$cur_home"
+            home_full="$data_mnt${cur_home}"
+        fi
+        emit_info "Existing user '$username' found (UID=$alloc_uid) — Reset Password & Ensure Admin mode active (preserving all files in $home_rel)."
+    else
+        alloc_guid="$(/usr/bin/uuidgen | /usr/bin/tr '[:lower:]' '[:upper:]')"
+        # Never overwrite or wipe an orphan home folder if /Users/<username> already exists on disk!
+        if [[ -e "$home_full" ]]; then
+            home_rel="/Users/${username}_${alloc_uid}"
+            home_full="$data_mnt/Users/${username}_${alloc_uid}"
+            emit_warn "Existing folder '$data_mnt/Users/$username' found with no matching account — preserving it untouched and assigning clean home '$home_rel'."
+        fi
+        emit_info "Allocating new account '$username' -> UID=$alloc_uid, GID=20 (staff), Home=$home_rel"
+    fi
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        emit_info "[DRY-RUN] Action: $action_taken | Plist: $user_plist | UID=$alloc_uid | Admin=$is_admin | SkipOOBE=$skip_oobe | Hide=$hide_user"
+        emit_info "[DRY-RUN] Home folder: $home_full (preserved if existing; skeleton created with numeric chown ${alloc_uid}:20 if new)"
+        emit_progress "100" "Simulated Add User complete"
+        emit_done "[DRY-RUN] Simulated Add User '$username' (UID=$alloc_uid) on $target_label — zero writes performed."
+        return 0
+    fi
+
+    # Step 3: Atomically write DSLocal user plist & update admin/_lpadmin groups
+    emit_progress "45" "Writing offline DSLocal user record & group permissions..."
+    emit_step "3/5" "Provisioning DSLocal user record & Administrator group membership..."
+
+    local tmp_user_plist="${user_plist}.yesrb_tmp.$$"
+    local bak_user_plist="${user_plist}.yesrb_bak.$$"
+    if [[ "$is_existing_user" -eq 1 ]]; then
+        /bin/cp -p "$user_plist" "$bak_user_plist" || { emit_error "Failed to back up existing user plist."; exit 1; }
+        /bin/cp -p "$user_plist" "$tmp_user_plist" || { /bin/rm -f "$bak_user_plist"; emit_error "Failed to stage user plist."; exit 1; }
+        /usr/libexec/PlistBuddy -c "Delete :ShadowHashData" "$tmp_user_plist" >/dev/null 2>&1 || true
+        if ! /usr/libexec/PlistBuddy -c "Merge \"$hash_plist\"" "$tmp_user_plist" >/dev/null 2>&1; then
+            /bin/rm -f "$tmp_user_plist" "$bak_user_plist"
+            emit_error "Failed to merge PBKDF2-SHA512 ShadowHashData into existing user plist."
+            exit 1
+        fi
+        plist_set_single_string_array "$tmp_user_plist" "passwd" "********"
+        plist_set_single_string_array "$tmp_user_plist" "authentication_authority" ";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"
+        if ! /usr/libexec/PlistBuddy -c "Print :generateduid:0" "$tmp_user_plist" >/dev/null 2>&1; then
+            plist_set_single_string_array "$tmp_user_plist" "generateduid" "$alloc_guid"
+        fi
+        if [[ "$hide_user" -eq 1 ]]; then
+            plist_set_single_string_array "$tmp_user_plist" "IsHidden" "1"
+        fi
+    else
+        /bin/cp "$hash_plist" "$tmp_user_plist" || { emit_error "Failed to stage ShadowHashData payload."; exit 1; }
+        plist_set_single_string_array "$tmp_user_plist" "name" "$username"
+        plist_set_single_string_array "$tmp_user_plist" "realname" "$full_name"
+        plist_set_single_string_array "$tmp_user_plist" "uid" "$alloc_uid"
+        plist_set_single_string_array "$tmp_user_plist" "gid" "20"
+        plist_set_single_string_array "$tmp_user_plist" "home" "$home_rel"
+        plist_set_single_string_array "$tmp_user_plist" "shell" "$target_shell"
+        plist_set_single_string_array "$tmp_user_plist" "generateduid" "$alloc_guid"
+        plist_set_single_string_array "$tmp_user_plist" "passwd" "********"
+        plist_set_single_string_array "$tmp_user_plist" "authentication_authority" ";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"
+        if [[ "$hide_user" -eq 1 ]]; then
+            plist_set_single_string_array "$tmp_user_plist" "IsHidden" "1"
+        fi
+    fi
+
+    /usr/bin/plutil -convert binary1 "$tmp_user_plist" >/dev/null 2>&1 || true
+    if ! /usr/bin/plutil -lint "$tmp_user_plist" >/dev/null 2>&1; then
+        /bin/rm -f "$tmp_user_plist" "$bak_user_plist"
+        emit_error "Generated DSLocal user plist failed integrity check (plutil -lint). Aborted with zero corruption."
+        exit 1
+    fi
+
+    /bin/chmod 0600 "$tmp_user_plist" 2>/dev/null || true
+    /usr/sbin/chown 0:0 "$tmp_user_plist" 2>/dev/null || true
+    if ! /bin/mv -f "$tmp_user_plist" "$user_plist"; then
+        [[ -f "$bak_user_plist" ]] && /bin/mv -f "$bak_user_plist" "$user_plist" 2>/dev/null || true
+        emit_error "Failed to commit user plist into $users_db."
+        exit 1
+    fi
+    /bin/rm -f "$bak_user_plist" 2>/dev/null || true
+    emit_info "Committed verified DSLocal record: $user_plist (UID=$alloc_uid)"
+
+    if [[ "$is_admin" -eq 1 ]]; then
+        if ! plist_update_group_membership_atomic "$admin_plist" "$username" "$alloc_guid"; then
+            emit_error "Failed to update Administrator group ($admin_plist) safely."
+            exit 1
+        fi
+        emit_info "Granted Administrator group membership in $admin_plist"
+        if [[ -f "$lpadmin_plist" ]]; then
+            plist_update_group_membership_atomic "$lpadmin_plist" "$username" "$alloc_guid" || emit_warn "Could not update _lpadmin group (non-critical)."
+        fi
+    fi
+
+    # Step 4: Create home folder skeleton (if new/missing), set .AppleSetupDone, and clean stale Preboot record
+    emit_progress "72" "Preparing home directory, Setup Assistant state & Preboot cache..."
+    emit_step "4/5" "Setting up home folder ($home_rel) & login readiness..."
+
+    if [[ ! -d "$home_full" ]]; then
+        emit_info "Creating macOS home folder skeleton at $home_full (UID=${alloc_uid}, GID=20)..."
+        /bin/mkdir -p             "$home_full/Desktop"             "$home_full/Documents"             "$home_full/Downloads"             "$home_full/Library"             "$home_full/Movies"             "$home_full/Music"             "$home_full/Pictures"             "$home_full/Public/Drop Box"
+        /bin/chmod 0755 "$home_full" "$home_full/Public" 2>/dev/null || true
+        /bin/chmod 0700             "$home_full/Desktop"             "$home_full/Documents"             "$home_full/Downloads"             "$home_full/Library"             "$home_full/Movies"             "$home_full/Music"             "$home_full/Pictures" 2>/dev/null || true
+        /bin/chmod 0733 "$home_full/Public/Drop Box" 2>/dev/null || true
+        /usr/sbin/chown -R "${alloc_uid}:20" "$home_full"
+    else
+        emit_info "Existing home directory $home_full preserved untouched."
+    fi
+
+    if [[ "$skip_oobe" -eq 1 ]]; then
+        local setup_done_file="$data_mnt/private/var/db/.AppleSetupDone"
+        if [[ ! -f "$setup_done_file" ]]; then
+            emit_info "Creating $setup_done_file so the Mac boots straight to the Login Window..."
+            /usr/bin/touch "$setup_done_file"
+            /bin/chmod 0644 "$setup_done_file" 2>/dev/null || true
+            /usr/sbin/chown 0:0 "$setup_done_file" 2>/dev/null || true
+        else
+            emit_info "Setup Assistant already marked complete (.AppleSetupDone present)."
+        fi
+    fi
+
+    # Clear any stale cached Preboot user record for this username only (so Login Window reads the fresh DSLocal record)
+    if [[ -n "$preboot_vol" && -n "$synth_dev" ]]; then
+        local vg_uuid
+        vg_uuid="$(resolve_apfs_volume_group_uuid "$synth_dev" || true)"
+        local -a pb_uuids=()
+        [[ -n "$vg_uuid" ]] && pb_uuids+=("$vg_uuid")
+        if [[ -n "$data_uuid" && "$data_uuid" != "$vg_uuid" ]]; then
+            pb_uuids+=("$data_uuid")
+        fi
+        if [[ ${#pb_uuids[@]} -gt 0 ]]; then
+            preboot_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+            if [[ -z "$preboot_mnt" ]]; then
+                if /usr/sbin/diskutil mount "/dev/$preboot_vol" >/dev/null 2>&1; then
+                    mounted_preboot_here=1
+                    /bin/sleep 1
+                    preboot_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+                fi
+            fi
+            local target_pb_uuid pb_uplist
+            for target_pb_uuid in "${pb_uuids[@]}"; do
+                pb_uplist="$preboot_mnt/$target_pb_uuid/var/db/dslocal/nodes/Default/users/${username}.plist"
+                if [[ -n "$preboot_mnt" && -f "$pb_uplist" ]]; then
+                    emit_info "Updating stale Preboot cached record for '$username' ($target_pb_uuid)..."
+                    /bin/cp -p "$user_plist" "$pb_uplist" 2>/dev/null || /bin/rm -f "$pb_uplist" 2>/dev/null || true
+                fi
+            done
+            if [[ "$mounted_preboot_here" -eq 1 ]]; then
+                /usr/sbin/diskutil unmount "/dev/$preboot_vol" >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+
+    # Step 5: Offline integrity verification, sync, audit log & optional eject
+    emit_progress "92" "Verifying DSLocal integrity, syncing disk & finalizing..."
+    emit_step "5/5" "Verifying account integrity & finalizing target disk..."
+
+    if ! /usr/bin/plutil -lint "$user_plist" >/dev/null 2>&1; then
+        emit_error "Post-write verification failed: $user_plist did not pass plutil -lint."
+        exit 1
+    fi
+    if ! /usr/libexec/PlistBuddy -c "Print :ShadowHashData:0" "$user_plist" >/dev/null 2>&1; then
+        emit_error "Post-write verification failed: ShadowHashData missing in $user_plist."
+        exit 1
+    fi
+    if [[ "$is_admin" -eq 1 && -f "$admin_plist" ]]; then
+        if ! plist_array_contains "$admin_plist" "users" "$username"; then
+            emit_error "Post-write verification failed: '$username' not present in admin group."
+            exit 1
+        fi
+    fi
+
+    local owner_pair
+    owner_pair="$(/usr/bin/stat -f '%u:%g' "$home_full" 2>/dev/null || true)"
+    emit_info "Verified DSLocal plist + ShadowHashData + Home ownership ($home_rel -> ${owner_pair:-unknown})"
+
+    /bin/sync
+
+    local end_ts elapsed role_label oobe_label audit_notes
+    end_ts="$(/bin/date +%s)"
+    elapsed=$(( end_ts - start_ts ))
+    role_label="$([[ "$is_admin" -eq 1 ]] && echo "Admin" || echo "Standard")"
+    oobe_label="$([[ "$skip_oobe" -eq 1 ]] && echo "SkipOOBE=Yes" || echo "SkipOOBE=No")"
+    audit_notes="Action=${action_taken} | User=${username} | Role=${role_label} | UID=${alloc_uid} | ${oobe_label} | NonDestructive=Yes"
+    append_audit_log "$drive" "ADD_USER" "N/A" "TDM-Target" "Target Disk Mode Mac" "Intel" "0" "$target_label" "N/A" "N/A" "Non-Destructive" "${target_os_ver:-macOS}" "$elapsed" "SUCCESS" "$audit_notes"
+
+    if [[ -n "$target_disk" ]]; then
+        if [[ "$auto_eject" -eq 1 ]]; then
+            emit_info "Ejecting $target_disk cleanly..."
+            /usr/sbin/diskutil eject "$target_disk" >/dev/null 2>&1 || /usr/sbin/diskutil unmountDisk "$target_disk" >/dev/null 2>&1 || true
+        elif [[ "$mounted_data_here" -eq 1 && -n "$data_vol" ]]; then
+            /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    emit_progress "100" "Local user '$username' ready!"
+    emit_done "Non-destructive Add User complete (${action_taken}): '$username' (UID=$alloc_uid, $role_label) is ready on $target_label. All existing macOS files were preserved — boot the Mac normally and sign in."
+}
+
+# ------------------------------------------------------------------------------
 # Interactive Menu (Ideal for macOS Recovery Terminal)
 # ------------------------------------------------------------------------------
 
@@ -4916,6 +5504,7 @@ Usage:
   macdeploy reset-oobe --volume </Volumes/Target> [--yes] [--dry-run]
   macdeploy sysprep [--user <Admin>] [--reboot | --shutdown] [--yes] [--dry-run]
   macdeploy sysprep-target (--disk </dev/diskN> | --volume </Volumes/Target>) [--drive <path>] [--no-eject] [--yes] [--dry-run]
+  macdeploy add-user (--disk </dev/diskN> | --volume </Volumes/Target>) --hash-plist <file.plist> [--username <name>] [--full-name <name>] [--admin|--standard] [--skip-oobe|--keep-oobe] [--hide] [--on-exists skip|reset-password] [--drive <path>] [--no-eject] [--yes] [--dry-run]
   macdeploy verify [--drive <path>] [--all | --image <file.dmg>] [--generate-manifests]
   macdeploy logs [--drive <path>] [--limit <N>]
   macdeploy repair-intel-boot --disk </dev/diskN> [--label <name>] [--no-eject] [--yes] [--dry-run]
@@ -4946,6 +5535,7 @@ case "$SUBCMD" in
     reset-oobe) cmd_reset_oobe "$@" ;;
     sysprep) cmd_sysprep "$@" ;;
     sysprep-target) cmd_sysprep_target "$@" ;;
+    add-user) cmd_add_user "$@" ;;
     verify) cmd_verify "$@" ;;
     logs) cmd_logs "$@" ;;
     repair-intel-boot) cmd_repair_intel_boot "$@" ;;

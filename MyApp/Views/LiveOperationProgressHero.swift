@@ -346,6 +346,14 @@ nonisolated enum OperationStageMapper {
         .init(id: 3, title: "4. Finalize & Eject")
     ]
 
+    static let tdmAddUserStages: [OperationStagePillDescriptor] = [
+        .init(id: 0, title: "1. Validate Drive"),
+        .init(id: 1, title: "2. UID & Checks"),
+        .init(id: 2, title: "3. Account DB"),
+        .init(id: 3, title: "4. Home & Login"),
+        .init(id: 4, title: "5. Verify & Ready")
+    ]
+
     // 2. Apple Silicon (M-Series)
     static let mSeriesDFURestoreStages: [OperationStagePillDescriptor] = [
         .init(id: 0, title: "1. IPSW & DFU Boot"),
@@ -439,6 +447,9 @@ nonisolated enum OperationStageMapper {
 
     static func tdmStages(forTitle title: String) -> [OperationStagePillDescriptor] {
         let lower = title.lowercased()
+        if lower.contains("add local") || lower.contains("add user") {
+            return tdmAddUserStages
+        }
         if lower.contains("sysprep") || lower.contains("clean user") {
             return tdmSysprepStages
         }
@@ -455,9 +466,20 @@ nonisolated enum OperationStageMapper {
         isRunning: Bool,
         didFail: Bool
     ) -> Int {
-        if !isRunning && !didFail { return 4 }
         let lowerTitle = title.lowercased()
+        if !isRunning && !didFail {
+            return (lowerTitle.contains("add local") || lowerTitle.contains("add user")) ? 5 : 4
+        }
         let lower = step.lowercased()
+
+        if lowerTitle.contains("add local") || lowerTitle.contains("add user") {
+            if !isRunning && !didFail { return 5 }
+            if lower.contains("verify") || lower.contains("eject") || lower.contains("ready") || progress >= 0.90 { return 4 }
+            if lower.contains("home") || lower.contains("preboot") || lower.contains("setup") || progress >= 0.70 { return 3 }
+            if lower.contains("dslocal") || lower.contains("group") || lower.contains("provision") || progress >= 0.42 { return 2 }
+            if lower.contains("uid") || lower.contains("account") || lower.contains("scan") || progress >= 0.22 { return 1 }
+            return 0
+        }
 
         if lowerTitle.contains("sysprep") || lowerTitle.contains("clean user") {
             if lower.contains("eject") || lower.contains("complete") || progress >= 0.90 { return 3 }

@@ -34,6 +34,7 @@ struct TargetDiskRestoreView: View {
     @State private var showingEraseConfirmation: Bool = false
     @State private var showingSysprepConfirmation: Bool = false
     @State private var showingRepairBootConfirmation: Bool = false
+    @State private var showingAddUserSheet: Bool = false
     @State private var pendingCancelTDMJob: ParallelJobState?
 
     // Compact progressive-disclosure & live-scroll UI state
@@ -161,6 +162,15 @@ struct TargetDiskRestoreView: View {
 
     var body: some View {
         bodyWithPrimaryAlerts
+            .sheet(isPresented: $showingAddUserSheet) {
+                AddTargetUserSheet(
+                    targetDisks: selectedDisks,
+                    isDryRun: controller.dryRunMode,
+                    defaultAutoEject: autoEjectWhenFinished
+                ) { config in
+                    startConfirmedAddUser(config: config)
+                }
+            }
             .alert("Repair Intel Boot (Embed apfs.efi + Bless Preboot)", isPresented: $showingRepairBootConfirmation) {
                 Button("Cancel", role: .cancel) {}
                 Button(repairBootConfirmButtonTitle, action: startConfirmedRepairBoot)
@@ -475,6 +485,20 @@ struct TargetDiskRestoreView: View {
             for disk in targets {
                 await controller.repairIntelBoot(disk: disk, autoEject: ejectAfter)
             }
+        }
+    }
+
+    private func startConfirmedAddUser(config: TargetUserProvisioningConfig) {
+        let targets = selectedDisks
+        selectedDiskIDs.removeAll()
+        perDiskModelIDs.removeAll()
+        perDiskOverrideImageIDs.removeAll()
+        liveTrackerScrollTrigger += 1
+        Task {
+            await controller.runTargetDiskAddUser(
+                disks: targets,
+                config: config
+            )
         }
     }
 
@@ -1292,12 +1316,28 @@ struct TargetDiskRestoreView: View {
             .help("Fixes flashing '?' folder & missing Option (⌥) Boot Picker drive on 2013–2017 Intel Macs in ~5 seconds without erasing macOS.")
 
             Button {
+                showingAddUserSheet = true
+            } label: {
+                let count = selectedDisks.count
+                let addUserLabel = controller.dryRunMode
+                    ? (count > 1 ? "Sim Add User (\(count))" : "Sim Add User")
+                    : (count > 1 ? "Add User (\(count))" : "Add User")
+                Label(addUserLabel, systemImage: "person.badge.plus")
+            }
+            .buttonStyle(.bordered)
+            .tint(.indigo)
+            .disabled(selectedDisks.isEmpty || hasLockedDiskSelected)
+            .help(hasLockedDiskSelected
+                  ? "Add User requires an unlocked macOS volume and never erases drives. Unlock the drive first or use Erase & Restore."
+                  : "Adds a local Administrator account (default: admin / hello) to the selected drive without erasing macOS or any files.")
+
+            Button {
                 showingSysprepConfirmation = true
             } label: {
                 let count = selectedDisks.count
                 let sysprepLabel = controller.dryRunMode
                     ? (count > 1 ? "Sim Sysprep (\(count))" : "Sim Sysprep")
-                    : (count > 1 ? "Sysprep Hello (\(count))" : "Sysprep to Hello")
+                    : (count > 1 ? "Sysprep (\(count))" : "Sysprep Hello")
                 Label(sysprepLabel, systemImage: "sparkles")
             }
             .buttonStyle(.bordered)
