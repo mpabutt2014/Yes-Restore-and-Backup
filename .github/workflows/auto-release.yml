@@ -1,13 +1,16 @@
-name: Auto Build & Replace GitHub Release
+name: Build, Validate & Publish GitHub Release
 
 on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       version_override:
-        description: "Optional explicit version (e.g. 2.9.0). Leave empty to auto-increment patch."
+        description: "Optional explicit version (e.g. 3.0.0). Leave empty to auto-increment patch."
         required: false
         default: ""
       runner:
@@ -30,11 +33,11 @@ permissions:
 
 concurrency:
   group: auto-release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-and-release:
-    name: Build Universal macOS App & Publish Latest Release
+    name: Build Universal macOS App & Publish Release
     runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 45
 
@@ -44,10 +47,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Select latest Xcode 26+ toolchain & verify Swift 6.2+
+      - name: Select latest Xcode 26/27+ toolchain & verify Swift 6.2+
         run: |
           set -euo pipefail
-          LATEST_XCODE="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          LATEST_XCODE="$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1 || true)"
           if [[ -n "$LATEST_XCODE" && -d "$LATEST_XCODE/Contents/Developer" ]]; then
             echo "Selecting $LATEST_XCODE..."
             sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
@@ -74,13 +77,20 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -d "Yes Restore & Backup.xcodeproj" ]]; then
-            xcodebuild test \
-              -project "Yes Restore & Backup.xcodeproj" \
-              -scheme "Yes Restore & Backup" \
-              -destination "platform=macOS" \
-              CODE_SIGN_IDENTITY="-" \
-              CODE_SIGNING_REQUIRED=NO \
-              | tee xcodebuild_test.log
+            if xcodebuild -project "Yes Restore & Backup.xcodeproj" -list >/dev/null 2>&1; then
+              xcodebuild test \
+                -project "Yes Restore & Backup.xcodeproj" \
+                -scheme "Yes Restore & Backup" \
+                -destination "platform=macOS" \
+                CODE_SIGN_IDENTITY="-" \
+                CODE_SIGNING_REQUIRED=NO \
+                | tee xcodebuild_test.log
+            elif [[ -f "Yes Restore & Backup.xcodeproj/project.xcproj" ]]; then
+              echo "::warning::Installed xcodebuild does not yet parse Xcode 27 project.xcproj; continuing with full swiftc Universal build, helper, catalog & CLI validation."
+            else
+              echo "ERROR: Unable to read Yes Restore & Backup.xcodeproj." >&2
+              exit 1
+            fi
           else
             echo "No .xcodeproj detected at repo root; skipping xcodebuild test."
           fi
@@ -93,14 +103,16 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Read base major.minor.patch from AppModels.swift (e.g., baseVersion = "2.9.0")
+          # Read base major.minor.patch from AppModels.swift (e.g., baseVersion = "3.0.0")
           BASE_FULL=$(grep -E 'static let baseVersion\s*=' MyApp/Models/AppModels.swift | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/' | head -n 1)
-          BASE_FULL="${BASE_FULL:-2.3.0}"
+          BASE_FULL="${BASE_FULL:-3.0.0}"
           BASE_MAJOR=$(echo "$BASE_FULL" | cut -d. -f1)
           BASE_MINOR=$(echo "$BASE_FULL" | cut -d. -f2)
           BASE_PATCH=$(echo "$BASE_FULL" | cut -d. -f3)
 
-          if [[ -n "$VERSION_OVERRIDE" ]]; then
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            NEW_VERSION="$BASE_FULL"
+          elif [[ -n "$VERSION_OVERRIDE" ]]; then
             CLEAN_OVERRIDE="${VERSION_OVERRIDE#v}"
             if [[ ! "$CLEAN_OVERRIDE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               echo "ERROR: version_override must be semantic X.Y.Z (got: '$VERSION_OVERRIDE')." >&2
@@ -140,7 +152,7 @@ jobs:
           echo "version=${NEW_VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=v${NEW_VERSION}" >> "$GITHUB_OUTPUT"
           echo "build=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
-          echo "Computed next release version: v${NEW_VERSION} (build ${BUILD_NUM})"
+          echo "Computed build version: v${NEW_VERSION} (build ${BUILD_NUM})"
 
       - name: Generate release notes from recent commits
         id: notes
@@ -156,7 +168,7 @@ jobs:
           ## Yes Restore & Backup v${RELEASE_VERSION} (Intel + Apple Silicon M-Series)
 
           **Developed by Muhammad Muzammal Ashraf**
-          Standalone Universal macOS App (\`arm64\` + \`x86_64\`) with strictly isolated Intel TDM/Recovery Engine + Apple Silicon (M1–M4) DFU/VDM/Host-Cache Engine.
+          Standalone Universal macOS App (\`arm64\` + \`x86_64\`) with strictly isolated Intel TDM/Recovery Engine, Intel T2 BridgeOS DFU Engine, and Apple Silicon (M1–M5) DFU/VDM/Host-Cache Engine.
 
           ### Latest Change
           - ${COMMIT_MSG} (\`${COMMIT_SHA}\`)
@@ -170,7 +182,7 @@ jobs:
           - **\`Yes_Restore_and_Backup_User_Guide.pdf\`** — Complete macOS App & Recovery Environment User Guide
           - **\`update.json\`** & **\`SHA256SUMS.txt\`** — Verified SHA-256 checksums & custom updater manifest
 
-          > **Preserved Baselines:** **\`v2.5.1\`** (**Core Stable** without Intel T2 DFU bundle) and **\`v2.2.10\`** (**Intel Only**) are both permanently preserved on GitHub Releases.
+          > **Preserved Baselines:** **\`v2.5.1\`** (**Core Stable** without Intel T2 DFU bundle) and **\`v2.2.10\`** (**Intel Only**) remain permanently preserved alongside full Git release history.
           EOF
 
       - name: Build Universal macOS App, ZIP & DMG
@@ -188,7 +200,7 @@ jobs:
             --repo "${GH_REPO}" \
             --notes "v${RELEASE_VERSION}: ${COMMIT_SUMMARY}"
 
-      - name: Verify Universal binary, checksums, catalog parity & bundled CLI engines
+      - name: Verify Universal binaries, checksums, catalog parity & bundled CLI engines
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -199,9 +211,10 @@ jobs:
           APP_RECOVERY="${APP_BUNDLE}/Contents/Resources/recovery_restore.sh"
           APP_SYSPREP="${APP_BUNDLE}/Contents/Resources/sysprep.sh"
           APP_VDM="${APP_BUNDLE}/Contents/Resources/yes-vdm-helper"
+          APP_EFI="${APP_BUNDLE}/Contents/Resources/yes-apfs-efi-embed"
           ZIP_FILE="dist/Yes-Restore-and-Backup-v${RELEASE_VERSION}-macOS-Universal.zip"
 
-          # 1. Universal arm64 + x86_64 + valid code signature (main app + yes-vdm-helper)
+          # 1. Universal arm64 + x86_64 + valid code signature (main app + BOTH native helpers)
           ARCHS="$(lipo -archs "$APP_BIN")"
           echo "Binary architectures: ${ARCHS}"
           [[ "$ARCHS" == *"arm64"* && "$ARCHS" == *"x86_64"* ]]
@@ -212,7 +225,19 @@ jobs:
           [[ "$VDM_ARCHS" == *"arm64"* && "$VDM_ARCHS" == *"x86_64"* ]]
           "$APP_VDM" list >/dev/null
 
-          codesign --verify --deep --strict "$APP_BUNDLE"
+          [[ -x "$APP_EFI" ]]
+          EFI_ARCHS="$(lipo -archs "$APP_EFI")"
+          echo "yes-apfs-efi-embed architectures: ${EFI_ARCHS}"
+          [[ "$EFI_ARCHS" == *"arm64"* && "$EFI_ARCHS" == *"x86_64"* ]]
+          ("$APP_EFI" --help 2>&1 || true) | grep -q "yes-apfs-efi-embed"
+
+          codesign --verify --strict --verbose=2 "$APP_VDM"
+          codesign --verify --strict --verbose=2 "$APP_EFI"
+          codesign --verify --strict --verbose=2 "$APP_BUNDLE"
+
+          # Verify Info.plist includes NSAppleEventsUsageDescription and is valid
+          /usr/bin/plutil -lint "${APP_BUNDLE}/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :NSAppleEventsUsageDescription" "${APP_BUNDLE}/Contents/Info.plist" >/dev/null
 
           # 2. Bundled scripts executable + syntax + smoke tests
           [[ -x "$APP_CLI" && -x "$APP_RECOVERY" && -x "$APP_SYSPREP" ]]
@@ -226,10 +251,11 @@ jobs:
           /bin/bash --noprofile --norc "$APP_RECOVERY" --help >/dev/null
           "$APP_SYSPREP" --dry-run --yes --no-power >/dev/null
 
-          # 3. Verify update.json SHA-256 matches actual ZIP archive
+          # 3. Verify update.json SHA-256 matches actual ZIP archive & SHA256SUMS.txt
           ACTUAL_SHA="$(shasum -a 256 "$ZIP_FILE" | awk '{print $1}')"
           MANIFEST_SHA="$(python3 -c 'import json; print(json.load(open("dist/update.json"))["sha256"])')"
           [[ "$ACTUAL_SHA" == "$MANIFEST_SHA" ]]
+          (cd dist && shasum -a 256 -c SHA256SUMS.txt)
 
           # 4. Verify intel_models.json and intel_models.tsv exact parity & zero Apple Silicon IDs
           python3 - <<'PY'
@@ -264,9 +290,10 @@ jobs:
           print(f"Intel T2 DFU catalog OK: {len(t2_models)} T2 models.")
           PY
 
-          echo "All Universal binary, VDM helper, checksum, catalog parity & CLI smoke checks passed."
+          echo "All Universal binary, VDM + APFS-EFI helper, checksum, catalog parity & CLI smoke checks passed."
 
-      - name: Publish new GitHub Release (preserving v2.2.10 Intel Only & v2.5.1 Core Stable)
+      - name: Publish new GitHub Release (preserving full tag & release history)
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
@@ -284,12 +311,6 @@ jobs:
             gh release edit "v2.5.1" --title "Yes Restore & Backup v2.5.1 — Core Stable" || true
           fi
 
-          # If re-running the exact same tag, replace it cleanly
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release delete "$TAG" --yes --cleanup-tag || true
-          fi
-          git push origin ":refs/tags/${TAG}" 2>/dev/null || true
-
           ASSETS=(
             "dist/Yes-Restore-and-Backup-v${VERSION}-macOS-Universal.zip"
             "dist/Yes-Restore-and-Backup-v${VERSION}-macOS-Universal.dmg"
@@ -305,25 +326,19 @@ jobs:
             RELEASE_TITLE="Yes Restore & Backup v2.5.1 — Core Stable"
           fi
 
-          gh release create "$TAG" \
-            "${ASSETS[@]}" \
-            --title "$RELEASE_TITLE" \
-            --notes-file release_notes.md \
-            --latest
-
-      - name: Prune older GitHub releases & tags (preserving latest + v2.5.1 Core Stable + v2.2.10 Intel Only)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NEW_TAG: ${{ steps.version.outputs.tag }}
-        run: |
-          set -euo pipefail
-          OLD_TAGS=$(gh release list --limit 100 --json tagName --jq '.[].tagName' || true)
-          if [[ -n "$OLD_TAGS" ]]; then
-            while IFS= read -r old_tag; do
-              [[ -z "$old_tag" || "$old_tag" == "$NEW_TAG" || "$old_tag" == "v2.2.10" || "$old_tag" == "v2.5.1" ]] && continue
-              echo "Deleting previous release and tag: ${old_tag}"
-              gh release delete "$old_tag" --yes --cleanup-tag || true
-            done <<< "$OLD_TAGS"
+          # Preserve Git tag & release history: never prune older releases/tags.
+          # If re-running the exact same tag via workflow_dispatch, update assets/notes in place.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Updating existing release ${TAG} in place (preserving tag history)..."
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$TAG" \
+              --title "$RELEASE_TITLE" \
+              --notes-file release_notes.md \
+              --latest
           else
-            echo "No previous GitHub releases to prune."
+            gh release create "$TAG" \
+              "${ASSETS[@]}" \
+              --title "$RELEASE_TITLE" \
+              --notes-file release_notes.md \
+              --latest
           fi

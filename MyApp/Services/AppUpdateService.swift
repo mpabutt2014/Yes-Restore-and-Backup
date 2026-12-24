@@ -16,6 +16,7 @@ import Foundation
 nonisolated struct AppUpdateService: Sendable {
 
     static let defaultFeedURL = "https://api.github.com/repos/mpabutt2014/Yes-Restore-and-Backup/releases/latest"
+    static let expectedBundleIdentifier = "com.muzammal.yes-restore-backup"
 
     private static let feedURLKey = "YesRestoreBackup.UpdateFeedURL"
     private static let frequencyKey = "YesRestoreBackup.UpdateCheckFrequency"
@@ -32,6 +33,63 @@ nonisolated struct AppUpdateService: Sendable {
 
     nonisolated static var currentAppBuild: String {
         Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+    }
+
+    /// Validates that an update feed or download URL uses HTTPS (or `file://` for explicit local packages,
+    /// or `http://localhost` / `http://127.0.0.1` for local development testing).
+    nonisolated static func isAllowedUpdateURL(_ url: URL, allowLocalFile: Bool = false) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        if scheme == "https" {
+            return !(url.host?.isEmpty ?? true)
+        }
+        if allowLocalFile && scheme == "file" {
+            return true
+        }
+        if scheme == "http", let host = url.host?.lowercased(),
+           host == "localhost" || host == "127.0.0.1" || host == "::1" {
+            return true
+        }
+        return false
+    }
+
+    /// Extracts an optional `ed25519SignatureBase64` field from raw update manifest JSON.
+    nonisolated static func extractEd25519Signature(fromManifestData data: Data) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let sig = json["ed25519SignatureBase64"] as? String else {
+            return nil
+        }
+        let trimmed = sig.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Verifies a detached Ed25519 signature over `data` using a base64-encoded raw 32-byte public key.
+    nonisolated static func verifyEd25519Signature(
+        data: Data,
+        signatureBase64: String,
+        publicKeyBase64: String
+    ) throws -> Bool {
+        guard let sigData = Data(base64Encoded: signatureBase64.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let pubKeyData = Data(base64Encoded: publicKeyBase64.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw NSError(domain: "YesRestoreBackup.Updater", code: 1011, userInfo: [
+                NSLocalizedDescriptionKey: "Malformed base64 Ed25519 signature or public key."
+            ])
+        }
+        let publicKey = try Curve25519.Signing.PublicKey(rawRepresentation: pubKeyData)
+        return publicKey.isValidSignature(sigData, for: data)
+    }
+
+    /// Verifies a detached Ed25519 signature over the SHA-256 digest (or raw bytes) of a downloaded file.
+    nonisolated static func verifyEd25519Signature(
+        forFileAt fileURL: URL,
+        signatureBase64: String,
+        publicKeyBase64: String
+    ) throws -> Bool {
+        let data = try Data(contentsOf: fileURL, options: [.mappedIfSafe])
+        return try verifyEd25519Signature(
+            data: data,
+            signatureBase64: signatureBase64,
+            publicKeyBase64: publicKeyBase64
+        )
     }
 
     // MARK: - Persisted Preferences
@@ -107,6 +165,11 @@ nonisolated struct AppUpdateService: Sendable {
         // 1. Try custom Yes Restore & Backup `update.json` schema
         if let manifest = try? JSONDecoder().decode(AppUpdateManifest.self, from: data),
            let url = URL(string: manifest.downloadURL) {
+            guard isAllowedUpdateURL(url, allowLocalFile: true) else {
+                throw NSError(domain: "YesRestoreBackup.Updater", code: 1001, userInfo: [
+                    NSLocalizedDescriptionKey: "Refused insecure update download URL in manifest (HTTPS is required)."
+                ])
+            }
             return AppUpdateRelease(
                 version: manifest.version,
                 build: manifest.build ?? "1",
@@ -115,7 +178,7 @@ nonisolated struct AppUpdateService: Sendable {
                 expectedSHA256: manifest.sha256,
                 publishedAt: manifest.publishedAt,
                 sourceLabel: sourceLabel,
-                isLocalBundle: false
+                isLocalBundle: url.isFileURL
             )
         }
 
@@ -132,6 +195,11 @@ nonisolated struct AppUpdateService: Sendable {
             let preferredAsset = zipAsset ?? dmgAsset
             if let downloadStr = preferredAsset?["browser_download_url"] as? String,
                let url = URL(string: downloadStr) {
+                guard isAllowedUpdateURL(url, allowLocalFile: false) else {
+                    throw NSError(domain: "YesRestoreBackup.Updater", code: 1001, userInfo: [
+                        NSLocalizedDescriptionKey: "Refused insecure GitHub Release download URL (HTTPS is required)."
+                    ])
+                }
                 let notes = (json["body"] as? String) ?? "GitHub Release \(tagName)"
                 let published = json["published_at"] as? String
                 return AppUpdateRelease(
@@ -166,7 +234,8 @@ nonisolated struct AppUpdateService: Sendable {
         for asset in assets {
             guard let name = (asset["name"] as? String)?.lowercased(),
                   let urlStr = asset["browser_download_url"] as? String,
-                  let url = URL(string: urlStr) else { continue }
+                  let url = URL(string: urlStr),
+                  isAllowedUpdateURL(url, allowLocalFile: false) else { continue }
             if name == "update.json" {
                 updateJSON = url
             } else if name.contains("sha256") && name.hasSuffix(".txt") {
@@ -207,6 +276,11 @@ nonisolated struct AppUpdateService: Sendable {
         let trimmedURL = feedURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedURL.isEmpty, let feedURL = URL(string: trimmedURL) {
             do {
+                guard Self.isAllowedUpdateURL(feedURL, allowLocalFile: false) else {
+                    throw NSError(domain: "YesRestoreBackup.Updater", code: 1001, userInfo: [
+                        NSLocalizedDescriptionKey: "Refused insecure update feed URL (HTTPS is required)."
+                    ])
+                }
                 var request = URLRequest(url: feedURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
                 request.setValue("YesRestoreBackup/\(currentVersion)", forHTTPHeaderField: "User-Agent")
                 let (data, response) = try await URLSession.shared.data(for: request)
@@ -304,9 +378,11 @@ nonisolated struct AppUpdateService: Sendable {
         onProgress: @escaping @Sendable (Double) -> Void,
         onStageChange: @escaping @Sendable (UpdateStatus) -> Void
     ) async throws {
-        let stagingDir = FileManager.default.temporaryDirectory
+        let fm = FileManager.default
+        let stagingDir = fm.temporaryDirectory
             .appendingPathComponent("YesRestoreUpdate-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stagingDir.path)
 
         do {
             let extractedAppURL: URL
@@ -318,9 +394,9 @@ nonisolated struct AppUpdateService: Sendable {
                     extractedAppURL = localURL
                 } else {
                     onStageChange(.verifying(version: release.version))
-                    if let expected = release.expectedSHA256, !expected.isEmpty {
+                    if let expected = release.expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines), !expected.isEmpty {
                         let actual = try await Self.computeSHA256(for: localURL)
-                        guard actual.caseInsensitiveCompare(expected) == .orderedSame else {
+                        guard Self.constantTimeHexEqual(actual, expected) else {
                             throw NSError(domain: "YesRestoreBackup.Updater", code: 1002, userInfo: [
                                 NSLocalizedDescriptionKey: "SHA-256 checksum mismatch! Expected \(expected.prefix(16))…, got \(actual.prefix(16))…"
                             ])
@@ -332,25 +408,32 @@ nonisolated struct AppUpdateService: Sendable {
                     }.value
                 }
             } else {
-                guard release.downloadURL.scheme?.lowercased() == "https" else {
+                guard Self.isAllowedUpdateURL(release.downloadURL, allowLocalFile: false) else {
                     throw NSError(domain: "YesRestoreBackup.Updater", code: 1001, userInfo: [
                         NSLocalizedDescriptionKey: "Refused insecure update download URL (HTTPS is required)."
                     ])
                 }
+                // Fail closed: remote HTTPS downloads MUST provide a valid 64-char hex SHA-256 checksum.
+                guard let expected = release.expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      expected.count == 64,
+                      expected.allSatisfy(\.isHexDigit) else {
+                    throw NSError(domain: "YesRestoreBackup.Updater", code: 1002, userInfo: [
+                        NSLocalizedDescriptionKey: "Remote update is missing a valid SHA-256 checksum. Update aborted for safety."
+                    ])
+                }
+
                 // Download remote update package using URLSession.download
                 onStageChange(.downloading(progress: 0, version: release.version))
                 let downloadDest = stagingDir.appendingPathComponent(release.downloadURL.lastPathComponent)
                 try await Self.downloadFile(from: release.downloadURL, to: downloadDest, onProgress: onProgress)
 
-                // Verify SHA-256 if provided by manifest
+                // Verify SHA-256 strictly before extracting
                 onStageChange(.verifying(version: release.version))
-                if let expected = release.expectedSHA256, !expected.isEmpty {
-                    let actual = try await Self.computeSHA256(for: downloadDest)
-                    guard actual.caseInsensitiveCompare(expected) == .orderedSame else {
-                        throw NSError(domain: "YesRestoreBackup.Updater", code: 1002, userInfo: [
-                            NSLocalizedDescriptionKey: "SHA-256 verification failed! Update aborted for safety."
-                        ])
-                    }
+                let actual = try await Self.computeSHA256(for: downloadDest)
+                guard Self.constantTimeHexEqual(actual, expected) else {
+                    throw NSError(domain: "YesRestoreBackup.Updater", code: 1002, userInfo: [
+                        NSLocalizedDescriptionKey: "SHA-256 verification failed! Update aborted for safety."
+                    ])
                 }
 
                 onStageChange(.installing(version: release.version))
@@ -359,7 +442,7 @@ nonisolated struct AppUpdateService: Sendable {
                 }.value
             }
 
-            // Validate extracted bundle identity and code signature integrity before swapping
+            // Validate extracted bundle identity and strict code signature integrity before swapping
             try await Task.detached(priority: .userInitiated) {
                 try Self.verifyExtractedBundle(at: extractedAppURL)
             }.value
@@ -420,6 +503,17 @@ nonisolated struct AppUpdateService: Sendable {
 
     // MARK: - Private Helpers
 
+    private nonisolated static func constantTimeHexEqual(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.lowercased().utf8)
+        let b = Array(rhs.lowercased().utf8)
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for (x, y) in zip(a, b) {
+            diff |= (x ^ y)
+        }
+        return diff == 0
+    }
+
     private nonisolated static func readAppBundleVersion(at appURL: URL) -> (version: String, build: String)? {
         let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
         guard let data = try? Data(contentsOf: plistURL),
@@ -431,7 +525,10 @@ nonisolated struct AppUpdateService: Sendable {
         return (version, build)
     }
 
-    private nonisolated static func verifyExtractedBundle(at appURL: URL) throws {
+    private nonisolated static func verifyExtractedBundle(
+        at appURL: URL,
+        allowUnsignedDevBuild: Bool = false
+    ) throws {
         let infoPlistURL = appURL.appendingPathComponent("Contents/Info.plist")
         guard let data = try? Data(contentsOf: infoPlistURL),
               let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
@@ -440,33 +537,27 @@ nonisolated struct AppUpdateService: Sendable {
                 NSLocalizedDescriptionKey: "Update package is missing a valid Info.plist."
             ])
         }
-        let expectedID = Bundle.main.bundleIdentifier ?? "com.muzammal.yes-restore-backup"
-        guard bundleID == expectedID else {
+        guard bundleID == expectedBundleIdentifier else {
             throw NSError(domain: "YesRestoreBackup.Updater", code: 1009, userInfo: [
-                NSLocalizedDescriptionKey: "Update bundle identifier mismatch (expected \(expectedID), got \(bundleID))."
+                NSLocalizedDescriptionKey: "Update bundle identifier mismatch (expected \(expectedBundleIdentifier), got \(bundleID))."
             ])
         }
-        // Verify code signature integrity whenever the bundle carries a signature
-        let checkSigned = Process()
-        checkSigned.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        checkSigned.arguments = ["-d", appURL.path]
-        checkSigned.standardOutput = FileHandle.nullDevice
-        checkSigned.standardError = FileHandle.nullDevice
-        try? checkSigned.run()
-        checkSigned.waitUntilExit()
-        if checkSigned.terminationStatus == 0 {
-            let verify = Process()
-            verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-            verify.arguments = ["--verify", "--deep", "--strict", appURL.path]
-            verify.standardOutput = FileHandle.nullDevice
-            verify.standardError = FileHandle.nullDevice
-            try verify.run()
-            verify.waitUntilExit()
-            guard verify.terminationStatus == 0 else {
-                throw NSError(domain: "YesRestoreBackup.Updater", code: 1010, userInfo: [
-                    NSLocalizedDescriptionKey: "Code signature verification failed for downloaded app bundle. Update aborted."
-                ])
-            }
+
+        // Fail closed: require strict deep code signature verification unless explicitly flagged for unsigned dev builds.
+        guard !allowUnsignedDevBuild else { return }
+
+        let verify = Process()
+        verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        verify.arguments = ["--verify", "--deep", "--strict", appURL.path]
+        verify.standardInput = FileHandle.nullDevice
+        verify.standardOutput = FileHandle.nullDevice
+        verify.standardError = FileHandle.nullDevice
+        try verify.run()
+        verify.waitUntilExit()
+        guard verify.terminationStatus == 0 else {
+            throw NSError(domain: "YesRestoreBackup.Updater", code: 1010, userInfo: [
+                NSLocalizedDescriptionKey: "Code signature verification failed for update app bundle (unsigned or tampered). Update aborted."
+            ])
         }
     }
 
@@ -542,7 +633,7 @@ nonisolated struct AppUpdateService: Sendable {
 
             let attach = Process()
             attach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-            attach.arguments = ["attach", archiveURL.path, "-nobrowse", "-noverify", "-readonly", "-mountpoint", mountDir.path]
+            attach.arguments = ["attach", archiveURL.path, "-nobrowse", "-readonly", "-mountpoint", mountDir.path]
             attach.standardInput = FileHandle.nullDevice
             attach.standardOutput = FileHandle.nullDevice
             attach.standardError = FileHandle.nullDevice
@@ -631,12 +722,18 @@ nonisolated struct AppUpdateService: Sendable {
             let qKeychain = CommandExecutionService.shellQuote(BenchCodeSigningService.systemKeychainPath)
             let qReqArg = CommandExecutionService.shellQuote("=designated => \(BenchCodeSigningService.designatedRequirement(forCertSHA1: normalizedSHA))")
             postCopyBlock = """
-                /usr/bin/xattr -cr \(qCurrent) 2>/dev/null || true
-                /bin/chmod +x \(qMacdeploy) \(qRecovery) \(qSysprep) \(qVdmHelper) \(qEfiHelper) 2>/dev/null || true
-                if [[ -x \(qVdmHelper) ]]; then
+                if [[ ! -L \(qCurrent) ]]; then
+                    /usr/bin/xattr -cr \(qCurrent) 2>/dev/null || true
+                fi
+                for res_item in \(qMacdeploy) \(qRecovery) \(qSysprep) \(qVdmHelper) \(qEfiHelper); do
+                    if [[ -f "$res_item" && ! -L "$res_item" ]]; then
+                        /bin/chmod +x "$res_item" 2>/dev/null || true
+                    fi
+                done
+                if [[ -x \(qVdmHelper) && ! -L \(qVdmHelper) ]]; then
                     /usr/bin/codesign --force --sign \(qSHA) --keychain \(qKeychain) \(qVdmHelper)
                 fi
-                if [[ -x \(qEfiHelper) ]]; then
+                if [[ -x \(qEfiHelper) && ! -L \(qEfiHelper) ]]; then
                     /usr/bin/codesign --force --sign \(qSHA) --keychain \(qKeychain) \(qEfiHelper)
                 fi
                 /usr/bin/codesign --force --sign \(qSHA) --keychain \(qKeychain) --requirements \(qReqArg) \(qCurrent)
@@ -644,9 +741,15 @@ nonisolated struct AppUpdateService: Sendable {
             """
         } else {
             postCopyBlock = """
-                /usr/bin/xattr -dr com.apple.quarantine \(qCurrent) 2>/dev/null || true
+                if [[ ! -L \(qCurrent) ]]; then
+                    /usr/bin/xattr -dr com.apple.quarantine \(qCurrent) 2>/dev/null || true
+                fi
                 if ! /usr/bin/codesign -d \(qCurrent) >/dev/null 2>&1; then
-                    /bin/chmod +x \(qMacdeploy) \(qRecovery) \(qSysprep) \(qVdmHelper) \(qEfiHelper) 2>/dev/null || true
+                    for res_item in \(qMacdeploy) \(qRecovery) \(qSysprep) \(qVdmHelper) \(qEfiHelper); do
+                        if [[ -f "$res_item" && ! -L "$res_item" ]]; then
+                            /bin/chmod +x "$res_item" 2>/dev/null || true
+                        fi
+                    done
                 fi
             """
         }
@@ -654,6 +757,10 @@ nonisolated struct AppUpdateService: Sendable {
         return """
         #!/bin/zsh -f
         set -e
+        if [[ -L \(qCurrent) || -L \(qNew) ]]; then
+            echo "ERROR: Refusing to swap symlinked application bundle." >&2
+            exit 1
+        fi
         /bin/rm -rf \(qBackup)
         /bin/mv \(qCurrent) \(qBackup)
         rollback() {
@@ -684,6 +791,8 @@ nonisolated struct AppUpdateService: Sendable {
             ])
         }
 
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stagingDir.path)
+
         let parentDir = currentAppURL.deletingLastPathComponent()
         let needsBenchResign = benchResignCertSHA1.map { BenchCodeSigningService.isValidCertSHA1($0) } ?? false
         let needsAdmin = needsBenchResign || !FileManager.default.isWritableFile(atPath: parentDir.path)
@@ -705,7 +814,7 @@ nonisolated struct AppUpdateService: Sendable {
         let qSwapScript = CommandExecutionService.shellQuote(swapScriptURL.path)
         let scriptBody: String
         if needsAdmin {
-            let appleScriptCmd = "do shell script \(CommandExecutionService.appleScriptStringLiteral(swapScriptURL.path)) with administrator privileges"
+            let appleScriptCmd = "do shell script \(CommandExecutionService.appleScriptStringLiteral(qSwapScript)) with administrator privileges"
             let qAppleScript = CommandExecutionService.shellQuote(appleScriptCmd)
             scriptBody = """
             #!/bin/zsh -f

@@ -43,12 +43,19 @@ struct DashboardView: View {
         controller.preflightChecks.filter { $0.severity != .ok }.count
     }
 
+    private var recentHardwareQCJobs: [ParallelJobState] {
+        Array(controller.jobs.reversed().filter { $0.hardwareQCSnapshot != nil }.prefix(3))
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if controller.auth.isAdmin {
                     benchStatusStrip
                     kpiGrid
+                    if !recentHardwareQCJobs.isEmpty {
+                        recentHardwareQCGlanceCard
+                    }
                     unifiedWorkspaceAndDriveCard
                     preflightSection
                     LiveConsoleView(
@@ -65,15 +72,14 @@ struct DashboardView: View {
         .navigationTitle("Dashboard")
         .toolbar {
             ToolbarItemGroup {
-                if !controller.auth.isAdmin {
-                    Button {
-                        controller.isBarcodeScannerPresented = true
-                    } label: {
-                        Label("Scan Serial (⌘B)", systemImage: "barcode.viewfinder")
-                    }
-                    .buttonStyle(.bordered)
-                    .help("Scan Mac serial barcode (⌘B)")
+                Button {
+                    controller.isBarcodeScannerPresented = true
+                } label: {
+                    Label("Scan Serial (⌘B)", systemImage: "barcode.viewfinder")
                 }
+                .buttonStyle(.bordered)
+                .help("Scan Mac serial barcode (⌘B)")
+                .accessibilityLabel("Scan Mac serial barcode")
 
                 Button {
                     controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
@@ -102,6 +108,7 @@ struct DashboardView: View {
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
+                .accessibilityLabel("Refresh disks and devices")
             }
         }
         .sheet(item: activeSheetBinding) { sheet in
@@ -160,7 +167,8 @@ struct DashboardView: View {
                 onSelect: {
                     controller.selectJob(job.id)
                     controller.selectedSection = .tdmRestore
-                }
+                },
+                hardwareQCSnapshot: job.hardwareQCSnapshot
             ))
         }
 
@@ -367,7 +375,7 @@ struct DashboardView: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
 
-                    HStack(spacing: 10) {
+                    FlowLayout(spacing: 8, lineSpacing: 8) {
                         Button {
                             controller.selectedSection = .tdmRestore
                         } label: {
@@ -399,43 +407,135 @@ struct DashboardView: View {
     // MARK: - Compact Bench Status Strip
 
     private var benchStatusStrip: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Bench Overview")
-                    .font(.title2.bold())
-                Text("\(AppMetadata.targetArchitecture) • v\(AppUpdateService.currentAppVersion) • Click any tile below to jump straight to work")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Bench Overview")
+                        .font(.title2.bold())
+                    Text("\(AppMetadata.targetArchitecture) • v\(AppUpdateService.currentAppVersion) • Click any tile below to jump straight to work")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 8)
             }
 
-            Spacer(minLength: 8)
+            FlowLayout(spacing: 8, lineSpacing: 6) {
+                Button {
+                    controller.selectedSection = .permissions
+                } label: {
+                    Label(
+                        controller.isZeroPromptAccessActive ? "Zero-Prompt: ON" : "Setup Zero-Prompt",
+                        systemImage: controller.isZeroPromptAccessActive ? "checkmark.shield.fill" : "key.fill"
+                    )
+                    .font(.caption.bold())
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(controller.isZeroPromptAccessActive ? .green : .orange)
+                .help("Configure One-Time Zero-Prompt Access so backups and restores never ask for a password again.")
 
-            Button {
-                controller.selectedSection = .permissions
-            } label: {
-                Label(
-                    controller.isZeroPromptAccessActive ? "Zero-Prompt: ON" : "Setup Zero-Prompt",
-                    systemImage: controller.isZeroPromptAccessActive ? "checkmark.shield.fill" : "key.fill"
-                )
-                .font(.caption.bold())
+                if let signer = controller.benchSigningStatus {
+                    Button {
+                        controller.selectedSection = .permissions
+                    } label: {
+                        Label(
+                            signer.isFDAUpdateProof ? "Bench Signer: Active" : "Signer: Ad-Hoc",
+                            systemImage: signer.isFDAUpdateProof ? "signature" : "exclamationmark.shield"
+                        )
+                        .font(.caption.bold())
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(signer.isFDAUpdateProof ? .green : .orange)
+                    .help(signer.isFDAUpdateProof
+                          ? "Persistent Bench Signer keeps Full Disk Access intact across app updates."
+                          : "Enable Persistent Bench Signer in Permissions so Full Disk Access survives updates.")
+                }
+
+                if let cache = controller.appleSilicon.contentCacheStatus {
+                    Button {
+                        controller.appleSilicon.selectedTab = .noDFUHostCache
+                        controller.selectedSection = .appleSilicon
+                    } label: {
+                        Label(
+                            cache.active ? "Content Cache: ON" : "Content Cache: Off",
+                            systemImage: "server.rack"
+                        )
+                        .font(.caption.bold())
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(cache.active ? .green : .secondary)
+                    .help(cache.active
+                          ? "Apple Content Caching is active (\(cache.formattedCacheUsed) cached)."
+                          : "Manage Apple Content Caching for faster local macOS IPSW/OTA restores.")
+                }
+
+                StatusPill(text: "Host Protected", icon: "lock.shield.fill", tint: .green)
+                    .help("This Host MacBook is permanently protected & hidden from Restore, Backup, and OOBE wiping modes.")
+
+                Button {
+                    consoleExpandTrigger += 1
+                    Task { await controller.runQuickHardwareInfoCLI() }
+                } label: {
+                    Label("Self-Test", systemImage: "terminal")
+                }
+                .controlSize(.small)
+                .disabled(controller.hasRunningLibraryWriterJob)
+                .help("Run quick macdeploy CLI hardware & environment self-test")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .tint(controller.isZeroPromptAccessActive ? .green : .orange)
-            .help("Configure One-Time Zero-Prompt Access so backups and restores never ask for a password again.")
+        }
+    }
 
-            StatusPill(text: "Host Protected", icon: "lock.shield.fill", tint: .green)
-                .help("This Host MacBook is permanently protected & hidden from Restore, Backup, and OOBE wiping modes.")
+    // MARK: - Recent Hardware QC Glance
 
-            Button {
-                consoleExpandTrigger += 1
-                Task { await controller.runQuickHardwareInfoCLI() }
-            } label: {
-                Label("Self-Test", systemImage: "terminal")
+    private var recentHardwareQCGlanceCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "cpu.fill")
+                        .foregroundStyle(.teal)
+                    Text("Recent Hardware QC Snapshots")
+                        .font(.subheadline.bold())
+                    StatusPill(text: "\(recentHardwareQCJobs.count) Captured", tint: .teal)
+                    Spacer()
+                    Button {
+                        controller.selectedSection = .auditHistory
+                    } label: {
+                        Label("Audit History", systemImage: "list.bullet.clipboard")
+                    }
+                    .controlSize(.small)
+                }
+
+                ForEach(recentHardwareQCJobs) { job in
+                    if let qc = job.hardwareQCSnapshot {
+                        HStack(spacing: 8) {
+                            Image(systemName: job.didFail ? "xmark.circle.fill" : (job.isRunning ? "bolt.circle.fill" : "checkmark.circle.fill"))
+                                .font(.caption)
+                                .foregroundStyle(job.didFail ? .red : (job.isRunning ? .blue : .green))
+                            Text(job.targetModelLabel ?? job.title)
+                                .font(.caption.bold())
+                                .lineLimit(1)
+                            if let sn = job.targetSerial, !sn.isEmpty {
+                                Text(sn)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 6)
+                            Text(qc.compactSummary)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.secondary.opacity(0.07))
+                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                    }
+                }
             }
-            .controlSize(.small)
-            .disabled(controller.hasRunningLibraryWriterJob)
-            .help("Run quick macdeploy CLI hardware & environment self-test")
+            .padding(6)
         }
     }
 
@@ -531,7 +631,7 @@ struct DashboardView: View {
                         .foregroundStyle(controller.activeWorkspaceMode == .hostMac ? .indigo : .blue)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
+                        FlowLayout(spacing: 6, lineSpacing: 4) {
                             Text("Active Workspace & Bench Drive")
                                 .font(.headline)
                             StatusPill(
@@ -572,7 +672,7 @@ struct DashboardView: View {
                     .help("Switch active library between your local Host Mac Workspace and External Imaging Drive.")
                 }
 
-                HStack(spacing: 8) {
+                FlowLayout(spacing: 8, lineSpacing: 8) {
                     Button {
                         Task { await controller.beginDeployAndSyncFlow() }
                     } label: {
@@ -610,8 +710,6 @@ struct DashboardView: View {
                         .tint(.indigo)
                         .disabled(controller.isSettingUpHost)
                     }
-
-                    Spacer()
 
                     Button("Choose Drive…") {
                         controller.pickDriveFolder()
@@ -723,15 +821,13 @@ struct DashboardView: View {
             }
             .frame(height: 8)
 
-            HStack(spacing: 12) {
+            FlowLayout(spacing: 10, lineSpacing: 6) {
                 storageLegendDot(color: .blue, label: "Active DMGs: \(breakdown.formattedActiveImages)")
                 storageLegendDot(color: .orange, label: "Unused: \(breakdown.formattedUnusedImages)")
                 if breakdown.hasStaleStagingFiles {
                     storageLegendDot(color: .red, label: "Stale Temp: \(breakdown.formattedStaleStaging)")
                 }
                 storageLegendDot(color: .green.opacity(0.6), label: "Free: \(breakdown.formattedAvailable)")
-
-                Spacer()
 
                 if breakdown.hasStaleStagingFiles {
                     Button {

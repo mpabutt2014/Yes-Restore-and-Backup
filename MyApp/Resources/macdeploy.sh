@@ -15,7 +15,7 @@ SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.9.0"
+ENGINE_VERSION="3.0.0"
 
 # Resolve bundled data & helper paths
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
@@ -40,11 +40,30 @@ detect_default_drive() {
 DRIVE_ROOT="$(detect_default_drive)"
 DRY_RUN=0
 AUTO_YES=0
+AUDIT_OPERATOR="${AUDIT_OPERATOR:-${YES_RESTORE_OPERATOR:-}}"
 
 # Temp cleanup tracking
 CLEANUP_ATTACHED_DISKS=()
 CLEANUP_PATHS=()
 CLEANUP_PIDS=()
+
+unregister_cleanup_disk() {
+    local dev="$1"
+    [[ -n "$dev" ]] || return 0
+    CLEANUP_ATTACHED_DISKS=("${CLEANUP_ATTACHED_DISKS[@]:#$dev}")
+}
+
+unregister_cleanup_pid() {
+    local pid="$1"
+    [[ -n "$pid" ]] || return 0
+    CLEANUP_PIDS=("${CLEANUP_PIDS[@]:#$pid}")
+}
+
+unregister_cleanup_path() {
+    local p="$1"
+    [[ -n "$p" ]] || return 0
+    CLEANUP_PATHS=("${CLEANUP_PATHS[@]:#$p}")
+}
 
 cleanup_all() {
     local d p pid
@@ -93,9 +112,10 @@ json_escape() {
     local s="$1"
     s="${s//\\/\\\\}"
     s="${s//\"/\\\"}"
+    s="${s//$'\t'/\\t}"
     s="${s//$'\r'/}"
     s="${s//$'\n'/ }"
-    echo "$s"
+    printf '%s' "$s"
 }
 
 # Structured markers for SwiftUI Host App + human-friendly CLI output
@@ -497,8 +517,17 @@ append_audit_log() {
     local run_status="${14}"
     local notes="${15}"
 
+    if [[ -n "${AUDIT_OPERATOR:-}" && "$notes" != *"Operator="* ]]; then
+        if [[ -n "$notes" ]]; then
+            notes="${notes} | Operator=${AUDIT_OPERATOR}"
+        else
+            notes="Operator=${AUDIT_OPERATOR}"
+        fi
+    fi
+
     local logs_dir="$drive/logs"
     local csv_file="$logs_dir/restore_history.csv"
+    local lock_dir="$logs_dir/.restore_history.lock.d"
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
         emit_info "[DRY-RUN] Would append audit log to $csv_file (mode=$mode status=$run_status)"
@@ -512,13 +541,33 @@ append_audit_log() {
 
     local wrote_ok=0
     if /bin/mkdir -p "$logs_dir" 2>/dev/null; then
+        local got_lock=0 attempt=0 now_s lock_mtime
+        while (( attempt < 50 )); do
+            if /bin/mkdir "$lock_dir" 2>/dev/null; then
+                got_lock=1
+                break
+            fi
+            now_s="$(/bin/date +%s 2>/dev/null || echo 0)"
+            lock_mtime="$(/usr/bin/stat -f%m "$lock_dir" 2>/dev/null || echo "$now_s")"
+            if [[ "$now_s" =~ ^[0-9]+$ && "$lock_mtime" =~ ^[0-9]+$ ]] && (( now_s - lock_mtime >= 30 )); then
+                /bin/rmdir "$lock_dir" 2>/dev/null || true
+                continue
+            fi
+            /bin/sleep 0.1 2>/dev/null || /bin/sleep 1
+            attempt=$(( attempt + 1 ))
+        done
+
         if (
-            if [[ ! -f "$csv_file" ]]; then
+            if [[ ! -f "$csv_file" || ! -s "$csv_file" ]]; then
                 echo "$csv_header" > "$csv_file"
             fi
             echo "$csv_row" >> "$csv_file"
         ) 2>/dev/null; then
             wrote_ok=1
+        fi
+
+        if [[ "$got_lock" -eq 1 ]]; then
+            /bin/rmdir "$lock_dir" 2>/dev/null || true
         fi
     fi
 
@@ -787,8 +836,10 @@ run_asr_with_progress() {
     if [[ -n "$hb_pid" ]]; then
         /bin/kill -TERM "$hb_pid" >/dev/null 2>&1 || true
         wait "$hb_pid" >/dev/null 2>&1 || true
+        unregister_cleanup_pid "$hb_pid"
     fi
     /bin/rm -f "$state_file" >/dev/null 2>&1 || true
+    unregister_cleanup_path "$state_file"
 
     return "$pipe_rc"
 }
@@ -1319,28 +1370,10 @@ get_disk_total_bytes() {
     echo "${bytes:-0}"
 }
 
+# Deprecated parallel-safe no-op: concurrent restores isolate attachments via per-job -shadow overlays
+# and track their own device nodes in CLEANUP_ATTACHED_DISKS so jobs never detach each other's DMGs.
 detach_existing_dmg_attachments() {
-    local target_img="$1"
-    local norm_img="${target_img:A}"
-    local stale_disks
-    stale_disks="$(/usr/bin/hdiutil info 2>/dev/null | /usr/bin/awk -v img="$target_img" -v norm="$norm_img" '
-        /^image-path[[:space:]]*:/ {
-            sub(/^image-path[[:space:]]*:[[:space:]]*/, "")
-            matched = ($0 == img || $0 == norm)
-            next
-        }
-        matched && /^\/dev\/disk[0-9]+[[:space:]]/ {
-            print $1
-            matched = 0
-        }
-    ' || true)"
-    local sd
-    while IFS= read -r sd; do
-        [[ -z "$sd" ]] && continue
-        sd="$(whole_disk_node "$sd")"
-        emit_info "Detaching previous attachment $sd for ${target_img:t}..."
-        /usr/bin/hdiutil detach "$sd" -force >/dev/null 2>&1 || true
-    done <<< "$stale_disks"
+    return 0
 }
 
 rename_restored_system_volume() {
@@ -1571,6 +1604,7 @@ block_clone_apfs_gpt_fallback() {
 
     local dd_rc=0
     wait "$dd_pid" || dd_rc=$?
+    unregister_cleanup_pid "$dd_pid"
     if [[ -s "$dd_log" ]]; then
         /usr/bin/tail -n 3 "$dd_log" | while IFS= read -r l; do [[ -n "$l" ]] && emit_info "$l"; done
     fi
@@ -1578,6 +1612,7 @@ block_clone_apfs_gpt_fallback() {
     # Detach source DMG BEFORE bringing target APFS container online (prevents duplicate APFS Container UUID collision!)
     emit_info "Detaching source image $phys_dev before expanding target APFS container..."
     /usr/bin/hdiutil detach "$phys_dev" -force >/dev/null 2>&1 || true
+    unregister_cleanup_disk "$phys_dev"
 
     if [[ "$dd_rc" -ne 0 ]]; then
         if /usr/bin/grep -qi "Operation not permitted" "$dd_log" 2>/dev/null; then
@@ -1612,10 +1647,14 @@ block_clone_apfs_gpt_fallback() {
         if /usr/sbin/diskutil apfs resizeContainer "/dev/$target_apfs_slice" 0 >/dev/null 2>&1; then
             emit_info "APFS container expanded cleanly to full capacity on /dev/$target_apfs_slice."
         else
-            # Retry once after a second repairDisk in case GPT secondary header needed kernel re-read
+            emit_warn "Initial APFS container resize on /dev/$target_apfs_slice failed; repairing GPT header and retrying once..."
             echo y | /usr/sbin/diskutil repairDisk "$target_disk" >/dev/null 2>&1 || true
-            /bin/sleep 2
-            /usr/sbin/diskutil apfs resizeContainer "/dev/$target_apfs_slice" 0 || true
+            /bin/sleep 1
+            if /usr/sbin/diskutil apfs resizeContainer "/dev/$target_apfs_slice" 0 >/dev/null 2>&1; then
+                emit_info "APFS container expanded cleanly to full capacity on /dev/$target_apfs_slice after GPT repair."
+            else
+                emit_warn "WARNING: APFS container resize on /dev/$target_apfs_slice failed after retry — target volume may remain at source image size until resized manually with 'diskutil apfs resizeContainer /dev/$target_apfs_slice 0'."
+            fi
         fi
     fi
 
@@ -1897,6 +1936,7 @@ perform_asr_restore() {
                    { [[ -n "$synth_dev" ]] && disk_matches_any "/dev/$synth_dev" "$host_boot_disks"; }; then
                     emit_error "SAFETY BLOCK: Attached DMG fallback resolved to protected disk ($phys_dev / ${synth_dev:-none}). Aborting."
                     /usr/bin/hdiutil detach "$phys_dev" -force >/dev/null 2>&1 || true
+                    unregister_cleanup_disk "$phys_dev"
                     return 1
                 fi
 
@@ -2027,6 +2067,7 @@ perform_asr_restore() {
                     kept_src_synth_dev="$synth_dev"
                 else
                     /usr/bin/hdiutil detach "$phys_dev" -force >/dev/null 2>&1 || true
+                    unregister_cleanup_disk "$phys_dev"
                 fi
             else
                 emit_error "hdiutil attach failed for ${dmg_path:t}: ${attach_out:-unknown error}"
@@ -2096,6 +2137,7 @@ perform_asr_restore() {
 
         if [[ -n "$kept_src_phys_dev" ]]; then
             /usr/bin/hdiutil detach "$kept_src_phys_dev" -force >/dev/null 2>&1 || true
+            unregister_cleanup_disk "$kept_src_phys_dev"
             kept_src_phys_dev=""
             kept_src_synth_dev=""
         fi
@@ -2228,6 +2270,7 @@ cmd_restore() {
             --drive) require_opt_arg "$1" "$#"; drive="$2"; shift 2 ;;
             --image) require_opt_arg "$1" "$#"; override_image="$2"; shift 2 ;;
             --disk|--target) require_opt_arg "$1" "$#"; override_target="$2"; shift 2 ;;
+            --operator) require_opt_arg "$1" "$#"; AUDIT_OPERATOR="$2"; shift 2 ;;
             --yes|-y) AUTO_YES=1; shift ;;
             --dry-run) DRY_RUN=1; shift ;;
             *) emit_error "Unknown restore option: $1"; exit 1 ;;
@@ -2363,6 +2406,7 @@ cmd_tdm() {
             --snapshot-uuid) require_opt_arg "$1" "$#"; snapshot_uuid="$2"; shift 2 ;;
             --serial) require_opt_arg "$1" "$#"; custom_serial="$2"; shift 2 ;;
             --notes) require_opt_arg "$1" "$#"; custom_notes="$2"; shift 2 ;;
+            --operator) require_opt_arg "$1" "$#"; AUDIT_OPERATOR="$2"; shift 2 ;;
             --force-erase-locked) force_erase_locked=1; shift ;;
             --verify) verify_checksum=1; shift ;;
             --no-eject) auto_eject=0; shift ;;
@@ -2506,6 +2550,8 @@ write_sidecar_manifest() {
     local format="$7"
     local sha256="$8"
     local source_type="$9"
+    local asr_scanned="${10:-true}"
+    [[ "$asr_scanned" == "false" ]] || asr_scanned="true"
 
     [[ "$os_major" =~ ^[0-9]+$ ]] || os_major=0
 
@@ -2531,7 +2577,7 @@ write_sidecar_manifest() {
   "sealedSnapshotUUID": "$(json_escape "$snap_uuid")",
   "compressionFormat": "$(json_escape "$format")",
   "sourceType": "$(json_escape "$source_type")",
-  "asrScanned": true,
+  "asrScanned": $asr_scanned,
   "sizeBytes": $size_bytes,
   "sha256": "$(json_escape "$sha256")",
   "createdAt": "$(json_escape "$created_at")"
@@ -2560,6 +2606,7 @@ cmd_backup() {
             --os-version) require_opt_arg "$1" "$#"; os_version="$2"; shift 2 ;;
             --os-build) require_opt_arg "$1" "$#"; os_build="$2"; shift 2 ;;
             --clean-oobe) clean_oobe_in_stage=1; shift ;;
+            --operator) require_opt_arg "$1" "$#"; AUDIT_OPERATOR="$2"; shift 2 ;;
             --yes|-y) AUTO_YES=1; shift ;;
             --dry-run) DRY_RUN=1; shift ;;
             *) emit_error "Unknown backup option: $1"; exit 1 ;;
@@ -2838,24 +2885,35 @@ cmd_backup() {
                 emit_error "Failed to verify/embed apfs.efi Jumpstart in staged backup container /dev/$stage_synth."
                 /usr/sbin/diskutil unmountDisk force "/dev/$stage_synth" >/dev/null 2>&1 || true
                 /usr/bin/hdiutil detach "$phys_stage_dev" -force >/dev/null 2>&1 || true
+                unregister_cleanup_disk "$phys_stage_dev"
                 exit 1
             fi
             /usr/sbin/diskutil unmountDisk force "/dev/$stage_synth" >/dev/null 2>&1 || true
         fi
         /usr/bin/hdiutil detach "$phys_stage_dev" -force >/dev/null 2>&1 || true
+        unregister_cleanup_disk "$phys_stage_dev"
         /bin/sleep 1
     elif [[ "$clean_oobe_in_stage" -eq 1 ]]; then
         emit_info "[DRY-RUN] Would strip .AppleSetupDone inside staged backup copy only (source untouched)"
     fi
 
+    local tmp_out_dmg="${out_dir}/.${out_dmg:t}.tmp.$$.dmg"
+    CLEANUP_PATHS+=("$tmp_out_dmg")
+    [[ -f "$tmp_out_dmg" && "$DRY_RUN" -eq 0 ]] && /bin/rm -f "$tmp_out_dmg"
+
     emit_step "5/6" "Converting staging bundle to compressed read-only DMG ($format)..."
     emit_progress "72" "Converting to $format..."
-    [[ -f "$out_dmg" && "$DRY_RUN" -eq 0 ]] && /bin/rm -f "$out_dmg"
-    run_hdiutil_convert_with_progress 72 90 "Compressing ${out_dmg:t} ($format)" "$stage_bundle" -format "$format" -o "$out_dmg"
+    run_hdiutil_convert_with_progress 72 90 "Compressing ${out_dmg:t} ($format)" "$stage_bundle" -format "$format" -o "$tmp_out_dmg"
 
     emit_step "6/6" "Running asr imagescan (--nostream) & writing manifest..."
     emit_progress "92" "Scanning image & computing SHA-256..."
-    run_cmd /usr/sbin/asr imagescan --source "$out_dmg" --nostream
+    run_cmd /usr/sbin/asr imagescan --source "$tmp_out_dmg" --nostream
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        /bin/mv -f "$tmp_out_dmg" "$out_dmg"
+        unregister_cleanup_path "$tmp_out_dmg"
+    else
+        emit_info "[DRY-RUN] /bin/mv -f $tmp_out_dmg $out_dmg"
+    fi
 
     local sha=""
     local elapsed=$(( SECONDS - start_sec ))
@@ -2955,16 +3013,26 @@ cmd_package_installer() {
         stage_vol="$(echo "$att" | /usr/bin/awk '!f && /\/Volumes\//{sub(/^.*\/Volumes\//, "/Volumes/"); print; f=1}')"
         "$cim" --volume "$stage_vol" --nointeraction
         /usr/bin/hdiutil detach "$stage_dev" -force >/dev/null 2>&1 || true
+        unregister_cleanup_disk "$stage_dev"
     fi
+
+    local tmp_out_dmg="${out_dir}/.${out_dmg:t}.tmp.$$.dmg"
+    CLEANUP_PATHS+=("$tmp_out_dmg")
+    [[ -f "$tmp_out_dmg" && "$DRY_RUN" -eq 0 ]] && /bin/rm -f "$tmp_out_dmg"
 
     emit_step "3/4" "Converting installer image to read-only $format DMG..."
     emit_progress "70" "Converting to ${out_dmg:t}..."
-    [[ -f "$out_dmg" && "$DRY_RUN" -eq 0 ]] && /bin/rm -f "$out_dmg"
-    run_hdiutil_convert_with_progress 70 90 "Compressing ${out_dmg:t} ($format)" "$stage_dmg" -format "$format" -o "$out_dmg"
+    run_hdiutil_convert_with_progress 70 90 "Compressing ${out_dmg:t} ($format)" "$stage_dmg" -format "$format" -o "$tmp_out_dmg"
 
     emit_step "4/4" "Running asr imagescan (--nostream) & writing manifest..."
     emit_progress "92" "Scanning DMG & computing SHA-256..."
-    run_cmd /usr/sbin/asr imagescan --source "$out_dmg" --nostream
+    run_cmd /usr/sbin/asr imagescan --source "$tmp_out_dmg" --nostream
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        /bin/mv -f "$tmp_out_dmg" "$out_dmg"
+        unregister_cleanup_path "$tmp_out_dmg"
+    else
+        emit_info "[DRY-RUN] /bin/mv -f $tmp_out_dmg $out_dmg"
+    fi
 
     if [[ "$DRY_RUN" -eq 0 ]]; then
         local sha
@@ -3151,12 +3219,37 @@ cmd_sysprep() {
 # ------------------------------------------------------------------------------
 
 RESOLVED_INSTALLER_APP=""
+RESOLVED_INSTALLER_ATTACHED_DEVS=()
+RESOLVED_INSTALLER_STAGE_DIRS=()
+
+release_resolved_installer_resources() {
+    local dev dir
+    for dev in "${RESOLVED_INSTALLER_ATTACHED_DEVS[@]}"; do
+        if [[ -n "$dev" ]]; then
+            /usr/bin/hdiutil detach "$dev" -force >/dev/null 2>&1 || true
+            unregister_cleanup_disk "$dev"
+        fi
+    done
+    RESOLVED_INSTALLER_ATTACHED_DEVS=()
+    for dir in "${RESOLVED_INSTALLER_STAGE_DIRS[@]}"; do
+        if [[ -n "$dir" && -e "$dir" ]]; then
+            /bin/rm -rf "$dir" >/dev/null 2>&1 || true
+            unregister_cleanup_path "$dir"
+        fi
+    done
+    RESOLVED_INSTALLER_STAGE_DIRS=()
+}
 
 # Sets RESOLVED_INSTALLER_APP without running in a subshell so EXIT trap cleans up temp mounts/dirs.
 resolve_installer_app_from_input() {
     local input_path="$1"
     local keep_alive="${2:-0}"
+    local is_nested="${3:-0}"
     RESOLVED_INSTALLER_APP=""
+    if [[ "$is_nested" -eq 0 ]]; then
+        RESOLVED_INSTALLER_ATTACHED_DEVS=()
+        RESOLVED_INSTALLER_STAGE_DIRS=()
+    fi
 
     if [[ -z "$input_path" ]]; then
         emit_error "Installer path is required (.app, .pkg, or .dmg)."
@@ -3190,6 +3283,7 @@ resolve_installer_app_from_input() {
             stage_dir="/tmp/YesRestoreExpanded_${input_path:t:r}_$$"
         else
             CLEANUP_PATHS+=("$stage_dir")
+            RESOLVED_INSTALLER_STAGE_DIRS+=("$stage_dir")
         fi
         /bin/rm -rf "$stage_dir" 2>/dev/null || true
         emit_info "Expanding ${input_path:t} via pkgutil --expand-full (built-in macOS tool)..."
@@ -3224,6 +3318,7 @@ resolve_installer_app_from_input() {
         base_dev="$(whole_disk_node "$base_dev")"
         if [[ -n "$base_dev" && "$keep_alive" -eq 0 ]]; then
             CLEANUP_ATTACHED_DISKS+=("$base_dev")
+            RESOLVED_INSTALLER_ATTACHED_DEVS+=("$base_dev")
         fi
         mount_pt="$(echo "$attach_out" | /usr/bin/awk '!f && /\/Volumes\//{sub(/^.*\/Volumes\//, "/Volumes/"); print; f=1}')"
 
@@ -3244,7 +3339,7 @@ resolve_installer_app_from_input() {
         nested_pkg="$(/usr/bin/find "$mount_pt" -maxdepth 3 -type f -name "*.pkg" 2>/dev/null | /usr/bin/head -n 1 || true)"
         if [[ -n "$nested_pkg" && -f "$nested_pkg" ]]; then
             emit_info "Found nested installer package inside DMG: ${nested_pkg:t}"
-            resolve_installer_app_from_input "$nested_pkg" "$keep_alive"
+            resolve_installer_app_from_input "$nested_pkg" "$keep_alive" 1
             return $?
         fi
 
@@ -3279,6 +3374,7 @@ cmd_fetch_master() {
             --os-name) require_opt_arg "$1" "$#"; os_name="$2"; shift 2 ;;
             --os-version) require_opt_arg "$1" "$#"; os_version="$2"; shift 2 ;;
             --os-build) require_opt_arg "$1" "$#"; os_build="$2"; shift 2 ;;
+            --operator) require_opt_arg "$1" "$#"; AUDIT_OPERATOR="$2"; shift 2 ;;
             --dry-run) DRY_RUN=1; shift ;;
             *) emit_error "Unknown fetch-master option: $1"; exit 1 ;;
         esac
@@ -3350,51 +3446,70 @@ cmd_fetch_master() {
     local curl_err_file="/tmp/yes_curl_err_$$.log"
     CLEANUP_PATHS+=("$curl_err_file")
 
-    /usr/bin/curl -fL -C - -sS --retry 3 --retry-delay 2 "$url" -o "$part_file" 2>"$curl_err_file" &
-    local curl_pid=$!
-    CLEANUP_PIDS+=("$curl_pid")
-
-    local prev_bytes=0
-    [[ -f "$part_file" ]] && prev_bytes="$(/usr/bin/stat -f%z "$part_file" 2>/dev/null || echo 0)"
-    local last_pct=5
-    local cur_bytes cur_mb delta speed_mbps raw_pct mapped total_mb
-
-    while /bin/kill -0 "$curl_pid" 2>/dev/null; do
-        /bin/sleep 0.5
-        if [[ -f "$part_file" ]]; then
-            cur_bytes="$(/usr/bin/stat -f%z "$part_file" 2>/dev/null || echo 0)"
-            cur_mb=$(( cur_bytes / 1048576 ))
-            delta=$(( cur_bytes - prev_bytes ))
-            (( delta < 0 )) && delta=0
-            speed_mbps=$(( (delta * 2) / 1048576 ))
-            prev_bytes="$cur_bytes"
-
-            if [[ "$total_bytes" -gt 0 ]]; then
-                raw_pct=$(( (cur_bytes * 100) / total_bytes ))
-                (( raw_pct > 100 )) && raw_pct=100
-                mapped=$(( 5 + (raw_pct * 75) / 100 ))
-                (( mapped < last_pct )) && mapped=$last_pct
-                last_pct=$mapped
-                total_mb=$(( total_bytes / 1048576 ))
-                emit_progress "$mapped" "Downloading ${out_name}: ${cur_mb}/${total_mb} MB (${speed_mbps} MB/s)"
-            else
-                emit_progress "40" "Downloading ${out_name}: ${cur_mb} MB (${speed_mbps} MB/s)"
-            fi
+    local dl_attempt=1 curl_rc=0 err_msg=""
+    while (( dl_attempt <= 2 )); do
+        : > "$curl_err_file"
+        local -a curl_args
+        if (( dl_attempt == 1 )); then
+            curl_args=(-fL -C - -sS --retry 3 --retry-delay 2 "$url" -o "$part_file")
+        else
+            curl_args=(-fL -sS --retry 3 --retry-delay 2 "$url" -o "$part_file")
         fi
-    done
 
-    set +e
-    wait "$curl_pid"
-    local curl_rc=$?
-    set -e
-    CLEANUP_PIDS=("${CLEANUP_PIDS[@]:#$curl_pid}")
+        /usr/bin/curl "${curl_args[@]}" 2>"$curl_err_file" &
+        local curl_pid=$!
+        CLEANUP_PIDS+=("$curl_pid")
 
-    if [[ "$curl_rc" -ne 0 ]]; then
-        local err_msg
+        local prev_bytes=0
+        [[ -f "$part_file" ]] && prev_bytes="$(/usr/bin/stat -f%z "$part_file" 2>/dev/null || echo 0)"
+        local last_pct=5
+        local cur_bytes cur_mb delta speed_mbps raw_pct mapped total_mb
+
+        while /bin/kill -0 "$curl_pid" 2>/dev/null; do
+            /bin/sleep 0.5
+            if [[ -f "$part_file" ]]; then
+                cur_bytes="$(/usr/bin/stat -f%z "$part_file" 2>/dev/null || echo 0)"
+                cur_mb=$(( cur_bytes / 1048576 ))
+                delta=$(( cur_bytes - prev_bytes ))
+                (( delta < 0 )) && delta=0
+                speed_mbps=$(( (delta * 2) / 1048576 ))
+                prev_bytes="$cur_bytes"
+
+                if [[ "$total_bytes" -gt 0 ]]; then
+                    raw_pct=$(( (cur_bytes * 100) / total_bytes ))
+                    (( raw_pct > 100 )) && raw_pct=100
+                    mapped=$(( 5 + (raw_pct * 75) / 100 ))
+                    (( mapped < last_pct )) && mapped=$last_pct
+                    last_pct=$mapped
+                    total_mb=$(( total_bytes / 1048576 ))
+                    emit_progress "$mapped" "Downloading ${out_name}: ${cur_mb}/${total_mb} MB (${speed_mbps} MB/s)"
+                else
+                    emit_progress "40" "Downloading ${out_name}: ${cur_mb} MB (${speed_mbps} MB/s)"
+                fi
+            fi
+        done
+
+        set +e
+        wait "$curl_pid"
+        curl_rc=$?
+        set -e
+        unregister_cleanup_pid "$curl_pid"
+
+        if [[ "$curl_rc" -eq 0 ]]; then
+            break
+        fi
+
         err_msg="$(/bin/cat "$curl_err_file" 2>/dev/null | /usr/bin/tr '\n' ' ' || true)"
+        if (( dl_attempt == 1 )) && [[ -f "$part_file" ]] && { [[ "$curl_rc" -eq 33 ]] || [[ "$err_msg" == *"416"* ]] || [[ "$err_msg" == *"Cannot resume"* ]] || [[ "$err_msg" == *"doesn't seem to support byte ranges"* ]]; }; then
+            emit_warn "Stale partial download triggered HTTP 416 / range error (curl exit $curl_rc); deleting partial file and retrying from byte 0..."
+            /bin/rm -f "$part_file" 2>/dev/null || true
+            dl_attempt=2
+            continue
+        fi
+
         emit_error "Download failed (curl exit $curl_rc): ${err_msg:-Check URL and network connection. Partial file kept for resume.}"
         exit 1
-    fi
+    done
 
     emit_step "3/4" "Verifying SHA-256 integrity & DMG header..."
     emit_progress "82" "Computing SHA-256 checksum..."
@@ -3422,8 +3537,11 @@ cmd_fetch_master() {
 
     emit_step "4/4" "Running asr imagescan (--nostream) & writing sidecar manifest..."
     emit_progress "90" "Scanning image for fast ASR restore..."
-    if ! /usr/sbin/asr imagescan --source "$part_file" --nostream >/dev/null 2>&1; then
-        emit_warn "asr imagescan reported image may already be scanned or read-only; continuing."
+    local asr_scanned_ok=0
+    if /usr/sbin/asr imagescan --source "$part_file" --nostream >/dev/null 2>&1; then
+        asr_scanned_ok=1
+    else
+        emit_warn "asr imagescan reported image may already be scanned or read-only; recording asrScanned=false in sidecar manifest."
     fi
 
     /bin/mv -f "$part_file" "$dest_dmg"
@@ -3463,7 +3581,9 @@ cmd_fetch_master() {
             ;;
     esac
 
-    write_sidecar_manifest "$dest_dmg" "$os_name" "${os_version:-$os_major.0}" "$os_major" "${os_build:-Master}" "" "$fmt" "$final_sha" "master-dmg-download"
+    local asr_scanned_json="false"
+    [[ "$asr_scanned_ok" -eq 1 ]] && asr_scanned_json="true"
+    write_sidecar_manifest "$dest_dmg" "$os_name" "${os_version:-$os_major.0}" "$os_major" "${os_build:-Master}" "" "$fmt" "$final_sha" "master-dmg-download" "$asr_scanned_json"
 
     local elapsed=$(( SECONDS - start_sec ))
     append_audit_log "$drive" "Backup" "Master-Download" "x86_64" "Intel macOS ${os_version:-$os_major}" "Intel" "0" "$url" "N/A" "N/A" "$out_name" "$os_name" "$elapsed" "SUCCESS" "Source=MasterFeed | SHA256=${final_sha[1,12]}"
@@ -4032,6 +4152,7 @@ cmd_sysprep_target() {
 
     local data_vol="" data_mnt="" data_uuid=""
     local preboot_vol="" preboot_mnt=""
+    local synth_dev=""
     local mounted_data_here=0 mounted_preboot_here=0
 
     emit_step "1/5" "Locating target macOS Data volume & enforcing safety guards..."
@@ -4058,7 +4179,6 @@ cmd_sysprep_target() {
             exit 1
         fi
 
-        local synth_dev
         synth_dev="$(resolve_synthesized_apfs_container "$target_disk" || true)"
         if [[ -n "$synth_dev" ]]; then
             data_vol="$(find_apfs_data_volume_in_container "$synth_dev" || true)"
@@ -4375,18 +4495,25 @@ plist_add_unique_string() {
     if ! /usr/libexec/PlistBuddy -c "Print :${array_key}" "$plist_file" >/dev/null 2>&1; then
         /usr/libexec/PlistBuddy -c "Add :${array_key} array" "$plist_file" >/dev/null 2>&1 || return 1
     fi
-    /usr/libexec/PlistBuddy -c "Add :${array_key}: string ${new_val}" "$plist_file" >/dev/null 2>&1 || return 1
+    local escaped="${new_val//\\/\\\\}"
+    escaped="${escaped//\"/\\\"}"
+    /usr/libexec/PlistBuddy -c "Add :${array_key}: string \"${escaped}\"" "$plist_file" >/dev/null 2>&1 || return 1
 }
 
 plist_set_single_string_array() {
     local plist_file="$1"
     local key="$2"
     local val="$3"
+    local jval
+    jval="$(json_escape "$val")"
+    if /usr/bin/plutil -replace "$key" -json "[\"${jval}\"]" "$plist_file" >/dev/null 2>&1; then
+        return 0
+    fi
     local escaped="${val//\\/\\\\}"
     escaped="${escaped//\"/\\\"}"
     /usr/libexec/PlistBuddy -c "Delete :${key}" "$plist_file" >/dev/null 2>&1 || true
     /usr/libexec/PlistBuddy -c "Add :${key} array" "$plist_file" >/dev/null 2>&1 || return 1
-    /usr/libexec/PlistBuddy -c "Add :${key}:0 string ${escaped}" "$plist_file" >/dev/null 2>&1 || return 1
+    /usr/libexec/PlistBuddy -c "Add :${key}:0 string \"${escaped}\"" "$plist_file" >/dev/null 2>&1 || return 1
 }
 
 plist_update_group_membership_atomic() {
@@ -4456,6 +4583,7 @@ cmd_add_user() {
             --keep-oobe) skip_oobe=0; shift ;;
             --hide) hide_user=1; shift ;;
             --on-exists) require_opt_arg "$1" "$#"; on_exists="$2"; shift 2 ;;
+            --operator) require_opt_arg "$1" "$#"; AUDIT_OPERATOR="$2"; shift 2 ;;
             --no-eject) auto_eject=0; shift ;;
             --yes|-y) AUTO_YES=1; shift ;;
             --dry-run) DRY_RUN=1; shift ;;
@@ -4496,8 +4624,8 @@ cmd_add_user() {
             emit_error "Offline Add User requires root privileges (use Zero-Prompt Access or sudo)."
             exit 1
         fi
-        if [[ -z "$hash_plist" || ! -f "$hash_plist" ]]; then
-            emit_error "Missing ShadowHashData payload plist (--hash-plist). Plaintext passwords are never accepted on CLI."
+        if [[ -z "$hash_plist" || ! -f "$hash_plist" || -L "$hash_plist" ]]; then
+            emit_error "Missing or unsafe ShadowHashData payload plist (--hash-plist must be a regular non-symlink file). Plaintext passwords are never accepted on CLI."
             exit 1
         fi
         if ! /usr/bin/plutil -lint "$hash_plist" >/dev/null 2>&1; then
@@ -4759,13 +4887,20 @@ cmd_add_user() {
     emit_progress "45" "Writing offline DSLocal user record & group permissions..."
     emit_step "3/5" "Provisioning DSLocal user record & Administrator group membership..."
 
+    if [[ -z "$hash_plist" || ! -f "$hash_plist" || -L "$hash_plist" ]]; then
+        emit_error "SAFETY BLOCK: ShadowHashData payload plist is missing or a symlink: $hash_plist"
+        exit 1
+    fi
+    local escaped_hash_plist="${hash_plist//\\/\\\\}"
+    escaped_hash_plist="${escaped_hash_plist//\"/\\\"}"
+
     local tmp_user_plist="${user_plist}.yesrb_tmp.$$"
     local bak_user_plist="${user_plist}.yesrb_bak.$$"
     if [[ "$is_existing_user" -eq 1 ]]; then
         /bin/cp -p "$user_plist" "$bak_user_plist" || { emit_error "Failed to back up existing user plist."; exit 1; }
         /bin/cp -p "$user_plist" "$tmp_user_plist" || { /bin/rm -f "$bak_user_plist"; emit_error "Failed to stage user plist."; exit 1; }
         /usr/libexec/PlistBuddy -c "Delete :ShadowHashData" "$tmp_user_plist" >/dev/null 2>&1 || true
-        if ! /usr/libexec/PlistBuddy -c "Merge \"$hash_plist\"" "$tmp_user_plist" >/dev/null 2>&1; then
+        if ! /usr/libexec/PlistBuddy -c "Merge \"${escaped_hash_plist}\"" "$tmp_user_plist" >/dev/null 2>&1; then
             /bin/rm -f "$tmp_user_plist" "$bak_user_plist"
             emit_error "Failed to merge PBKDF2-SHA512 ShadowHashData into existing user plist."
             exit 1
@@ -5009,12 +5144,12 @@ restore_live_os_partition() {
         return 0
     fi
 
-    # Resolve the exact synthesized APFS container backed by this specific GPT slice
+    # Resolve the exact synthesized APFS container backed by this specific GPT slice (exact token boundary)
     local live_synth=""
     live_synth="$(/usr/sbin/diskutil apfs list 2>/dev/null | /usr/bin/awk -v sl="$gpt_slice" '
         /^\+-- Container / { cur=$3 }
         /APFS Container Reference:/ { cur=$NF }
-        /Physical Store/ && index($0, sl) > 0 { print cur; exit }
+        $0 ~ ("Physical Store[[:space:]]+" sl "([[:space:]]|$)") { print cur; exit }
     ' || true)"
     if [[ -z "$live_synth" ]]; then
         live_synth="$(/usr/sbin/diskutil info "/dev/$gpt_slice" 2>/dev/null | /usr/bin/awk -F': *' '/APFS Container:/{print $2; exit}' || true)"
@@ -5092,6 +5227,9 @@ restore_live_os_partition() {
     fi
 
     /usr/bin/hdiutil detach "$dmg_phys" -force >/dev/null 2>&1 || true
+    unregister_cleanup_disk "$dmg_phys"
+    /bin/rm -f "$shadow_file" >/dev/null 2>&1 || true
+    unregister_cleanup_path "$shadow_file"
 
     if [[ "$restored_ok" -ne 1 ]]; then
         emit_error "Live OS restore failed for $live_label (${dmg_path:t}) on /dev/$gpt_slice."
@@ -5232,6 +5370,45 @@ cmd_build_master_drive() {
         /bin/sleep 2
     fi
 
+    # Helper to verify expected GPT slice on target_disk or fall back to verified label lookup on the SAME disk
+    resolve_master_slice() {
+        local exp_slice="$1"
+        local exp_label="$2"
+        local exp_type="$3" # HFS | APFS
+        local list_out
+        list_out="$(/usr/sbin/diskutil list "$target_disk" 2>/dev/null || true)"
+        if echo "$list_out" | /usr/bin/awk -v sl="$exp_slice" '$NF == sl { found=1; exit } END { exit !found }'; then
+            echo "$exp_slice"
+            return 0
+        fi
+        local by_label=""
+        if [[ "$exp_type" == "HFS" ]]; then
+            by_label="$(echo "$list_out" | /usr/bin/awk -v lbl="$exp_label" '
+                /Apple_HFS/ && index($0, lbl) > 0 && $NF ~ /^disk[0-9]+s[0-9]+$/ { print $NF; exit }
+            ' || true)"
+        else
+            local apfs_sl c_id v_match
+            while IFS= read -r apfs_sl; do
+                [[ -z "$apfs_sl" ]] && continue
+                c_id="$(/usr/sbin/diskutil apfs list 2>/dev/null | /usr/bin/awk -v sl="$apfs_sl" '
+                    /^\+-- Container / { cur=$3 }
+                    /APFS Container Reference:/ { cur=$NF }
+                    $0 ~ ("Physical Store[[:space:]]+" sl "([[:space:]]|$)") { print cur; exit }
+                ' || true)"
+                if [[ -n "$c_id" ]]; then
+                    v_match="$(/usr/sbin/diskutil list "/dev/$c_id" 2>/dev/null | /usr/bin/awk -v lbl="$exp_label" '
+                        /APFS Volume/ && index($0, lbl) > 0 { print "1"; exit }
+                    ' || true)"
+                    if [[ "$v_match" == "1" ]]; then
+                        by_label="$apfs_sl"
+                        break
+                    fi
+                fi
+            done < <(echo "$list_out" | /usr/bin/awk '/Apple_APFS/ && $NF ~ /^disk[0-9]+s[0-9]+$/ { print $NF }')
+        fi
+        echo "${by_label:-$exp_slice}"
+    }
+
     # Map GPT slices on target_disk (slice 1 is EFI; data partitions start at slice 2 in exact creation order)
     local target_id="${target_disk:t}"
     local main_slice_idx=$(( 1 + ${#inst_names[@]} + ${#live_names[@]} + 1 ))
@@ -5239,6 +5416,9 @@ cmd_build_master_drive() {
     local main_mount="/Volumes/$main_name"
 
     if [[ "$DRY_RUN" -eq 0 ]]; then
+        local main_slice_type="HFS"
+        [[ "$main_fs" == "APFS" ]] && main_slice_type="APFS"
+        main_slice="$(resolve_master_slice "$main_slice" "$main_name" "$main_slice_type")"
         # Resolve actual mount point of the Main os partition (handles both JHFS+ direct slice and APFS synthesized volume)
         local resolved_mnt=""
         if [[ "$main_fs" == "APFS" ]]; then
@@ -5246,7 +5426,7 @@ cmd_build_master_drive() {
             main_synth="$(/usr/sbin/diskutil apfs list 2>/dev/null | /usr/bin/awk -v sl="$main_slice" '
                 /^\+-- Container / { cur=$3 }
                 /APFS Container Reference:/ { cur=$NF }
-                /Physical Store/ && index($0, sl) > 0 { print cur; exit }
+                $0 ~ ("Physical Store[[:space:]]+" sl "([[:space:]]|$)") { print cur; exit }
             ' || true)"
             if [[ -n "$main_synth" ]]; then
                 /usr/sbin/diskutil mountDisk "/dev/$main_synth" >/dev/null 2>&1 || true
@@ -5314,9 +5494,11 @@ LAUNCHEREOF
                 local tmp_part="$dst_dir/.${dst:t}.yes_sync_part.$$"
                 /bin/mkdir -p "$dst_dir"
                 /bin/rm -rf "$tmp_part"
+                CLEANUP_PATHS+=("$tmp_part")
                 /usr/bin/ditto "$s_src" "$tmp_part"
                 /bin/rm -rf "$dst"
                 /bin/mv "$tmp_part" "$dst"
+                unregister_cleanup_path "$tmp_part"
                 emit_info "Synced $s_rel"
             fi
         done
@@ -5338,6 +5520,7 @@ LAUNCHEREOF
                 emit_info "[DRY-RUN] Would flash installer '${ipath:t}' onto /dev/$sl ($iname)"
                 continue
             fi
+            sl="$(resolve_master_slice "$sl" "$iname" "HFS")"
             /usr/sbin/diskutil mount "/dev/$sl" >/dev/null 2>&1 || true
             local imnt
             imnt="$(/usr/sbin/diskutil info "/dev/$sl" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
@@ -5349,11 +5532,13 @@ LAUNCHEREOF
             resolve_installer_app_from_input "$ipath"
             local cim="$RESOLVED_INSTALLER_APP/Contents/Resources/createinstallmedia"
             if [[ ! -x "$cim" ]]; then
+                release_resolved_installer_resources
                 emit_error "Invalid macOS installer (missing createinstallmedia): $RESOLVED_INSTALLER_APP"
                 exit 1
             fi
             emit_info "Running createinstallmedia for '${ipath:t}' -> $imnt (/dev/$sl)..."
             run_cmd "$cim" --volume "$imnt" --nointeraction
+            release_resolved_installer_resources
             emit_info "Bootable installer ready on /dev/$sl."
         done
     else
@@ -5367,6 +5552,10 @@ LAUNCHEREOF
         local live_base_slice=$(( 1 + ${#inst_names[@]} ))
         for (( i=1; i<=${#live_names[@]}; i++ )); do
             local sl="${target_id}s$(( live_base_slice + i ))"
+            local lname="${live_names[$i]}"
+            if [[ "$DRY_RUN" -eq 0 ]]; then
+                sl="$(resolve_master_slice "$sl" "$lname" "APFS")"
+            fi
             local ldmg="${live_paths[$i]}"
             local llabel="${live_labels[$i]}"
             local p0=$(( 70 + ((i - 1) * 28 / ${#live_names[@]}) ))
@@ -5511,6 +5700,18 @@ Usage:
   macdeploy m-oobe [--preflight-only] [--dry-run]
 EOF
 }
+
+if [[ $# -eq 0 ]]; then
+    interactive_menu
+    exit 0
+fi
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --operator) require_opt_arg "$1" "$#"; AUDIT_OPERATOR="$2"; shift 2 ;;
+        *) break ;;
+    esac
+done
 
 if [[ $# -eq 0 ]]; then
     interactive_menu

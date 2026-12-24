@@ -71,40 +71,17 @@ struct RestoreImagesLibraryView: View {
             VStack(alignment: .leading, spacing: 16) {
                 headerSummaryCard
 
-                // Category Filter + Search Row
-                HStack(spacing: 10) {
-                    Picker("Image Category", selection: $categoryFilter) {
-                        ForEach(RestoreImagesCategoryFilter.allCases) { cat in
-                            Text(cat.rawValue).tag(cat)
-                        }
+                // Category Filter + Search Row (responsive at 980-1100px widths)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        categoryFilterPicker
+                        searchFieldBox
+                            .frame(maxWidth: 280)
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundStyle(.secondary)
-                        TextField("Filter images by name or macOS version…", text: $searchText)
-                            .textFieldStyle(.plain)
-                        if !searchText.isEmpty {
-                            Button {
-                                searchText = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
+                    VStack(alignment: .leading, spacing: 8) {
+                        categoryFilterPicker
+                        searchFieldBox
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .frame(maxWidth: 280)
-                    .background(Color(nsColor: .controlBackgroundColor))
-                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
-                            .stroke(Color.secondary.opacity(0.22), lineWidth: 1)
-                    )
                 }
 
                 if categoryFilter == .all || categoryFilter == .tdm {
@@ -148,6 +125,45 @@ struct RestoreImagesLibraryView: View {
         .sheet(item: $inspectingImage) { img in
             ReadOnlyImageManifestSheet(image: img)
         }
+    }
+
+    private var categoryFilterPicker: some View {
+        Picker("Image Category", selection: $categoryFilter) {
+            ForEach(RestoreImagesCategoryFilter.allCases) { cat in
+                Text(cat.rawValue).tag(cat)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .accessibilityLabel("Image Category Filter")
+    }
+
+    private var searchFieldBox: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+            TextField("Filter images by name or macOS version…", text: $searchText)
+                .textFieldStyle(.plain)
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search filter")
+                .help("Clear search")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                .stroke(Color.secondary.opacity(0.22), lineWidth: 1)
+        )
     }
 
     // MARK: - Top Summary Banner
@@ -664,6 +680,9 @@ private struct ReadOnlyImageManifestSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button("Close") { dismiss() }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
+                    .keyboardShortcut(.cancelAction)
                 Button("Done") { dismiss() }
                     .buttonStyle(BenchPrimaryButtonStyle(tint: .blue, compact: true))
                     .keyboardShortcut(.defaultAction)

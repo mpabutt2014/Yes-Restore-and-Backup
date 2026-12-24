@@ -10,10 +10,101 @@ import Foundation
 import os
 import UserNotifications
 
+@_silgen_name("flock")
+nonisolated private func _posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
 nonisolated struct AuditAndSyncService: Sendable {
-    static let csvAppendLock = OSAllocatedUnfairLock()
+    private static let auditIOQueueKey = DispatchSpecificKey<UInt8>()
+    private static let auditIOQueue: DispatchQueue = {
+        let queue = DispatchQueue(label: "com.yesrestorebackup.audit.csv.io", qos: .utility)
+        queue.setSpecific(key: auditIOQueueKey, value: 1)
+        return queue
+    }()
+
     private static var supportsUserNotifications: Bool {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+    }
+
+    /// Serializes in-process audit I/O on a dedicated `DispatchQueue` (never spinning an unfair lock
+    /// across USB disk I/O) and coordinates cross-process access via POSIX `flock` on a
+    /// `.restore_history.lock` sidecar file. Re-entrant on `auditIOQueue` so multi-file merges can
+    /// acquire multiple locks in canonical path order without deadlocking.
+    nonisolated static func withAuditFileLock<T>(
+        csvURL: URL,
+        exclusive: Bool = true,
+        _ body: () throws -> T
+    ) rethrows -> T {
+        if DispatchQueue.getSpecific(key: auditIOQueueKey) == 1 {
+            return try performLockedAuditIO(csvURL: csvURL, exclusive: exclusive, body)
+        }
+        return try auditIOQueue.sync {
+            try performLockedAuditIO(csvURL: csvURL, exclusive: exclusive, body)
+        }
+    }
+
+    private nonisolated static func performLockedAuditIO<T>(
+        csvURL: URL,
+        exclusive: Bool,
+        _ body: () throws -> T
+    ) rethrows -> T {
+        let dirURL = csvURL.deletingLastPathComponent()
+        let lockURL = dirURL.appendingPathComponent(".restore_history.lock")
+        if exclusive {
+            try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        }
+        var lockFD = Darwin.open(lockURL.path, O_CREAT | O_RDWR, 0o644)
+        if lockFD < 0 && !exclusive {
+            // Read-only external volumes may deny O_CREAT|O_RDWR; try read-only open if lock exists.
+            lockFD = Darwin.open(lockURL.path, O_RDONLY)
+        }
+        if lockFD >= 0 {
+            let op = exclusive ? LOCK_EX : LOCK_SH
+            while _posixFlock(lockFD, op) != 0 && errno == EINTR {}
+        }
+        defer {
+            if lockFD >= 0 {
+                _ = _posixFlock(lockFD, LOCK_UN)
+                Darwin.close(lockFD)
+            }
+        }
+        return try body()
+    }
+
+    /// ExFAT-safe atomic item replacement: attempts `FileManager.replaceItemAt` and falls back to
+    /// `removeItem` + `moveItem` on filesystems (such as ExFAT/FAT32) that reject atomic replacement.
+    nonisolated static func replaceOrMoveItem(
+        at destURL: URL,
+        with sourceURL: URL,
+        using fm: FileManager = .default
+    ) throws {
+        if fm.fileExists(atPath: destURL.path) {
+            do {
+                _ = try fm.replaceItemAt(destURL, withItemAt: sourceURL)
+            } catch {
+                try fm.removeItem(at: destURL)
+                try fm.moveItem(at: sourceURL, to: destURL)
+            }
+        } else {
+            try fm.moveItem(at: sourceURL, to: destURL)
+        }
+    }
+
+    private nonisolated static func writeAllPOSIX(fd: Int32, data: Data) -> Bool {
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return true }
+            var totalWritten = 0
+            while totalWritten < data.count {
+                let n = Darwin.write(fd, base.advanced(by: totalWritten), data.count - totalWritten)
+                if n > 0 {
+                    totalWritten += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
     }
 
     // MARK: - Audit CSV Loading, Filtering, Formatting & Summary Stats
@@ -22,10 +113,12 @@ nonisolated struct AuditAndSyncService: Sendable {
         await Task.detached(priority: .userInitiated) {
             let csvURL = URL(fileURLWithPath: drivePath)
                 .appendingPathComponent("logs/restore_history.csv")
-            guard let text = try? String(contentsOf: csvURL, encoding: .utf8) else {
-                return []
+            return Self.withAuditFileLock(csvURL: csvURL, exclusive: false) {
+                guard let text = try? String(contentsOf: csvURL, encoding: .utf8) else {
+                    return []
+                }
+                return Self.parseAuditCSV(text)
             }
-            return Self.parseAuditCSV(text)
         }.value
     }
 
@@ -219,32 +312,43 @@ nonisolated struct AuditAndSyncService: Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         return await Task.detached(priority: .utility) {
-            Self.csvAppendLock.withLock {
-                let fm = FileManager.default
-                let logsDir = URL(fileURLWithPath: drivePath).appendingPathComponent("logs", isDirectory: true)
-                let csvURL = logsDir.appendingPathComponent("restore_history.csv")
+            let fm = FileManager.default
+            let logsDir = URL(fileURLWithPath: drivePath).appendingPathComponent("logs", isDirectory: true)
+            let csvURL = logsDir.appendingPathComponent("restore_history.csv")
+            return Self.withAuditFileLock(csvURL: csvURL, exclusive: true) {
                 do {
                     try fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
-                    if !fm.fileExists(atPath: csvURL.path) {
-                        let initial = Self.auditCSVHeader + "\n" + trimmed + "\n"
-                        try initial.write(to: csvURL, atomically: true, encoding: .utf8)
-                    } else {
-                        let handle = try FileHandle(forUpdating: csvURL)
-                        defer { try? handle.close() }
-                        let endOffset = try handle.seekToEnd()
-                        var prefix = ""
-                        if endOffset > 0 {
-                            try handle.seek(toOffset: endOffset - 1)
-                            let lastByte = try handle.read(upToCount: 1)
-                            if lastByte?.first != 0x0A {
-                                prefix = "\n"
+                    var fileSize: Int64 = 0
+                    var needsLeadingNewline = false
+                    if fm.fileExists(atPath: csvURL.path) {
+                        let attrs = try fm.attributesOfItem(atPath: csvURL.path)
+                        fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                        if fileSize > 0 {
+                            let readFD = Darwin.open(csvURL.path, O_RDONLY)
+                            if readFD >= 0 {
+                                defer { Darwin.close(readFD) }
+                                var lastByte: UInt8 = 0
+                                if Darwin.pread(readFD, &lastByte, 1, off_t(fileSize - 1)) == 1 && lastByte != 0x0A {
+                                    needsLeadingNewline = true
+                                }
                             }
-                            try handle.seekToEnd()
-                        }
-                        if let data = (prefix + trimmed + "\n").data(using: .utf8) {
-                            try handle.write(contentsOf: data)
                         }
                     }
+
+                    let payloadString: String
+                    if fileSize == 0 {
+                        payloadString = Self.auditCSVHeader + "\n" + trimmed + "\n"
+                    } else {
+                        payloadString = (needsLeadingNewline ? "\n" : "") + trimmed + "\n"
+                    }
+                    guard let data = payloadString.data(using: .utf8) else { return false }
+
+                    let fd = Darwin.open(csvURL.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+                    guard fd >= 0 else { return false }
+                    defer { Darwin.close(fd) }
+
+                    guard Self.writeAllPOSIX(fd: fd, data: data) else { return false }
+                    _ = Darwin.fsync(fd)
                     return true
                 } catch {
                     return false
@@ -591,11 +695,7 @@ nonisolated struct AuditAndSyncService: Sendable {
                     }
                 }
                 try fm.copyItem(at: sourceBundle, to: stagedAppURL)
-                if fm.fileExists(atPath: destAppURL.path) {
-                    _ = try fm.replaceItemAt(destAppURL, withItemAt: stagedAppURL)
-                } else {
-                    try fm.moveItem(at: stagedAppURL, to: destAppURL)
-                }
+                try Self.replaceOrMoveItem(at: destAppURL, with: stagedAppURL, using: fm)
             }
 
             // Preserve the copied .app bundle's macOS codesign seal; only set +x on resources
@@ -662,5 +762,142 @@ nonisolated struct AuditAndSyncService: Sendable {
         content.sound = .default
         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request)
+    }
+}
+
+
+// MARK: - Enterprise Completion Webhook Service (v3.0.0)
+
+nonisolated enum CompletionWebhookService {
+    struct DeliveryResult: Equatable, Sendable {
+        let success: Bool
+        let statusCode: Int?
+        let message: String
+    }
+
+    static func buildPayload(
+        from entry: AuditLogEntry,
+        hostMac: String,
+        hardwareQC: HardwareQCSnapshot?
+    ) -> CompletionWebhookPayload {
+        let modeLower = entry.mode.lowercased()
+        let eventName: String
+        if modeLower.contains("backup") {
+            eventName = "backup.completed"
+        } else if modeLower.contains("dfu") || modeLower.contains("t2") || modeLower.contains("m_series") {
+            eventName = "dfu.completed"
+        } else {
+            eventName = "restore.completed"
+        }
+
+        let inferred = ModelCatalogService.inferOS(fromFileName: entry.osLabel.isEmpty ? entry.image : entry.osLabel)
+        let osName = entry.osLabel.isEmpty ? inferred.name : entry.osLabel
+        let osVersion = inferred.major > 0 ? "\(inferred.major)" : entry.osLabel
+
+        return CompletionWebhookPayload(
+            event: eventName,
+            timestamp: entry.timestamp,
+            appVersion: AppMetadata.version,
+            hostMac: hostMac,
+            operatorUsername: entry.parsedOperator ?? "",
+            action: entry.mode,
+            status: entry.status,
+            modelID: entry.modelID,
+            modelName: entry.modelName,
+            serial: entry.serial,
+            osName: osName,
+            osVersion: osVersion,
+            targetDisk: entry.ssd,
+            imageFile: entry.image,
+            durationSec: entry.durationSeconds,
+            details: entry.notesWithoutOperator,
+            hardwareQC: hardwareQC
+        )
+    }
+
+    static func send(
+        payload: CompletionWebhookPayload,
+        config: CompletionWebhookConfig
+    ) async -> DeliveryResult {
+        guard config.hasValidHTTPSURL,
+              let url = URL(string: config.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || (scheme == "http" && (url.host == "localhost" || url.host == "127.0.0.1")) else {
+            return DeliveryResult(
+                success: false,
+                statusCode: nil,
+                message: "Invalid webhook URL — only https:// (or localhost for testing) is permitted."
+            )
+        }
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let bodyData: Data
+        do {
+            bodyData = try encoder.encode(payload)
+        } catch {
+            return DeliveryResult(
+                success: false,
+                statusCode: nil,
+                message: "Failed to encode webhook JSON: \(error.localizedDescription)"
+            )
+        }
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        request.httpMethod = "POST"
+        request.httpBody = bodyData
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.setValue("Yes-Restore-and-Backup/\(AppMetadata.version)", forHTTPHeaderField: "User-Agent")
+
+        let token = config.authBearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.timeoutIntervalForRequest = 10
+        sessionConfig.timeoutIntervalForResource = 10
+        let session = URLSession(configuration: sessionConfig)
+        defer { session.finishTasksAndInvalidate() }
+
+        do {
+            let (_, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                return DeliveryResult(success: false, statusCode: nil, message: "Webhook received non-HTTP response.")
+            }
+            if (200...299).contains(http.statusCode) {
+                return DeliveryResult(
+                    success: true,
+                    statusCode: http.statusCode,
+                    message: "Webhook delivered (HTTP \(http.statusCode))."
+                )
+            }
+            return DeliveryResult(
+                success: false,
+                statusCode: http.statusCode,
+                message: "Webhook endpoint returned HTTP \(http.statusCode)."
+            )
+        } catch {
+            return DeliveryResult(
+                success: false,
+                statusCode: nil,
+                message: "Webhook delivery failed: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    static func send(
+        entry: AuditLogEntry,
+        config: CompletionWebhookConfig,
+        hostMac: String = Host.current().localizedName ?? ProcessInfo.processInfo.hostName,
+        hardwareQC: HardwareQCSnapshot? = nil
+    ) async -> DeliveryResult {
+        guard config.isEnabled && config.hasValidHTTPSURL else {
+            return DeliveryResult(success: false, statusCode: nil, message: "Completion webhook is disabled or not configured.")
+        }
+        let effectiveQC = config.includeHardwareQC ? hardwareQC : nil
+        let payload = buildPayload(from: entry, hostMac: hostMac, hardwareQC: effectiveQC)
+        return await send(payload: payload, config: config)
     }
 }

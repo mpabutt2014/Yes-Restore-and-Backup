@@ -5,6 +5,7 @@
 //  Developed by Muhammad Muzammal Ashraf
 //
 
+import CryptoKit
 import Foundation
 import Security
 
@@ -98,18 +99,37 @@ nonisolated enum BenchCodeSigningService {
 
     // MARK: - Inspection
 
-    /// Inspects the running app bundle's code signature, System.keychain Bench Signer state, and SIP status.
+    /// Inspects the running app bundle's code signature (including `codesign --verify --deep --strict`
+    /// and cryptographic leaf SHA-1 match against `System.keychain`), Bench Signer state, and SIP status.
     static func evaluateStatus(bundleURL: URL = Bundle.main.bundleURL) -> BenchSigningStatus {
         let standardizedURL = bundleURL.standardizedFileURL
         let bundlePath = standardizedURL.path
         let isAppBundle = standardizedURL.pathExtension.lowercased() == "app"
         let isReadOnly = isVolumeReadOnly(at: standardizedURL)
+        let installedSHA1 = installedBenchCertificateSHA1()
 
         let (sigKind, authority): (AppSignatureKind, String?)
         let designatedReq: String?
         if isAppBundle {
+            let verifyResult = runSync("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", bundlePath])
             let details = runSync("/usr/bin/codesign", arguments: ["-dvv", bundlePath])
-            (sigKind, authority) = parseCodesignDetails(details.output, exitCode: details.exitCode)
+            if verifyResult.exitCode == 0 {
+                let leafSHA1 = extractLeafCertificateSHA1(forBundleAt: standardizedURL)
+                (sigKind, authority) = parseCodesignDetails(
+                    details.output,
+                    exitCode: details.exitCode,
+                    bundleLeafCertSHA1: leafSHA1,
+                    expectedBenchCertSHA1: installedSHA1 ?? ""
+                )
+            } else {
+                let lowerDetails = details.output.lowercased()
+                if details.exitCode != 0 && (lowerDetails.contains("code object is not signed") || lowerDetails.contains("not signed at all")) {
+                    (sigKind, authority) = (.unsigned, nil)
+                } else {
+                    // Signed but failed strict/deep verification — treat as non-FDA-proof ad-hoc/invalid
+                    (sigKind, authority) = (.adHoc, nil)
+                }
+            }
             let reqResult = runSync("/usr/bin/codesign", arguments: ["-d", "-r", "-", bundlePath])
             designatedReq = parseDesignatedRequirement(reqResult.output)
         } else {
@@ -117,7 +137,6 @@ nonisolated enum BenchCodeSigningService {
             designatedReq = nil
         }
 
-        let installedSHA1 = installedBenchCertificateSHA1()
         let sipResult = runSync("/usr/bin/csrutil", arguments: ["status"])
         let sipEnabled = parseSIPStatus(sipResult.output)
 
@@ -132,6 +151,26 @@ nonisolated enum BenchCodeSigningService {
             isBundleOnReadOnlyVolume: isReadOnly,
             bundlePath: bundlePath
         )
+    }
+
+    /// Extracts the uppercase 40-char hex SHA-1 fingerprint of the bundle's leaf code-signing certificate.
+    static func extractLeafCertificateSHA1(forBundleAt bundleURL: URL) -> String? {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(bundleURL as CFURL, [], &staticCode) == errSecSuccess,
+              let code = staticCode else {
+            return nil
+        }
+        var infoCF: CFDictionary?
+        let flags = SecCSFlags(rawValue: kSecCSSigningInformation)
+        guard SecCodeCopySigningInformation(code, flags, &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any],
+              let certs = info[kSecCodeInfoCertificates as String] as? [SecCertificate],
+              let leaf = certs.first else {
+            return nil
+        }
+        let der = SecCertificateCopyData(leaf) as Data
+        let digest = Insecure.SHA1.hash(data: der)
+        return digest.map { String(format: "%02X", $0) }.joined()
     }
 
     /// Returns the 40-character uppercase hex SHA-1 hash of the installed, valid `"Yes Restore & Backup Bench Signer"`
@@ -149,7 +188,12 @@ nonisolated enum BenchCodeSigningService {
 
     // MARK: - Pure Parsers (Unit-Testable)
 
-    static func parseCodesignDetails(_ output: String, exitCode: Int32 = 0) -> (kind: AppSignatureKind, authority: String?) {
+    static func parseCodesignDetails(
+        _ output: String,
+        exitCode: Int32 = 0,
+        bundleLeafCertSHA1: String? = nil,
+        expectedBenchCertSHA1: String? = nil
+    ) -> (kind: AppSignatureKind, authority: String?) {
         let lower = output.lowercased()
         if exitCode != 0 && (lower.contains("code object is not signed") || lower.contains("not signed at all")) {
             return (.unsigned, nil)
@@ -175,6 +219,16 @@ nonisolated enum BenchCodeSigningService {
 
         if let leafAuthority = authorities.first {
             if leafAuthority == certificateCommonName {
+                // When expectedBenchCertSHA1 is provided (runtime verification), require an exact leaf SHA-1 match
+                // so a forged certificate with the same Common Name cannot impersonate the local Bench Signer.
+                if let expectedSHA1 = expectedBenchCertSHA1 {
+                    guard isValidCertSHA1(expectedSHA1),
+                          let actualSHA1 = bundleLeafCertSHA1,
+                          isValidCertSHA1(actualSHA1),
+                          actualSHA1.caseInsensitiveCompare(expectedSHA1) == .orderedSame else {
+                        return (.adHoc, leafAuthority)
+                    }
+                }
                 return (.persistentBenchSigner, leafAuthority)
             }
             return (.developerIDOrTrustedCert, leafAuthority)
@@ -247,8 +301,8 @@ nonisolated enum BenchCodeSigningService {
     /// 1. Creates or reuses `"Yes Restore & Backup Bench Signer"` in `/Library/Keychains/System.keychain`.
     /// 2. Re-signs `bundleURL` (plus bundled C helpers) with a CDHash-free Designated Requirement.
     /// 3. Clears any stale/broken FDA entry via `tccutil reset SystemPolicyAllFiles`.
-    /// 4. If SIP is disabled, attempts direct `TCC.db` allow grant via `csreq` + `sqlite3`.
-    /// 5. If Zero-Prompt runner is already installed, upgrades it in place to support passwordless update re-signing.
+    /// 4. If Zero-Prompt runner is already installed, upgrades it in place to support passwordless update re-signing.
+    /// 5. Guides the admin to enable Full Disk Access once in System Settings or deploy an MDM PPPC `.mobileconfig` profile.
     static func setupPermanentFDA(
         adminPassword: String,
         bundleURL: URL = Bundle.main.bundleURL
@@ -341,33 +395,28 @@ nonisolated enum BenchCodeSigningService {
             }
 
             var resolvedSHA1: String?
-            var directGranted = false
             for line in res.output.components(separatedBy: .newlines) {
                 let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.hasPrefix("YES_BENCH_CERT_SHA1=") {
                     let sha = String(trimmed.dropFirst("YES_BENCH_CERT_SHA1=".count)).uppercased()
                     if isValidCertSHA1(sha) { resolvedSHA1 = sha }
-                } else if trimmed == "YES_DIRECT_TCC_GRANT=1" {
-                    directGranted = true
                 }
             }
 
             let msg: String
-            if directGranted {
-                msg = "Local Bench Signer installed, app signed permanently, and Full Disk Access granted directly (SIP disabled). Click 'Relaunch App Now' to activate the new signature."
-            } else if wasAdHoc {
-                msg = "Local Bench Signer installed, app signed permanently, and old stale FDA entry cleared! Add 'Yes Restore & Backup.app' in Full Disk Access one last time and click Quit & Reopen — future updates will keep FDA automatically."
+            if wasAdHoc {
+                msg = "Local Bench Signer installed, app signed permanently, and old stale FDA entry cleared! Enable 'Yes Restore & Backup.app' once in System Settings -> Privacy & Security -> Full Disk Access (or deploy the MDM PPPC profile) and relaunch — future updates will keep FDA automatically."
             } else {
-                msg = "App re-signed with Local Bench Signer and stale FDA entry cleared. Enable 'Yes Restore & Backup.app' in Full Disk Access once — future updates will keep FDA automatically."
+                msg = "App re-signed with Local Bench Signer and stale FDA entry cleared. Enable 'Yes Restore & Backup.app' once in System Settings -> Privacy & Security -> Full Disk Access (or deploy the MDM PPPC profile) — future updates will keep FDA automatically."
             }
 
             return BenchFDASetupResult(
                 success: true,
                 message: msg,
                 upgradedFromAdHoc: wasAdHoc,
-                directTCCGrantApplied: directGranted,
+                directTCCGrantApplied: false,
                 certificateSHA1: resolvedSHA1 ?? installedBenchCertificateSHA1(),
-                requiresRelaunch: wasAdHoc || directGranted
+                requiresRelaunch: wasAdHoc
             )
         }.value
     }
@@ -429,49 +478,61 @@ nonisolated enum BenchCodeSigningService {
         export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 
         APP_PATH=\(qApp)
-        TEMP_DIR=\(qTemp)
+        WORK_DIR=\(qTemp)
         OPENSSL_CFG=\(qCfg)
         P12_PASS=\(qP12Pass)
         CERT_CN=\(qCN)
         BUNDLE_ID=\(qBundleID)
         SYS_KC=\(qKeychain)
 
+        PASS_FILE="$WORK_DIR/p12.pass"
+        IMPORT_CMD_FILE="$WORK_DIR/security_import.cmd"
+        KEY_PEM="$WORK_DIR/bench.key"
+        CERT_PEM="$WORK_DIR/bench.crt"
+        SIGNER_P12="$WORK_DIR/bench.p12"
+
+        cleanup_secrets() {
+            /bin/rm -f "$PASS_FILE" "$IMPORT_CMD_FILE" "$KEY_PEM" "$SIGNER_P12" 2>/dev/null || true
+        }
+        trap cleanup_secrets EXIT
+
         find_existing_sha1() {
-            /usr/bin/security find-identity -v -p codesigning "$SYS_KC" 2>/dev/null \
-                | /usr/bin/grep -F "\\"$CERT_CN\\"" \
-                | /usr/bin/grep -v "CSSMERR_" \
+            /usr/bin/security find-identity -v -p codesigning "$SYS_KC" 2>/dev/null \\
+                | /usr/bin/grep -F "\\"$CERT_CN\\"" \\
+                | /usr/bin/grep -v "CSSMERR_" \\
                 | /usr/bin/awk '{ for (i=1; i<=NF; i++) if ($i ~ /^[0-9A-Fa-f]{40}$/) { print toupper($i); exit } }' || true
         }
 
         CERT_SHA1="$(find_existing_sha1)"
 
         if [[ -z "$CERT_SHA1" ]]; then
-            KEY_PEM="$TEMP_DIR/bench.key"
-            CERT_PEM="$TEMP_DIR/bench.crt"
-            SIGNER_P12="$TEMP_DIR/bench.p12"
+            (
+                umask 077
+                printf '%s\\n' "$P12_PASS" > "$PASS_FILE"
+                printf 'import "%s" -k "%s" -f pkcs12 -P "%s" -T /usr/bin/codesign\\n' "$SIGNER_P12" "$SYS_KC" "$P12_PASS" > "$IMPORT_CMD_FILE"
+            )
+            /bin/chmod 600 "$PASS_FILE" "$IMPORT_CMD_FILE"
 
-            /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes \
-                -keyout "$KEY_PEM" -out "$CERT_PEM" \
+            /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes \\
+                -keyout "$KEY_PEM" -out "$CERT_PEM" \\
                 -days 3650 -config "$OPENSSL_CFG" -sha256 >/dev/null 2>&1
 
-            /usr/bin/openssl pkcs12 -export \
-                -inkey "$KEY_PEM" -in "$CERT_PEM" \
-                -out "$SIGNER_P12" -passout "pass:$P12_PASS" >/dev/null 2>&1
+            /usr/bin/openssl pkcs12 -export \\
+                -inkey "$KEY_PEM" -in "$CERT_PEM" \\
+                -out "$SIGNER_P12" -passout "file:$PASS_FILE" >/dev/null 2>&1
 
-            /usr/bin/security import "$SIGNER_P12" \
-                -k "$SYS_KC" \
-                -P "$P12_PASS" \
-                -T /usr/bin/codesign \
-                -T /usr/bin/security >/dev/null
+            # Import via stdin interactive mode so passphrase never appears in argv/ps; restrict ACL strictly to /usr/bin/codesign.
+            /usr/bin/security -i < "$IMPORT_CMD_FILE" >/dev/null
+            cleanup_secrets
 
-            /usr/bin/security add-trusted-cert \
-                -d -r trustRoot -p codeSign \
+            /usr/bin/security add-trusted-cert \\
+                -d -r trustRoot -p codeSign \\
                 -k "$SYS_KC" "$CERT_PEM"
 
             /bin/sleep 0.4
             CERT_SHA1="$(find_existing_sha1)"
             if [[ -z "$CERT_SHA1" ]]; then
-                CERT_SHA1="$(/usr/bin/security find-certificate -c "$CERT_CN" -Z "$SYS_KC" 2>/dev/null \
+                CERT_SHA1="$(/usr/bin/security find-certificate -c "$CERT_CN" -Z "$SYS_KC" 2>/dev/null \\
                     | /usr/bin/awk '/^SHA-1 hash:/ { print toupper($3); exit }' || true)"
             fi
         fi
@@ -482,30 +543,32 @@ nonisolated enum BenchCodeSigningService {
         fi
 
         # Clear quarantine / Finder xattrs and seal +x script permissions before signing
-        /usr/bin/xattr -cr "$APP_PATH" 2>/dev/null || true
-        for script_file in \
-            "$APP_PATH/Contents/Resources/macdeploy.sh" \
-            "$APP_PATH/Contents/Resources/recovery_restore.sh" \
-            "$APP_PATH/Contents/Resources/sysprep.sh" \
-            "$APP_PATH/Contents/Resources/yes-vdm-helper" \
+        if [[ ! -L "$APP_PATH" ]]; then
+            /usr/bin/xattr -cr "$APP_PATH" 2>/dev/null || true
+        fi
+        for script_file in \\
+            "$APP_PATH/Contents/Resources/macdeploy.sh" \\
+            "$APP_PATH/Contents/Resources/recovery_restore.sh" \\
+            "$APP_PATH/Contents/Resources/sysprep.sh" \\
+            "$APP_PATH/Contents/Resources/yes-vdm-helper" \\
             "$APP_PATH/Contents/Resources/yes-apfs-efi-embed"; do
-            if [[ -f "$script_file" ]]; then
+            if [[ -f "$script_file" && ! -L "$script_file" ]]; then
                 /bin/chmod 755 "$script_file" 2>/dev/null || true
             fi
         done
 
         # Sign nested Mach-O helpers first
-        for helper in \
-            "$APP_PATH/Contents/Resources/yes-vdm-helper" \
+        for helper in \\
+            "$APP_PATH/Contents/Resources/yes-vdm-helper" \\
             "$APP_PATH/Contents/Resources/yes-apfs-efi-embed"; do
-            if [[ -x "$helper" ]]; then
+            if [[ -x "$helper" && ! -L "$helper" ]]; then
                 /usr/bin/codesign --force --sign "$CERT_SHA1" --keychain "$SYS_KC" "$helper"
             fi
         done
 
         DESIGNATED_REQ="identifier \\"$BUNDLE_ID\\" and certificate leaf = H\\"$CERT_SHA1\\""
-        /usr/bin/codesign --force --sign "$CERT_SHA1" --keychain "$SYS_KC" \
-            --requirements "=designated => $DESIGNATED_REQ" \
+        /usr/bin/codesign --force --sign "$CERT_SHA1" --keychain "$SYS_KC" \\
+            --requirements "=designated => $DESIGNATED_REQ" \\
             "$APP_PATH"
 
         /usr/bin/codesign --verify --deep --strict "$APP_PATH"
@@ -513,23 +576,10 @@ nonisolated enum BenchCodeSigningService {
         # Upgrade existing Zero-Prompt runner (if present) so future Auto-Updates re-sign with zero prompts
         \(runnerUpgradeBlock)
 
-        # Automatically clear any stale/broken FDA entries from older ad-hoc builds
+        # Automatically clear any stale/broken FDA entries from older ad-hoc builds.
+        # Full Disk Access must be granted via System Settings -> Privacy & Security -> Full Disk Access
+        # or deployed via an Apple MDM PPPC (.mobileconfig) profile (never mutate TCC.db directly).
         /usr/bin/tccutil reset SystemPolicyAllFiles "$BUNDLE_ID" >/dev/null 2>&1 || true
-
-        # If SIP is disabled on this bench Mac, attempt direct TCC.db allow grant (safe no-op if SIP is enabled)
-        SIP_STATUS="$(/usr/bin/csrutil status 2>/dev/null || echo 'enabled')"
-        if [[ "$SIP_STATUS" == *"disabled"* ]]; then
-            REQ_BIN="$TEMP_DIR/csreq.bin"
-            if /usr/bin/csreq -r "$DESIGNATED_REQ" -b "$REQ_BIN" >/dev/null 2>&1; then
-                CSREQ_HEX="$(/usr/bin/xxd -p "$REQ_BIN" | /usr/bin/tr -d '\\n' | /usr/bin/tr '[:lower:]' '[:upper:]')"
-                if [[ -n "$CSREQ_HEX" ]]; then
-                    TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
-                    if /usr/bin/sqlite3 "$TCC_DB" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq, policy_id, indirect_object_identifier_type, indirect_object_identifier, indirect_object_code_identity, flags, last_modified) VALUES ('kTCCServiceSystemPolicyAllFiles', '$BUNDLE_ID', 0, 2, 4, 1, X'$CSREQ_HEX', NULL, NULL, 'UNUSED', NULL, 0, CAST(strftime('%s','now') AS INTEGER));" >/dev/null 2>&1; then
-                        echo "YES_DIRECT_TCC_GRANT=1"
-                    fi
-                fi
-            fi
-        fi
 
         echo "YES_BENCH_CERT_SHA1=$CERT_SHA1"
         echo "YES_PERMANENT_FDA_SETUP_OK"
@@ -648,7 +698,14 @@ nonisolated enum BenchCodeSigningService {
 
     private static func randomHexToken(byteCount: Int) -> String {
         var bytes = [UInt8](repeating: 0, count: byteCount)
-        _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+        let status = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+        if status != errSecSuccess {
+            var rng = SystemRandomNumberGenerator()
+            let uuidEntropy = Array((UUID().uuidString + UUID().uuidString).utf8)
+            for i in 0..<byteCount {
+                bytes[i] = UInt8.random(in: 0...255, using: &rng) ^ uuidEntropy[i % uuidEntropy.count]
+            }
+        }
         return bytes.map { String(format: "%02x", $0) }.joined()
     }
 

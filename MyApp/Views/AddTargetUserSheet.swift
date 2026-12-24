@@ -220,6 +220,7 @@ struct AddTargetUserSheet: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .accessibilityLabel(showPassword ? "Hide password" : "Show password")
                             .help(showPassword ? "Hide password" : "Show password")
                         }
                     }
@@ -324,6 +325,7 @@ struct AddTargetUserSheet: View {
             )
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     // MARK: - Progressive Disclosure (More Options)

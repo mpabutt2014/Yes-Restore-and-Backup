@@ -8,6 +8,7 @@
 import Darwin
 import DiskArbitration
 import Foundation
+import os
 
 /// Central Host MacBook Protection Engine (v2.5.1).
 /// Identifies the running Host MacBook's model, Board-ID, serial, IOPlatformUUID, and local network
@@ -189,6 +190,41 @@ final class DiskHotPlugWatcher: @unchecked Sendable {
     private var debounceWorkItem: DispatchWorkItem?
     private var readyAfterUptime: TimeInterval = 0
 
+    nonisolated static func shouldIgnoreHotPlugDisk(_ description: [String: Any]?) -> Bool {
+        guard let description else { return false }
+        if let model = description[kDADiskDescriptionDeviceModelKey as String] as? String {
+            let lower = model.lowercased()
+            if lower.contains("disk image") || lower.contains("udif") {
+                return true
+            }
+        }
+        if let proto = description[kDADiskDescriptionDeviceProtocolKey as String] as? String,
+           proto.localizedCaseInsensitiveContains("Disk Image") {
+            return true
+        }
+        return false
+    }
+
+    private static let appearedCallback: DADiskAppearedCallback = { disk, ctx in
+        guard let ctx else { return }
+        if let desc = DADiskCopyDescription(disk) as? [String: Any],
+           DiskHotPlugWatcher.shouldIgnoreHotPlugDisk(desc) {
+            return
+        }
+        let watcher = Unmanaged<DiskHotPlugWatcher>.fromOpaque(ctx).takeUnretainedValue()
+        watcher.scheduleDebouncedNotification()
+    }
+
+    private static let disappearedCallback: DADiskDisappearedCallback = { disk, ctx in
+        guard let ctx else { return }
+        if let desc = DADiskCopyDescription(disk) as? [String: Any],
+           DiskHotPlugWatcher.shouldIgnoreHotPlugDisk(desc) {
+            return
+        }
+        let watcher = Unmanaged<DiskHotPlugWatcher>.fromOpaque(ctx).takeUnretainedValue()
+        watcher.scheduleDebouncedNotification()
+    }
+
     func start(onChange: @escaping @Sendable () -> Void) {
         stop()
         queue.sync {
@@ -200,21 +236,8 @@ final class DiskHotPlugWatcher: @unchecked Sendable {
             DASessionSetDispatchQueue(session, queue)
 
             let context = Unmanaged.passUnretained(self).toOpaque()
-
-            let appearedCallback: DADiskAppearedCallback = { _, ctx in
-                guard let ctx else { return }
-                let watcher = Unmanaged<DiskHotPlugWatcher>.fromOpaque(ctx).takeUnretainedValue()
-                watcher.scheduleDebouncedNotification()
-            }
-
-            let disappearedCallback: DADiskDisappearedCallback = { _, ctx in
-                guard let ctx else { return }
-                let watcher = Unmanaged<DiskHotPlugWatcher>.fromOpaque(ctx).takeUnretainedValue()
-                watcher.scheduleDebouncedNotification()
-            }
-
-            DARegisterDiskAppearedCallback(session, nil, appearedCallback, context)
-            DARegisterDiskDisappearedCallback(session, nil, disappearedCallback, context)
+            DARegisterDiskAppearedCallback(session, nil, Self.appearedCallback, context)
+            DARegisterDiskDisappearedCallback(session, nil, Self.disappearedCallback, context)
         }
     }
 
@@ -222,7 +245,11 @@ final class DiskHotPlugWatcher: @unchecked Sendable {
         guard ProcessInfo.processInfo.systemUptime >= readyAfterUptime else { return }
         debounceWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.onChange?()
+            guard let self, let handler = self.onChange else { return }
+            // Dispatch off `self.queue` so calling `stop()` from inside `onChange` can never deadlock on `queue.sync`
+            DispatchQueue.global(qos: .utility).async {
+                handler()
+            }
         }
         debounceWorkItem = work
         queue.asyncAfter(deadline: .now() + .milliseconds(850), execute: work)
@@ -233,6 +260,17 @@ final class DiskHotPlugWatcher: @unchecked Sendable {
             debounceWorkItem?.cancel()
             debounceWorkItem = nil
             if let session {
+                let context = Unmanaged.passUnretained(self).toOpaque()
+                DAUnregisterCallback(
+                    session,
+                    unsafeBitCast(Self.appearedCallback, to: UnsafeMutableRawPointer.self),
+                    context
+                )
+                DAUnregisterCallback(
+                    session,
+                    unsafeBitCast(Self.disappearedCallback, to: UnsafeMutableRawPointer.self),
+                    context
+                )
                 DASessionSetDispatchQueue(session, nil)
             }
             session = nil
@@ -748,11 +786,14 @@ nonisolated struct DiskDiscoveryService: Sendable {
         return false
     }
 
+    private static let intelModelIdentifierRegex = try? NSRegularExpression(
+        pattern: #"\b(MacBookPro|MacBookAir|MacBook|iMacPro|iMac|Macmini|MacPro)\d+,\d+\b"#
+    )
+
     /// Extracts an Intel Mac model identifier (e.g., `MacBookPro16,1`) from any text/plist string,
     /// explicitly excluding Apple Silicon identifiers (`MacBookAir10,1`, `MacBookPro17,1`, `Mac13,*`+, etc.).
     nonisolated static func extractIntelModelIdentifier(from text: String) -> String? {
-        let pattern = #"\b(MacBookPro|MacBookAir|MacBook|iMacPro|iMac|Macmini|MacPro)\d+,\d+\b"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+        guard let regex = Self.intelModelIdentifierRegex else {
             return nil
         }
         let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
@@ -920,7 +961,60 @@ nonisolated struct DiskDiscoveryService: Sendable {
         )
     }
 
-    nonisolated static func runSync(_ executable: String, arguments: [String]) -> Data? {
+    /// Captures a lightweight, read-only Hardware QC snapshot (SSD SMART health, media name, capacity)
+    /// for a target disk using `diskutil info -plist /dev/<diskID>`.
+    nonisolated func captureHardwareQCSnapshot(
+        forDiskID diskID: String,
+        activationLockSummary: String? = nil
+    ) -> HardwareQCSnapshot? {
+        Self.captureHardwareQCSnapshot(forDiskID: diskID, activationLockSummary: activationLockSummary)
+    }
+
+    /// Captures a lightweight, read-only Hardware QC snapshot (SSD SMART health, media name, capacity)
+    /// for a target disk using `diskutil info -plist /dev/<diskID>`.
+    nonisolated static func captureHardwareQCSnapshot(
+        forDiskID diskID: String,
+        activationLockSummary: String? = nil
+    ) -> HardwareQCSnapshot? {
+        let base = baseDiskIdentifier(from: diskID.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !base.isEmpty else { return nil }
+        let deviceNode = base.hasPrefix("/dev/") ? base : "/dev/\(base)"
+        guard let info = diskInfo(for: deviceNode) else { return nil }
+        return parseHardwareQCSnapshot(fromDiskInfo: info, activationLockSummary: activationLockSummary)
+    }
+
+    /// Pure parser for a `diskutil info -plist` dictionary into a `HardwareQCSnapshot` (unit-testable).
+    nonisolated static func parseHardwareQCSnapshot(
+        fromDiskInfo info: [String: Any],
+        activationLockSummary: String? = nil,
+        capturedAt: Date = Date()
+    ) -> HardwareQCSnapshot? {
+        let rawSmart = (info["SMARTStatus"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let smartStatus = (rawSmart?.isEmpty == false) ? rawSmart! : "Not Supported"
+        let rawMedia = ((info["MediaName"] as? String) ?? (info["IORegistryEntryName"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let mediaName = (rawMedia?.isEmpty == false) ? rawMedia : nil
+        let totalSize: Int64? = {
+            if let s = info["TotalSize"] as? Int64, s > 0 { return s }
+            if let n = info["TotalSize"] as? NSNumber, n.int64Value > 0 { return n.int64Value }
+            return nil
+        }()
+        return HardwareQCSnapshot(
+            smartStatus: smartStatus,
+            ssdMediaName: mediaName,
+            ssdCapacityBytes: totalSize,
+            batteryCycleCount: nil,
+            batteryMaxCapacityPercent: nil,
+            activationLockSummary: activationLockSummary,
+            capturedAt: capturedAt
+        )
+    }
+
+    nonisolated static func runSync(
+        _ executable: String,
+        arguments: [String],
+        timeout: TimeInterval = 8.0
+    ) -> Data? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -928,15 +1022,47 @@ nonisolated struct DiskDiscoveryService: Sendable {
         let outPipe = Pipe()
         process.standardOutput = outPipe
         process.standardError = FileHandle.nullDevice
+
+        let outBox = OSAllocatedUnfairLock(initialState: Data())
+        let readGroup = DispatchGroup()
+        let exitSem = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exitSem.signal()
+        }
+
+        readGroup.enter()
         do {
             try process.run()
             try? outPipe.fileHandleForWriting.close()
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            try? outPipe.fileHandleForReading.close()
-            process.waitUntilExit()
-            return process.terminationStatus == 0 ? data : nil
         } catch {
+            try? outPipe.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            readGroup.leave()
             return nil
         }
+
+        DispatchQueue.global(qos: .utility).async {
+            let data = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+            try? outPipe.fileHandleForReading.close()
+            outBox.withLock { $0 = data }
+            readGroup.leave()
+        }
+
+        var didTimeout = false
+        if exitSem.wait(timeout: .now() + timeout) == .timedOut {
+            didTimeout = true
+            if process.isRunning {
+                process.terminate()
+                if exitSem.wait(timeout: .now() + 0.5) == .timedOut && process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                    _ = exitSem.wait(timeout: .now() + 0.5)
+                }
+            }
+        }
+        _ = readGroup.wait(timeout: .now() + 1.0)
+        try? outPipe.fileHandleForReading.close()
+
+        guard !didTimeout, process.terminationStatus == 0 else { return nil }
+        return outBox.withLock { $0 }
     }
 }

@@ -426,31 +426,54 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
         onLine: @escaping @Sendable (String) -> Void,
         onProgress: @escaping @Sendable (Double, String) -> Void
     ) async -> (success: Bool, finalURL: URL?, message: String) {
-        await Task.detached(priority: .userInitiated) {
-            guard Self.isVerifiedAppleCDNURL(entry.firmwareURL) else {
-                let msg = "Blocked untrusted download host: \(entry.firmwareURL). Only official Apple CDN URLs are allowed."
-                onLine("[ERROR] \(msg)")
-                return (false, nil, msg)
-            }
+        guard Self.isVerifiedAppleCDNURL(entry.firmwareURL) else {
+            let msg = "Blocked untrusted download host: \(entry.firmwareURL). Only official Apple CDN URLs are allowed."
+            onLine("[ERROR] \(msg)")
+            return (false, nil, msg)
+        }
 
+        let destDir = Self.firmwareDirectoryURL(for: track, drivePath: drivePath)
+        let finalURL = destDir.appendingPathComponent(entry.fileName)
+        let partURL = destDir.appendingPathComponent(entry.fileName + ".part")
+
+        // Pre-flight directory creation, existing IPSW verification (SHA-1 + BuildManifest), and free-space check off cooperative pool
+        enum PreFlightDecision: Sendable {
+            case alreadyValid(URL, String)
+            case failed(String)
+            case proceed
+        }
+
+        let preFlight: PreFlightDecision = await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
-            let destDir = Self.firmwareDirectoryURL(for: track, drivePath: drivePath)
             do {
                 try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
             } catch {
-                return (false, nil, "Cannot create \(destDir.path): \(error.localizedDescription)")
+                return .failed("Cannot create \(destDir.path): \(error.localizedDescription)")
             }
 
-            let finalURL = destDir.appendingPathComponent(entry.fileName)
-            let partURL = destDir.appendingPathComponent(entry.fileName + ".part")
-
             if fm.fileExists(atPath: finalURL.path) {
-                if AppleSiliconService.inspectIPSWBuildManifest(at: finalURL) != nil {
-                    onLine("[INFO] \(entry.fileName) already exists and passed BuildManifest.plist verification.")
+                var isValid = true
+                if !entry.firmwareSHA1.isEmpty {
+                    onProgress(0.05, "Verifying existing firmware SHA-1...")
+                    if let existingSHA1 = AppleSiliconService.streamSHA1Hex(of: finalURL),
+                       existingSHA1.lowercased() == entry.firmwareSHA1.lowercased() {
+                        onLine("[OK] Existing \(entry.fileName) matched Apple FirmwareSHA1.")
+                    } else {
+                        onLine("[WARN] Existing \(entry.fileName) failed SHA-1 verification — removing and re-downloading...")
+                        isValid = false
+                    }
+                }
+                if isValid {
+                    if AppleSiliconService.inspectIPSWBuildManifest(at: finalURL) == nil {
+                        onLine("[WARN] Existing \(entry.fileName) failed BuildManifest.plist verification (corrupt/truncated) — removing and re-downloading...")
+                        isValid = false
+                    }
+                }
+                if isValid {
+                    onLine("[INFO] \(entry.fileName) already exists and passed integrity verification.")
                     onProgress(1.0, "Firmware Ready")
-                    return (true, finalURL, "\(entry.fileName) already downloaded and verified.")
+                    return .alreadyValid(finalURL, "\(entry.fileName) already downloaded and verified.")
                 } else {
-                    onLine("[WARN] Existing \(entry.fileName) failed BuildManifest.plist verification (corrupt/truncated) — removing and re-downloading...")
                     try? fm.removeItem(at: finalURL)
                 }
             }
@@ -463,40 +486,64 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
                 let reqStr = ByteCountFormatter.string(fromByteCount: track.minimumDownloadFreeBytes, countStyle: .file)
                 let msg = "Insufficient free space at \(destDir.path): \(freeStr) available, need at least \(reqStr)."
                 onLine("[ERROR] \(msg)")
-                return (false, nil, msg)
+                return .failed(msg)
             }
 
-            onLine("======================================================================")
-            onLine("  Yes Restore & Backup — Auto-Firmware Engine (\(track.shortLabel))")
-            onLine("======================================================================")
-            onLine("[INFO] Firmware : \(entry.displayLabel)")
-            onLine("[INFO] Source   : \(entry.firmwareURL)")
-            onLine("[INFO] Target   : \(finalURL.path)")
-            onProgress(0.02, "Starting resumable Apple CDN download...")
+            return .proceed
+        }.value
 
+        switch preFlight {
+        case .alreadyValid(let url, let msg):
+            return (true, url, msg)
+        case .failed(let msg):
+            return (false, nil, msg)
+        case .proceed:
+            break
+        }
+
+        onLine("======================================================================")
+        onLine("  Yes Restore & Backup — Auto-Firmware Engine (\(track.shortLabel))")
+        onLine("======================================================================")
+        onLine("[INFO] Firmware : \(entry.displayLabel)")
+        onLine("[INFO] Source   : \(entry.firmwareURL)")
+        onLine("[INFO] Target   : \(finalURL.path)")
+        onProgress(0.02, "Starting resumable Apple CDN download...")
+
+        func runCurlAttempt(resumeExistingPart: Bool) async -> Result<Int32, Error> {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-            proc.arguments = [
+            var args = [
                 "-L",
-                "--fail",
-                "--continue-at", "-",
+                "--fail"
+            ]
+            if resumeExistingPart {
+                args.append(contentsOf: ["--continue-at", "-"])
+            }
+            args.append(contentsOf: [
                 "--connect-timeout", "20",
                 "--retry", "3",
                 "--retry-delay", "3",
                 "--progress-bar",
                 "-o", partURL.path,
                 entry.firmwareURL
-            ]
+            ])
+            proc.arguments = args
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
 
             let stderrPipe = Pipe()
-            let stdoutPipe = Pipe()
-            proc.standardOutput = stdoutPipe
             proc.standardError = stderrPipe
+            let errRead = stderrPipe.fileHandleForReading
+            let errWrite = stderrPipe.fileHandleForWriting
 
             let lastPercentLock = OSAllocatedUnfairLock(initialState: -1)
-            stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            errRead.readabilityHandler = { handle in
                 let data = handle.availableData
-                guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    return
+                }
+                guard let chunk = String(data: data, encoding: .utf8) else { return }
                 let parts = chunk.components(separatedBy: CharacterSet(charactersIn: "\r\n"))
                 for raw in parts {
                     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -520,23 +567,73 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
                 }
             }
 
-            do {
-                try proc.run()
-                self.processRegistry.register(proc, for: jobID)
-                proc.waitUntilExit()
-                self.processRegistry.unregister(for: jobID)
-            } catch {
-                stderrPipe.fileHandleForReading.readabilityHandler = nil
-                self.processRegistry.unregister(for: jobID)
-                return (false, nil, "Failed launching curl: \(error.localizedDescription)")
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    let resumed = OSAllocatedUnfairLock(initialState: false)
+                    let resumeOnce: @Sendable (Result<Int32, Error>) -> Void = { outcome in
+                        let shouldResume = resumed.withLock { already -> Bool in
+                            if already { return false }
+                            already = true
+                            return true
+                        }
+                        if shouldResume {
+                            continuation.resume(returning: outcome)
+                        }
+                    }
+
+                    proc.terminationHandler = { [processRegistry = self.processRegistry] finishedProc in
+                        processRegistry.unregister(for: jobID)
+                        errRead.readabilityHandler = nil
+                        try? errRead.close()
+                        resumeOnce(.success(finishedProc.terminationStatus))
+                    }
+
+                    do {
+                        try proc.run()
+                        try? errWrite.close()
+                        self.processRegistry.register(proc, for: jobID)
+                        if Task.isCancelled && proc.isRunning {
+                            proc.terminate()
+                        }
+                    } catch {
+                        errRead.readabilityHandler = nil
+                        try? errWrite.close()
+                        try? errRead.close()
+                        self.processRegistry.unregister(for: jobID)
+                        resumeOnce(.failure(error))
+                    }
+                }
+            } onCancel: {
+                if proc.isRunning {
+                    proc.terminate()
+                }
             }
+        }
 
-            stderrPipe.fileHandleForReading.readabilityHandler = nil
+        var curlOutcome = await runCurlAttempt(resumeExistingPart: true)
+        // HTTP 416 Range Not Satisfiable (curl exit 33): corrupt/oversized .part file — wipe and retry once from byte 0
+        if case .success(let code) = curlOutcome, code == 33 {
+            onLine("[WARN] Resumed download hit HTTP 416 range error (curl exit 33) — removing stale .part file and retrying from byte 0...")
+            try? FileManager.default.removeItem(at: partURL)
+            onProgress(0.02, "Retrying download from byte 0...")
+            curlOutcome = await runCurlAttempt(resumeExistingPart: false)
+        }
 
-            guard proc.terminationStatus == 0 else {
-                return (false, nil, "Download interrupted or failed (exit \(proc.terminationStatus)). Partial file kept for resume.")
-            }
+        let exitCode: Int32
+        switch curlOutcome {
+        case .success(let code):
+            exitCode = code
+        case .failure(let error):
+            return (false, nil, "Failed launching curl: \(error.localizedDescription)")
+        }
 
+        guard exitCode == 0 else {
+            return (false, nil, "Download interrupted or failed (exit \(exitCode)). Partial file kept for resume.")
+        }
+
+        // Verify SHA-1, BuildManifest.plist, and finalize atomically on background thread
+        return await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
             if !entry.firmwareSHA1.isEmpty {
                 onProgress(0.90, "Verifying Apple SHA-1 checksum...")
                 onLine("[INFO] Verifying FirmwareSHA1 (\(entry.firmwareSHA1))...")
@@ -553,7 +650,7 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
             onProgress(0.96, "Validating BuildManifest.plist & finalizing...")
             if let manifest = AppleSiliconService.inspectIPSWBuildManifest(at: partURL) {
                 onLine("[OK] Verified BuildManifest.plist: \(manifest.productVersion) (\(manifest.buildVersion)), \(manifest.supportedProductTypes.count) supported models.")
-            } else if entry.firmwareSHA1.isEmpty {
+            } else {
                 try? fm.removeItem(at: partURL)
                 let msg = "Downloaded firmware failed BuildManifest.plist integrity validation (corrupt or truncated). Removed partial file."
                 onLine("[ERROR] \(msg)")

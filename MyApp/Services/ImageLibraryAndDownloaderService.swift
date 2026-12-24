@@ -347,11 +347,7 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
                 }
             }
             try fm.copyItem(at: sourceURL, to: tempDest)
-            if fm.fileExists(atPath: destURL.path) {
-                _ = try fm.replaceItemAt(destURL, withItemAt: tempDest)
-            } else {
-                try fm.moveItem(at: tempDest, to: destURL)
-            }
+            try AuditAndSyncService.replaceOrMoveItem(at: destURL, with: tempDest, using: fm)
 
             let srcManifest = sourceURL.deletingPathExtension().appendingPathExtension("json")
             let dstManifest = destURL.deletingPathExtension().appendingPathExtension("json")
@@ -364,11 +360,7 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
                     }
                 }
                 if (try? fm.copyItem(at: srcManifest, to: tempManifest)) != nil {
-                    if fm.fileExists(atPath: dstManifest.path) {
-                        _ = try? fm.replaceItemAt(dstManifest, withItemAt: tempManifest)
-                    } else {
-                        try? fm.moveItem(at: tempManifest, to: dstManifest)
-                    }
+                    try? AuditAndSyncService.replaceOrMoveItem(at: dstManifest, with: tempManifest, using: fm)
                 }
             }
             return destURL

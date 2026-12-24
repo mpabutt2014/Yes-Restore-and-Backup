@@ -236,7 +236,7 @@ actor CommandExecutionService {
             singleCancelFlags.removeValue(forKey: id)
             let proc = activeProcesses[id]
             Task {
-                try? await Task.sleep(for: .milliseconds(1500))
+                try? await Task.sleep(for: .milliseconds(5500))
                 if let proc, proc.isRunning {
                     proc.terminate()
                 }
@@ -267,7 +267,7 @@ actor CommandExecutionService {
 
         if hadPrivilegedFlags {
             Task {
-                try? await Task.sleep(for: .milliseconds(1200))
+                try? await Task.sleep(for: .milliseconds(5500))
                 for proc in remainingActive where proc.isRunning {
                     proc.terminate()
                 }
@@ -464,7 +464,7 @@ actor CommandExecutionService {
                     ticks="${CANCEL_TICKS[$k]:-0}"
                     if (( ticks == 0 )); then
                       kill_tree "$pid" TERM
-                    elif (( ticks >= 8 )); then
+                    elif (( ticks >= 15 )); then
                       kill_tree "$pid" KILL
                     fi
                     CANCEL_TICKS[$k]=$(( ticks + 1 ))
@@ -586,64 +586,77 @@ actor CommandExecutionService {
         let errBox = OSAllocatedUnfairLock(initialState: Data())
         let errReadDone = DispatchGroup()
 
-        let batchExit: Int32 = await withCheckedContinuation { continuation in
-            let resumed = OSAllocatedUnfairLock(initialState: false)
-            let resumeOnce: @Sendable (Int32) -> Void = { code in
-                let shouldResume = resumed.withLock { already -> Bool in
-                    if already { return false }
-                    already = true
-                    return true
-                }
-                if shouldResume {
-                    continuation.resume(returning: code)
-                }
-            }
-
-            process.terminationHandler = { [weak self] proc in
-                _ = errReadDone.wait(timeout: .now() + 2.0)
-                let errData = errBox.withLock { $0 }
-                if proc.terminationStatus != 0,
-                   let errStr = String(data: errData, encoding: .utf8) {
-                    let hasFileBytes = logSnapshot.values.contains { url in
-                        let sz = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
-                        return sz > 0
+        let batchCancelFlagPaths = specs.compactMap { batchCancelFlags[$0.jobID]?.path }
+        let batchExit: Int32 = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let resumed = OSAllocatedUnfairLock(initialState: false)
+                let resumeOnce: @Sendable (Int32) -> Void = { code in
+                    let shouldResume = resumed.withLock { already -> Bool in
+                        if already { return false }
+                        already = true
+                        return true
                     }
-                    let hadOutput = hasFileBytes || offsetsLock.withLock { dict in dict.values.contains(where: { $0 > 0 }) }
-                    if let event = Self.formatPrivilegedStderr(errStr, hadStreamOutput: hadOutput) {
-                        for spec in specs {
-                            onEvent(spec.jobID, event)
+                    if shouldResume {
+                        continuation.resume(returning: code)
+                    }
+                }
+
+                process.terminationHandler = { [weak self] proc in
+                    _ = errReadDone.wait(timeout: .now() + 2.0)
+                    let errData = errBox.withLock { $0 }
+                    if proc.terminationStatus != 0,
+                       let errStr = String(data: errData, encoding: .utf8) {
+                        let hasFileBytes = logSnapshot.values.contains { url in
+                            let sz = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
+                            return sz > 0
+                        }
+                        let hadOutput = hasFileBytes || offsetsLock.withLock { dict in dict.values.contains(where: { $0 > 0 }) }
+                        if let event = Self.formatPrivilegedStderr(errStr, hadStreamOutput: hadOutput) {
+                            for spec in specs {
+                                onEvent(spec.jobID, event)
+                            }
                         }
                     }
+                    Task {
+                        await self?.clearBatchProcess(id: batchID)
+                    }
+                    resumeOnce(proc.terminationStatus)
                 }
-                Task {
-                    await self?.clearBatchProcess(id: batchID)
-                }
-                resumeOnce(proc.terminationStatus)
-            }
 
-            do {
-                try process.run()
-                if let inPipe, let pw = adminPassword, let pwData = (pw + "\n").data(using: .utf8) {
-                    try? inPipe.fileHandleForWriting.write(contentsOf: pwData)
-                }
-                try? inPipe?.fileHandleForWriting.close()
-                try? errPipe.fileHandleForWriting.close()
                 errReadDone.enter()
-                DispatchQueue.global(qos: .utility).async {
-                    let data = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+                do {
+                    try process.run()
+                    if let inPipe, let pw = adminPassword, let pwData = (pw + "\n").data(using: .utf8) {
+                        try? inPipe.fileHandleForWriting.write(contentsOf: pwData)
+                    }
+                    try? inPipe?.fileHandleForWriting.close()
+                    try? errPipe.fileHandleForWriting.close()
+                    DispatchQueue.global(qos: .utility).async {
+                        let data = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+                        try? errPipe.fileHandleForReading.close()
+                        errBox.withLock { $0 = data }
+                        errReadDone.leave()
+                    }
+                } catch {
+                    try? inPipe?.fileHandleForWriting.close()
+                    try? errPipe.fileHandleForWriting.close()
                     try? errPipe.fileHandleForReading.close()
-                    errBox.withLock { $0 = data }
                     errReadDone.leave()
+                    for spec in specs {
+                        onEvent(spec.jobID, .error("Failed to launch privileged sudo batch: \(error.localizedDescription)"))
+                    }
+                    self.clearBatchProcess(id: batchID)
+                    resumeOnce(1)
                 }
-            } catch {
-                try? inPipe?.fileHandleForWriting.close()
-                try? errPipe.fileHandleForWriting.close()
-                try? errPipe.fileHandleForReading.close()
-                for spec in specs {
-                    onEvent(spec.jobID, .error("Failed to launch privileged sudo batch: \(error.localizedDescription)"))
+            }
+        } onCancel: {
+            for flagPath in batchCancelFlagPaths {
+                FileManager.default.createFile(atPath: flagPath, contents: Data("1".utf8))
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5.5) {
+                if process.isRunning {
+                    process.terminate()
                 }
-                self.clearBatchProcess(id: batchID)
-                resumeOnce(1)
             }
         }
 
@@ -684,101 +697,126 @@ actor CommandExecutionService {
 
         activeProcesses[jobID] = process
 
-        return await withCheckedContinuation { continuation in
-            let readHandle = pipe.fileHandleForReading
-            let writeHandle = pipe.fileHandleForWriting
-            let buffer = OSAllocatedUnfairLock(initialState: Data())
-            let readLock = OSAllocatedUnfairLock(initialState: false)
-            let resumed = OSAllocatedUnfairLock(initialState: false)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let readHandle = pipe.fileHandleForReading
+                let writeHandle = pipe.fileHandleForWriting
+                let buffer = OSAllocatedUnfairLock(initialState: Data())
+                let closedLock = OSAllocatedUnfairLock(initialState: false)
+                let resumed = OSAllocatedUnfairLock(initialState: false)
+                let drainQueue = DispatchQueue(label: "com.yesrestorebackup.cmd.drain.\(jobID.uuidString)", qos: .utility)
 
-            let resumeOnce: @Sendable (Int32) -> Void = { code in
-                let shouldResume = resumed.withLock { already -> Bool in
-                    if already { return false }
-                    already = true
-                    return true
-                }
-                if shouldResume {
-                    continuation.resume(returning: code)
-                }
-            }
-
-            let consumeChunk: @Sendable (Data) -> Void = { chunk in
-                guard !chunk.isEmpty else { return }
-                let lines: [String] = buffer.withLock { data in
-                    data.append(chunk)
-                    var extracted: [String] = []
-                    while let newlineRange = data.firstRange(of: Data([0x0A])) {
-                        let lineData = data.subdata(in: 0..<newlineRange.lowerBound)
-                        data.removeSubrange(0..<newlineRange.upperBound)
-                        let text = String(decoding: lineData, as: UTF8.self)
-                            .trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
-                        if !text.isEmpty {
-                            extracted.append(text)
-                        }
+                let resumeOnce: @Sendable (Int32) -> Void = { code in
+                    let shouldResume = resumed.withLock { already -> Bool in
+                        if already { return false }
+                        already = true
+                        return true
                     }
-                    return extracted
+                    if shouldResume {
+                        continuation.resume(returning: code)
+                    }
                 }
-                for text in lines {
-                    onEvent(EngineStreamEvent.parse(line: text))
-                }
-            }
 
-            readHandle.readabilityHandler = { handle in
-                let chunk: Data? = readLock.withLock { closed -> Data? in
-                    guard !closed else { return nil }
-                    return handle.availableData
+                let consumeChunk: @Sendable (Data) -> Void = { chunk in
+                    guard !chunk.isEmpty else { return }
+                    let lines: [String] = buffer.withLock { data in
+                        data.append(chunk)
+                        var extracted: [String] = []
+                        while let newlineRange = data.firstRange(of: Data([0x0A])) {
+                            let lineData = data.subdata(in: 0..<newlineRange.lowerBound)
+                            data.removeSubrange(0..<newlineRange.upperBound)
+                            let text = String(decoding: lineData, as: UTF8.self)
+                                .trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+                            if !text.isEmpty {
+                                extracted.append(text)
+                            }
+                        }
+                        return extracted
+                    }
+                    for text in lines {
+                        onEvent(EngineStreamEvent.parse(line: text))
+                    }
                 }
-                guard let chunk else { return }
-                if chunk.isEmpty {
-                    handle.readabilityHandler = nil
-                    return
-                }
-                consumeChunk(chunk)
-            }
 
-            process.terminationHandler = { [weak self] proc in
-                let remaining: Data? = readLock.withLock { closed -> Data? in
+                let closeReadHandleOnce: @Sendable () -> Void = {
+                    let shouldClose = closedLock.withLock { closed -> Bool in
+                        if closed { return false }
+                        closed = true
+                        return true
+                    }
+                    if shouldClose {
+                        readHandle.readabilityHandler = nil
+                        try? readHandle.close()
+                    }
+                }
+
+                readHandle.readabilityHandler = { handle in
+                    // Never hold an unfair lock across blocking FileHandle I/O!
+                    if closedLock.withLock({ $0 }) {
+                        handle.readabilityHandler = nil
+                        return
+                    }
+                    let chunk = handle.availableData
+                    if chunk.isEmpty {
+                        handle.readabilityHandler = nil
+                        closeReadHandleOnce()
+                        return
+                    }
+                    consumeChunk(chunk)
+                }
+
+                process.terminationHandler = { [weak self] proc in
+                    // Detach handler and drain remaining bytes on a serial queue with a bounded wait
+                    // so inherited grandchild FDs can never deadlock terminationHandler.
                     readHandle.readabilityHandler = nil
-                    guard !closed else { return nil }
-                    closed = true
-                    let rem = try? readHandle.readToEnd()
-                    try? readHandle.close()
-                    return rem
-                }
-                if let remaining, !remaining.isEmpty {
-                    consumeChunk(remaining)
+                    let drainDone = DispatchSemaphore(value: 0)
+                    drainQueue.async {
+                        if !closedLock.withLock({ $0 }) {
+                            if let remaining = try? readHandle.readToEnd(), !remaining.isEmpty {
+                                consumeChunk(remaining)
+                            }
+                        }
+                        closeReadHandleOnce()
+                        drainDone.signal()
+                    }
+                    if drainDone.wait(timeout: .now() + 2.0) == .timedOut {
+                        closeReadHandleOnce()
+                    }
+
+                    let trailing: String? = buffer.withLock { data in
+                        guard !data.isEmpty else { return nil }
+                        let text = String(decoding: data, as: UTF8.self)
+                            .trimmingCharacters(in: .newlines)
+                        data.removeAll()
+                        return text
+                    }
+                    if let trailing, !trailing.isEmpty {
+                        onEvent(EngineStreamEvent.parse(line: trailing))
+                    }
+
+                    Task {
+                        await self?.clearProcess(id: jobID)
+                    }
+                    resumeOnce(proc.terminationStatus)
                 }
 
-                let trailing: String? = buffer.withLock { data in
-                    guard !data.isEmpty else { return nil }
-                    let text = String(decoding: data, as: UTF8.self)
-                        .trimmingCharacters(in: .newlines)
-                    data.removeAll()
-                    return text
-                }
-                if let trailing, !trailing.isEmpty {
-                    onEvent(EngineStreamEvent.parse(line: trailing))
-                }
-
-                Task {
-                    await self?.clearProcess(id: jobID)
-                }
-                resumeOnce(proc.terminationStatus)
-            }
-
-            do {
-                try process.run()
-                try? writeHandle.close()
-            } catch {
-                readLock.withLock { closed in
-                    readHandle.readabilityHandler = nil
-                    closed = true
+                do {
+                    try process.run()
                     try? writeHandle.close()
-                    try? readHandle.close()
+                    if Task.isCancelled && process.isRunning {
+                        process.terminate()
+                    }
+                } catch {
+                    try? writeHandle.close()
+                    closeReadHandleOnce()
+                    onEvent(.error("Failed to launch process: \(error.localizedDescription)"))
+                    self.clearProcess(id: jobID)
+                    resumeOnce(1)
                 }
-                onEvent(.error("Failed to launch process: \(error.localizedDescription)"))
-                self.clearProcess(id: jobID)
-                resumeOnce(1)
+            }
+        } onCancel: {
+            if process.isRunning {
+                process.terminate()
             }
         }
     }
@@ -851,7 +889,7 @@ actor CommandExecutionService {
               if [[ -f \(qCancel) ]]; then
                 if (( cancel_ticks == 0 )); then
                   kill_tree "$child_pid" TERM
-                elif (( cancel_ticks >= 8 )); then
+                elif (( cancel_ticks >= 17 )); then
                   kill_tree "$child_pid" KILL
                 fi
                 cancel_ticks=$(( cancel_ticks + 1 ))
@@ -946,58 +984,69 @@ actor CommandExecutionService {
         process.standardError = errPipe
         activeProcesses[jobID] = process
 
-        let exitCode: Int32 = await withCheckedContinuation { continuation in
-            let resumed = OSAllocatedUnfairLock(initialState: false)
-            let errBox = OSAllocatedUnfairLock(initialState: Data())
-            let errReadDone = DispatchGroup()
-            let resumeOnce: @Sendable (Int32) -> Void = { code in
-                let shouldResume = resumed.withLock { already -> Bool in
-                    if already { return false }
-                    already = true
-                    return true
-                }
-                if shouldResume {
-                    continuation.resume(returning: code)
-                }
-            }
-
-            process.terminationHandler = { [weak self] proc in
-                errReadDone.wait()
-                let errData = errBox.withLock { $0 }
-                if proc.terminationStatus != 0,
-                   let errStr = String(data: errData, encoding: .utf8) {
-                    let fileSize = (try? FileManager.default.attributesOfItem(atPath: logURL.path)[.size] as? NSNumber)?.uint64Value ?? 0
-                    let hadOutput = fileSize > 0 || drainLock.withLock { $0.offset > 0 }
-                    if let event = Self.formatPrivilegedStderr(errStr, hadStreamOutput: hadOutput) {
-                        onEvent(event)
+        let cancelFlagPath = cancelURL.path
+        let exitCode: Int32 = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let resumed = OSAllocatedUnfairLock(initialState: false)
+                let errBox = OSAllocatedUnfairLock(initialState: Data())
+                let errReadDone = DispatchGroup()
+                let resumeOnce: @Sendable (Int32) -> Void = { code in
+                    let shouldResume = resumed.withLock { already -> Bool in
+                        if already { return false }
+                        already = true
+                        return true
+                    }
+                    if shouldResume {
+                        continuation.resume(returning: code)
                     }
                 }
-                Task {
-                    await self?.clearProcess(id: jobID)
+
+                process.terminationHandler = { [weak self] proc in
+                    _ = errReadDone.wait(timeout: .now() + 2.0)
+                    let errData = errBox.withLock { $0 }
+                    if proc.terminationStatus != 0,
+                       let errStr = String(data: errData, encoding: .utf8) {
+                        let fileSize = (try? FileManager.default.attributesOfItem(atPath: logURL.path)[.size] as? NSNumber)?.uint64Value ?? 0
+                        let hadOutput = fileSize > 0 || drainLock.withLock { $0.offset > 0 }
+                        if let event = Self.formatPrivilegedStderr(errStr, hadStreamOutput: hadOutput) {
+                            onEvent(event)
+                        }
+                    }
+                    Task {
+                        await self?.clearProcess(id: jobID)
+                    }
+                    resumeOnce(proc.terminationStatus)
                 }
-                resumeOnce(proc.terminationStatus)
-            }
-            do {
-                try process.run()
-                if let inPipe, let pw = adminPassword, let pwData = (pw + "\n").data(using: .utf8) {
-                    try? inPipe.fileHandleForWriting.write(contentsOf: pwData)
-                }
-                try? inPipe?.fileHandleForWriting.close()
-                try? errPipe.fileHandleForWriting.close()
                 errReadDone.enter()
-                DispatchQueue.global(qos: .utility).async {
-                    let data = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+                do {
+                    try process.run()
+                    if let inPipe, let pw = adminPassword, let pwData = (pw + "\n").data(using: .utf8) {
+                        try? inPipe.fileHandleForWriting.write(contentsOf: pwData)
+                    }
+                    try? inPipe?.fileHandleForWriting.close()
+                    try? errPipe.fileHandleForWriting.close()
+                    DispatchQueue.global(qos: .utility).async {
+                        let data = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+                        try? errPipe.fileHandleForReading.close()
+                        errBox.withLock { $0 = data }
+                        errReadDone.leave()
+                    }
+                } catch {
+                    try? inPipe?.fileHandleForWriting.close()
+                    try? errPipe.fileHandleForWriting.close()
                     try? errPipe.fileHandleForReading.close()
-                    errBox.withLock { $0 = data }
                     errReadDone.leave()
+                    onEvent(.error("Failed to launch privileged sudo runner: \(error.localizedDescription)"))
+                    self.clearProcess(id: jobID)
+                    resumeOnce(1)
                 }
-            } catch {
-                try? inPipe?.fileHandleForWriting.close()
-                try? errPipe.fileHandleForWriting.close()
-                try? errPipe.fileHandleForReading.close()
-                onEvent(.error("Failed to launch privileged sudo runner: \(error.localizedDescription)"))
-                self.clearProcess(id: jobID)
-                resumeOnce(1)
+            }
+        } onCancel: {
+            FileManager.default.createFile(atPath: cancelFlagPath, contents: Data("1".utf8))
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5.5) {
+                if process.isRunning {
+                    process.terminate()
+                }
             }
         }
 

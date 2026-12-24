@@ -6,6 +6,12 @@
 # Builds a standalone, zero-dependency Universal macOS .app bundle, .zip archive,
 # drag-to-Applications .dmg installer, SHA256SUMS.txt, and update.json manifest.
 # Works cleanly on GitHub Actions (macos-15/26 + Xcode 26+) and local Xcode 27+.
+#
+# Optional Developer ID signing & Apple notarization via environment variables:
+#   CODESIGN_IDENTITY / DEVELOPER_ID_APPLICATION  (e.g. "Developer ID Application: ...")
+#   NOTARY_KEYCHAIN_PROFILE                       (keychain profile for xcrun notarytool)
+#   - or -
+#   NOTARY_APPLE_ID, NOTARY_TEAM_ID, NOTARY_APP_PASSWORD
 # ==============================================================================
 
 set -euo pipefail
@@ -13,7 +19,7 @@ setopt NULL_GLOB
 
 ROOT_DIR="${0:A:h:h}"
 DEFAULT_VERSION="$(/usr/bin/grep -E 'static let baseVersion[[:space:]]*=' "$ROOT_DIR/MyApp/Models/AppModels.swift" | /usr/bin/sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/' | /usr/bin/head -n 1 || true)"
-VERSION="${DEFAULT_VERSION:-2.5.0}"
+VERSION="${DEFAULT_VERSION:-3.0.0}"
 BUILD_NUM="1"
 REPO_SLUG="mpabutt2014/Yes-Restore-and-Backup"
 OUTPUT_DIR="dist"
@@ -205,7 +211,7 @@ if [[ -f "$ROOT_DIR/Helpers/yes_apfs_efi_embed.c" ]]; then
     /usr/bin/lipo -info "$RESOURCES_DIR/yes-apfs-efi-embed"
 fi
 
-# 5. Write Info.plist & PkgInfo
+# 5. Write macOS-only Info.plist & PkgInfo (zero iOS/visionOS keys)
 echo "[5/7] Generating & validating Info.plist (v${VERSION} build ${BUILD_NUM})..."
 printf 'APPL????' > "$CONTENTS_DIR/PkgInfo"
 
@@ -240,6 +246,8 @@ cat << PLIST > "$CONTENTS_DIR/Info.plist"
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>
     <string>${MIN_MACOS}</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Yes Restore &amp; Backup uses Apple Events to prompt for macOS administrator authentication when running privileged disk restore, backup, and EFI repair operations.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSHumanReadableCopyright</key>
@@ -256,24 +264,48 @@ PLIST
 
 /usr/bin/plutil -lint "$CONTENTS_DIR/Info.plist"
 
-# 6. Strip Finder/quarantine xattrs, ad-hoc sign, and verify bundle integrity
-echo "[6/7] Signing and verifying app bundle..."
+# 6. Strip Finder/quarantine xattrs, sign explicitly inside-out (no deprecated --deep), and verify
+echo "[6/7] Signing and verifying app bundle (inside-out)..."
 /usr/bin/xattr -cr "$APP_BUNDLE" 2>/dev/null || true
-if [[ -x "$RESOURCES_DIR/yes-vdm-helper" ]]; then
-    /usr/bin/codesign --force --sign - "$RESOURCES_DIR/yes-vdm-helper"
-fi
-if [[ -x "$RESOURCES_DIR/yes-apfs-efi-embed" ]]; then
-    /usr/bin/codesign --force --sign - "$RESOURCES_DIR/yes-apfs-efi-embed"
-fi
-/usr/bin/codesign --force --deep --sign - "$APP_BUNDLE"
-/usr/bin/codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 
-# 7. Package .zip (for Auto App Updater & GitHub Releases), .dmg, SHA256SUMS.txt, and update.json
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-${DEVELOPER_ID_APPLICATION:--}}"
+CODESIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
+IS_DEV_ID=0
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+    IS_DEV_ID=1
+    CODESIGN_ARGS+=(--options runtime --timestamp)
+    echo "  -> Using signing identity: $SIGN_IDENTITY (Hardened Runtime + Timestamp)"
+else
+    echo "  -> Using ad-hoc signature (-)"
+fi
+
+# Sign nested native helper Mach-O executables first (inside-out)
+for helper_bin in "$RESOURCES_DIR/yes-vdm-helper" "$RESOURCES_DIR/yes-apfs-efi-embed"; do
+    if [[ -x "$helper_bin" ]]; then
+        /usr/bin/codesign "${CODESIGN_ARGS[@]}" "$helper_bin"
+        /usr/bin/codesign --verify --strict --verbose=2 "$helper_bin"
+    fi
+done
+
+# Sign any bundled frameworks/dylibs if ever added in the future
+if [[ -d "$CONTENTS_DIR/Frameworks" ]]; then
+    while IFS= read -r fw; do
+        [[ -n "$fw" ]] && /usr/bin/codesign "${CODESIGN_ARGS[@]}" "$fw"
+    done < <(/usr/bin/find "$CONTENTS_DIR/Frameworks" -maxdepth 2 \( -name "*.dylib" -o -name "*.framework" \) | /usr/bin/sort)
+fi
+
+# Sign top-level .app bundle explicitly without deprecated --deep
+/usr/bin/codesign "${CODESIGN_ARGS[@]}" "$APP_BUNDLE"
+/usr/bin/codesign --verify --strict --verbose=2 "$APP_BUNDLE"
+
+# 7. Package .zip (for Auto App Updater & GitHub Releases), .dmg, optional notarization, SHA256SUMS.txt, and update.json
 echo "[7/7] Packaging release artifacts..."
 ZIP_NAME="Yes-Restore-and-Backup-v${VERSION}-macOS-Universal.zip"
 DMG_NAME="Yes-Restore-and-Backup-v${VERSION}-macOS-Universal.dmg"
+PDF_NAME="Yes_Restore_and_Backup_User_Guide.pdf"
 ZIP_PATH="$OUT_ABS/$ZIP_NAME"
 DMG_PATH="$OUT_ABS/$DMG_NAME"
+PDF_OUT_PATH="$OUT_ABS/$PDF_NAME"
 
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
 
@@ -281,17 +313,66 @@ DMG_STAGE="$WORK_DIR/dmg_stage"
 /bin/mkdir -p "$DMG_STAGE"
 /usr/bin/ditto "$APP_BUNDLE" "$DMG_STAGE/${APP_NAME}.app"
 /bin/ln -s /Applications "$DMG_STAGE/Applications"
-if [[ -f "$ROOT_DIR/docs/Yes_Restore_and_Backup_User_Guide.pdf" ]]; then
-    /bin/cp "$ROOT_DIR/docs/Yes_Restore_and_Backup_User_Guide.pdf" "$DMG_STAGE/"
-    /bin/cp "$ROOT_DIR/docs/Yes_Restore_and_Backup_User_Guide.pdf" "$OUT_ABS/"
+if [[ -f "$ROOT_DIR/docs/${PDF_NAME}" ]]; then
+    /bin/cp "$ROOT_DIR/docs/${PDF_NAME}" "$DMG_STAGE/"
+    /bin/cp "$ROOT_DIR/docs/${PDF_NAME}" "$PDF_OUT_PATH"
 fi
 
-/usr/bin/hdiutil create \
-    -volname "${APP_NAME} v${VERSION}" \
-    -srcfolder "$DMG_STAGE" \
-    -ov \
-    -format UDZO \
-    "$DMG_PATH" >/dev/null
+# Create DMG with retry & stale volume detach handling for transient CI "Resource busy" errors
+DMG_VOLNAME="${APP_NAME} v${VERSION}"
+DMG_CREATED=0
+for attempt in 1 2 3 4 5; do
+    if [[ -d "/Volumes/${DMG_VOLNAME}" ]]; then
+        /usr/bin/hdiutil detach "/Volumes/${DMG_VOLNAME}" -force >/dev/null 2>&1 || true
+    fi
+    /bin/rm -f "$DMG_PATH"
+    if /usr/bin/hdiutil create \
+        -volname "$DMG_VOLNAME" \
+        -srcfolder "$DMG_STAGE" \
+        -ov \
+        -format UDZO \
+        "$DMG_PATH" >/dev/null; then
+        DMG_CREATED=1
+        break
+    fi
+    echo "  -> hdiutil create attempt ${attempt}/5 failed (transient busy); retrying after cleanup..." >&2
+    /usr/bin/hdiutil detach "/Volumes/${DMG_VOLNAME}" -force >/dev/null 2>&1 || true
+    /bin/sleep $((attempt * 2))
+done
+if [[ "$DMG_CREATED" -ne 1 ]]; then
+    echo "ERROR: hdiutil create failed after 5 attempts." >&2
+    exit 1
+fi
+
+# Sign DMG when using Developer ID
+if [[ "$IS_DEV_ID" -eq 1 ]]; then
+    /usr/bin/codesign --force --sign "$SIGN_IDENTITY" --timestamp "$DMG_PATH"
+fi
+
+# Optional Apple Notarization when Developer ID + notarytool credentials are configured
+if [[ "$IS_DEV_ID" -eq 1 ]]; then
+    if [[ -n "${NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
+        echo "  -> Submitting DMG for Apple notarization (keychain profile: ${NOTARY_KEYCHAIN_PROFILE})..."
+        /usr/bin/xcrun notarytool submit "$DMG_PATH" \
+            --keychain-profile "$NOTARY_KEYCHAIN_PROFILE" \
+            --wait
+        /usr/bin/xcrun stapler staple "$APP_BUNDLE"
+        /usr/bin/xcrun stapler staple "$DMG_PATH"
+        /bin/rm -f "$ZIP_PATH"
+        /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
+    elif [[ -n "${NOTARY_APPLE_ID:-}" && -n "${NOTARY_TEAM_ID:-}" && -n "${NOTARY_APP_PASSWORD:-}" ]]; then
+        echo "  -> Submitting DMG for Apple notarization (Apple ID credentials)..."
+        /usr/bin/xcrun notarytool submit "$DMG_PATH" \
+            --apple-id "$NOTARY_APPLE_ID" \
+            --team-id "$NOTARY_TEAM_ID" \
+            --password "$NOTARY_APP_PASSWORD" \
+            --wait
+        /usr/bin/xcrun stapler staple "$APP_BUNDLE"
+        /usr/bin/xcrun stapler staple "$DMG_PATH"
+        /bin/rm -f "$ZIP_PATH"
+        /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
+    fi
+fi
 
 ZIP_SHA256="$(/usr/bin/shasum -a 256 "$ZIP_PATH" | /usr/bin/awk '{print $1}')"
 DMG_SHA256="$(/usr/bin/shasum -a 256 "$DMG_PATH" | /usr/bin/awk '{print $1}')"
@@ -300,6 +381,11 @@ cat << SUMS > "$OUT_ABS/SHA256SUMS.txt"
 ${ZIP_SHA256}  ${ZIP_NAME}
 ${DMG_SHA256}  ${DMG_NAME}
 SUMS
+
+if [[ -f "$PDF_OUT_PATH" ]]; then
+    PDF_SHA256="$(/usr/bin/shasum -a 256 "$PDF_OUT_PATH" | /usr/bin/awk '{print $1}')"
+    printf '%s  %s\n' "$PDF_SHA256" "$PDF_NAME" >> "$OUT_ABS/SHA256SUMS.txt"
+fi
 
 PUBLISHED_AT="$(/bin/date -u +"%Y-%m-%dT%H:%M:%SZ")"
 DOWNLOAD_URL="https://github.com/${REPO_SLUG}/releases/download/v${VERSION}/${ZIP_NAME}"

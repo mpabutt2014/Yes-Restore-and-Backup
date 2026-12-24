@@ -13,15 +13,48 @@ import SwiftUI
 struct ActiveOperationsStripView: View {
     @Bindable var controller: AppController
 
+    private var visibleRunningJobs: [ParallelJobState] {
+        if controller.auth.isAdmin {
+            return controller.runningJobs
+        }
+        return controller.runningJobs.filter { job in
+            job.category == .tdmRestore || job.ownerRole == .standard
+        }
+    }
+
+    private var showRescue: Bool {
+        controller.internetRecoveryRescue.isActive && controller.auth.canAccess(.tdmRestore)
+    }
+
+    private var visibleT2Jobs: [IntelT2JobState] {
+        controller.auth.canAccess(.intelT2DFU) ? controller.intelT2DFU.runningJobs : []
+    }
+
+    private var visibleMSeriesJobs: [AppleSiliconJobState] {
+        controller.auth.canAccess(.appleSilicon) ? controller.appleSilicon.runningJobs : []
+    }
+
+    private var showSync: Bool {
+        controller.auth.isAdmin && controller.isSyncingImages && controller.syncProgress != nil
+    }
+
+    private var visibleActiveCount: Int {
+        visibleRunningJobs.count
+            + visibleT2Jobs.count
+            + visibleMSeriesJobs.count
+            + (showRescue ? 1 : 0)
+            + (showSync ? 1 : 0)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            if controller.hasAnyActiveOperation {
+            if visibleActiveCount > 0 {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         HStack(spacing: 5) {
                             ProgressView()
                                 .controlSize(.mini)
-                            Text("\(max(1, controller.totalRunningOperationsCount)) Active")
+                            Text("\(visibleActiveCount) Active")
                                 .font(.caption.bold())
                                 .foregroundStyle(.orange)
                         }
@@ -29,8 +62,9 @@ struct ActiveOperationsStripView: View {
                         .padding(.vertical, 5)
                         .background(Color.orange.opacity(0.14))
                         .clipShape(Capsule())
+                        .accessibilityLabel("\(visibleActiveCount) active operations")
 
-                        if controller.internetRecoveryRescue.isActive {
+                        if showRescue {
                             opChip(
                                 title: "Internet Recovery Rescue",
                                 step: controller.internetRecoveryRescue.stage.title,
@@ -42,7 +76,7 @@ struct ActiveOperationsStripView: View {
                             }
                         }
 
-                        ForEach(controller.runningJobs) { job in
+                        ForEach(visibleRunningJobs) { job in
                             let isBackupOrLib = job.category != .tdmRestore
                             let targetSection: AppSection = isBackupOrLib ? .backupAndImages : .tdmRestore
                             let canJump = controller.auth.canAccess(targetSection)
@@ -61,7 +95,7 @@ struct ActiveOperationsStripView: View {
                             }
                         }
 
-                        ForEach(controller.intelT2DFU.runningJobs) { job in
+                        ForEach(visibleT2Jobs) { job in
                             opChip(
                                 title: "T2 DFU: \(job.deviceDisplayName)",
                                 step: job.currentStep,
@@ -73,7 +107,7 @@ struct ActiveOperationsStripView: View {
                             }
                         }
 
-                        ForEach(controller.appleSilicon.runningJobs) { job in
+                        ForEach(visibleMSeriesJobs) { job in
                             opChip(
                                 title: "M-Series: \(job.deviceLabel)",
                                 step: job.currentStep,
@@ -85,7 +119,7 @@ struct ActiveOperationsStripView: View {
                             }
                         }
 
-                        if controller.isSyncingImages, let prog = controller.syncProgress {
+                        if showSync, let prog = controller.syncProgress {
                             let speedStr = prog.bytesPerSecond > 500_000
                                 ? String(format: "%.0f MB/s", prog.bytesPerSecond / 1_000_000.0)
                                 : nil
@@ -157,6 +191,7 @@ struct ActiveOperationsStripView: View {
                                 Label("Unplugged ✓", systemImage: "checkmark")
                             }
                             .buttonStyle(BenchPrimaryButtonStyle(tint: .green, compact: true))
+                            .accessibilityLabel("Mark \(item.deviceLabel) unplugged and dismiss")
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
@@ -178,11 +213,13 @@ struct ActiveOperationsStripView: View {
             }
             .buttonStyle(.borderless)
             .help(controller.completionVoiceEnabled ? "Spoken completion alerts ON (click to mute voice)" : "Enable spoken voice alerts when restores finish")
+            .accessibilityLabel(controller.completionVoiceEnabled ? "Mute spoken completion alerts" : "Enable spoken completion alerts")
 
             Button("Clear All") {
                 controller.clearAllCompletedDevices()
             }
             .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
+            .accessibilityLabel("Clear all ready to unplug items")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 6)

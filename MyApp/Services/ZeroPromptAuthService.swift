@@ -77,6 +77,14 @@ nonisolated enum ZeroPromptAuthService {
             fi
         }
 
+        find_installed_bench_sha1() {
+            local sys_kc="/Library/Keychains/System.keychain"
+            /usr/bin/security find-identity -v -p codesigning "$sys_kc" 2>/dev/null \
+                | /usr/bin/grep -F '"Yes Restore & Backup Bench Signer"' \
+                | /usr/bin/grep -v "CSSMERR_" \
+                | /usr/bin/awk '{ for (i=1; i<=NF; i++) if ($i ~ /^[0-9A-Fa-f]{40}$/) { print toupper($i); exit } }' || true
+        }
+
         validate_bundled_resource() {
             local p="$1"
             local expected_name="$2"
@@ -102,18 +110,66 @@ nonisolated enum ZeroPromptAuthService {
                     ;;
             esac
             local app_bundle="${canonical_p%/Contents/Resources/$expected_name}"
+            if [[ -L "$app_bundle" || ! -d "$app_bundle" ]]; then
+                echo "ERROR: App bundle missing or symlink: $app_bundle" >&2
+                exit 126
+            fi
+
+            local app_owner_uid
+            app_owner_uid="$(/usr/bin/stat -f '%u' "$app_bundle" 2>/dev/null || echo "")"
+            case "$app_bundle" in
+                /Applications/*.app|/Applications/*/*.app)
+                    ;;
+                *)
+                    if [[ "$app_owner_uid" != "0" ]]; then
+                        echo "ERROR: Privileged app bundle must reside under /Applications/ or be owned by root: $app_bundle" >&2
+                        exit 126
+                    fi
+                    ;;
+            esac
+
             local bundle_id
             bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_bundle/Contents/Info.plist" 2>/dev/null || echo "")"
             if [[ "$bundle_id" != "com.muzammal.yes-restore-backup" ]]; then
                 echo "ERROR: Untrusted app bundle identifier ($bundle_id) for $canonical_p" >&2
                 exit 126
             fi
-            if /usr/bin/codesign -d "$app_bundle" >/dev/null 2>&1; then
-                if ! /usr/bin/codesign --verify --strict "$app_bundle" >/dev/null 2>&1; then
-                    echo "ERROR: App bundle code signature verification failed: $app_bundle" >&2
-                    exit 126
+
+            # Fail closed: require a valid deep/strict code signature (never allow unsigned or ad-hoc bundles).
+            if ! /usr/bin/codesign --verify --strict --deep "$app_bundle" >/dev/null 2>&1; then
+                echo "ERROR: App bundle is unsigned or failed strict code signature verification: $app_bundle" >&2
+                exit 126
+            fi
+
+            local sig_details leaf_auth sig_trusted=0
+            sig_details="$(/usr/bin/codesign -dvv "$app_bundle" 2>&1 || true)"
+            if printf '%s\n' "$sig_details" | /usr/bin/grep -qi '^Signature=adhoc$'; then
+                echo "ERROR: Ad-hoc signed app bundle is not permitted for privileged execution: $app_bundle" >&2
+                exit 126
+            fi
+            leaf_auth="$(printf '%s\n' "$sig_details" | /usr/bin/awk -F= '/^Authority=/{print $2; exit}' || true)"
+
+            if [[ "$leaf_auth" == "Developer ID Application:"* || "$leaf_auth" == "Apple Development:"* ]]; then
+                if /usr/bin/codesign --verify --strict --deep \
+                    -R='anchor apple generic and identifier "com.muzammal.yes-restore-backup"' \
+                    "$app_bundle" >/dev/null 2>&1; then
+                    sig_trusted=1
+                fi
+            elif [[ "$leaf_auth" == "Yes Restore & Backup Bench Signer" ]]; then
+                local bench_sha1
+                bench_sha1="$(find_installed_bench_sha1)"
+                if [[ -n "$bench_sha1" ]] && /usr/bin/codesign --verify --strict --deep \
+                    -R="identifier \"com.muzammal.yes-restore-backup\" and certificate leaf = H\"$bench_sha1\"" \
+                    "$app_bundle" >/dev/null 2>&1; then
+                    sig_trusted=1
                 fi
             fi
+
+            if [[ "$sig_trusted" -ne 1 ]]; then
+                echo "ERROR: App bundle signature is not signed by a trusted Developer ID, Apple Development, or installed Bench Signer certificate: $app_bundle" >&2
+                exit 126
+            fi
+
             if [[ -n "${SUDO_UID:-}" ]]; then
                 local owner_uid
                 owner_uid="$(/usr/bin/stat -f '%u' "$canonical_p" 2>/dev/null || echo "")"
@@ -132,28 +188,42 @@ nonisolated enum ZeroPromptAuthService {
                 echo "ERROR: Runner script missing or symlink: $p" >&2
                 exit 126
             fi
-            local parent_dir
+            local parent_dir real_parent grand_parent
             parent_dir="$(/usr/bin/dirname "$p")"
             if [[ -L "$parent_dir" || ! -d "$parent_dir" ]]; then
                 echo "ERROR: Runner script parent directory invalid or symlink: $parent_dir" >&2
                 exit 126
             fi
+            real_parent="$(cd "$parent_dir" 2>/dev/null && /bin/pwd -P || echo "")"
+            if [[ -z "$real_parent" ]]; then
+                echo "ERROR: Unable to resolve canonical parent directory: $parent_dir" >&2
+                exit 126
+            fi
+            # Ensure no symlink component between parent_dir and the OS temporary root.
+            local walk_dir="$parent_dir"
+            while [[ "$walk_dir" != "/" && "$walk_dir" != "/var" && "$walk_dir" != "/private" && "$walk_dir" != "/tmp" ]]; do
+                if [[ -L "$walk_dir" ]]; then
+                    echo "ERROR: Symlink detected in runner script parent hierarchy: $walk_dir" >&2
+                    exit 126
+                fi
+                walk_dir="$(/usr/bin/dirname "$walk_dir")"
+            done
             local dir_name
-            dir_name="$(/usr/bin/basename "$parent_dir")"
+            dir_name="$(/usr/bin/basename "$real_parent")"
             if [[ "$dir_name" != ${expected_prefix}* ]]; then
                 echo "ERROR: Runner script parent directory not whitelisted: $dir_name" >&2
                 exit 126
             fi
-            case "$p" in
-                /var/folders/*|/private/var/folders/*|/tmp/*|/private/tmp/*)
+            case "$real_parent" in
+                /private/var/folders/*|/var/folders/*)
                     ;;
                 *)
-                    echo "ERROR: Runner script outside temporary directory: $p" >&2
+                    echo "ERROR: Runner script outside private temporary directory: $real_parent" >&2
                     exit 126
                     ;;
             esac
             local parent_mode
-            parent_mode="$(/usr/bin/stat -f '%OLp' "$parent_dir" 2>/dev/null || echo "777")"
+            parent_mode="$(/usr/bin/stat -f '%OLp' "$real_parent" 2>/dev/null || echo "777")"
             if [[ "$parent_mode" != "700" ]]; then
                 echo "ERROR: Runner script parent directory must have 0700 permissions (got $parent_mode)." >&2
                 exit 126
@@ -161,7 +231,7 @@ nonisolated enum ZeroPromptAuthService {
             if [[ -n "${SUDO_UID:-}" ]]; then
                 local owner_uid parent_uid
                 owner_uid="$(/usr/bin/stat -f '%u' "$p" 2>/dev/null || echo "")"
-                parent_uid="$(/usr/bin/stat -f '%u' "$parent_dir" 2>/dev/null || echo "")"
+                parent_uid="$(/usr/bin/stat -f '%u' "$real_parent" 2>/dev/null || echo "")"
                 if [[ "$owner_uid" != "$SUDO_UID" && "$owner_uid" != "0" ]] || [[ "$parent_uid" != "$SUDO_UID" && "$parent_uid" != "0" ]]; then
                     echo "ERROR: Runner script owner mismatch (expected $SUDO_UID, got file=$owner_uid dir=$parent_uid)." >&2
                     exit 126
@@ -177,13 +247,101 @@ nonisolated enum ZeroPromptAuthService {
                     exit 126
                     ;;
             esac
-            local second_line
+            local first_line second_line
+            first_line="$(/usr/bin/sed -n '1p' "$p" 2>/dev/null || echo "")"
             second_line="$(/usr/bin/sed -n '2p' "$p" 2>/dev/null || echo "")"
-            if [[ "$second_line" != "# YES_RESTORE_WHITELISTED_SCRIPT_V2" ]]; then
-                echo "ERROR: Runner script missing required whitelist header." >&2
+            if [[ "$first_line" != "#!/bin/zsh -f" || "$second_line" != "# YES_RESTORE_WHITELISTED_SCRIPT_V2" ]]; then
+                echo "ERROR: Runner script missing required shebang or whitelist header." >&2
                 exit 126
             fi
-            if ! /usr/bin/grep -q 'Contents/Resources/macdeploy\.sh' "$p" 2>/dev/null; then
+
+            # Validate every line against strict runner-script command allowlist and reject shell injection.
+            local found_engine=0
+            local raw_line trimmed stripped invoked_script
+            while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+                trimmed="${raw_line#"${raw_line%%[![:space:]]*}"}"
+                trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+                [[ -z "$trimmed" || "$trimmed" == "#"* ]] && continue
+
+                if [[ "$trimmed" == *'`'* || "$trimmed" == *'<('* || "$trimmed" == *'>('* ]]; then
+                    echo "ERROR: Rejected forbidden shell syntax in runner script." >&2
+                    exit 126
+                fi
+
+                if [[ "$trimmed" == "/bin/zsh -f '"* ]]; then
+                    # Ensure only single-quoted arguments plus optional '>> <log> 2>&1' or trailing '&'
+                    stripped="$(printf '%s' "$trimmed" | /usr/bin/sed -E "s/'\\\\''//g; s/'[^']*'//g; s/[[:space:]]+/ /g; s/[[:space:]]+$//")"
+                    if [[ "$stripped" != "/bin/zsh -f >> 2>&1" && "$stripped" != "/bin/zsh -f &" && "$stripped" != "/bin/zsh -f" ]]; then
+                        echo "ERROR: Rejected unquoted shell metacharacters in engine invocation." >&2
+                        exit 126
+                    fi
+                    invoked_script="$(printf '%s' "$trimmed" | /usr/bin/sed -E "s|^/bin/zsh -f '([^']+)'.*|\1|")"
+                    validate_bundled_resource "$invoked_script" "macdeploy.sh"
+                    found_engine=1
+                    continue
+                fi
+
+                case "$trimmed" in
+                    'export PATH="/usr/sbin:/usr/bin:/sbin:/bin"'|\
+                    'typeset -A CHILD_PIDS'|'typeset -A CANCEL_FLAGS'|'typeset -A CANCEL_TICKS'|\
+                    'kill_tree() {'|'cleanup_children() {'|'('|') &'|'}'|\
+                    'local target_pid="$1" sig="${2:-TERM}"'|'local child'|\
+                    'for child in $(/usr/bin/pgrep -P "$target_pid" 2>/dev/null || true); do'|\
+                    'kill_tree "$child" "$sig"'|\
+                    'kill_tree "${CHILD_PIDS[$k]}" TERM'|\
+                    'kill_tree "$pid" TERM'|'kill_tree "$pid" KILL'|\
+                    'kill_tree "$child_pid" TERM'|'kill_tree "$child_pid" KILL'|\
+                    '/bin/kill -"$sig" "$target_pid" 2>/dev/null || true'|\
+                    'for k in ${(k)CHILD_PIDS}; do'|\
+                    'trap cleanup_children INT TERM'|\
+                    "trap 'kill_tree \"\$child_pid\" TERM' INT TERM"|\
+                    'rc=$?'|'child_pid=$!'|'cancel_ticks=0'|\
+                    'cancel_ticks=$(( cancel_ticks + 1 ))'|\
+                    'while true; do'|\
+                    'while /bin/kill -0 "$child_pid" 2>/dev/null; do'|\
+                    'alive=0'|'alive=1'|\
+                    'pid="${CHILD_PIDS[$k]}"'|'ticks="${CANCEL_TICKS[$k]:-0}"'|\
+                    'if /bin/kill -0 "$pid" 2>/dev/null; then'|\
+                    'if [[ -f "${CANCEL_FLAGS[$k]}" ]]; then'|\
+                    'if (( ticks == 0 )); then'|'elif (( ticks >= 8 )); then'|\
+                    'if (( cancel_ticks == 0 )); then'|'elif (( cancel_ticks >= 8 )); then'|\
+                    'CANCEL_TICKS[$k]=$(( ticks + 1 ))'|\
+                    '[[ "$alive" -eq 0 ]] && break'|\
+                    'fi'|'done'|'wait "$child_pid"'|'wait || true'|'exit $?'|'exit 0')
+                        continue
+                        ;;
+                esac
+
+                if [[ "$trimmed" =~ ^/bin/sleep\ 0\.[0-9]+$ ]] \
+                   || [[ "$trimmed" =~ ^CHILD_PIDS\[job_[0-9]+\]=\$!$ ]]; then
+                    continue
+                fi
+
+                if [[ "$trimmed" == "exec >> '"*"' 2>&1" ]]; then
+                    stripped="$(printf '%s' "$trimmed" | /usr/bin/sed -E "s/'\\\\''//g; s/'[^']*'//g")"
+                    [[ "$stripped" == "exec >>  2>&1" ]] && continue
+                fi
+
+                if [[ "$trimmed" == 'echo "$rc" > '"'"*"'" ]]; then
+                    stripped="$(printf '%s' "$trimmed" | /usr/bin/sed -E "s/'\\\\''//g; s/'[^']*'//g")"
+                    [[ "$stripped" == 'echo "$rc" > ' ]] && continue
+                fi
+
+                if [[ "$trimmed" == "CANCEL_FLAGS[job_"*"='"*"'" ]]; then
+                    stripped="$(printf '%s' "$trimmed" | /usr/bin/sed -E "s/^CANCEL_FLAGS\[job_[0-9]+\]=//; s/'\\\\''//g; s/'[^']*'//g")"
+                    [[ -z "$stripped" ]] && continue
+                fi
+
+                if [[ "$trimmed" == "if [[ -f '"*"' ]]; then" ]]; then
+                    stripped="$(printf '%s' "$trimmed" | /usr/bin/sed -E "s/'\\\\''//g; s/'[^']*'//g")"
+                    [[ "$stripped" == "if [[ -f  ]]; then" ]] && continue
+                fi
+
+                echo "ERROR: Runner script contains disallowed command: $trimmed" >&2
+                exit 126
+            done < "$p"
+
+            if [[ "$found_engine" -ne 1 ]]; then
                 echo "ERROR: Runner script does not invoke bundled macdeploy.sh engine." >&2
                 exit 126
             fi
@@ -313,18 +471,47 @@ nonisolated enum ZeroPromptAuthService {
                     echo "ERROR: App bundle path missing or symlink: $APP_PATH" >&2
                     exit 126
                 fi
+                APP_PARENT="$(/usr/bin/dirname "$APP_PATH")"
+                if [[ -L "$APP_PARENT" ]]; then
+                    echo "ERROR: App bundle parent directory is a symlink: $APP_PARENT" >&2
+                    exit 126
+                fi
                 REAL_APP="$(cd "$APP_PATH" 2>/dev/null && /bin/pwd -P || echo "")"
+                REAL_PARENT="$(/usr/bin/dirname "$REAL_APP")"
+                RESIGN_ALLOWED=0
                 case "$REAL_APP" in
-                    /Applications/*.app|/var/folders/*.app|/private/var/folders/*.app|/tmp/*.app|/private/tmp/*.app)
+                    /Applications/*.app)
+                        RESIGN_ALLOWED=1
+                        ;;
+                    /private/var/folders/*/YesRestoreUpdate-*/extracted/*.app|/var/folders/*/YesRestoreUpdate-*/extracted/*.app)
+                        STAGE_ROOT="${REAL_APP%/extracted/*}"
+                        STAGE_MODE="$(/usr/bin/stat -f '%OLp' "$STAGE_ROOT" 2>/dev/null || echo "777")"
+                        STAGE_UID="$(/usr/bin/stat -f '%u' "$STAGE_ROOT" 2>/dev/null || echo "")"
+                        if [[ ! -L "$STAGE_ROOT" && "$STAGE_MODE" == "700" ]] \
+                           && [[ "$STAGE_UID" == "0" || ( -n "${SUDO_UID:-}" && "$STAGE_UID" == "$SUDO_UID" ) ]]; then
+                            RESIGN_ALLOWED=1
+                        fi
                         ;;
                     *)
-                        echo "ERROR: App bundle outside allowed re-sign directories: $REAL_APP" >&2
-                        exit 126
+                        PARENT_UID="$(/usr/bin/stat -f '%u' "$REAL_PARENT" 2>/dev/null || echo "")"
+                        PARENT_MODE="$(/usr/bin/stat -f '%OLp' "$REAL_PARENT" 2>/dev/null || echo "777")"
+                        if [[ "$REAL_APP" == *.app && "$PARENT_UID" == "0" && ( "$PARENT_MODE" == "700" || "$PARENT_MODE" == "755" ) ]]; then
+                            RESIGN_ALLOWED=1
+                        fi
                         ;;
                 esac
+                if [[ "$RESIGN_ALLOWED" -ne 1 ]]; then
+                    echo "ERROR: App bundle outside allowed /Applications/ or verified staging directories (world/user-writable /tmp rejected): $REAL_APP" >&2
+                    exit 126
+                fi
                 BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$REAL_APP/Contents/Info.plist" 2>/dev/null || echo "")"
                 if [[ "$BUNDLE_ID" != "com.muzammal.yes-restore-backup" ]]; then
                     echo "ERROR: Refusing to re-sign untrusted bundle identifier: $BUNDLE_ID" >&2
+                    exit 126
+                fi
+                # Require a valid existing code signature before re-signing (block unsigned bundle laundering).
+                if ! /usr/bin/codesign --verify --deep --strict "$REAL_APP" >/dev/null 2>&1; then
+                    echo "ERROR: Refusing to re-sign unsigned or tampered app bundle: $REAL_APP" >&2
                     exit 126
                 fi
                 if [[ -z "$CERT_SHA1" || ! "$CERT_SHA1" =~ ^[0-9A-Fa-f]{40}$ ]]; then
@@ -338,21 +525,23 @@ nonisolated enum ZeroPromptAuthService {
                     echo "ERROR: Certificate $CERT_SHA1 is not a valid '$CERT_CN' identity in System.keychain." >&2
                     exit 126
                 fi
-                /usr/bin/xattr -cr "$REAL_APP" 2>/dev/null || true
+                if [[ ! -L "$REAL_APP" ]]; then
+                    /usr/bin/xattr -cr "$REAL_APP" 2>/dev/null || true
+                fi
                 for script_file in \
                     "$REAL_APP/Contents/Resources/macdeploy.sh" \
                     "$REAL_APP/Contents/Resources/recovery_restore.sh" \
                     "$REAL_APP/Contents/Resources/sysprep.sh" \
                     "$REAL_APP/Contents/Resources/yes-vdm-helper" \
                     "$REAL_APP/Contents/Resources/yes-apfs-efi-embed"; do
-                    if [[ -f "$script_file" ]]; then
+                    if [[ -f "$script_file" && ! -L "$script_file" ]]; then
                         /bin/chmod 755 "$script_file" 2>/dev/null || true
                     fi
                 done
                 for helper in \
                     "$REAL_APP/Contents/Resources/yes-vdm-helper" \
                     "$REAL_APP/Contents/Resources/yes-apfs-efi-embed"; do
-                    if [[ -x "$helper" ]]; then
+                    if [[ -x "$helper" && ! -L "$helper" ]]; then
                         /usr/bin/codesign --force --sign "$CERT_SHA1" --keychain "$SYS_KC" "$helper"
                     fi
                 done

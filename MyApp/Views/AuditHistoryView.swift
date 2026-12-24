@@ -7,113 +7,232 @@
 
 import SwiftUI
 
-struct AuditHistoryView: View {
-    @Bindable var controller: AppController
-    @State private var searchText = ""
-    @State private var statusFilter: AuditStatusFilter = .all
-    @State private var modeFilter: AuditModeFilter = .all
-    @State private var dateFilter: AuditDateFilter = .allTime
-    @State private var operatorFilter: String = ""
+private struct ParsedHardwareQC {
+    let smart: String?
+    let battery: String?
+    let lock: String?
+    let remainingNotes: String
 
-    private var stats: AuditSummaryStats {
-        AuditAndSyncService.computeSummaryStats(entries: controller.auditEntries)
+    var hasAnyTag: Bool {
+        smart != nil || battery != nil || lock != nil
     }
 
-    private var operatorStats: [AuditOperatorStats] {
-        AuditAndSyncService.computeOperatorStats(entries: controller.auditEntries)
+    static func isMeaningful(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        return lower != "n/a" && lower != "na" && lower != "unknown" && lower != "-" && lower != "—" && lower != "none"
+    }
+
+    static func parse(from entry: AuditLogEntry) -> ParsedHardwareQC {
+        var smart: String? = nil
+        var battery: String? = nil
+        var lock: String? = nil
+        var keptNotes: [String] = []
+
+        let segments = entry.notesWithoutOperator.components(separatedBy: "|")
+        for rawSegment in segments {
+            let trimmed = rawSegment.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+
+            let lower = trimmed.lowercased()
+            let isQCSegment = lower.hasPrefix("qc:")
+                || lower.contains("smart:")
+                || lower.contains("battery:")
+                || lower.contains("lock:")
+
+            if isQCSegment {
+                let body: String
+                if lower.hasPrefix("qc:") {
+                    body = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    body = trimmed
+                }
+
+                var leftoverParts: [String] = []
+                for rawPart in body.components(separatedBy: "•") {
+                    let part = rawPart.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !part.isEmpty else { continue }
+                    let partLower = part.lowercased()
+                    if partLower.hasPrefix("smart:") {
+                        let val = String(part.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if isMeaningful(val) { smart = val }
+                    } else if partLower.hasPrefix("battery:") {
+                        let val = String(part.dropFirst(8)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if isMeaningful(val) { battery = val }
+                    } else if partLower.hasPrefix("lock:") {
+                        let val = String(part.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if isMeaningful(val) { lock = val }
+                    } else {
+                        leftoverParts.append(part)
+                    }
+                }
+                if !leftoverParts.isEmpty {
+                    keptNotes.append(leftoverParts.joined(separator: " • "))
+                }
+            } else {
+                keptNotes.append(trimmed)
+            }
+        }
+
+        if smart == nil, isMeaningful(entry.smart) {
+            smart = entry.smart.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if battery == nil, isMeaningful(entry.batteryCycles) {
+            let trimmed = entry.batteryCycles.trimmingCharacters(in: .whitespacesAndNewlines)
+            battery = Int(trimmed) != nil ? "\(trimmed) cyc" : trimmed
+        }
+
+        return ParsedHardwareQC(
+            smart: smart,
+            battery: battery,
+            lock: lock,
+            remainingNotes: keptNotes.joined(separator: " | ")
+        )
+    }
+
+    static func enrichedEntryForPDF(_ entry: AuditLogEntry) -> AuditLogEntry {
+        let qc = parse(from: entry)
+        let resolvedSmart = isMeaningful(entry.smart) ? entry.smart : (qc.smart ?? entry.smart)
+        let resolvedBattery = isMeaningful(entry.batteryCycles) ? entry.batteryCycles : (qc.battery ?? entry.batteryCycles)
+        if resolvedSmart == entry.smart && resolvedBattery == entry.batteryCycles {
+            return entry
+        }
+        return AuditLogEntry(
+            id: entry.id,
+            timestamp: entry.timestamp,
+            mode: entry.mode,
+            serial: entry.serial,
+            modelID: entry.modelID,
+            modelName: entry.modelName,
+            cpu: entry.cpu,
+            ramGB: entry.ramGB,
+            ssd: entry.ssd,
+            smart: resolvedSmart,
+            batteryCycles: resolvedBattery,
+            image: entry.image,
+            osLabel: entry.osLabel,
+            durationSeconds: entry.durationSeconds,
+            status: entry.status,
+            notes: entry.notes
+        )
+    }
+}
+
+struct AuditHistoryView: View {
+    @Bindable var controller: AppController
+
+    private var searchTextBinding: Binding<String> {
+        Binding(
+            get: { controller.auditFilterDraft.searchText },
+            set: { controller.auditFilterDraft.searchText = $0 }
+        )
+    }
+
+    private var statusFilter: AuditStatusFilter {
+        AuditStatusFilter(rawValue: controller.auditFilterDraft.selectedStatus) ?? .all
+    }
+
+    private var statusFilterBinding: Binding<AuditStatusFilter> {
+        Binding(
+            get: { AuditStatusFilter(rawValue: controller.auditFilterDraft.selectedStatus) ?? .all },
+            set: { controller.auditFilterDraft.selectedStatus = $0.rawValue }
+        )
+    }
+
+    private var modeFilter: AuditModeFilter {
+        AuditModeFilter(rawValue: controller.auditFilterDraft.selectedCategory) ?? .all
+    }
+
+    private var modeFilterBinding: Binding<AuditModeFilter> {
+        Binding(
+            get: { AuditModeFilter(rawValue: controller.auditFilterDraft.selectedCategory) ?? .all },
+            set: { controller.auditFilterDraft.selectedCategory = $0.rawValue }
+        )
+    }
+
+    private var dateFilter: AuditDateFilter {
+        AuditDateFilter(rawValue: controller.auditFilterDraft.selectedDateRange) ?? .allTime
+    }
+
+    private var dateFilterBinding: Binding<AuditDateFilter> {
+        Binding(
+            get: { AuditDateFilter(rawValue: controller.auditFilterDraft.selectedDateRange) ?? .allTime },
+            set: { controller.auditFilterDraft.selectedDateRange = $0.rawValue }
+        )
+    }
+
+    private var selectedOperatorTag: String {
+        let raw = controller.auditFilterDraft.selectedOperator
+        return raw.isEmpty ? "All" : raw
+    }
+
+    private var operatorFilterBinding: Binding<String> {
+        Binding(
+            get: { selectedOperatorTag },
+            set: { controller.auditFilterDraft.selectedOperator = $0 }
+        )
+    }
+
+    private var effectiveOperatorFilter: String {
+        selectedOperatorTag == "All" ? "" : selectedOperatorTag
     }
 
     private var availableOperators: [String] {
         AuditAndSyncService.distinctOperators(entries: controller.auditEntries)
     }
 
-    private var filteredEntries: [AuditLogEntry] {
+    private func computeFilteredEntries() -> [AuditLogEntry] {
         AuditAndSyncService.filterEntries(
             controller.auditEntries,
-            searchText: searchText,
+            searchText: controller.auditFilterDraft.searchText,
             statusFilter: statusFilter,
             modeFilter: modeFilter,
             dateFilter: dateFilter,
-            operatorFilter: operatorFilter
+            operatorFilter: effectiveOperatorFilter
         )
     }
 
     private var hasActiveFilters: Bool {
-        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !controller.auditFilterDraft.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || statusFilter != .all
             || modeFilter != .all
             || dateFilter != .allTime
-            || !operatorFilter.isEmpty
+            || !effectiveOperatorFilter.isEmpty
     }
 
     private func resetFilters() {
-        searchText = ""
-        statusFilter = .all
-        modeFilter = .all
-        dateFilter = .allTime
-        operatorFilter = ""
+        controller.auditFilterDraft.searchText = ""
+        controller.auditFilterDraft.selectedStatus = AuditStatusFilter.all.rawValue
+        controller.auditFilterDraft.selectedCategory = "All"
+        controller.auditFilterDraft.selectedDateRange = AuditDateFilter.allTime.rawValue
+        controller.auditFilterDraft.selectedOperator = "All"
+    }
+
+    private func consumePendingBarcodeIfNeeded() {
+        if let scanned = controller.consumePendingBarcode(for: .auditHistory), !scanned.isEmpty {
+            controller.auditFilterDraft.searchText = scanned
+        }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            kpiStrip
+        let filtered = computeFilteredEntries()
+        let stats = AuditAndSyncService.computeSummaryStats(entries: controller.auditEntries)
+        let operatorStats = AuditAndSyncService.computeOperatorStats(entries: controller.auditEntries)
+
+        return VStack(alignment: .leading, spacing: 14) {
+            kpiStrip(stats: stats, matchingCount: filtered.count)
                 .padding([.horizontal, .top], 20)
 
             if !operatorStats.isEmpty {
-                technicianThroughputStrip
+                technicianThroughputStrip(operatorStats: operatorStats)
                     .padding(.horizontal, 20)
             }
 
-            HStack(spacing: 8) {
-                TextField("Filter by serial, model, image, mode, or notes…", text: $searchText)
-                    .textFieldStyle(.roundedBorder)
+            filterBar
+                .padding(.horizontal, 20)
 
-                Picker("Mode", selection: $modeFilter) {
-                    ForEach(AuditModeFilter.allCases) { f in
-                        Text("Mode: \(f.rawValue)").tag(f)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 145)
-
-                Picker("Technician", selection: $operatorFilter) {
-                    Text("All Technicians").tag("")
-                    ForEach(availableOperators, id: \.self) { op in
-                        Text("@\(op)").tag(op)
-                    }
-                    if controller.auditEntries.contains(where: { $0.parsedOperator == nil }) {
-                        Text("Unattributed").tag("Unattributed")
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 138)
-
-                Picker("Status", selection: $statusFilter) {
-                    ForEach(AuditStatusFilter.allCases) { f in
-                        Text("Status: \(f.rawValue)").tag(f)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 118)
-
-                Picker("Date", selection: $dateFilter) {
-                    ForEach(AuditDateFilter.allCases) { f in
-                        Text(f.rawValue).tag(f)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 112)
-
-                if hasActiveFilters {
-                    Button("Reset") {
-                        resetFilters()
-                    }
-                    .controlSize(.small)
-                }
-            }
-            .padding(.horizontal, 20)
-
-            if filteredEntries.isEmpty {
+            if filtered.isEmpty {
                 ContentUnavailableView {
                     Label(
                         controller.auditEntries.isEmpty ? "No Audit Logs Yet" : "No Matching Audit Records",
@@ -132,70 +251,18 @@ struct AuditHistoryView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(filteredEntries) { entry in
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 8) {
-                            Image(systemName: entry.isSuccess ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                .foregroundStyle(entry.isSuccess ? .green : .red)
-                            Text("\(entry.modelID) — \(entry.modelName)")
-                                .font(.subheadline.bold())
-                            StatusPill(text: entry.mode.uppercased(), color: modeTint(for: entry.mode))
-                            if let op = entry.parsedOperator {
-                                StatusPill(text: "@\(op)", color: .teal)
-                            }
-                            Spacer()
-                            Text(entry.timestamp)
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                            Menu {
-                                Button {
-                                    controller.printThermalQCLabel(for: entry)
-                                } label: {
-                                    Label("Print 2.25\" × 1.25\" QR Sticker…", systemImage: "printer")
-                                }
-                                Button {
-                                    controller.exportThermalQCLabelPDF(for: entry)
-                                } label: {
-                                    Label("Save QR Sticker PDF…", systemImage: "qrcode")
-                                }
-                            } label: {
-                                Label("QR Label", systemImage: "qrcode")
-                            }
-                            .controlSize(.small)
-                            .help("Print or save a thermal 2.25\" × 1.25\" QC sticker with scannable QR code")
-
-                            Button {
-                                controller.exportQCPDF(for: entry)
-                            } label: {
-                                Label("PDF QC", systemImage: "doc.richtext")
-                            }
-                            .controlSize(.small)
-                            .help("Export printable 1-page PDF Quality Control Certificate")
-                        }
-
-                        Text("Serial: \(entry.serial)  •  Image: \(entry.image)  •  Duration: \(entry.formattedDuration)  •  SMART: \(entry.smart)  •  Battery: \(entry.batteryCycles)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-
-                        let cleanNotes = entry.notesWithoutOperator
-                        if !cleanNotes.isEmpty {
-                            Text("Notes: \(cleanNotes)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                        }
-                    }
-                    .padding(.vertical, 4)
+                List(filtered) { entry in
+                    auditRow(for: entry)
                 }
                 .listStyle(.inset)
             }
         }
         .navigationTitle("Audit & QC History")
-        .onChange(of: controller.lastScannedBarcodeSerial) { _, scanned in
-            if let scanned, !scanned.isEmpty, controller.selectedSection == .auditHistory {
-                searchText = scanned
-            }
+        .onAppear {
+            consumePendingBarcodeIfNeeded()
+        }
+        .onChange(of: controller.pendingBarcodeDispatch) { _, _ in
+            consumePendingBarcodeIfNeeded()
         }
         .toolbar {
             ToolbarItemGroup {
@@ -207,18 +274,19 @@ struct AuditHistoryView: View {
                 .help("Scan a Mac serial barcode (⌘B) to jump straight to its QC record")
 
                 Button {
-                    controller.exportAuditCSV(entries: filteredEntries)
+                    controller.exportAuditCSV(entries: filtered)
                 } label: {
-                    Label("Export CSV (\(filteredEntries.count))", systemImage: "square.and.arrow.up")
+                    Label("Export CSV (\(filtered.count))", systemImage: "square.and.arrow.up")
                 }
-                .disabled(filteredEntries.isEmpty)
+                .disabled(filtered.isEmpty)
 
                 Button {
-                    controller.exportBatchQCPDFs(entries: filteredEntries)
+                    let enriched = filtered.map { ParsedHardwareQC.enrichedEntryForPDF($0) }
+                    controller.exportBatchQCPDFs(entries: enriched)
                 } label: {
-                    Label("Batch PDFs (\(filteredEntries.count))", systemImage: "doc.on.doc")
+                    Label("Batch PDFs (\(filtered.count))", systemImage: "doc.on.doc")
                 }
-                .disabled(filteredEntries.isEmpty)
+                .disabled(filtered.isEmpty)
                 .help("Export individual printable 1-page PDF QC Certificates for all matching records into a folder.")
 
                 Button {
@@ -230,7 +298,226 @@ struct AuditHistoryView: View {
         }
     }
 
-    private var technicianThroughputStrip: some View {
+    private var filterPickers: some View {
+        HStack(spacing: 8) {
+            Picker("Mode", selection: modeFilterBinding) {
+                ForEach(AuditModeFilter.allCases) { f in
+                    Text("Mode: \(f.rawValue)").tag(f)
+                }
+            }
+            .labelsHidden()
+            .accessibilityLabel("Filter by mode")
+            .frame(minWidth: 120, maxWidth: 145)
+
+            Picker("Technician", selection: operatorFilterBinding) {
+                Text("All Technicians").tag("All")
+                ForEach(availableOperators, id: \.self) { op in
+                    Text("@\(op)").tag(op)
+                }
+                if controller.auditEntries.contains(where: { $0.parsedOperator == nil }) {
+                    Text("Unattributed").tag("Unattributed")
+                }
+            }
+            .labelsHidden()
+            .accessibilityLabel("Filter by technician")
+            .frame(minWidth: 118, maxWidth: 138)
+
+            Picker("Status", selection: statusFilterBinding) {
+                ForEach(AuditStatusFilter.allCases) { f in
+                    Text("Status: \(f.rawValue)").tag(f)
+                }
+            }
+            .labelsHidden()
+            .accessibilityLabel("Filter by status")
+            .frame(minWidth: 105, maxWidth: 118)
+
+            Picker("Date", selection: dateFilterBinding) {
+                ForEach(AuditDateFilter.allCases) { f in
+                    Text(f.rawValue).tag(f)
+                }
+            }
+            .labelsHidden()
+            .accessibilityLabel("Filter by date range")
+            .frame(minWidth: 98, maxWidth: 112)
+        }
+    }
+
+    private var filterBar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                TextField("Filter by serial, model, image, mode, or notes…", text: searchTextBinding)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(minWidth: 200)
+                filterPickers
+                if hasActiveFilters {
+                    Button("Reset") { resetFilters() }
+                        .controlSize(.small)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    TextField("Filter by serial, model, image, mode, or notes…", text: searchTextBinding)
+                        .textFieldStyle(.roundedBorder)
+                    if hasActiveFilters {
+                        Button("Reset") { resetFilters() }
+                            .controlSize(.small)
+                    }
+                }
+                filterPickers
+            }
+        }
+    }
+
+    private func auditRowTitleBlock(for entry: AuditLogEntry) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: entry.isSuccess ? "checkmark.circle.fill" : "xmark.circle.fill")
+                .foregroundStyle(entry.isSuccess ? .green : .red)
+            Text("\(entry.modelID) — \(entry.modelName)")
+                .font(.subheadline.bold())
+                .lineLimit(1)
+                .truncationMode(.tail)
+            StatusPill(text: entry.mode.uppercased(), color: modeTint(for: entry.mode))
+            if let op = entry.parsedOperator {
+                StatusPill(text: "@\(op)", color: .teal)
+            }
+        }
+    }
+
+    private func auditRowActionsBlock(for entry: AuditLogEntry) -> some View {
+        HStack(spacing: 8) {
+            Text(entry.timestamp)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            Menu {
+                Button {
+                    controller.printThermalQCLabel(for: entry)
+                } label: {
+                    Label("Print 2.25\" × 1.25\" QR Sticker…", systemImage: "printer")
+                }
+                Button {
+                    controller.exportThermalQCLabelPDF(for: entry)
+                } label: {
+                    Label("Save QR Sticker PDF…", systemImage: "qrcode")
+                }
+            } label: {
+                Label("QR Label", systemImage: "qrcode")
+            }
+            .controlSize(.small)
+            .help("Print or save a thermal 2.25\" × 1.25\" QC sticker with scannable QR code")
+
+            Button {
+                controller.exportQCPDF(for: ParsedHardwareQC.enrichedEntryForPDF(entry))
+            } label: {
+                Label("PDF QC", systemImage: "doc.richtext")
+            }
+            .controlSize(.small)
+            .help("Export printable 1-page PDF Quality Control Certificate")
+        }
+    }
+
+    private func auditRow(for entry: AuditLogEntry) -> some View {
+        let qc = ParsedHardwareQC.parse(from: entry)
+
+        return VStack(alignment: .leading, spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    auditRowTitleBlock(for: entry)
+                    Spacer(minLength: 8)
+                    auditRowActionsBlock(for: entry)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    auditRowTitleBlock(for: entry)
+                    HStack {
+                        Spacer(minLength: 0)
+                        auditRowActionsBlock(for: entry)
+                    }
+                }
+            }
+
+            Text("Serial: \(entry.serial)  •  Image: \(entry.image)  •  Duration: \(entry.formattedDuration)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+
+            if qc.hasAnyTag {
+                qcPillsStrip(qc: qc)
+            }
+
+            if !qc.remainingNotes.isEmpty {
+                Text("Notes: \(qc.remainingNotes)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func qcPillsStrip(qc: ParsedHardwareQC) -> some View {
+        HStack(spacing: 6) {
+            if let smart = qc.smart {
+                StatusPill(
+                    text: "SMART: \(smart)",
+                    color: smartTint(for: smart),
+                    icon: "internaldrive"
+                )
+            }
+            if let battery = qc.battery {
+                StatusPill(
+                    text: "Battery: \(battery)",
+                    color: batteryTint(for: battery),
+                    icon: "battery.100"
+                )
+            }
+            if let lock = qc.lock {
+                StatusPill(
+                    text: "Lock: \(lock)",
+                    color: lockTint(for: lock),
+                    icon: "lock.shield"
+                )
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func smartTint(for smart: String) -> Color {
+        let lower = smart.lowercased()
+        if lower.contains("verified") || lower.contains("pass") || lower.contains("ok") || lower.contains("healthy") {
+            return .green
+        }
+        if lower.contains("fail") || lower.contains("error") || lower.contains("bad") {
+            return .red
+        }
+        return .orange
+    }
+
+    private func batteryTint(for battery: String) -> Color {
+        if let pctMatch = battery.split(separator: "%").first,
+           let digits = pctMatch.split(whereSeparator: { !$0.isNumber }).last,
+           let pct = Int(digits) {
+            if pct >= 80 { return .green }
+            if pct >= 60 { return .orange }
+            return .red
+        }
+        return .teal
+    }
+
+    private func lockTint(for lock: String) -> Color {
+        let lower = lock.lowercased()
+        if lower.contains("clean") || lower.contains("off") || lower.contains("disabled") || lower.contains("unlocked") || lower.contains("clear") {
+            return .green
+        }
+        if lower.contains("locked") || lower.contains("enabled") || lower.contains("active") || lower.contains("mdm") || lower.contains("dep") || lower.contains("fmi") {
+            return .red
+        }
+        return .orange
+    }
+
+    private func technicianThroughputStrip(operatorStats: [AuditOperatorStats]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 Label("Technicians:", systemImage: "person.2.fill")
@@ -238,9 +525,9 @@ struct AuditHistoryView: View {
                     .foregroundStyle(.secondary)
 
                 ForEach(operatorStats) { stat in
-                    let isSelected = operatorFilter == stat.operatorName
+                    let isSelected = effectiveOperatorFilter == stat.operatorName
                     Button {
-                        operatorFilter = isSelected ? "" : stat.operatorName
+                        controller.auditFilterDraft.selectedOperator = isSelected ? "All" : stat.operatorName
                     } label: {
                         HStack(spacing: 5) {
                             Text(stat.operatorName == "Unattributed" ? "Unattributed" : "@\(stat.operatorName)")
@@ -281,12 +568,12 @@ struct AuditHistoryView: View {
         return .accentColor
     }
 
-    private var kpiStrip: some View {
+    private func kpiStrip(stats: AuditSummaryStats, matchingCount: Int) -> some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 12)], spacing: 12) {
             kpiTile(
                 title: "Total Operations",
                 value: "\(stats.totalCount)",
-                subtitle: "\(filteredEntries.count) matching filter",
+                subtitle: "\(matchingCount) matching filter",
                 icon: "checkmark.seal.fill",
                 tint: .blue
             )

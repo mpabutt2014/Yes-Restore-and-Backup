@@ -8,14 +8,25 @@
 import CommonCrypto
 import CryptoKit
 import Foundation
-import LocalAuthentication
 import Observation
 import Security
 
 nonisolated enum AppAuthCrypto {
     static let defaultIterations = 100_000
+    static let minPBKDF2Iterations = 100_000
+    static let maxPBKDF2Iterations = 2_000_000
     static let derivedKeyBytes = 64
     static let saltBytes = 32
+    static let currentStoreSchemaVersion = 2
+    static let currentRosterSchemaVersion = 2
+
+    private struct SignedStorePayloadV2: Codable {
+        let schemaVersion: Int
+        let users: [AppUserAccount]
+        let failedLoginAttempts: Int?
+        let lockoutUntil: Date?
+        let inactivityLockMinutes: Int?
+    }
 
     static func validateUsername(_ raw: String) throws -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -37,6 +48,11 @@ nonisolated enum AppAuthCrypto {
         }
     }
 
+    static func isValidPBKDF2Iterations(_ iterations: Int) -> Bool {
+        (minPBKDF2Iterations...maxPBKDF2Iterations).contains(iterations)
+            && UInt32(exactly: iterations) != nil
+    }
+
     static func randomBytes(count: Int) -> Data {
         var bytes = [UInt8](repeating: 0, count: count)
         let status = SecRandomCopyBytes(kSecRandomDefault, count, &bytes)
@@ -56,6 +72,12 @@ nonisolated enum AppAuthCrypto {
         salt: Data,
         iterations: Int = defaultIterations
     ) -> Data? {
+        guard !salt.isEmpty,
+              (minPBKDF2Iterations...maxPBKDF2Iterations).contains(iterations),
+              let rounds = UInt32(exactly: iterations) else {
+            return nil
+        }
+
         let passwordData = Data(password.utf8)
         var derived = Data(count: derivedKeyBytes)
         let status: Int32 = derived.withUnsafeMutableBytes { derivedBuf in
@@ -73,7 +95,7 @@ nonisolated enum AppAuthCrypto {
                         saltPtr,
                         salt.count,
                         CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA512),
-                        UInt32(iterations),
+                        rounds,
                         outPtr,
                         derivedKeyBytes
                     )
@@ -102,7 +124,48 @@ nonisolated enum AppAuthCrypto {
         return mac.map { String(format: "%02x", $0) }.joined()
     }
 
+    static func computeStoreHMAC(
+        schemaVersion: Int,
+        users: [AppUserAccount],
+        failedLoginAttempts: Int?,
+        lockoutUntil: Date?,
+        inactivityLockMinutes: Int?,
+        secret: Data
+    ) throws -> String {
+        if schemaVersion <= 1 {
+            return try computeStoreHMAC(for: users, secret: secret)
+        }
+        let signedPayload = SignedStorePayloadV2(
+            schemaVersion: schemaVersion,
+            users: users,
+            failedLoginAttempts: failedLoginAttempts,
+            lockoutUntil: lockoutUntil,
+            inactivityLockMinutes: inactivityLockMinutes
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let payload = try encoder.encode(signedPayload)
+        let key = SymmetricKey(data: secret)
+        let mac = HMAC<SHA256>.authenticationCode(for: payload, using: key)
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }
+
     static let rosterEnvelopeFormat = "yes-restore-users-v1"
+
+    private static func rosterAAD(
+        format: String,
+        schemaVersion: Int,
+        exportedAt: Date,
+        exportedByUsername: String,
+        userCount: Int,
+        iterations: Int,
+        saltBase64: String
+    ) -> Data {
+        let iso = ISO8601DateFormatter().string(from: exportedAt)
+        let canonical = "\(format)|\(schemaVersion)|\(iso)|\(exportedByUsername)|\(userCount)|\(iterations)|\(saltBase64)"
+        return Data(canonical.utf8)
+    }
 
     /// Derives a 256-bit AES-GCM key from a transfer passphrase via PBKDF2-HMAC-SHA512.
     static func deriveAES256Key(
@@ -129,22 +192,35 @@ nonisolated enum AppAuthCrypto {
         let plaintext = try encoder.encode(users)
 
         let salt = randomBytes(count: saltBytes)
+        let saltBase64 = salt.base64EncodedString()
+        let exportedAt = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+        let schemaVersion = currentRosterSchemaVersion
+
         guard let key = deriveAES256Key(passphrase: passphrase, salt: salt, iterations: defaultIterations) else {
             throw AppAuthError.rosterTransferFailed("Failed to derive encryption key for user roster export.")
         }
 
-        let sealed = try AES.GCM.seal(plaintext, using: key)
+        let aad = rosterAAD(
+            format: rosterEnvelopeFormat,
+            schemaVersion: schemaVersion,
+            exportedAt: exportedAt,
+            exportedByUsername: exportedByUsername,
+            userCount: users.count,
+            iterations: defaultIterations,
+            saltBase64: saltBase64
+        )
+        let sealed = try AES.GCM.seal(plaintext, using: key, authenticating: aad)
         guard let combined = sealed.combined else {
             throw AppAuthError.rosterTransferFailed("Failed to seal encrypted user roster payload.")
         }
 
         let envelope = EncryptedUserRosterEnvelope(
             format: rosterEnvelopeFormat,
-            schemaVersion: 1,
-            saltBase64: salt.base64EncodedString(),
+            schemaVersion: schemaVersion,
+            saltBase64: saltBase64,
             iterations: defaultIterations,
             combinedCiphertextBase64: combined.base64EncodedString(),
-            exportedAt: Date(),
+            exportedAt: exportedAt,
             exportedByUsername: exportedByUsername,
             userCount: users.count
         )
@@ -165,22 +241,56 @@ nonisolated enum AppAuthCrypto {
         }
 
         guard envelope.format == rosterEnvelopeFormat,
-              let salt = Data(base64Encoded: envelope.saltBase64),
+              (1...currentRosterSchemaVersion).contains(envelope.schemaVersion) else {
+            throw AppAuthError.rosterTransferFailed("Unsupported or corrupted .yesusers roster format.")
+        }
+
+        guard isValidPBKDF2Iterations(envelope.iterations) else {
+            throw AppAuthError.rosterTransferFailed(
+                "Roster file PBKDF2 iteration count (\(envelope.iterations)) is outside allowed bounds (\(minPBKDF2Iterations)...\(maxPBKDF2Iterations))."
+            )
+        }
+
+        guard let salt = Data(base64Encoded: envelope.saltBase64),
+              salt.count >= 16,
               let combined = Data(base64Encoded: envelope.combinedCiphertextBase64),
               let key = deriveAES256Key(
                 passphrase: passphrase,
                 salt: salt,
-                iterations: max(10_000, envelope.iterations)
+                iterations: envelope.iterations
               ) else {
             throw AppAuthError.rosterTransferFailed("Unsupported or corrupted .yesusers roster format.")
         }
 
+        let aad = rosterAAD(
+            format: envelope.format,
+            schemaVersion: envelope.schemaVersion,
+            exportedAt: envelope.exportedAt,
+            exportedByUsername: envelope.exportedByUsername,
+            userCount: envelope.userCount,
+            iterations: envelope.iterations,
+            saltBase64: envelope.saltBase64
+        )
+
         do {
             let sealedBox = try AES.GCM.SealedBox(combined: combined)
-            let plaintext = try AES.GCM.open(sealedBox, using: key)
+            let plaintext: Data
+            if envelope.schemaVersion >= 2 {
+                plaintext = try AES.GCM.open(sealedBox, using: key, authenticating: aad)
+            } else {
+                // Backward compatibility for legacy schemaVersion == 1 envelopes without AAD
+                if let authenticatedPlaintext = try? AES.GCM.open(sealedBox, using: key, authenticating: aad) {
+                    plaintext = authenticatedPlaintext
+                } else {
+                    plaintext = try AES.GCM.open(sealedBox, using: key)
+                }
+            }
             let decodedUsers = try decoder.decode([AppUserAccount].self, from: plaintext)
             guard !decodedUsers.isEmpty else {
                 throw AppAuthError.rosterTransferFailed("Roster file contains no user accounts.")
+            }
+            if envelope.schemaVersion >= 2 && decodedUsers.count != envelope.userCount {
+                throw AppAuthError.rosterTransferFailed("Roster file user count metadata does not match decrypted payload.")
             }
             return decodedUsers
         } catch let authErr as AppAuthError {
@@ -194,13 +304,16 @@ nonisolated enum AppAuthCrypto {
 nonisolated final class AppAuthKeychainStore: Sendable {
     private let service: String
     private let account: String
+    private let sentinelAccount: String
 
     init(
         service: String = "com.muzammal.yes-restore-backup.auth",
-        account: String = "user-store-hmac-key"
+        account: String = "user-store-hmac-key",
+        sentinelAccount: String = "yes-restore-store-initialized"
     ) {
         self.service = service
         self.account = account
+        self.sentinelAccount = sentinelAccount
     }
 
     func loadOrCreateHMACKey() -> Data {
@@ -217,6 +330,12 @@ nonisolated final class AppAuthKeychainStore: Sendable {
             return data
         }
 
+        // Only generate and insert a new key when the item genuinely does not exist.
+        // Never overwrite an existing key via SecItemUpdate on transient Keychain errors!
+        guard status == errSecItemNotFound else {
+            return Data()
+        }
+
         let newKey = AppAuthCrypto.randomBytes(count: 32)
         let addQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -226,15 +345,42 @@ nonisolated final class AppAuthKeychainStore: Sendable {
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-        if addStatus == errSecDuplicateItem {
-            let updateQuery: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: service,
-                kSecAttrAccount as String: account
-            ]
-            SecItemUpdate(updateQuery as CFDictionary, [kSecValueData as String: newKey] as CFDictionary)
+        if addStatus == errSecSuccess {
+            return newKey
         }
-        return newKey
+        if addStatus == errSecDuplicateItem {
+            // Concurrent creation race: re-read the winning key without overwriting it.
+            var existingItem: CFTypeRef?
+            if SecItemCopyMatching(query as CFDictionary, &existingItem) == errSecSuccess,
+               let existingData = existingItem as? Data,
+               existingData.count == 32 {
+                return existingData
+            }
+        }
+        return Data()
+    }
+
+    func isStoreInitialized() -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: sentinelAccount,
+            kSecReturnData as String: false,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+    }
+
+    func markStoreInitialized() {
+        guard !isStoreInitialized() else { return }
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: sentinelAccount,
+            kSecValueData as String: Data("1".utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        _ = SecItemAdd(addQuery as CFDictionary, nil)
     }
 }
 
@@ -243,6 +389,7 @@ nonisolated final class AppAuthKeychainStore: Sendable {
 final class AppAuthController {
     static let defaultSeedAdminUsername = "admin"
     static let defaultSeedAdminPassword = "Admin@1234"
+    private static let dummyTimingSalt = Data("YesRestoreBackup-DummyTimingSalt".utf8)
 
     var users: [AppUserAccount] = []
     var currentUser: AppUserAccount? = nil
@@ -252,13 +399,34 @@ final class AppAuthController {
     var lockoutUntil: Date? = nil
     var inactivityLockMinutes: Int {
         didSet {
+            guard !isLoadingStore else { return }
+            if isAuthenticated && !isAdmin {
+                if inactivityLockMinutes != oldValue {
+                    isLoadingStore = true
+                    inactivityLockMinutes = oldValue
+                    isLoadingStore = false
+                }
+                return
+            }
+            let clamped = max(0, inactivityLockMinutes)
+            if clamped != inactivityLockMinutes {
+                isLoadingStore = true
+                inactivityLockMinutes = clamped
+                isLoadingStore = false
+            }
             UserDefaults.standard.set(inactivityLockMinutes, forKey: "YesRestoreBackup.InactivityLockMinutes")
+            if storeTamperWarning == nil && !users.isEmpty {
+                try? saveUsers()
+            }
         }
     }
 
     @ObservationIgnored private let storageURL: URL
+    @ObservationIgnored private let isUsingDefaultStore: Bool
+    @ObservationIgnored private let keychainStore: AppAuthKeychainStore?
     @ObservationIgnored private let hmacKeyProvider: @Sendable () -> Data
     @ObservationIgnored private var pendingTempPasswordForChange: String? = nil
+    @ObservationIgnored private var isLoadingStore: Bool = false
 
     var isAuthenticated: Bool { currentUser != nil }
     var isAdmin: Bool { currentUser?.role == .admin }
@@ -282,25 +450,31 @@ final class AppAuthController {
         storageURL: URL? = nil,
         hmacKeyProvider: (@Sendable () -> Data)? = nil
     ) {
-        self.inactivityLockMinutes = UserDefaults.standard.integer(forKey: "YesRestoreBackup.InactivityLockMinutes")
+        self.isLoadingStore = true
+        self.inactivityLockMinutes = max(0, UserDefaults.standard.integer(forKey: "YesRestoreBackup.InactivityLockMinutes"))
 
         if let storageURL {
             self.storageURL = storageURL
+            self.isUsingDefaultStore = false
         } else {
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                 ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
             let dir = appSupport.appendingPathComponent("YesRestoreBackup", isDirectory: true)
             self.storageURL = dir.appendingPathComponent("users.json")
+            self.isUsingDefaultStore = true
         }
 
         if let hmacKeyProvider {
+            self.keychainStore = nil
             self.hmacKeyProvider = hmacKeyProvider
         } else {
             let keychain = AppAuthKeychainStore()
+            self.keychainStore = keychain
             self.hmacKeyProvider = { keychain.loadOrCreateHMACKey() }
         }
 
         loadOrSeedUsers()
+        self.isLoadingStore = false
     }
 
     // MARK: - Section & Capability Authorization
@@ -328,6 +502,12 @@ final class AppAuthController {
 
         let normalized = username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let idx = users.firstIndex(where: { $0.normalizedUsername == normalized }) else {
+            // Run a constant-cost dummy PBKDF2 derivation to mitigate username enumeration via timing.
+            _ = AppAuthCrypto.derivePasswordHash(
+                password: password,
+                salt: Self.dummyTimingSalt,
+                iterations: AppAuthCrypto.defaultIterations
+            )
             recordFailedLogin()
             throw AppAuthError.invalidCredentials
         }
@@ -342,10 +522,14 @@ final class AppAuthController {
             throw AppAuthError.accountDisabled
         }
 
+        let hadLockoutState = failedLoginAttempts != 0 || lockoutUntil != nil
         failedLoginAttempts = 0
         lockoutUntil = nil
 
         if account.mustChangePassword {
+            if hadLockoutState {
+                try? saveUsers()
+            }
             pendingPasswordChangeUser = account
             pendingTempPasswordForChange = password
             return .mustChangePassword(account)
@@ -565,6 +749,22 @@ final class AppAuthController {
         guard isAdmin else { throw AppAuthError.unauthorized }
         let incoming = try AppAuthCrypto.decryptUserRoster(data: data, passphrase: passphrase)
 
+        // Re-validate every imported account before mutating local user state
+        for acct in incoming {
+            guard (try? AppAuthCrypto.validateUsername(acct.username)) != nil else {
+                throw AppAuthError.rosterTransferFailed("Imported roster contains an invalid username ('\(acct.username)').")
+            }
+            guard AppAuthCrypto.isValidPBKDF2Iterations(acct.iterations) else {
+                throw AppAuthError.rosterTransferFailed("Imported account '\(acct.username)' has an invalid PBKDF2 iteration count (\(acct.iterations)).")
+            }
+            guard let salt = Data(base64Encoded: acct.passwordSaltBase64),
+                  (16...128).contains(salt.count),
+                  let hash = Data(base64Encoded: acct.passwordHashBase64),
+                  hash.count == AppAuthCrypto.derivedKeyBytes else {
+                throw AppAuthError.rosterTransferFailed("Imported account '\(acct.username)' has malformed password hash credentials.")
+            }
+        }
+
         // Ensure incoming roster has at least one active admin when replacing
         let incomingHasActiveAdmin = incoming.contains { $0.role == .admin && $0.isActive }
         if replaceExisting && !incomingHasActiveAdmin {
@@ -628,35 +828,18 @@ final class AppAuthController {
 
     // MARK: - macOS System Admin Recovery
 
-    /// Verifies the local macOS administrator using Touch ID or macOS login password and resets
-    /// (or recreates) the primary `admin` account password, clearing any tamper lock.
+    /// Verifies a real local macOS Administrator account via Security.framework Authorization Services
+    /// (`system.privilege.admin`) and resets (or recreates) the primary `admin` account password,
+    /// clearing any tamper lock.
     func recoverAdminWithSystemAuth(newPassword: String, confirmPassword: String) async throws {
         try AppAuthCrypto.validatePassword(newPassword)
         guard newPassword == confirmPassword else {
             throw AppAuthError.passwordMismatch
         }
 
-        let context = LAContext()
-        var authError: NSError?
-        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) else {
-            throw AppAuthError.systemAuthFailed(authError?.localizedDescription ?? "System authentication is unavailable.")
-        }
-
-        let verified: Bool = try await withCheckedThrowingContinuation { continuation in
-            context.evaluatePolicy(
-                .deviceOwnerAuthentication,
-                localizedReason: "Verify macOS Administrator identity to reset the Yes Restore & Backup admin password."
-            ) { success, err in
-                if success {
-                    continuation.resume(returning: true)
-                } else {
-                    continuation.resume(throwing: AppAuthError.systemAuthFailed(err?.localizedDescription ?? "Authentication cancelled."))
-                }
-            }
-        }
-        guard verified else {
-            throw AppAuthError.systemAuthFailed("Authentication cancelled.")
-        }
+        try await Task.detached(priority: .userInitiated) {
+            try Self.verifyMacOSAdministratorAuthorization()
+        }.value
 
         let (saltB64, hashB64) = try hashPassword(newPassword)
         if storeTamperWarning != nil || users.isEmpty {
@@ -691,11 +874,48 @@ final class AppAuthController {
         try saveUsers()
     }
 
+    private nonisolated static func verifyMacOSAdministratorAuthorization() throws {
+        var authRef: AuthorizationRef?
+        let createStatus = AuthorizationCreate(nil, nil, [], &authRef)
+        guard createStatus == errAuthorizationSuccess, let auth = authRef else {
+            throw AppAuthError.systemAuthFailed("Failed to initialize macOS Authorization Services (OSStatus \(createStatus)).")
+        }
+        defer {
+            AuthorizationFree(auth, [.destroyRights])
+        }
+
+        let rightStatus: OSStatus = "system.privilege.admin".withCString { rightName in
+            var item = AuthorizationItem(
+                name: rightName,
+                valueLength: 0,
+                value: nil,
+                flags: 0
+            )
+            return withUnsafeMutablePointer(to: &item) { itemPtr in
+                var rights = AuthorizationRights(count: 1, items: itemPtr)
+                let flags: AuthorizationFlags = [.interactionAllowed, .extendRights, .preAuthorize]
+                return AuthorizationCopyRights(auth, &rights, nil, flags, nil)
+            }
+        }
+
+        guard rightStatus == errAuthorizationSuccess else {
+            if rightStatus == errAuthorizationCanceled {
+                throw AppAuthError.systemAuthFailed("macOS Administrator authentication was cancelled.")
+            }
+            throw AppAuthError.systemAuthFailed("macOS Administrator credentials are required (OSStatus \(rightStatus)).")
+        }
+    }
+
     // MARK: - Persistence & Integrity
 
     private func loadOrSeedUsers() {
         let fm = FileManager.default
         guard fm.fileExists(atPath: storageURL.path) else {
+            if isUsingDefaultStore, keychainStore?.isStoreInitialized() == true {
+                users = []
+                storeTamperWarning = "User database was deleted or removed externally after initial setup. Use macOS Admin Recovery to restore access."
+                return
+            }
             seedDefaultAdmin()
             return
         }
@@ -706,17 +926,43 @@ final class AppAuthController {
             decoder.dateDecodingStrategy = .iso8601
             let envelope = try decoder.decode(SignedUserStoreEnvelope.self, from: data)
             let secret = hmacKeyProvider()
-            let expectedHMAC = try AppAuthCrypto.computeStoreHMAC(for: envelope.users, secret: secret)
+            guard !secret.isEmpty else {
+                users = []
+                storeTamperWarning = "Unable to access macOS Keychain integrity key (Keychain may be locked). Unlock Keychain and relaunch, or use macOS Admin Recovery."
+                return
+            }
+            let expectedHMAC = try AppAuthCrypto.computeStoreHMAC(
+                schemaVersion: envelope.schemaVersion,
+                users: envelope.users,
+                failedLoginAttempts: envelope.failedLoginAttempts,
+                lockoutUntil: envelope.lockoutUntil,
+                inactivityLockMinutes: envelope.inactivityLockMinutes,
+                secret: secret
+            )
             guard AppAuthCrypto.constantTimeEqual(Data(envelope.hmacHex.utf8), Data(expectedHMAC.utf8)) else {
                 users = []
                 storeTamperWarning = "User store integrity verification failed (possible external modification). Use macOS Admin Recovery to restore access."
                 return
             }
             if envelope.users.isEmpty {
-                seedDefaultAdmin()
+                if isUsingDefaultStore, keychainStore?.isStoreInitialized() == true {
+                    users = []
+                    storeTamperWarning = "User database is unexpectedly empty after initial setup. Use macOS Admin Recovery to restore access."
+                } else {
+                    seedDefaultAdmin()
+                }
             } else {
                 users = envelope.users
+                failedLoginAttempts = max(0, envelope.failedLoginAttempts ?? 0)
+                lockoutUntil = envelope.lockoutUntil
+                if let storedInactivity = envelope.inactivityLockMinutes {
+                    inactivityLockMinutes = max(0, storedInactivity)
+                    UserDefaults.standard.set(inactivityLockMinutes, forKey: "YesRestoreBackup.InactivityLockMinutes")
+                }
                 storeTamperWarning = nil
+                if isUsingDefaultStore {
+                    keychainStore?.markStoreInitialized()
+                }
             }
         } catch {
             users = []
@@ -750,14 +996,38 @@ final class AppAuthController {
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             let secret = hmacKeyProvider()
-            let hmacHex = try AppAuthCrypto.computeStoreHMAC(for: users, secret: secret)
-            let envelope = SignedUserStoreEnvelope(schemaVersion: 1, users: users, hmacHex: hmacHex)
+            guard !secret.isEmpty else {
+                throw AppAuthError.persistenceFailed("Keychain HMAC key unavailable (Keychain may be locked).")
+            }
+            let normalizedLockout = lockoutUntil.map { Date(timeIntervalSince1970: floor($0.timeIntervalSince1970)) }
+            let schemaVersion = AppAuthCrypto.currentStoreSchemaVersion
+            let hmacHex = try AppAuthCrypto.computeStoreHMAC(
+                schemaVersion: schemaVersion,
+                users: users,
+                failedLoginAttempts: failedLoginAttempts,
+                lockoutUntil: normalizedLockout,
+                inactivityLockMinutes: inactivityLockMinutes,
+                secret: secret
+            )
+            let envelope = SignedUserStoreEnvelope(
+                schemaVersion: schemaVersion,
+                users: users,
+                failedLoginAttempts: failedLoginAttempts,
+                lockoutUntil: normalizedLockout,
+                inactivityLockMinutes: inactivityLockMinutes,
+                hmacHex: hmacHex
+            )
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(envelope)
             try data.write(to: storageURL, options: .atomic)
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storageURL.path)
+            if isUsingDefaultStore {
+                keychainStore?.markStoreInitialized()
+            }
+        } catch let authErr as AppAuthError {
+            throw authErr
         } catch {
             throw AppAuthError.persistenceFailed(error.localizedDescription)
         }
@@ -772,12 +1042,15 @@ final class AppAuthController {
     }
 
     private func verifyPassword(_ password: String, against account: AppUserAccount) -> Bool {
-        guard let salt = Data(base64Encoded: account.passwordSaltBase64),
+        guard AppAuthCrypto.isValidPBKDF2Iterations(account.iterations),
+              let salt = Data(base64Encoded: account.passwordSaltBase64),
+              salt.count >= 16,
               let expected = Data(base64Encoded: account.passwordHashBase64),
+              expected.count == AppAuthCrypto.derivedKeyBytes,
               let derived = AppAuthCrypto.derivePasswordHash(
                 password: password,
                 salt: salt,
-                iterations: max(10_000, account.iterations)
+                iterations: account.iterations
               ) else {
             return false
         }
@@ -788,7 +1061,10 @@ final class AppAuthController {
         failedLoginAttempts += 1
         if failedLoginAttempts >= 5 {
             let penalty = min(60, (failedLoginAttempts - 4) * 10)
-            lockoutUntil = Date().addingTimeInterval(TimeInterval(penalty))
+            lockoutUntil = Date(timeIntervalSince1970: ceil(Date().addingTimeInterval(TimeInterval(penalty)).timeIntervalSince1970))
+        }
+        if storeTamperWarning == nil && !users.isEmpty {
+            try? saveUsers()
         }
     }
 }

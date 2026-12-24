@@ -23,8 +23,13 @@ struct IntelT2DFURestoreView: View {
     @State private var portSearchText = ""
     @State private var liveHeroScrollTrigger = 0
     @State private var pendingCancelJob: IntelT2JobState?
+    @State private var dismissedSafeToUnplugJobIDs: Set<UUID> = []
 
     private var t2: IntelT2DFUController { controller.intelT2DFU }
+
+    private var completedSafeToUnplugJobs: [IntelT2JobState] {
+        t2.jobs.filter { !$0.isRunning && !$0.didFail && !dismissedSafeToUnplugJobIDs.contains($0.id) }
+    }
 
     var body: some View {
         bodyWithPrimaryDialogs
@@ -213,6 +218,11 @@ struct IntelT2DFURestoreView: View {
                             .controlSize(.small)
                         }
                     }
+                    if !completedSafeToUnplugJobs.isEmpty {
+                        ForEach(completedSafeToUnplugJobs.prefix(2)) { job in
+                            t2SafeToUnplugBanner(for: job)
+                        }
+                    }
                     if let handoff = t2.lastCompletedT2ModelForTDMHandoff {
                         postDFUTDMHandoffCard(model: handoff)
                     }
@@ -246,6 +256,127 @@ struct IntelT2DFURestoreView: View {
                 }
             }
         }
+    }
+
+    // MARK: - High-Visibility SAFE TO UNPLUG Banner
+
+    private func t2SafeToUnplugBanner(for job: IntelT2JobState) -> some View {
+        let isRestore = job.operation == .dfuRestore
+        let headline = isRestore
+            ? "SAFE TO UNPLUG — BridgeOS Restored (Hold 'T' for TDM)"
+            : "SAFE TO UNPLUG — BridgeOS Revive Complete"
+        let subtitle: String = {
+            var parts = [job.deviceDisplayName]
+            if let m = job.matchedModel {
+                parts.append("\(m.macModelIdentifier) (\(m.aNumber))")
+            }
+            parts.append(job.ipswLabel)
+            parts.append("Elapsed \(job.formattedElapsed)")
+            return parts.joined(separator: " • ")
+        }()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 12) {
+                    safeToUnplugBadgeAndDetails(job: job, headline: headline, subtitle: subtitle)
+                    Spacer(minLength: 8)
+                    safeToUnplugActions(job: job, isRestore: isRestore)
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    safeToUnplugBadgeAndDetails(job: job, headline: headline, subtitle: subtitle)
+                    HStack(spacing: 8) {
+                        safeToUnplugActions(job: job, isRestore: isRestore)
+                        Spacer()
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.green.opacity(0.14))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous)
+                .stroke(Color.green.opacity(0.65), lineWidth: 1.5)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous))
+    }
+
+    private func safeToUnplugBadgeAndDetails(job: IntelT2JobState, headline: String, subtitle: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "checkmark.seal.fill")
+                .font(.system(size: 30, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .background(Color.green)
+                .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(headline)
+                        .font(.headline.bold())
+                        .foregroundStyle(.green)
+                    if job.isDryRun {
+                        StatusPill(text: "DRY-RUN", tint: .orange)
+                    }
+                }
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func safeToUnplugActions(job: IntelT2JobState, isRestore: Bool) -> some View {
+        Button {
+            printT2QCLabel(for: job)
+        } label: {
+            Label("Print QC QR Sticker", systemImage: "qrcode")
+        }
+        .buttonStyle(BenchSecondaryButtonStyle(tint: .green, compact: true))
+
+        if isRestore {
+            Button {
+                controller.selectedSection = .tdmRestore
+            } label: {
+                Label("Open Intel TDM →", systemImage: "bolt.horizontal.circle.fill")
+            }
+            .buttonStyle(BenchPrimaryButtonStyle(tint: .green, compact: true))
+        }
+
+        Button {
+            dismissedSafeToUnplugJobIDs.insert(job.id)
+        } label: {
+            Image(systemName: "xmark.circle.fill")
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Dismiss Safe to Unplug banner for \(job.deviceDisplayName)")
+        .help("Dismiss banner")
+    }
+
+    private func printT2QCLabel(for job: IntelT2JobState) {
+        let durationSec = max(1, Int((job.completedAt ?? Date()).timeIntervalSince(job.startedAt)))
+        let opUser = controller.auth.currentUsername.isEmpty ? "tech" : controller.auth.currentUsername
+        let entry = AuditLogEntry(
+            id: job.id,
+            timestamp: ISO8601DateFormatter().string(from: job.completedAt ?? Date()),
+            mode: job.operation.rawValue,
+            serial: "ECID-\(job.ecid)",
+            modelID: job.matchedModel?.macModelIdentifier ?? "Intel-T2",
+            modelName: job.deviceDisplayName,
+            cpu: "Intel T2",
+            ramGB: "",
+            ssd: "Internal SSD",
+            smart: "Verified",
+            batteryCycles: "",
+            image: job.ipswLabel,
+            osLabel: job.operation == .dfuRestore ? "BridgeOS DFU Restore" : "BridgeOS DFU Revive",
+            durationSeconds: durationSec,
+            status: "SUCCESS",
+            notes: "ECID=\(job.ecid) | Operator=\(opUser)"
+        )
+        _ = QCLabelGenerator.printThermalLabel(for: entry)
     }
 
     private func t2LiveProgressHero(scrollProxy: ScrollViewProxy) -> some View {
@@ -342,38 +473,26 @@ struct IntelT2DFURestoreView: View {
         )
     }
 
-    // MARK: - Compact Readiness Strip (1-Line When Healthy)
+    // MARK: - Compact Readiness Strip (Responsive at 980–1100px)
 
     private var compactReadinessStrip: some View {
         let r = t2.readiness
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                StatusPill(
-                    text: (r?.cfgutilPath != nil) ? "cfgutil Ready" : "Install Apple Configurator",
-                    icon: (r?.cfgutilPath != nil) ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
-                    tint: (r?.cfgutilPath != nil) ? .green : .orange
-                )
-                StatusPill(
-                    text: (r?.tssReachable == true) ? "TSS Online" : "TSS Offline",
-                    icon: (r?.tssReachable == true) ? "network" : "wifi.slash",
-                    tint: (r?.tssReachable == true) ? .green : .red
-                )
-                StatusPill(
-                    text: controller.isZeroPromptAccessActive ? "Zero-Prompt ON" : "Standard Auth",
-                    icon: controller.isZeroPromptAccessActive ? "bolt.shield.fill" : "lock.shield",
-                    tint: controller.isZeroPromptAccessActive ? .green : .secondary
-                )
-                StatusPill(text: "16 T2 Models • CPID 0x8012", icon: "cpu.fill", tint: .orange)
-                Spacer()
-                if r?.appleConfiguratorAppRunning == true {
-                    Button {
-                        Task { await t2.quitAppleConfiguratorApp() }
-                    } label: {
-                        Label("Quit Configurator GUI", systemImage: "xmark.circle.fill")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    readinessPillsContent(r: r)
+                    Spacer(minLength: 6)
+                    quitConfiguratorButtonIfNeeded(r: r)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 165), spacing: 8, alignment: .leading)],
+                        alignment: .leading,
+                        spacing: 6
+                    ) {
+                        readinessPillsContent(r: r)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
-                    .controlSize(.small)
+                    quitConfiguratorButtonIfNeeded(r: r)
                 }
             }
 
@@ -385,73 +504,55 @@ struct IntelT2DFURestoreView: View {
         }
     }
 
+    @ViewBuilder
+    private func readinessPillsContent(r: AppleSiliconReadinessStatus?) -> some View {
+        StatusPill(
+            text: (r?.cfgutilPath != nil) ? "cfgutil Ready" : "Install Apple Configurator",
+            icon: (r?.cfgutilPath != nil) ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+            tint: (r?.cfgutilPath != nil) ? .green : .orange
+        )
+        StatusPill(
+            text: (r?.tssReachable == true) ? "TSS Online" : "TSS Offline",
+            icon: (r?.tssReachable == true) ? "network" : "wifi.slash",
+            tint: (r?.tssReachable == true) ? .green : .red
+        )
+        StatusPill(
+            text: controller.isZeroPromptAccessActive ? "Zero-Prompt ON" : "Standard Auth",
+            icon: controller.isZeroPromptAccessActive ? "bolt.shield.fill" : "lock.shield",
+            tint: controller.isZeroPromptAccessActive ? .green : .secondary
+        )
+        StatusPill(text: "16 T2 Models • CPID 0x8012", icon: "cpu.fill", tint: .orange)
+    }
+
+    @ViewBuilder
+    private func quitConfiguratorButtonIfNeeded(r: AppleSiliconReadinessStatus?) -> some View {
+        if r?.appleConfiguratorAppRunning == true {
+            Button {
+                Task { await t2.quitAppleConfiguratorApp() }
+            } label: {
+                Label("Quit Configurator GUI", systemImage: "xmark.circle.fill")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .controlSize(.small)
+        }
+    }
+
     // MARK: - Built-In Auto-Firmware Engine Card (BridgeOS)
 
     private var autoFirmwareEngineCard: some View {
         let needsDownload = t2.lastFirmwareCheck?.updateAvailable == true || t2.localIPSWs.isEmpty
         return GroupBox {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 8) {
-                            Text("BridgeOS Firmware")
-                                .font(.headline)
-                            if let sel = t2.selectedIPSW {
-                                StatusPill(text: "\(sel.displayLabel) • Ready", icon: "checkmark.seal.fill", tint: .green)
-                            } else {
-                                StatusPill(text: "Download Required", icon: "arrow.down.circle", tint: .orange)
-                            }
-                        }
-
-                        if let check = t2.lastFirmwareCheck {
-                            Text("\(check.statusSummary) • \(check.feedSourceLabel)")
-                                .font(.caption)
-                                .foregroundStyle(check.updateAvailable ? .orange : .secondary)
-                        } else {
-                            Text("Auto-selects the newest verified BridgeOS IPSW (~740 MB) in \(controller.activeDrivePath)/ipsw/intel-t2/.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 10) {
+                        autoFirmwareHeaderInfo
+                        Spacer(minLength: 8)
+                        autoFirmwareActionButtons(needsDownload: needsDownload)
                     }
-
-                    Spacer()
-
-                    HStack(spacing: 6) {
-                        Button {
-                            Task { await t2.checkForLatestBridgeOSFirmware(drivePath: controller.activeDrivePath) }
-                        } label: {
-                            Label(t2.isCheckingFirmware ? "Checking…" : "Check", systemImage: "arrow.triangle.2.circlepath")
-                        }
-                        .controlSize(.small)
-                        .disabled(t2.isCheckingFirmware || t2.isDownloadingFirmware)
-
-                        if needsDownload {
-                            Button {
-                                Task { await t2.downloadLatestAndAutoSelect(drivePath: controller.activeDrivePath) }
-                            } label: {
-                                Label(t2.isDownloadingFirmware ? "Downloading…" : "Download Latest", systemImage: "arrow.down.circle.fill")
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.orange)
-                            .controlSize(.small)
-                            .disabled(t2.isDownloadingFirmware || t2.isCheckingFirmware)
-                        } else {
-                            Button {
-                                Task { await t2.downloadLatestAndAutoSelect(drivePath: controller.activeDrivePath) }
-                            } label: {
-                                Label("Re-Verify", systemImage: "arrow.clockwise.circle")
-                            }
-                            .controlSize(.small)
-                            .disabled(t2.isDownloadingFirmware || t2.isCheckingFirmware)
-                        }
-
-                        Button {
-                            showingImportSheet = true
-                        } label: {
-                            Label("Import", systemImage: "square.and.arrow.down")
-                        }
-                        .controlSize(.small)
-                        .disabled(t2.isDownloadingFirmware)
+                    VStack(alignment: .leading, spacing: 8) {
+                        autoFirmwareHeaderInfo
+                        autoFirmwareActionButtons(needsDownload: needsDownload)
                     }
                 }
 
@@ -489,6 +590,7 @@ struct IntelT2DFURestoreView: View {
                                     }
                                     .disabled(t2.hasRunningJob)
                                     .buttonStyle(.borderless)
+                                    .accessibilityLabel("Delete \(ipsw.fileName)")
                                     .help("Delete BridgeOS IPSW")
                                 }
                                 .padding(.vertical, 2)
@@ -502,64 +604,84 @@ struct IntelT2DFURestoreView: View {
         }
     }
 
+    private var autoFirmwareHeaderInfo: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Text("BridgeOS Firmware")
+                    .font(.headline)
+                if let sel = t2.selectedIPSW {
+                    StatusPill(text: "\(sel.displayLabel) • Ready", icon: "checkmark.seal.fill", tint: .green)
+                } else {
+                    StatusPill(text: "Download Required", icon: "arrow.down.circle", tint: .orange)
+                }
+            }
+
+            if let check = t2.lastFirmwareCheck {
+                Text("\(check.statusSummary) • \(check.feedSourceLabel)")
+                    .font(.caption)
+                    .foregroundStyle(check.updateAvailable ? .orange : .secondary)
+            } else {
+                Text("Auto-selects the newest verified BridgeOS IPSW (~740 MB) in \(controller.activeDrivePath)/ipsw/intel-t2/.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func autoFirmwareActionButtons(needsDownload: Bool) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                Task { await t2.checkForLatestBridgeOSFirmware(drivePath: controller.activeDrivePath) }
+            } label: {
+                Label(t2.isCheckingFirmware ? "Checking…" : "Check", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .controlSize(.small)
+            .disabled(t2.isCheckingFirmware || t2.isDownloadingFirmware)
+
+            if needsDownload {
+                Button {
+                    Task { await t2.downloadLatestAndAutoSelect(drivePath: controller.activeDrivePath) }
+                } label: {
+                    Label(t2.isDownloadingFirmware ? "Downloading…" : "Download Latest", systemImage: "arrow.down.circle.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.small)
+                .disabled(t2.isDownloadingFirmware || t2.isCheckingFirmware)
+            } else {
+                Button {
+                    Task { await t2.downloadLatestAndAutoSelect(drivePath: controller.activeDrivePath) }
+                } label: {
+                    Label("Re-Verify", systemImage: "arrow.clockwise.circle")
+                }
+                .controlSize(.small)
+                .disabled(t2.isDownloadingFirmware || t2.isCheckingFirmware)
+            }
+
+            Button {
+                showingImportSheet = true
+            } label: {
+                Label("Import", systemImage: "square.and.arrow.down")
+            }
+            .controlSize(.small)
+            .disabled(t2.isDownloadingFirmware)
+        }
+    }
+
     // MARK: - Standard User Read-Only BridgeOS Restore Image Card
 
     private var standardUserBridgeOSImageCard: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 8) {
-                            Text("BridgeOS Restore Image (.ipsw)")
-                                .font(.headline)
-                            if let sel = t2.selectedIPSW {
-                                StatusPill(text: "\(sel.displayLabel) • \(sel.formattedSize)", icon: "checkmark.seal.fill", tint: .green)
-                            } else {
-                                StatusPill(text: "No Local BridgeOS IPSW", icon: "arrow.down.circle", tint: .orange)
-                            }
-                        }
-
-                        if let sel = t2.selectedIPSW {
-                            Text("Active firmware for Intel T2 DFU Revive & Erase/Restore: \(sel.fileName)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("No cached BridgeOS IPSW found on the bench drive. Download the latest signed official Apple BridgeOS IPSW (~740 MB) or rescan.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 10) {
+                        standardUserBridgeOSInfo
+                        Spacer(minLength: 8)
+                        standardUserBridgeOSButtons
                     }
-
-                    Spacer()
-
-                    HStack(spacing: 8) {
-                        Button {
-                            Task { await t2.refreshAll(drivePath: controller.activeDrivePath, checkRemoteFeed: false) }
-                        } label: {
-                            Label("Rescan", systemImage: "arrow.clockwise")
-                        }
-                        .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
-                        .disabled(t2.isDownloadingFirmware)
-
-                        if t2.localIPSWs.isEmpty {
-                            Button {
-                                Task { await t2.downloadLatestAndAutoSelect(drivePath: controller.activeDrivePath) }
-                            } label: {
-                                Label(
-                                    t2.isDownloadingFirmware ? "Downloading…" : "Download Official BridgeOS IPSW",
-                                    systemImage: "arrow.down.circle.fill"
-                                )
-                            }
-                            .buttonStyle(BenchPrimaryButtonStyle(tint: .orange, compact: true))
-                            .disabled(t2.isDownloadingFirmware || t2.isCheckingFirmware)
-                        }
-
-                        Button {
-                            controller.selectedSection = .restoreImages
-                        } label: {
-                            Label("All Restore Images", systemImage: "opticaldiscdrive.fill")
-                        }
-                        .buttonStyle(BenchSecondaryButtonStyle(tint: .teal, compact: true))
+                    VStack(alignment: .leading, spacing: 8) {
+                        standardUserBridgeOSInfo
+                        standardUserBridgeOSButtons
                     }
                 }
 
@@ -582,6 +704,7 @@ struct IntelT2DFURestoreView: View {
                             }
                         }
                         .labelsHidden()
+                        .accessibilityLabel("Active BridgeOS IPSW")
                         .controlSize(.small)
                         .frame(maxWidth: 460)
                     }
@@ -591,78 +714,85 @@ struct IntelT2DFURestoreView: View {
         }
     }
 
-    // MARK: - 1-Click VDM + T2 DFU Entry Tools
+    private var standardUserBridgeOSInfo: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Text("BridgeOS Restore Image (.ipsw)")
+                    .font(.headline)
+                if let sel = t2.selectedIPSW {
+                    StatusPill(text: "\(sel.displayLabel) • \(sel.formattedSize)", icon: "checkmark.seal.fill", tint: .green)
+                } else {
+                    StatusPill(text: "No Local BridgeOS IPSW", icon: "arrow.down.circle", tint: .orange)
+                }
+            }
+
+            if let sel = t2.selectedIPSW {
+                Text("Active firmware for Intel T2 DFU Revive & Erase/Restore: \(sel.fileName)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("No cached BridgeOS IPSW found on the bench drive. Download the latest signed official Apple BridgeOS IPSW (~740 MB) or rescan.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var standardUserBridgeOSButtons: some View {
+        HStack(spacing: 8) {
+            Button {
+                Task { await t2.refreshAll(drivePath: controller.activeDrivePath, checkRemoteFeed: false) }
+            } label: {
+                Label("Rescan", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
+            .disabled(t2.isDownloadingFirmware)
+
+            if t2.localIPSWs.isEmpty {
+                Button {
+                    Task { await t2.downloadLatestAndAutoSelect(drivePath: controller.activeDrivePath) }
+                } label: {
+                    Label(
+                        t2.isDownloadingFirmware ? "Downloading…" : "Download Official BridgeOS IPSW",
+                        systemImage: "arrow.down.circle.fill"
+                    )
+                }
+                .buttonStyle(BenchPrimaryButtonStyle(tint: .orange, compact: true))
+                .disabled(t2.isDownloadingFirmware || t2.isCheckingFirmware)
+            }
+
+            Button {
+                controller.selectedSection = .restoreImages
+            } label: {
+                Label("All Restore Images", systemImage: "opticaldiscdrive.fill")
+            }
+            .buttonStyle(BenchSecondaryButtonStyle(tint: .teal, compact: true))
+        }
+    }
+
+    // MARK: - 1-Click VDM + T2 DFU Entry Tools (Responsive Wrapping at 980–1100px)
 
     private var dfuEntryToolsCard: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    if !t2.usbCPorts.isEmpty {
-                        Picker("Host USB-C Port", selection: Bindable(t2).selectedVDMPortRID) {
-                            ForEach(t2.usbCPorts) { port in
-                                Text(port.displayLabel).tag(port.rid)
-                            }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        vdmPrimaryControls
+                        dfuCountdownControl
+                        Spacer(minLength: 6)
+                        dfuSecondaryGuideControls
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            vdmPrimaryControls
+                            Spacer(minLength: 0)
                         }
-                        .labelsHidden()
-                        .frame(maxWidth: 260)
-                    }
-
-                    Button {
-                        Task { await t2.runVDMAction(.enterDFU) }
-                    } label: {
-                        Label(
-                            t2.isRunningVDMAction ? "Triggering…" : "Put T2 into DFU (1-Click)",
-                            systemImage: "bolt.circle.fill"
-                        )
-                    }
-                    .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
-                    .disabled(t2.isRunningVDMAction || t2.readiness?.vdmHelperPath == nil)
-
-                    Button {
-                        Task { await t2.runVDMAction(.rebootTarget) }
-                    } label: {
-                        Label("Restart", systemImage: "restart.circle")
-                    }
-                    .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
-                    .disabled(t2.isRunningVDMAction || t2.readiness?.vdmHelperPath == nil)
-
-                    if t2.dfuCountdownActive {
-                        Text("HOLD 3s: \(t2.dfuCountdownSeconds)")
-                            .font(.subheadline.monospacedDigit().bold())
-                            .foregroundStyle(.orange)
-                        Button("Stop") { t2.stopT2Countdown() }
-                            .buttonStyle(BenchSecondaryButtonStyle(tint: .red, compact: true))
-                    } else if t2.dfuCountdownDetected {
-                        StatusPill(text: "T2 DFU Detected!", icon: "checkmark.circle.fill", tint: .green)
-                    } else {
-                        Button {
-                            t2.startT2LaptopDFUCountdown()
-                        } label: {
-                            Label("3s Timer", systemImage: "timer")
+                        HStack(spacing: 8) {
+                            dfuCountdownControl
+                            Spacer(minLength: 6)
+                            dfuSecondaryGuideControls
                         }
-                        .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
-                        .help("Start 3-second T2 keyboard combo countdown timer")
                     }
-
-                    Spacer()
-
-                    Button {
-                        controller.internetRecoveryRescue.openWizard(origin: .intelT2DFU, app: controller)
-                    } label: {
-                        Label(
-                            controller.internetRecoveryRescue.isActive ? "Active Rescue…" : "Rescue Stuck Mac",
-                            systemImage: "wand.and.stars.inverse"
-                        )
-                    }
-                    .buttonStyle(BenchPrimaryButtonStyle(tint: .pink, compact: true))
-                    .help("Automated Internet Recovery Rescue Wizard (DFU → ECID Lock → TDM Restore)")
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) { showDFUKeyGuide.toggle() }
-                    } label: {
-                        Label(showDFUKeyGuide ? "Hide Guide" : "Key & Port Guide", systemImage: "cable.connector.horizontal")
-                    }
-                    .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
                 }
 
                 if let banner = t2.vdmStatusBanner {
@@ -750,6 +880,81 @@ struct IntelT2DFURestoreView: View {
         }
     }
 
+    @ViewBuilder
+    private var vdmPrimaryControls: some View {
+        if !t2.usbCPorts.isEmpty {
+            Picker("Host USB-C Port", selection: Bindable(t2).selectedVDMPortRID) {
+                ForEach(t2.usbCPorts) { port in
+                    Text(port.displayLabel).tag(port.rid)
+                }
+            }
+            .labelsHidden()
+            .accessibilityLabel("Host USB-C Port")
+            .frame(maxWidth: 240)
+        }
+
+        Button {
+            Task { await t2.runVDMAction(.enterDFU) }
+        } label: {
+            Label(
+                t2.isRunningVDMAction ? "Triggering…" : "Put T2 into DFU (1-Click)",
+                systemImage: "bolt.circle.fill"
+            )
+        }
+        .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
+        .disabled(t2.isRunningVDMAction || t2.readiness?.vdmHelperPath == nil)
+
+        Button {
+            Task { await t2.runVDMAction(.rebootTarget) }
+        } label: {
+            Label("Restart", systemImage: "restart.circle")
+        }
+        .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
+        .disabled(t2.isRunningVDMAction || t2.readiness?.vdmHelperPath == nil)
+    }
+
+    @ViewBuilder
+    private var dfuCountdownControl: some View {
+        if t2.dfuCountdownActive {
+            Text("HOLD 3s: \(t2.dfuCountdownSeconds)")
+                .font(.subheadline.monospacedDigit().bold())
+                .foregroundStyle(.orange)
+            Button("Stop") { t2.stopT2Countdown() }
+                .buttonStyle(BenchSecondaryButtonStyle(tint: .red, compact: true))
+        } else if t2.dfuCountdownDetected {
+            StatusPill(text: "T2 DFU Detected!", icon: "checkmark.circle.fill", tint: .green)
+        } else {
+            Button {
+                t2.startT2LaptopDFUCountdown()
+            } label: {
+                Label("3s Timer", systemImage: "timer")
+            }
+            .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
+            .help("Start 3-second T2 keyboard combo countdown timer")
+        }
+    }
+
+    @ViewBuilder
+    private var dfuSecondaryGuideControls: some View {
+        Button {
+            controller.internetRecoveryRescue.openWizard(origin: .intelT2DFU, app: controller)
+        } label: {
+            Label(
+                controller.internetRecoveryRescue.isActive ? "Active Rescue…" : "Rescue Stuck Mac",
+                systemImage: "wand.and.stars.inverse"
+            )
+        }
+        .buttonStyle(BenchPrimaryButtonStyle(tint: .pink, compact: true))
+        .help("Automated Internet Recovery Rescue Wizard (DFU → ECID Lock → TDM Restore)")
+
+        Button {
+            withAnimation(.easeInOut(duration: 0.16)) { showDFUKeyGuide.toggle() }
+        } label: {
+            Label(showDFUKeyGuide ? "Hide Guide" : "Key & Port Guide", systemImage: "cable.connector.horizontal")
+        }
+        .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
+    }
+
     // MARK: - Connected Intel T2 Macs
 
     private var connectedDevicesCard: some View {
@@ -792,78 +997,19 @@ struct IntelT2DFURestoreView: View {
 
                     ForEach(t2.devices) { device in
                         let isBusy = t2.runningDeviceECIDs.contains(device.ecid)
-                        HStack(spacing: 12) {
-                            Image(systemName: (device.matchedModel?.isLaptop ?? true) ? "laptopcomputer" : "desktopcomputer")
-                                .font(.title2)
-                                .foregroundStyle(device.bootState == .dfu ? .green : .orange)
-                                .frame(width: 36)
-
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(device.displayName)
-                                        .font(.headline)
-                                    Text(device.bootState.rawValue.uppercased())
-                                        .font(.caption2.bold())
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background((device.bootState == .dfu ? Color.green : Color.orange).opacity(0.18))
-                                        .foregroundStyle(device.bootState == .dfu ? .green : .orange)
-                                        .clipShape(Capsule())
-                                    if device.detectedViaNativeUSBOnly {
-                                        Text("USB CPID:8012 Probe")
-                                            .font(.caption2.bold())
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.blue.opacity(0.16))
-                                            .foregroundStyle(.blue)
-                                            .clipShape(Capsule())
-                                    }
-                                }
-                                Text(device.displaySubtitle)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                                if let m = device.matchedModel {
-                                    Text("Latest Compatible macOS for TDM Restore: macOS \(m.latestMacOSName) (\(m.latestMacOSMajor))")
-                                        .font(.caption2)
-                                        .foregroundStyle(.blue)
-                                }
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 12) {
+                                t2DeviceMetadata(device)
+                                Spacer(minLength: 8)
+                                t2DeviceActions(device, isBusy: isBusy)
                             }
-
-                            Spacer()
-
-                            if isBusy {
-                                ProgressView().controlSize(.small)
-                                Text("Running...").font(.caption).foregroundStyle(.secondary)
-                            } else {
-                                let canExecuteDFU = controller.dryRunMode || (
-                                    t2.readiness?.cfgutilPath != nil
-                                    && t2.readiness?.appleConfiguratorAppRunning != true
-                                    && t2.readiness?.tssReachable != false
-                                    && !device.detectedViaNativeUSBOnly
-                                )
-                                Button {
-                                    confirmReviveDevice = device
-                                } label: {
-                                    Label("Revive BridgeOS (Keep Data)", systemImage: "wrench.and.screwdriver.fill")
+                            VStack(alignment: .leading, spacing: 10) {
+                                t2DeviceMetadata(device)
+                                HStack(spacing: 8) {
+                                    t2DeviceActions(device, isBusy: isBusy)
+                                    Spacer()
                                 }
-                                .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
-                                .disabled(!canExecuteDFU)
-
-                                let disableHint: String = {
-                                    if t2.readiness?.cfgutilPath == nil { return "Install Apple Configurator (cfgutil) to run DFU Restore." }
-                                    if t2.readiness?.appleConfiguratorAppRunning == true { return "Quit Apple Configurator GUI above before flashing." }
-                                    if t2.readiness?.tssReachable == false { return "Apple TSS signing server is unreachable (internet required)." }
-                                    if device.detectedViaNativeUSBOnly { return "Waiting for cfgutil USB enumeration — click Refresh T2 or reconnect cable." }
-                                    return "Flash fresh Apple BridgeOS firmware & cryptographically erase internal SSD data."
-                                }()
-                                Button {
-                                    confirmRestoreDevice = device
-                                } label: {
-                                    Label("Erase Data & Restore BridgeOS", systemImage: "arrow.counterclockwise.circle.fill")
-                                }
-                                .buttonStyle(BenchPrimaryButtonStyle(tint: .red, compact: true))
-                                .disabled(!canExecuteDFU)
-                                .help(disableHint)
+                                .padding(.leading, 48)
                             }
                         }
                         .padding(10)
@@ -888,38 +1034,136 @@ struct IntelT2DFURestoreView: View {
         }
     }
 
+    private func t2DeviceMetadata(_ device: IntelT2Device) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: (device.matchedModel?.isLaptop ?? true) ? "laptopcomputer" : "desktopcomputer")
+                .font(.title2)
+                .foregroundStyle(device.bootState == .dfu ? .green : .orange)
+                .frame(width: 36)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(device.displayName)
+                        .font(.headline)
+                    Text(device.bootState.rawValue.uppercased())
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background((device.bootState == .dfu ? Color.green : Color.orange).opacity(0.18))
+                        .foregroundStyle(device.bootState == .dfu ? .green : .orange)
+                        .clipShape(Capsule())
+                    if device.detectedViaNativeUSBOnly {
+                        Text("USB CPID:8012 Probe")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.blue.opacity(0.16))
+                            .foregroundStyle(.blue)
+                            .clipShape(Capsule())
+                    }
+                }
+                Text(device.displaySubtitle)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                if let m = device.matchedModel {
+                    Text("Latest Compatible macOS for TDM Restore: macOS \(m.latestMacOSName) (\(m.latestMacOSMajor))")
+                        .font(.caption2)
+                        .foregroundStyle(.blue)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func t2DeviceActions(_ device: IntelT2Device, isBusy: Bool) -> some View {
+        if isBusy {
+            ProgressView().controlSize(.small)
+            Text("Running...").font(.caption).foregroundStyle(.secondary)
+        } else {
+            let canExecuteDFU = controller.dryRunMode || (
+                t2.readiness?.cfgutilPath != nil
+                && t2.readiness?.appleConfiguratorAppRunning != true
+                && t2.readiness?.tssReachable != false
+                && !device.detectedViaNativeUSBOnly
+            )
+            Button {
+                confirmReviveDevice = device
+            } label: {
+                Label("Revive BridgeOS (Keep Data)", systemImage: "wrench.and.screwdriver.fill")
+            }
+            .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
+            .disabled(!canExecuteDFU)
+
+            let disableHint: String = {
+                if t2.readiness?.cfgutilPath == nil { return "Install Apple Configurator (cfgutil) to run DFU Restore." }
+                if t2.readiness?.appleConfiguratorAppRunning == true { return "Quit Apple Configurator GUI above before flashing." }
+                if t2.readiness?.tssReachable == false { return "Apple TSS signing server is unreachable (internet required)." }
+                if device.detectedViaNativeUSBOnly { return "Waiting for cfgutil USB enumeration — click Refresh T2 or reconnect cable." }
+                return "Flash fresh Apple BridgeOS firmware & cryptographically erase internal SSD data."
+            }()
+            Button {
+                confirmRestoreDevice = device
+            } label: {
+                Label("Erase Data & Restore BridgeOS", systemImage: "arrow.counterclockwise.circle.fill")
+            }
+            .buttonStyle(BenchPrimaryButtonStyle(tint: .red, compact: true))
+            .disabled(!canExecuteDFU)
+            .help(disableHint)
+        }
+    }
+
     // MARK: - Post-DFU TDM Handoff Banner
 
     private func postDFUTDMHandoffCard(model: IntelT2MacModel) -> some View {
         GroupBox {
-            HStack(spacing: 12) {
-                Image(systemName: "checkmark.seal.fill")
-                    .font(.title2)
-                    .foregroundStyle(.green)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("BridgeOS Restored for \(model.marketingName) (\(model.macModelIdentifier) • \(model.aNumber))")
-                        .font(.subheadline.bold())
-                    Text("Next step: Hold 'T' while powering on this T2 Mac to enter Target Disk Mode. Its exact model & macOS \(model.latestMacOSName) DMG are already queued in Intel TDM Restore!")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    handoffInfo(model: model)
+                    Spacer(minLength: 8)
+                    handoffButtons
                 }
-                Spacer()
-                Button("Dismiss") {
-                    t2.dismissHandoffBanner()
+                VStack(alignment: .leading, spacing: 8) {
+                    handoffInfo(model: model)
+                    HStack(spacing: 8) {
+                        handoffButtons
+                        Spacer()
+                    }
                 }
-                .buttonStyle(.borderless)
-                .font(.caption)
-
-                Button {
-                    controller.selectedSection = .tdmRestore
-                } label: {
-                    Label("Open Intel TDM Restore →", systemImage: "arrow.right.circle.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.green)
             }
             .padding(6)
         }
+    }
+
+    private func handoffInfo(model: IntelT2MacModel) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "checkmark.seal.fill")
+                .font(.title2)
+                .foregroundStyle(.green)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("BridgeOS Restored for \(model.marketingName) (\(model.macModelIdentifier) • \(model.aNumber))")
+                    .font(.subheadline.bold())
+                Text("Next step: Hold 'T' while powering on this T2 Mac to enter Target Disk Mode. Its exact model & macOS \(model.latestMacOSName) DMG are already queued in Intel TDM Restore!")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var handoffButtons: some View {
+        Button("Dismiss") {
+            t2.dismissHandoffBanner()
+        }
+        .buttonStyle(.borderless)
+        .font(.caption)
+
+        Button {
+            controller.selectedSection = .tdmRestore
+        } label: {
+            Label("Open Intel TDM Restore →", systemImage: "arrow.right.circle.fill")
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(.green)
     }
 
     // MARK: - Live Jobs & Console

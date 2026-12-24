@@ -83,11 +83,7 @@ nonisolated struct LibrarySyncService: Sendable {
                 }
                 do {
                     try fm.copyItem(at: sourceBundle, to: staged)
-                    if fm.fileExists(atPath: appsDest.path) {
-                        _ = try fm.replaceItemAt(appsDest, withItemAt: staged)
-                    } else {
-                        try fm.moveItem(at: staged, to: appsDest)
-                    }
+                    try AuditAndSyncService.replaceOrMoveItem(at: appsDest, with: staged, using: fm)
                     // Preserve macOS codesign seal when the copied bundle is signed.
                     let signCheck = Process()
                     signCheck.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
@@ -657,51 +653,51 @@ nonisolated struct LibrarySyncService: Sendable {
     // MARK: - Deduplicated Append-Only Audit History CSV Merge
 
     nonisolated static func mergeAuditHistoryCSV(hostRoot: URL, driveRoot: URL) -> Int {
-        let hostCSV = hostRoot.appendingPathComponent("logs/restore_history.csv")
-        let driveCSV = driveRoot.appendingPathComponent("logs/restore_history.csv")
+        let hostCSV = hostRoot.appendingPathComponent("logs/restore_history.csv").standardizedFileURL
+        let driveCSV = driveRoot.appendingPathComponent("logs/restore_history.csv").standardizedFileURL
 
-        let hostEntries = (try? String(contentsOf: hostCSV, encoding: .utf8)).map(AuditAndSyncService.parseAuditCSV) ?? []
-        let driveEntries = (try? String(contentsOf: driveCSV, encoding: .utf8)).map(AuditAndSyncService.parseAuditCSV) ?? []
+        let performLockedMerge: () -> Int = {
+            let hostEntries = (try? String(contentsOf: hostCSV, encoding: .utf8)).map(AuditAndSyncService.parseAuditCSV) ?? []
+            let driveEntries = (try? String(contentsOf: driveCSV, encoding: .utf8)).map(AuditAndSyncService.parseAuditCSV) ?? []
 
-        guard !hostEntries.isEmpty || !driveEntries.isEmpty else { return 0 }
+            guard !hostEntries.isEmpty || !driveEntries.isEmpty else { return 0 }
 
-        func key(_ e: AuditLogEntry) -> String {
-            "\(e.timestamp)|\(e.mode)|\(e.serial)|\(e.modelID)|\(e.image)|\(e.status)|\(e.durationSeconds)"
-        }
-
-        // Preserve chronological order (parseAuditCSV reverses to newest-first, so reverse back)
-        let hostChron = Array(hostEntries.reversed())
-        let driveChron = Array(driveEntries.reversed())
-        let hostKeys = Set(hostChron.map(key))
-        let driveKeys = Set(driveChron.map(key))
-
-        var merged: [AuditLogEntry] = []
-        var seen = Set<String>()
-        for entry in hostChron + driveChron {
-            let k = key(entry)
-            if seen.insert(k).inserted {
-                merged.append(entry)
+            func key(_ e: AuditLogEntry) -> String {
+                "\(e.timestamp)|\(e.mode)|\(e.serial)|\(e.modelID)|\(e.image)|\(e.status)|\(e.durationSeconds)"
             }
-        }
-        let isoParser = ISO8601DateFormatter()
-        let isoFrac = ISO8601DateFormatter()
-        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        func parsedDate(_ ts: String) -> Date? {
-            isoFrac.date(from: ts) ?? isoParser.date(from: ts)
-        }
-        merged.sort { lhs, rhs in
-            if let ld = parsedDate(lhs.timestamp), let rd = parsedDate(rhs.timestamp), ld != rd {
-                return ld < rd
+
+            // Preserve chronological order (parseAuditCSV reverses to newest-first, so reverse back)
+            let hostChron = Array(hostEntries.reversed())
+            let driveChron = Array(driveEntries.reversed())
+            let hostKeys = Set(hostChron.map(key))
+            let driveKeys = Set(driveChron.map(key))
+
+            var merged: [AuditLogEntry] = []
+            var seen = Set<String>()
+            for entry in hostChron + driveChron {
+                let k = key(entry)
+                if seen.insert(k).inserted {
+                    merged.append(entry)
+                }
             }
-            return lhs.timestamp < rhs.timestamp
-        }
+            let isoParser = ISO8601DateFormatter()
+            let isoFrac = ISO8601DateFormatter()
+            isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            func parsedDate(_ ts: String) -> Date? {
+                isoFrac.date(from: ts) ?? isoParser.date(from: ts)
+            }
+            merged.sort { lhs, rhs in
+                if let ld = parsedDate(lhs.timestamp), let rd = parsedDate(rhs.timestamp), ld != rd {
+                    return ld < rd
+                }
+                return lhs.timestamp < rhs.timestamp
+            }
 
-        let newForHost = merged.filter { !hostKeys.contains(key($0)) }.count
-        let newForDrive = merged.filter { !driveKeys.contains(key($0)) }.count
-        guard newForHost > 0 || newForDrive > 0 else { return 0 }
+            let newForHost = merged.filter { !hostKeys.contains(key($0)) }.count
+            let newForDrive = merged.filter { !driveKeys.contains(key($0)) }.count
+            guard newForHost > 0 || newForDrive > 0 else { return 0 }
 
-        let csvText = AuditAndSyncService.formatAuditCSV(entries: merged)
-        AuditAndSyncService.csvAppendLock.withLock {
+            let csvText = AuditAndSyncService.formatAuditCSV(entries: merged)
             for targetCSV in [hostCSV, driveCSV] {
                 do {
                     try FileManager.default.createDirectory(at: targetCSV.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -710,8 +706,18 @@ nonisolated struct LibrarySyncService: Sendable {
                     // Non-fatal if one side is read-only
                 }
             }
+            return newForHost + newForDrive
         }
-        return newForHost + newForDrive
+
+        // Acquire cross-process POSIX locks in canonical path order so concurrent writers cannot
+        // race or deadlock during two-way audit merge.
+        if hostCSV.path == driveCSV.path {
+            return AuditAndSyncService.withAuditFileLock(csvURL: hostCSV, exclusive: true, performLockedMerge)
+        }
+        let ordered = [hostCSV, driveCSV].sorted { $0.path < $1.path }
+        return AuditAndSyncService.withAuditFileLock(csvURL: ordered[0], exclusive: true) {
+            AuditAndSyncService.withAuditFileLock(csvURL: ordered[1], exclusive: true, performLockedMerge)
+        }
     }
 
     // MARK: - Master Bench Drive Auto-Sizer & TSV Plan Generator
@@ -1091,47 +1097,47 @@ nonisolated struct LibrarySyncService: Sendable {
         }
 
         do {
-            let reader = try FileHandle(forReadingFrom: sourceURL)
-            let writer = try FileHandle(forWritingTo: tempURL)
-            defer {
-                try? reader.close()
-                try? writer.close()
+            do {
+                let reader = try FileHandle(forReadingFrom: sourceURL)
+                let writer = try FileHandle(forWritingTo: tempURL)
+                defer {
+                    try? reader.close()
+                    try? writer.close()
+                }
+
+                let bufferSize = 4 * 1024 * 1024 // 4 MB streamed chunks
+                var written: Int64 = 0
+                while true {
+                    if isCancelled() {
+                        throw CancellationError()
+                    }
+                    let data = try autoreleasepool { () -> Data? in
+                        try reader.read(upToCount: bufferSize)
+                    }
+                    guard let chunk = data, !chunk.isEmpty else { break }
+                    try writer.write(contentsOf: chunk)
+                    written += Int64(chunk.count)
+                    onBytes(written)
+                }
+                try writer.synchronize()
+
+                if expectedSize > 0 && written != expectedSize {
+                    throw NSError(domain: "YesRestoreBackup", code: 21, userInfo: [
+                        NSLocalizedDescriptionKey: "Short copy for \(sourceURL.lastPathComponent): wrote \(written) of \(expectedSize) bytes."
+                    ])
+                }
             }
 
-            let bufferSize = 4 * 1024 * 1024 // 4 MB streamed chunks
-            var written: Int64 = 0
-            while true {
-                if isCancelled() {
-                    throw CancellationError()
-                }
-                let data = try autoreleasepool { () -> Data? in
-                    try reader.read(upToCount: bufferSize)
-                }
-                guard let chunk = data, !chunk.isEmpty else { break }
-                try writer.write(contentsOf: chunk)
-                written += Int64(chunk.count)
-                onBytes(written)
+            if let modDate = srcVals.contentModificationDate {
+                try? fm.setAttributes([.modificationDate: modDate], ofItemAtPath: tempURL.path)
             }
-            try writer.synchronize()
 
-            if expectedSize > 0 && written != expectedSize {
-                throw NSError(domain: "YesRestoreBackup", code: 21, userInfo: [
-                    NSLocalizedDescriptionKey: "Short copy for \(sourceURL.lastPathComponent): wrote \(written) of \(expectedSize) bytes."
-                ])
-            }
+            try AuditAndSyncService.replaceOrMoveItem(at: destURL, with: tempURL, using: fm)
         } catch {
-            try? fm.removeItem(at: tempURL)
+            if fm.fileExists(atPath: tempURL.path) {
+                try? fm.removeItem(at: tempURL)
+            }
             throw error
-        }
-
-        if let modDate = srcVals.contentModificationDate {
-            try? fm.setAttributes([.modificationDate: modDate], ofItemAtPath: tempURL.path)
-        }
-
-        if fm.fileExists(atPath: destURL.path) {
-            _ = try fm.replaceItemAt(destURL, withItemAt: tempURL)
-        } else {
-            try fm.moveItem(at: tempURL, to: destURL)
         }
     }
 
@@ -1152,13 +1158,11 @@ nonisolated struct LibrarySyncService: Sendable {
                 try? fm.removeItem(at: tempURL)
                 throw CancellationError()
             }
-            if fm.fileExists(atPath: destURL.path) {
-                _ = try fm.replaceItemAt(destURL, withItemAt: tempURL)
-            } else {
-                try fm.moveItem(at: tempURL, to: destURL)
-            }
+            try AuditAndSyncService.replaceOrMoveItem(at: destURL, with: tempURL, using: fm)
         } catch {
-            try? fm.removeItem(at: tempURL)
+            if fm.fileExists(atPath: tempURL.path) {
+                try? fm.removeItem(at: tempURL)
+            }
             throw error
         }
     }
@@ -1268,9 +1272,18 @@ nonisolated struct LibrarySyncService: Sendable {
     }
 
     nonisolated static func suffixedFileName(_ fileName: String, suffix: String) -> String {
-        let url = URL(fileURLWithPath: fileName)
-        let ext = url.pathExtension
-        let stem = url.deletingPathExtension().lastPathComponent
-        return ext.isEmpty ? "\(stem)\(suffix)" : "\(stem)\(suffix).\(ext)"
+        let nsPath = fileName as NSString
+        let parentDir = nsPath.deletingLastPathComponent
+        let baseNS = nsPath.lastPathComponent as NSString
+        let ext = baseNS.pathExtension
+        let stem = baseNS.deletingPathExtension
+        let suffixedBase = ext.isEmpty ? "\(stem)\(suffix)" : "\(stem)\(suffix).\(ext)"
+        if parentDir.isEmpty || parentDir == "." {
+            return suffixedBase
+        }
+        if parentDir == "/" {
+            return "/\(suffixedBase)"
+        }
+        return "\(parentDir)/\(suffixedBase)"
     }
 }

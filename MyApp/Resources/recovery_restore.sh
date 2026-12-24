@@ -13,7 +13,7 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.9.0"
+ENGINE_VERSION="3.0.0"
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
 
 detect_default_drive() {
@@ -35,6 +35,88 @@ detect_default_drive() {
 DRIVE_ROOT="$(detect_default_drive)"
 DRY_RUN=0
 AUTO_YES=0
+AUDIT_OPERATOR="${AUDIT_OPERATOR:-${YES_RESTORE_OPERATOR:-}}"
+
+# Pure Bash 3.2 cleanup tracking (newline-delimited lists avoid set -u empty-array issues)
+CLEANUP_DONE=0
+CLEANUP_MOUNTED_VOLS=""
+CLEANUP_ATTACHED_DISKS=""
+CLEANUP_FILES=""
+
+_cleanup_list_add() {
+    local cur="$1"
+    local item="$2"
+    [ -n "$item" ] || { printf '%s' "$cur"; return 0; }
+    if [ -z "$cur" ]; then
+        printf '%s' "$item"
+    else
+        printf '%s
+%s' "$cur" "$item"
+    fi
+}
+
+_cleanup_list_remove() {
+    local cur="$1"
+    local target="$2"
+    local out="" line=""
+    [ -n "$cur" ] || return 0
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        if [ "$line" != "$target" ]; then
+            if [ -z "$out" ]; then
+                out="$line"
+            else
+                out="${out}
+${line}"
+            fi
+        fi
+    done <<EOF
+$cur
+EOF
+    printf '%s' "$out"
+}
+
+register_cleanup_vol() { CLEANUP_MOUNTED_VOLS="$(_cleanup_list_add "$CLEANUP_MOUNTED_VOLS" "$1")"; }
+unregister_cleanup_vol() { CLEANUP_MOUNTED_VOLS="$(_cleanup_list_remove "$CLEANUP_MOUNTED_VOLS" "$1")"; }
+register_cleanup_disk() { CLEANUP_ATTACHED_DISKS="$(_cleanup_list_add "$CLEANUP_ATTACHED_DISKS" "$1")"; }
+unregister_cleanup_disk() { CLEANUP_ATTACHED_DISKS="$(_cleanup_list_remove "$CLEANUP_ATTACHED_DISKS" "$1")"; }
+register_cleanup_file() { CLEANUP_FILES="$(_cleanup_list_add "$CLEANUP_FILES" "$1")"; }
+unregister_cleanup_file() { CLEANUP_FILES="$(_cleanup_list_remove "$CLEANUP_FILES" "$1")"; }
+
+cleanup_all() {
+    if [ "$CLEANUP_DONE" -eq 1 ]; then
+        return 0
+    fi
+    CLEANUP_DONE=1
+    local item=""
+    if [ -n "$CLEANUP_MOUNTED_VOLS" ]; then
+        while IFS= read -r item; do
+            [ -n "$item" ] || continue
+            /usr/sbin/diskutil unmount "$item" >/dev/null 2>&1 || /usr/sbin/diskutil unmount force "$item" >/dev/null 2>&1 || true
+        done <<EOF
+$CLEANUP_MOUNTED_VOLS
+EOF
+    fi
+    if [ -n "$CLEANUP_ATTACHED_DISKS" ]; then
+        while IFS= read -r item; do
+            [ -n "$item" ] || continue
+            /usr/bin/hdiutil detach "$item" -force >/dev/null 2>&1 || true
+        done <<EOF
+$CLEANUP_ATTACHED_DISKS
+EOF
+    fi
+    if [ -n "$CLEANUP_FILES" ]; then
+        while IFS= read -r item; do
+            [ -n "$item" ] || continue
+            [ -e "$item" ] && /bin/rm -rf -- "$item" >/dev/null 2>&1 || true
+        done <<EOF
+$CLEANUP_FILES
+EOF
+    fi
+}
+trap cleanup_all EXIT
+trap 'cleanup_all; exit 130' INT
+trap 'cleanup_all; exit 143' TERM
 
 banner() {
     echo "======================================================================"
@@ -114,16 +196,21 @@ get_backing_whole_disks() {
         if [ -z "$phys_store" ]; then
             phys_store="$(/usr/sbin/diskutil list "/dev/$whole" 2>/dev/null | /usr/bin/awk '/Physical Store/{print $NF}')"
         fi
-        local ps
-        for ps in $phys_store; do
-            phys_base="$(whole_disk_node "$ps")"
-            if [ -n "$phys_base" ]; then
-                case " $result " in
-                    *" $phys_base "*) ;;
-                    *) result="$result $phys_base" ;;
-                esac
-            fi
-        done
+        local ps=""
+        if [ -n "$phys_store" ]; then
+            while IFS= read -r ps; do
+                [ -n "$ps" ] || continue
+                phys_base="$(whole_disk_node "$ps")"
+                if [ -n "$phys_base" ]; then
+                    case " $result " in
+                        *" $phys_base "*) ;;
+                        *) result="$result $phys_base" ;;
+                    esac
+                fi
+            done <<EOF
+$phys_store
+EOF
+        fi
     fi
     echo "$result"
 }
@@ -132,11 +219,22 @@ disk_matches_any() {
     local needle
     needle="$(whole_disk_node "$1")"
     shift
-    local item
-    for item in $@; do
-        if [ -n "$needle" ] && [ "$needle" = "$(whole_disk_node "$item")" ]; then
-            return 0
-        fi
+    [ -n "$needle" ] || return 1
+    local arg item old_ifs
+    for arg in "$@"; do
+        old_ifs="$IFS"
+        IFS=' 	
+'
+        set -f
+        for item in $arg; do
+            set +f
+            IFS="$old_ifs"
+            if [ -n "$item" ] && [ "$needle" = "$(whole_disk_node "$item")" ]; then
+                return 0
+            fi
+        done
+        set +f
+        IFS="$old_ifs"
     done
     return 1
 }
@@ -253,10 +351,19 @@ resolve_image_for_model() {
     fi
 
     # Priority 2: Legacy filename hints from intel_models.tsv (enforce x86_64 + OS ceiling guard)
-    local old_ifs="$IFS"
-    IFS=','
-    for hint in $hints; do
-        IFS="$old_ifs"
+    local hints_rem="$hints" hint=""
+    while [ -n "$hints_rem" ]; do
+        case "$hints_rem" in
+            *,*)
+                hint="${hints_rem%%,*}"
+                hints_rem="${hints_rem#*,}"
+                ;;
+            *)
+                hint="$hints_rem"
+                hints_rem=""
+                ;;
+        esac
+        [ -n "$hint" ] || continue
         if [ -f "$imgs_dir/$hint" ] && is_dmg_intel_compatible "$imgs_dir/$hint"; then
             local h_man="${imgs_dir}/${hint%.dmg}.json"
             local h_maj=""
@@ -270,7 +377,6 @@ resolve_image_for_model() {
             return 0
         fi
     done
-    IFS="$old_ifs"
 
     # Priority 3: Case-insensitive OS name match (normalized spaces/underscores/hyphens + OS ceiling guard)
     local os_compact
@@ -362,18 +468,26 @@ append_audit_log() {
     local status="$5"
     local notes="$6"
 
+    if [ -n "${AUDIT_OPERATOR:-}" ]; then
+        case "$notes" in
+            *Operator=*) ;;
+            "") notes="Operator=${AUDIT_OPERATOR}" ;;
+            *)  notes="${notes} | Operator=${AUDIT_OPERATOR}" ;;
+        esac
+    fi
+
     local logs_dir="$drive/logs"
     local csv="$logs_dir/restore_history.csv"
+    local lock_dir="$logs_dir/.restore_history.lock.d"
     if [ "$DRY_RUN" -eq 1 ]; then
         return 0
     fi
     /bin/mkdir -p "$logs_dir" >/dev/null 2>&1 || return 0
-    if [ ! -f "$csv" ]; then
-        echo "Timestamp,Mode,Serial,ModelID,ModelName,CPU,RAM_GB,SSD,SMART,BatteryCycles,Image,OSLabel,DurationSeconds,Status,Notes" > "$csv" 2>/dev/null || return 0
-    fi
-    local ts
+
+    local ts csv_header csv_row
     ts="$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')"
-    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+    csv_header="Timestamp,Mode,Serial,ModelID,ModelName,CPU,RAM_GB,SSD,SMART,BatteryCycles,Image,OSLabel,DurationSeconds,Status,Notes"
+    csv_row="$(printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s' \
         "$(csv_escape "$ts")" \
         "$(csv_escape "$mode")" \
         "$(csv_escape "$serial")" \
@@ -388,7 +502,33 @@ append_audit_log() {
         "$(csv_escape "$os_label")" \
         "$(csv_escape "$duration")" \
         "$(csv_escape "$status")" \
-        "$(csv_escape "$notes")" >> "$csv" 2>/dev/null || true
+        "$(csv_escape "$notes")")"
+
+    local got_lock=0 attempt=0 now_s lock_mtime
+    while [ "$attempt" -lt 50 ]; do
+        if /bin/mkdir "$lock_dir" 2>/dev/null; then
+            got_lock=1
+            break
+        fi
+        # Recover stale lock older than 30 seconds
+        now_s="$(/bin/date +%s 2>/dev/null || echo 0)"
+        lock_mtime="$(/usr/bin/stat -f%m "$lock_dir" 2>/dev/null || echo "$now_s")"
+        if [ "$now_s" -gt 0 ] 2>/dev/null && [ $(( now_s - lock_mtime )) -ge 30 ] 2>/dev/null; then
+            /bin/rmdir "$lock_dir" 2>/dev/null || true
+            continue
+        fi
+        /bin/sleep 0.1 2>/dev/null || /bin/sleep 1
+        attempt=$(( attempt + 1 ))
+    done
+
+    if [ ! -f "$csv" ] || [ ! -s "$csv" ]; then
+        printf '%s\n' "$csv_header" > "$csv" 2>/dev/null || true
+    fi
+    printf '%s\n' "$csv_row" >> "$csv" 2>/dev/null || true
+
+    if [ "$got_lock" -eq 1 ]; then
+        /bin/rmdir "$lock_dir" 2>/dev/null || true
+    fi
 }
 
 # Pure Bash 3.2 guard for macOS 26/27 Apple Silicon hosts where APFSContainerEFIEmbed returns
@@ -444,11 +584,9 @@ verify_asr_efi_embed_only_failure() {
     local sys_vol="" sys_name="" sys_bytes=0
     local data_vol="" data_name="" data_bytes=0
     local preboot_vol="" preboot_bytes=0
-    local old_ifs="$IFS"
-    IFS='
-'
     local entry role vol name bytes
-    for entry in $summary; do
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
         role="$(echo "$entry" | /usr/bin/awk -F'|' '{print $1}')"
         vol="$(echo "$entry" | /usr/bin/awk -F'|' '{print $2}')"
         name="$(echo "$entry" | /usr/bin/awk -F'|' '{print $3}')"
@@ -462,8 +600,9 @@ verify_asr_efi_embed_only_failure() {
                     sys_vol="$vol"; sys_name="$name"; sys_bytes="${bytes:-0}"
                 fi ;;
         esac
-    done
-    IFS="$old_ifs"
+    done <<EOF
+$summary
+EOF
 
     [ -n "$sys_vol" ] || return 1
     [ "$sys_bytes" -ge 500000000 ] 2>/dev/null || return 1
@@ -487,13 +626,17 @@ verify_asr_efi_embed_only_failure() {
         local phys_store
         phys_store="$(/usr/sbin/diskutil apfs list "/dev/$post_synth" 2>/dev/null | /usr/bin/awk '/APFS Physical Store Disk:/ { for (i=1;i<=NF;i++) if ($i ~ /^disk[0-9]+s[0-9]+$/) { print $i; exit } }' || true)"
         if [ -n "$phys_store" ]; then
-            local tmp_efi="/tmp/yes_rec_apfs_$$.efi"
+            local tmp_efi
+            tmp_efi="$(/usr/bin/mktemp /tmp/yes_rec_apfs_XXXXXX)"
+            register_cleanup_file "$tmp_efi"
             local has_efi=0
             local sys_mnt="" sys_was_mounted=1
             sys_mnt="$(/usr/sbin/diskutil info "/dev/$sys_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
             if [ -z "$sys_mnt" ]; then
                 sys_was_mounted=0
-                /usr/sbin/diskutil mount readOnly "/dev/$sys_vol" >/dev/null 2>&1 || true
+                if /usr/sbin/diskutil mount readOnly "/dev/$sys_vol" >/dev/null 2>&1; then
+                    register_cleanup_vol "/dev/$sys_vol"
+                fi
                 sys_mnt="$(/usr/sbin/diskutil info "/dev/$sys_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
             fi
             if [ -n "$sys_mnt" ] && [ -f "$sys_mnt/usr/standalone/i386/apfs.efi" ]; then
@@ -501,6 +644,7 @@ verify_asr_efi_embed_only_failure() {
             fi
             if [ "$sys_was_mounted" -eq 0 ]; then
                 /usr/sbin/diskutil unmount "/dev/$sys_vol" >/dev/null 2>&1 || true
+                unregister_cleanup_vol "/dev/$sys_vol"
             fi
             if [ "$has_efi" -eq 0 ] && [ -f "/usr/standalone/i386/apfs.efi" ]; then
                 /bin/cp -f "/usr/standalone/i386/apfs.efi" "$tmp_efi" 2>/dev/null && has_efi=1
@@ -512,8 +656,9 @@ verify_asr_efi_embed_only_failure() {
                 if "$embed_tool" --device "/dev/r$phys_store" --efi "$tmp_efi" >/dev/null 2>&1; then
                     emit_info "Embedded APFS EFI Jumpstart driver (apfs.efi) onto /dev/r$phys_store via yes-apfs-efi-embed."
                 fi
-                /bin/rm -f "$tmp_efi" 2>/dev/null || true
             fi
+            /bin/rm -f -- "$tmp_efi" 2>/dev/null || true
+            unregister_cleanup_file "$tmp_efi"
         fi
     fi
     return 0
@@ -523,21 +668,23 @@ run_asr_with_efi_guard() {
     local target_disk="$1"
     shift
     local log_file
-    log_file="$(/usr/bin/mktemp /tmp/yes_restore_rec_asr_XXXXXX.log 2>/dev/null || echo "/tmp/yes_restore_rec_asr_$$.log")"
+    log_file="$(/usr/bin/mktemp /tmp/yes_restore_rec_asr_XXXXXX)"
+    register_cleanup_file "$log_file"
     : > "$log_file"
-    set +e
     /usr/sbin/asr "$@" 2>&1 | /usr/bin/tee "$log_file"
     local asr_rc="${PIPESTATUS[0]}"
-    set -e
     if [ "$asr_rc" -eq 0 ]; then
-        /bin/rm -f "$log_file" >/dev/null 2>&1 || true
+        /bin/rm -f -- "$log_file" >/dev/null 2>&1 || true
+        unregister_cleanup_file "$log_file"
         return 0
     fi
     if verify_asr_efi_embed_only_failure "$target_disk" "$log_file"; then
-        /bin/rm -f "$log_file" >/dev/null 2>&1 || true
+        /bin/rm -f -- "$log_file" >/dev/null 2>&1 || true
+        unregister_cleanup_file "$log_file"
         return 0
     fi
-    /bin/rm -f "$log_file" >/dev/null 2>&1 || true
+    /bin/rm -f -- "$log_file" >/dev/null 2>&1 || true
+    unregister_cleanup_file "$log_file"
     return 1
 }
 
@@ -609,6 +756,9 @@ cmd_restore() {
             --target|--disk)
                 if [ $# -lt 2 ]; then emit_error "Missing value for $1"; exit 1; fi
                 override_target="$2"; shift 2 ;;
+            --operator)
+                if [ $# -lt 2 ]; then emit_error "Missing value for --operator"; exit 1; fi
+                AUDIT_OPERATOR="$2"; shift 2 ;;
             --yes|-y) AUTO_YES=1; shift ;;
             --dry-run) DRY_RUN=1; shift ;;
             *) emit_error "Unknown restore option: $1"; exit 1 ;;
@@ -649,9 +799,16 @@ cmd_restore() {
     esac
     target_disk="$(whole_disk_node "$target_disk")"
 
+    local root_boot_disks
+    root_boot_disks="$(get_backing_whole_disks "/")"
+    if [ -n "$root_boot_disks" ] && disk_matches_any "$target_disk" "$root_boot_disks"; then
+        emit_error "SAFETY BLOCK: Target disk $target_disk is the active host macOS boot disk (/)!"
+        exit 1
+    fi
+
     local drive_disks
     drive_disks="$(get_backing_whole_disks "$drive")"
-    if [ -n "$drive_disks" ] && disk_matches_any "$target_disk" $drive_disks; then
+    if [ -n "$drive_disks" ] && disk_matches_any "$target_disk" "$drive_disks"; then
         emit_error "SAFETY BLOCK: Target disk $target_disk is the imaging drive ($drive)!"
         exit 1
     fi
@@ -735,11 +892,17 @@ cmd_restore() {
     /usr/sbin/diskutil unmountDisk force "$target_disk" >/dev/null 2>&1 || true
     if ! /usr/sbin/diskutil eraseDisk APFS "$vol_label" GPT "$target_disk"; then
         emit_warn "Initial APFS erase reported locked/busy container; deleting all APFS containers and retrying..."
-        local locked_synth
-        for locked_synth in $(resolve_all_synthesized_apfs_containers "$target_disk"); do
-            /usr/sbin/diskutil unmountDisk force "/dev/$locked_synth" >/dev/null 2>&1 || true
-            /usr/sbin/diskutil apfs deleteContainer "/dev/$locked_synth" >/dev/null 2>&1 || true
-        done
+        local locked_synths locked_synth=""
+        locked_synths="$(resolve_all_synthesized_apfs_containers "$target_disk")"
+        if [ -n "$locked_synths" ]; then
+            while IFS= read -r locked_synth; do
+                [ -n "$locked_synth" ] || continue
+                /usr/sbin/diskutil unmountDisk force "/dev/$locked_synth" >/dev/null 2>&1 || true
+                /usr/sbin/diskutil apfs deleteContainer "/dev/$locked_synth" >/dev/null 2>&1 || true
+            done <<EOF
+$locked_synths
+EOF
+        fi
         /usr/sbin/diskutil unmountDisk force "$target_disk" >/dev/null 2>&1 || true
         /usr/sbin/diskutil zeroDisk short "$target_disk" >/dev/null 2>&1 || true
         if ! /usr/sbin/diskutil eraseDisk APFS "$vol_label" GPT "$target_disk"; then
@@ -790,7 +953,10 @@ cmd_restore() {
     # Fallback for raw UDRW / CRawDiskImage / busy APFS containers: attach with non-destructive -shadow (or -readonly) and block-clone GPT+APFS + expand
     if [ "$restore_ok" -ne 1 ]; then
         emit_warn "Direct asr failed (possible UDRW raw disk image or APFS Resource busy); attaching $dmg_name for fallback restore..."
-        local shadow_file="/tmp/yes_restore_rec_shadow_$$.shadow"
+        local shadow_dir shadow_file
+        shadow_dir="$(/usr/bin/mktemp -d /tmp/yes_restore_rec_shadow_XXXXXX)"
+        register_cleanup_file "$shadow_dir"
+        shadow_file="$shadow_dir/overlay.shadow"
         local attach_out phys_dev synth_dev phys_apfs_slice
         attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -noverify -nobrowse -shadow "$shadow_file" -nomount 2>&1 || true)"
         if ! echo "$attach_out" | /usr/bin/grep -q "^/dev/disk[0-9]"; then
@@ -800,6 +966,9 @@ cmd_restore() {
         phys_apfs_slice="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+s[0-9]+[[:space:]]+Apple_APFS/{print $1; f=1}')"
         if [ -z "$phys_dev" ] && [ -n "$phys_apfs_slice" ]; then
             phys_dev="$(whole_disk_node "$phys_apfs_slice")"
+        fi
+        if [ -n "$phys_dev" ]; then
+            register_cleanup_disk "$phys_dev"
         fi
         synth_dev="$(echo "$attach_out" | /usr/bin/awk '!f && /^\/dev\/disk[0-9]+[[:space:]]+EF57347C/{sub(/^\/dev\//, "", $1); print $1; f=1}')"
         if [ -z "$synth_dev" ] && [ -n "$phys_dev" ]; then
@@ -818,11 +987,17 @@ cmd_restore() {
                     emit_info "Cloning attached GPT+APFS image $phys_dev -> $target_disk and expanding APFS container..."
                     [ -n "$synth_dev" ] && /usr/sbin/diskutil unmountDisk force "/dev/$synth_dev" >/dev/null 2>&1 || true
                     /usr/sbin/diskutil unmountDisk force "$phys_dev" >/dev/null 2>&1 || true
-                    local lc
-                    for lc in $(resolve_all_synthesized_apfs_containers "$target_disk"); do
-                        /usr/sbin/diskutil unmountDisk force "/dev/$lc" >/dev/null 2>&1 || true
-                        /usr/sbin/diskutil apfs deleteContainer "/dev/$lc" >/dev/null 2>&1 || true
-                    done
+                    local lc_list lc=""
+                    lc_list="$(resolve_all_synthesized_apfs_containers "$target_disk")"
+                    if [ -n "$lc_list" ]; then
+                        while IFS= read -r lc; do
+                            [ -n "$lc" ] || continue
+                            /usr/sbin/diskutil unmountDisk force "/dev/$lc" >/dev/null 2>&1 || true
+                            /usr/sbin/diskutil apfs deleteContainer "/dev/$lc" >/dev/null 2>&1 || true
+                        done <<EOF
+$lc_list
+EOF
+                    fi
                     /usr/sbin/diskutil unmountDisk force "$target_disk" >/dev/null 2>&1 || true
                     /bin/sleep 1
 
@@ -830,6 +1005,7 @@ cmd_restore() {
                     local target_id="${target_disk#/dev/}"
                     if /bin/dd if="/dev/r${phys_id}" of="/dev/r${target_id}" bs=4m; then
                         /usr/bin/hdiutil detach "$phys_dev" -force >/dev/null 2>&1 || true
+                        unregister_cleanup_disk "$phys_dev"
                         /usr/sbin/diskutil unmountDisk force "$target_disk" >/dev/null 2>&1 || true
                         /bin/sleep 2
                         echo y | /usr/sbin/diskutil repairDisk "$target_disk" >/dev/null 2>&1 || true
@@ -837,24 +1013,38 @@ cmd_restore() {
                         local target_apfs_slice=""
                         target_apfs_slice="$(/usr/sbin/diskutil list "$target_disk" 2>/dev/null | /usr/bin/awk '/Apple_APFS/{print $NF; exit}')"
                         if [ -n "$target_apfs_slice" ]; then
-                            /usr/sbin/diskutil apfs resizeContainer "/dev/$target_apfs_slice" 0 || true
+                            if /usr/sbin/diskutil apfs resizeContainer "/dev/$target_apfs_slice" 0; then
+                                emit_info "APFS container expanded cleanly to full capacity on /dev/$target_apfs_slice."
+                            else
+                                emit_warn "Initial APFS container resize on /dev/$target_apfs_slice failed; repairing GPT header and retrying once..."
+                                echo y | /usr/sbin/diskutil repairDisk "$target_disk" >/dev/null 2>&1 || true
+                                /bin/sleep 1
+                                if ! /usr/sbin/diskutil apfs resizeContainer "/dev/$target_apfs_slice" 0; then
+                                    emit_warn "WARNING: APFS container resize on /dev/$target_apfs_slice failed after retry — target volume may remain at source image size until resized manually with 'diskutil apfs resizeContainer /dev/$target_apfs_slice 0'."
+                                fi
+                            fi
                         fi
                         if [ -n "$(resolve_synthesized_apfs_container "$target_disk")" ]; then
                             restore_ok=1
                         fi
                     else
                         /usr/bin/hdiutil detach "$phys_dev" -force >/dev/null 2>&1 || true
+                        unregister_cleanup_disk "$phys_dev"
                     fi
                 else
                     /usr/bin/hdiutil detach "$phys_dev" -force >/dev/null 2>&1 || true
+                    unregister_cleanup_disk "$phys_dev"
                 fi
             else
                 /usr/bin/hdiutil detach "$phys_dev" -force >/dev/null 2>&1 || true
+                unregister_cleanup_disk "$phys_dev"
             fi
         elif [ -n "$phys_dev" ]; then
             /usr/bin/hdiutil detach "$phys_dev" -force >/dev/null 2>&1 || true
+            unregister_cleanup_disk "$phys_dev"
         fi
-        /bin/rm -f "$shadow_file" >/dev/null 2>&1 || true
+        /bin/rm -rf -- "$shadow_dir" >/dev/null 2>&1 || true
+        unregister_cleanup_file "$shadow_dir"
     fi
 
     local elapsed=$(( SECONDS - start_sec ))
@@ -995,6 +1185,16 @@ EOF
 }
 
 main() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --operator)
+                if [ $# -lt 2 ]; then emit_error "Missing value for --operator"; exit 1; fi
+                AUDIT_OPERATOR="$2"
+                shift 2
+                ;;
+            *) break ;;
+        esac
+    done
     if [ $# -eq 0 ]; then
         cmd_menu
         exit 0

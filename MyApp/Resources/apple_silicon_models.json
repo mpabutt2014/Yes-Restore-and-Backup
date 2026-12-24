@@ -324,6 +324,39 @@
       "dfuEntrySteps": "1. Connect direct USB-C cable to the LEFT-BACK USB-C port (next to MagSafe 3). 2. Tap Power once, then immediately hold Power + Left Control (⌃) + Left Option (⌥) + Right Shift (⇧) for 10 seconds. 3. Release the 3 keys while keeping Power held until True DFU is detected."
     },
     {
+      "modelIdentifier": "Mac17,2",
+      "marketingName": "MacBook Pro (14-inch, M5, 2025)",
+      "family": "MacBook Pro",
+      "chipFamily": "M5",
+      "year": 2025,
+      "minOSMajor": 26,
+      "formFactor": "laptop",
+      "dfuPortLocation": "Left side — front USB-C port (farthest from MagSafe 3 / closest to headphone jack)",
+      "dfuEntrySteps": "1. Connect direct USB-C cable to the LEFT-FRONT USB-C port (farthest from MagSafe 3, per Apple 120694). 2. Tap Power once, then immediately hold Power + Left Control (⌃) + Left Option (⌥) + Right Shift (⇧) for 10 seconds. 3. Release the 3 keys while keeping Power held until True DFU is detected."
+    },
+    {
+      "modelIdentifier": "Mac17,6",
+      "marketingName": "MacBook Pro (14-inch, M5 Pro/Max, 2026)",
+      "family": "MacBook Pro",
+      "chipFamily": "M5 Pro",
+      "year": 2026,
+      "minOSMajor": 26,
+      "formFactor": "laptop",
+      "dfuPortLocation": "Left side — back USB-C port (closest to MagSafe 3 / screen hinge)",
+      "dfuEntrySteps": "1. Connect direct USB-C cable to the LEFT-BACK USB-C port (next to MagSafe 3). 2. Tap Power once, then immediately hold Power + Left Control (⌃) + Left Option (⌥) + Right Shift (⇧) for 10 seconds. 3. Release the 3 keys while keeping Power held until True DFU is detected."
+    },
+    {
+      "modelIdentifier": "Mac17,7",
+      "marketingName": "MacBook Pro (16-inch, M5 Pro/Max, 2026)",
+      "family": "MacBook Pro",
+      "chipFamily": "M5 Max",
+      "year": 2026,
+      "minOSMajor": 26,
+      "formFactor": "laptop",
+      "dfuPortLocation": "Left side — back USB-C port (closest to MagSafe 3 / screen hinge)",
+      "dfuEntrySteps": "1. Connect direct USB-C cable to the LEFT-BACK USB-C port (next to MagSafe 3). 2. Tap Power once, then immediately hold Power + Left Control (⌃) + Left Option (⌥) + Right Shift (⇧) for 10 seconds. 3. Release the 3 keys while keeping Power held until True DFU is detected."
+    },
+    {
       "modelIdentifier": "Macmini9,1",
       "marketingName": "Mac mini (M1, 2020)",
       "family": "Mac mini",

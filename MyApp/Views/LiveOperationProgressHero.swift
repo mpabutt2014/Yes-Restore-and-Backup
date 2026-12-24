@@ -46,6 +46,10 @@ struct OperationHeroItem: Identifiable {
     var isCancelling: Bool = false
     var onCancel: (() -> Void)? = nil
     var onSelect: (() -> Void)? = nil
+    var showSafeToUnplugBanner: Bool = true
+    var safeToUnplugStatusBadge: String = "Completed"
+    var hardwareQCSnapshot: HardwareQCSnapshot? = nil
+    var onPrintQRSticker: (() -> Void)? = nil
 }
 
 /// Shared top-of-screen Live Progress Hero container used uniformly across
@@ -63,15 +67,13 @@ struct LiveOperationProgressHeroSection: View {
 
     var body: some View {
         GroupBox {
-            TimelineView(.periodic(from: .now, by: hasRunning ? 1 : 30)) { context in
-                VStack(alignment: .leading, spacing: 10) {
-                    heroHeader
-                    ForEach(items) { item in
-                        OperationProgressHeroCard(item: item, now: context.date)
-                    }
+            VStack(alignment: .leading, spacing: 10) {
+                heroHeader
+                ForEach(items) { item in
+                    OperationProgressHeroCard(item: item)
                 }
-                .padding(6)
             }
+            .padding(6)
         }
     }
 
@@ -97,10 +99,11 @@ struct LiveOperationProgressHeroSection: View {
 }
 
 /// Unified high-visibility progress card featuring status pill, bold live step line,
-/// large monospaced percentage + elapsed/ETA clock, full-width progress bar, and multi-stage pill stepper.
+/// large monospaced percentage + isolated elapsed/ETA clock, full-width progress bar,
+/// multi-stage pill stepper, and Safe-to-Unplug completion handoff callout.
 struct OperationProgressHeroCard: View {
     let item: OperationHeroItem
-    let now: Date
+    var now: Date? = nil
 
     @State private var isHovering = false
 
@@ -149,12 +152,31 @@ struct OperationProgressHeroCard: View {
                 stagePipelineRow
             }
 
+            if !item.isRunning && !item.didFail && !item.isDryRun && item.showSafeToUnplugBanner {
+                SafeToUnplugBannerCard(
+                    deviceLabel: item.title,
+                    detail: item.subtitle.isEmpty ? nil : item.subtitle,
+                    statusBadge: item.safeToUnplugStatusBadge,
+                    hardwareQC: item.hardwareQCSnapshot,
+                    compact: true,
+                    onPrintQRSticker: item.onPrintQRSticker
+                )
+            }
+
             if let hint = item.targetScreenHint, !hint.isEmpty {
                 targetScreenHintStrip(hint, accent: accent)
             }
 
-            if let coach = item.waitCoach ?? (item.enableMSeriesWaitCoach ? OperationStageMapper.mSeriesWaitCoach(startedAt: item.startedAt, isRunning: item.isRunning, isDryRun: item.isDryRun, now: now) : nil) {
-                waitCoachStrip(coach)
+            if let staticCoach = item.waitCoach {
+                waitCoachStrip(staticCoach)
+            } else if item.enableMSeriesWaitCoach && item.isRunning {
+                MSeriesWaitCoachLeaf(
+                    startedAt: item.startedAt,
+                    isRunning: item.isRunning,
+                    isDryRun: item.isDryRun,
+                    fixedNow: now,
+                    accentColor: item.accentColor
+                )
             }
         }
         .padding(10)
@@ -203,31 +225,15 @@ struct OperationProgressHeroCard: View {
                 Text("\(pctInt)%")
                     .font(.title2.bold().monospacedDigit())
                     .foregroundStyle(accent)
-                HStack(spacing: 6) {
-                    if let elapsed = OperationStageMapper.formatElapsed(
-                        startedAt: item.startedAt,
-                        completedAt: item.completedAt,
-                        now: now
-                    ) {
-                        Text("Elapsed: \(elapsed)")
-                    }
-                    if let eta = OperationStageMapper.formatETA(
-                        startedAt: item.startedAt,
-                        progress: clampedProgress,
-                        isRunning: item.isRunning,
-                        now: now
-                    ) {
-                        Text("• \(eta)")
-                            .foregroundStyle(item.accentColor)
-                    }
-                    if item.isRunning, let speed = item.throughputText, !speed.isEmpty {
-                        Text("• \(speed)")
-                            .foregroundStyle(.teal)
-                            .fontWeight(.semibold)
-                    }
-                }
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
+                OperationElapsedETALeaf(
+                    startedAt: item.startedAt,
+                    completedAt: item.completedAt,
+                    progress: clampedProgress,
+                    isRunning: item.isRunning,
+                    accentColor: item.accentColor,
+                    throughputText: item.throughputText,
+                    fixedNow: now
+                )
             }
 
             if item.isRunning, let onCancel = item.onCancel {
@@ -296,14 +302,108 @@ struct OperationProgressHeroCard: View {
     }
 
     private func waitCoachStrip(_ coach: OperationHeroGuidanceBanner) -> some View {
+        OperationWaitCoachBannerView(coach: coach, accentColor: item.accentColor)
+    }
+}
+
+/// Strictly isolated 1-second timer leaf view so only elapsed/ETA text re-renders per tick
+/// instead of re-evaluating the entire progress hero card hierarchy.
+private struct OperationElapsedETALeaf: View {
+    let startedAt: Date?
+    let completedAt: Date?
+    let progress: Double
+    let isRunning: Bool
+    let accentColor: Color
+    let throughputText: String?
+    let fixedNow: Date?
+
+    var body: some View {
+        if let fixedNow {
+            metricsRow(now: fixedNow)
+        } else if isRunning {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                metricsRow(now: context.date)
+            }
+        } else {
+            metricsRow(now: completedAt ?? Date())
+        }
+    }
+
+    private func metricsRow(now: Date) -> some View {
+        HStack(spacing: 6) {
+            if let elapsed = OperationStageMapper.formatElapsed(
+                startedAt: startedAt,
+                completedAt: isRunning ? nil : completedAt,
+                now: now
+            ) {
+                Text("Elapsed: \(elapsed)")
+            }
+            if let eta = OperationStageMapper.formatETA(
+                startedAt: startedAt,
+                progress: progress,
+                isRunning: isRunning,
+                now: now
+            ) {
+                Text("• \(eta)")
+                    .foregroundStyle(accentColor)
+            }
+            if isRunning, let speed = throughputText, !speed.isEmpty {
+                Text("• \(speed)")
+                    .foregroundStyle(.teal)
+                    .fontWeight(.semibold)
+            }
+        }
+        .font(.caption.monospacedDigit())
+        .foregroundStyle(.secondary)
+    }
+}
+
+/// Coarse-interval leaf view for the Apple Silicon wait-time coach (thresholds at 12m and 20m).
+private struct MSeriesWaitCoachLeaf: View {
+    let startedAt: Date?
+    let isRunning: Bool
+    let isDryRun: Bool
+    let fixedNow: Date?
+    let accentColor: Color
+
+    var body: some View {
+        if let fixedNow {
+            if let coach = OperationStageMapper.mSeriesWaitCoach(
+                startedAt: startedAt,
+                isRunning: isRunning,
+                isDryRun: isDryRun,
+                now: fixedNow
+            ) {
+                OperationWaitCoachBannerView(coach: coach, accentColor: accentColor)
+            }
+        } else {
+            TimelineView(.periodic(from: .now, by: 15)) { context in
+                if let coach = OperationStageMapper.mSeriesWaitCoach(
+                    startedAt: startedAt,
+                    isRunning: isRunning,
+                    isDryRun: isDryRun,
+                    now: context.date
+                ) {
+                    OperationWaitCoachBannerView(coach: coach, accentColor: accentColor)
+                }
+            }
+        }
+    }
+}
+
+private struct OperationWaitCoachBannerView: View {
+    let coach: OperationHeroGuidanceBanner
+    let accentColor: Color
+
+    var body: some View {
         let tint: Color = {
             switch coach.severity {
-            case .info: return item.accentColor
+            case .info: return accentColor
             case .amber: return .orange
             case .warning: return .red
             }
         }()
-        return HStack(alignment: .top, spacing: 7) {
+        HStack(alignment: .top, spacing: 7) {
             Image(systemName: coach.icon)
                 .font(.caption)
                 .foregroundStyle(tint)

@@ -14,6 +14,7 @@ import Observation
 final class IntelT2DFUController {
     @ObservationIgnored var operatorUsernameProvider: (@MainActor () -> String)?
     @ObservationIgnored var onDeviceCompleted: (@MainActor (_ deviceLabel: String, _ modeLabel: String, _ detail: String, _ succeeded: Bool) -> Void)?
+    @ObservationIgnored var onAuditEntryRecorded: (@MainActor (_ csvRow: String, _ operatorUsername: String?) -> Void)?
     var models: [IntelT2MacModel] = []
     var readiness: AppleSiliconReadinessStatus?
     var devices: [IntelT2Device] = []
@@ -65,7 +66,7 @@ final class IntelT2DFUController {
     @ObservationIgnored private let sharedHardwareService = AppleSiliconService()
     @ObservationIgnored private let firmwareEngine = DFUFirmwareEngineService()
     @ObservationIgnored private let auditService = AuditAndSyncService()
-    @ObservationIgnored private let sleepManager = SleepPreventionManager()
+    @ObservationIgnored private let sleepManager = SleepPreventionManager.shared
 
     init() {
         self.models = t2Service.loadCatalog()
@@ -252,6 +253,7 @@ final class IntelT2DFUController {
         firmwareDownloadDidFail = false
         firmwareDownloadResult = nil
         sleepManager.beginActivity(reason: "Downloading BridgeOS IPSW \(entry.displayLabel)")
+        defer { sleepManager.endActivity() }
 
         let res = await firmwareEngine.downloadFirmware(
             entry: entry,
@@ -276,7 +278,6 @@ final class IntelT2DFUController {
             }
         )
 
-        sleepManager.endActivity()
         isDownloadingFirmware = false
         firmwareDownloadCompletedAt = Date()
         activeDownloadJobID = nil
@@ -312,6 +313,8 @@ final class IntelT2DFUController {
     }
 
     func importLocalIPSW(from url: URL, drivePath: String) async {
+        sleepManager.beginActivity(reason: "Importing BridgeOS IPSW")
+        defer { sleepManager.endActivity() }
         do {
             let dest = try await firmwareEngine.importLocalIPSW(from: url, track: .intelT2BridgeOS, toDrive: drivePath)
             let updated = await firmwareEngine.scanLocalIPSWLibrary(for: .intelT2BridgeOS, drivePath: drivePath)
@@ -341,7 +344,7 @@ final class IntelT2DFUController {
 
     // MARK: - 1-Click VDM DFU & Restart + 3-Second T2 Keyboard Countdown
 
-    func runVDMAction(_ action: VDMActionKind) async {
+    func runVDMAction(_ action: VDMActionKind, suppressPostVDMPoll: Bool = false) async {
         guard !isRunningVDMAction else { return }
         guard !hasRunningJob else {
             vdmStatusIsError = true
@@ -388,6 +391,9 @@ final class IntelT2DFUController {
         vdmStatusBanner = peerNoAck
             ? "DFU VDM sent (no peer ACK yet) — polling 18s for new T2 Mac (CPID:8012)..."
             : "DFU VDM acknowledged! Waiting for Intel T2 Mac (iBridge2 / CPID:8012) to enumerate in DFU..."
+        if suppressPostVDMPoll {
+            return
+        }
         isPollingPostVDM = true
         postVDMPollTask = Task { [weak self] in
             guard let self else { return }
@@ -487,6 +493,7 @@ final class IntelT2DFUController {
         )
         jobs.insert(job, at: 0)
         selectedJobID = job.id
+        trimOldCompletedJobs()
         sleepManager.beginActivity(reason: "Intel T2 \(operation.displayTitle) (\(device.displayName))")
 
         Task { [weak self] in
@@ -588,13 +595,17 @@ final class IntelT2DFUController {
                     return "\"\(escaped)\""
                 }.joined(separator: ",")
                 let operatorName = self.operatorUsernameProvider?()
-                _ = await self.auditService.appendRawAuditCSVRow(
+                let savedAudit = await self.auditService.appendRawAuditCSVRow(
                     csvRow,
                     toDrive: drivePath,
                     operatorUsername: operatorName
                 )
+                if savedAudit {
+                    self.onAuditEntryRecorded?(csvRow, operatorName)
+                }
                 await onAuditRecorded()
             }
+            self.trimOldCompletedJobs()
             await self.refreshDevicesAndReadiness()
         }
     }
@@ -631,6 +642,21 @@ final class IntelT2DFUController {
         jobs.removeAll { !$0.isRunning }
         if let sel = selectedJobID, !jobs.contains(where: { $0.id == sel }) {
             selectedJobID = jobs.first?.id
+        }
+    }
+
+    private func trimOldCompletedJobs() {
+        var finishedCount = jobs.filter { !$0.isRunning }.count
+        while finishedCount > 20 {
+            if let removeIdx = jobs.lastIndex(where: { !$0.isRunning && $0.id != selectedJobID }) {
+                jobs.remove(at: removeIdx)
+                finishedCount -= 1
+            } else if let removeIdx = jobs.lastIndex(where: { !$0.isRunning }) {
+                jobs.remove(at: removeIdx)
+                finishedCount -= 1
+            } else {
+                break
+            }
         }
     }
 

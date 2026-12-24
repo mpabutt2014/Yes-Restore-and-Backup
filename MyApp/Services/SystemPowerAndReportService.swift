@@ -17,8 +17,12 @@ import PDFKit
 /// Keeps the host Mac awake during long ASR restores, backups, downloads, or USB flashes.
 @MainActor
 final class SleepPreventionManager {
+    static let shared = SleepPreventionManager()
+
     nonisolated(unsafe) private var assertionID: IOPMAssertionID = 0
     private var activeCount: Int = 0
+
+    init() {}
 
     deinit {
         if assertionID != 0 {
@@ -32,8 +36,10 @@ final class SleepPreventionManager {
     }
 
     func beginActivity(reason: String = "Yes Restore & Backup disk operation in progress") {
-        activeCount += 1
-        guard assertionID == 0 else { return }
+        if assertionID != 0 {
+            activeCount += 1
+            return
+        }
 
         var newID: IOPMAssertionID = 0
         let status = IOPMAssertionCreateWithName(
@@ -44,6 +50,7 @@ final class SleepPreventionManager {
         )
         if status == kIOReturnSuccess {
             assertionID = newID
+            activeCount += 1
         }
     }
 

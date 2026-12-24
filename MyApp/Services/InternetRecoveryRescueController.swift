@@ -50,6 +50,7 @@ final class InternetRecoveryRescueController {
     var errorMessage: String?
 
     @ObservationIgnored private var workflowTask: Task<Void, Never>?
+    @ObservationIgnored private var restoreTask: Task<Void, Never>?
 
     var isActive: Bool {
         switch stage {
@@ -91,6 +92,8 @@ final class InternetRecoveryRescueController {
     func resetStateForNewSession() {
         workflowTask?.cancel()
         workflowTask = nil
+        restoreTask?.cancel()
+        restoreTask = nil
         stage = .preflight
         identity = nil
         activeDFUJobID = nil
@@ -179,6 +182,9 @@ final class InternetRecoveryRescueController {
     }
 
     private func runFullRescuePipeline(app: AppController) async {
+        SleepPreventionManager.shared.beginActivity(reason: "Internet Recovery Rescue Pipeline")
+        defer { SleepPreventionManager.shared.endActivity() }
+
         // STAGE 1: Enter DFU (Detect existing DFU -> VDM Force-DFU -> 3s keyboard fallback)
         stage = .enteringDFU
         statusDetail = "Checking Apple Configurator CLI and scanning connected Intel T2 Macs..."
@@ -215,7 +221,7 @@ final class InternetRecoveryRescueController {
             if canAttemptVDM {
                 isSendingVDM = true
                 statusDetail = "Sending Apple USB-PD VDM Force-DFU trigger on Host Port RID \(app.intelT2DFU.selectedVDMPortRID)..."
-                await app.intelT2DFU.runVDMAction(.enterDFU)
+                await app.intelT2DFU.runVDMAction(.enterDFU, suppressPostVDMPoll: true)
                 isSendingVDM = false
                 vdmAttemptNote = app.intelT2DFU.vdmStatusBanner
 
@@ -394,6 +400,9 @@ final class InternetRecoveryRescueController {
     }
 
     private func watchForTDMDisk(app: AppController) async {
+        SleepPreventionManager.shared.beginActivity(reason: "Internet Recovery Rescue — Waiting for Target Disk Mode")
+        defer { SleepPreventionManager.shared.endActivity() }
+
         while !Task.isCancelled && stage == .waitingForTDM {
             await app.refreshDisks()
             if Task.isCancelled { return }
@@ -444,6 +453,8 @@ final class InternetRecoveryRescueController {
 
     func resumeWaitingForTDM(app: AppController) {
         workflowTask?.cancel()
+        restoreTask?.cancel()
+        restoreTask = nil
         errorMessage = nil
         tdmDiskCrossCheckWarning = nil
         detectedTDMDisk = nil
@@ -609,7 +620,6 @@ final class InternetRecoveryRescueController {
         stage = .restoringTDM
         statusDetail = "Restoring \(image.fileName) onto \(disk.deviceIdentifier) (\(model.modelIdentifier))..."
 
-        let existingJobIDs = Set(app.jobs.map(\.id))
         let opts = TDMRestoreOptions(
             verifyChecksum: confirmVerifyChecksum,
             autoEject: confirmAutoEject,
@@ -618,9 +628,19 @@ final class InternetRecoveryRescueController {
         )
 
         workflowTask?.cancel()
+        restoreTask?.cancel()
+        let jobID = UUID()
+        activeTDMJobID = jobID
+
         workflowTask = Task { [weak self] in
             guard let self else { return }
-            let restoreTask = Task {
+            SleepPreventionManager.shared.beginActivity(reason: "Internet Recovery Rescue — TDM Restore")
+            defer {
+                self.restoreTask = nil
+                SleepPreventionManager.shared.endActivity()
+            }
+
+            let launchedTask = Task {
                 await app.runTDMRestore(
                     targetDisk: disk,
                     model: model,
@@ -628,23 +648,16 @@ final class InternetRecoveryRescueController {
                     serialOverride: cleanedSerial.isEmpty ? nil : cleanedSerial,
                     notes: self.confirmQCNotes,
                     forceEraseLocked: self.confirmForceEraseLocked,
-                    options: opts
+                    options: opts,
+                    preferredJobID: jobID
                 )
             }
+            self.restoreTask = launchedTask
 
-            // Bind to the newly created TDM job as soon as AppController appends it
-            for _ in 1...40 {
-                if let created = app.jobs.last(where: { !existingJobIDs.contains($0.id) && $0.targetDiskID == disk.id }) {
-                    self.activeTDMJobID = created.id
-                    break
-                }
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-
-            await restoreTask.value
+            await launchedTask.value
             if Task.isCancelled { return }
 
-            if let jobID = self.activeTDMJobID, let finished = app.jobs.first(where: { $0.id == jobID }) {
+            if let finished = app.jobs.first(where: { $0.id == jobID }) {
                 if finished.didFail {
                     self.fail(with: finished.lastResultMessage ?? "Target Disk Mode restore failed.")
                 } else {
@@ -662,6 +675,8 @@ final class InternetRecoveryRescueController {
     func cancelRescue(app: AppController) {
         workflowTask?.cancel()
         workflowTask = nil
+        restoreTask?.cancel()
+        restoreTask = nil
         if let dfuJob = activeDFUJob(in: app), dfuJob.isRunning {
             app.intelT2DFU.cancelJob(dfuJob)
         }

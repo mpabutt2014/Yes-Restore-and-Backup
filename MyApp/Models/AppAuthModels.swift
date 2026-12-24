@@ -80,7 +80,26 @@ nonisolated struct AppUserAccount: Codable, Identifiable, Equatable, Sendable {
 nonisolated struct SignedUserStoreEnvelope: Codable, Sendable {
     let schemaVersion: Int
     let users: [AppUserAccount]
+    let failedLoginAttempts: Int?
+    let lockoutUntil: Date?
+    let inactivityLockMinutes: Int?
     let hmacHex: String
+
+    nonisolated init(
+        schemaVersion: Int,
+        users: [AppUserAccount],
+        failedLoginAttempts: Int? = nil,
+        lockoutUntil: Date? = nil,
+        inactivityLockMinutes: Int? = nil,
+        hmacHex: String
+    ) {
+        self.schemaVersion = schemaVersion
+        self.users = users
+        self.failedLoginAttempts = failedLoginAttempts
+        self.lockoutUntil = lockoutUntil
+        self.inactivityLockMinutes = inactivityLockMinutes
+        self.hmacHex = hmacHex
+    }
 }
 
 /// Passphrase-encrypted AES-GCM user roster bundle (`.yesusers`) for cloning technician accounts

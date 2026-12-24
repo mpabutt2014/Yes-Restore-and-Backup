@@ -38,14 +38,6 @@ nonisolated enum ConsoleHeightMode: String, CaseIterable, Sendable {
     }
 }
 
-nonisolated enum ConsoleLineSeverity: Equatable, Sendable {
-    case error
-    case warning
-    case success
-    case milestone
-    case info
-}
-
 nonisolated enum ConsoleFormatting {
     static let defaultFontSize: Double = 14.0
     static let minFontSize: Double = 12.0
@@ -57,72 +49,44 @@ nonisolated enum ConsoleFormatting {
         return max(minFontSize, min(maxFontSize, rounded))
     }
 
-    private static let milestoneRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\[[0-9]+/[0-9]+\]"#)
-
     static func severity(for text: String) -> ConsoleLineSeverity {
-        let upper = text.uppercased()
-        if text.contains("[ERROR]")
-            || upper.contains("FAILED")
-            || text.contains("AMRestoreErrorDomain")
-            || text.contains("❌")
-            || text.localizedCaseInsensitiveContains("error:") {
-            return .error
-        }
-        if text.contains("[WARN]")
-            || upper.contains("WARNING")
-            || text.contains("⚠️") {
-            return .warning
-        }
-        if text.contains("[DONE]")
-            || text.contains("[OK]")
-            || text.contains("✅")
-            || text.localizedCaseInsensitiveContains("succeeded")
-            || text.localizedCaseInsensitiveContains("completed successfully") {
-            return .success
-        }
-        if text.hasPrefix("===")
-            || text.contains("[STEP ")
-            || text.hasPrefix("[DRY-RUN]")
-            || (milestoneRegex?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil) {
-            return .milestone
-        }
-        return .info
+        ConsoleLineSeverity.classify(text)
     }
 
-    static func lineStyle(for text: String, darkTheme: Bool, accentColor: Color = .blue) -> (color: Color, weight: Font.Weight) {
-        let sev = severity(for: text)
-        let color: Color
-        if darkTheme {
-            switch sev {
-            case .error: color = Color(red: 1.0, green: 0.42, blue: 0.42)
-            case .warning: color = Color(red: 1.0, green: 0.74, blue: 0.30)
-            case .success: color = Color(red: 0.35, green: 0.90, blue: 0.52)
-            case .milestone: color = Color(red: 0.42, green: 0.76, blue: 1.0)
-            case .info: color = TerminalTheme.darkForeground
-            }
-        } else {
-            switch sev {
-            case .error: color = .red
-            case .warning: color = .orange
-            case .success: color = .green
-            case .milestone: color = accentColor
-            case .info: color = .primary
-            }
-        }
-        let weight: Font.Weight
-        switch sev {
-        case .error, .milestone, .success:
-            weight = .semibold
-        case .warning:
-            weight = .medium
-        case .info:
-            weight = .regular
-        }
+    static func lineStyle(for severity: ConsoleLineSeverity, darkTheme: Bool, accentColor: Color = .blue) -> (color: Color, weight: Font.Weight) {
+        let color = lineColor(for: severity, darkTheme: darkTheme, accentColor: accentColor)
+        let weight = lineWeight(for: severity)
         return (color, weight)
     }
 
+    static func lineStyle(for text: String, darkTheme: Bool, accentColor: Color = .blue) -> (color: Color, weight: Font.Weight) {
+        lineStyle(for: ConsoleLineSeverity.classify(text), darkTheme: darkTheme, accentColor: accentColor)
+    }
+
+    static func matches(line: ConsoleLine, filter: ConsoleLogFilter, searchText: String) -> Bool {
+        let sev = line.severity
+        switch filter {
+        case .all:
+            break
+        case .milestones:
+            if sev == .info {
+                return false
+            }
+        case .warningsAndErrors:
+            if sev != .error && sev != .warning {
+                return false
+            }
+        }
+
+        let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedQuery.isEmpty {
+            return line.text.localizedCaseInsensitiveContains(trimmedQuery)
+        }
+        return true
+    }
+
     static func matches(line text: String, filter: ConsoleLogFilter, searchText: String) -> Bool {
-        let sev = severity(for: text)
+        let sev = ConsoleLineSeverity.classify(text)
         switch filter {
         case .all:
             break
@@ -148,16 +112,33 @@ nonisolated enum ConsoleFormatting {
         filter: ConsoleLogFilter,
         searchText: String
     ) -> [ConsoleLine] {
-        guard filter != .all || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard filter != .all || !trimmedQuery.isEmpty else {
             return lines
         }
-        return lines.filter { matches(line: $0.text, filter: filter, searchText: searchText) }
+        return lines.filter { line in
+            switch filter {
+            case .all:
+                break
+            case .milestones:
+                if line.severity == .info {
+                    return false
+                }
+            case .warningsAndErrors:
+                if line.severity != .error && line.severity != .warning {
+                    return false
+                }
+            }
+            if !trimmedQuery.isEmpty {
+                return line.text.localizedCaseInsensitiveContains(trimmedQuery)
+            }
+            return true
+        }
     }
 
-    static func lineColor(for text: String, darkTheme: Bool, accentColor: Color = .blue) -> Color {
-        let sev = severity(for: text)
+    static func lineColor(for severity: ConsoleLineSeverity, darkTheme: Bool, accentColor: Color = .blue) -> Color {
         if darkTheme {
-            switch sev {
+            switch severity {
             case .error: return Color(red: 1.0, green: 0.42, blue: 0.42)
             case .warning: return Color(red: 1.0, green: 0.74, blue: 0.30)
             case .success: return Color(red: 0.35, green: 0.90, blue: 0.52)
@@ -165,7 +146,7 @@ nonisolated enum ConsoleFormatting {
             case .info: return TerminalTheme.darkForeground
             }
         } else {
-            switch sev {
+            switch severity {
             case .error: return .red
             case .warning: return .orange
             case .success: return .green
@@ -175,8 +156,12 @@ nonisolated enum ConsoleFormatting {
         }
     }
 
-    static func lineWeight(for text: String) -> Font.Weight {
-        switch severity(for: text) {
+    static func lineColor(for text: String, darkTheme: Bool, accentColor: Color = .blue) -> Color {
+        lineColor(for: ConsoleLineSeverity.classify(text), darkTheme: darkTheme, accentColor: accentColor)
+    }
+
+    static func lineWeight(for severity: ConsoleLineSeverity) -> Font.Weight {
+        switch severity {
         case .error, .milestone, .success:
             return .semibold
         case .warning:
@@ -184,6 +169,10 @@ nonisolated enum ConsoleFormatting {
         case .info:
             return .regular
         }
+    }
+
+    static func lineWeight(for text: String) -> Font.Weight {
+        lineWeight(for: ConsoleLineSeverity.classify(text))
     }
 }
 
@@ -293,8 +282,7 @@ struct ConsoleTerminalView: View {
 
     private var errorAndWarnCount: Int {
         activeSourceLines.reduce(0) { count, line in
-            let sev = ConsoleFormatting.severity(for: line.text)
-            return count + ((sev == .error || sev == .warning) ? 1 : 0)
+            count + ((line.severity == .error || line.severity == .warning) ? 1 : 0)
         }
     }
 
@@ -402,67 +390,52 @@ struct ConsoleTerminalView: View {
     // MARK: - Large Bench-Readable Active-Step Hero Strip
 
     private var activeStepHeroBanner: some View {
-        TimelineView(.periodic(from: .now, by: isRunning ? 1 : 60)) { context in
-            let heroTint: Color = didFail ? .red : (isRunning ? accentColor : .green)
-            let statusHeadline = isRunning
-                ? (currentStep.isEmpty ? "Working…" : currentStep)
-                : (resultMessage ?? (currentStep.isEmpty ? "Completed" : currentStep))
-            let pctInt = Int((max(0, min(1.0, progress)) * 100.0).rounded())
+        let heroTint: Color = didFail ? .red : (isRunning ? accentColor : .green)
+        let statusHeadline = isRunning
+            ? (currentStep.isEmpty ? "Working…" : currentStep)
+            : (resultMessage ?? (currentStep.isEmpty ? "Completed" : currentStep))
+        let pctInt = Int((max(0, min(1.0, progress)) * 100.0).rounded())
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Image(systemName: didFail
-                          ? "exclamationmark.octagon.fill"
-                          : (isRunning ? "bolt.circle.fill" : "checkmark.seal.fill"))
-                        .font(.title3)
-                        .foregroundStyle(heroTint)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Image(systemName: didFail
+                      ? "exclamationmark.octagon.fill"
+                      : (isRunning ? "bolt.circle.fill" : "checkmark.seal.fill"))
+                    .font(.title3)
+                    .foregroundStyle(heroTint)
 
-                    Text(statusHeadline)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(didFail ? .red : .primary)
-                        .lineLimit(2)
-                        .textSelection(.enabled)
+                Text(statusHeadline)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(didFail ? .red : .primary)
+                    .lineLimit(2)
+                    .textSelection(.enabled)
 
-                    Spacer()
+                Spacer()
 
-                    if let elapsed = OperationStageMapper.formatElapsed(
-                        startedAt: startedAt,
-                        completedAt: isRunning ? nil : completedAt,
-                        now: context.date
-                    ) {
-                        Label(elapsed, systemImage: "timer")
-                            .font(.system(size: 13, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
+                ConsoleElapsedETALeaf(
+                    startedAt: startedAt,
+                    completedAt: completedAt,
+                    progress: progress,
+                    isRunning: isRunning,
+                    accentColor: accentColor
+                )
 
-                    if let eta = OperationStageMapper.formatETA(
-                        startedAt: startedAt,
-                        progress: progress,
-                        isRunning: isRunning,
-                        now: context.date
-                    ) {
-                        Text("• \(eta)")
-                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(accentColor)
-                    }
-
-                    Text("\(pctInt)%")
-                        .font(.system(size: 18, weight: .bold, design: .monospaced))
-                        .foregroundStyle(heroTint)
-                }
-
-                ProgressView(value: max(0, min(1.0, progress)))
-                    .progressViewStyle(.linear)
-                    .tint(heroTint)
+                Text("\(pctInt)%")
+                    .font(.system(size: 18, weight: .bold, design: .monospaced))
+                    .foregroundStyle(heroTint)
             }
-            .padding(10)
-            .background(heroTint.opacity(0.08))
-            .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
-                    .stroke(heroTint.opacity(0.25), lineWidth: 1)
-            )
+
+            ProgressView(value: max(0, min(1.0, progress)))
+                .progressViewStyle(.linear)
+                .tint(heroTint)
         }
+        .padding(10)
+        .background(heroTint.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                .stroke(heroTint.opacity(0.25), lineWidth: 1)
+        )
     }
 
     // MARK: - Compact, Non-Overflowing Console Toolbar
@@ -634,7 +607,7 @@ struct ConsoleTerminalView: View {
                     } else {
                         ForEach(displayedLines) { line in
                             let style = ConsoleFormatting.lineStyle(
-                                for: line.text,
+                                for: line.severity,
                                 darkTheme: useDarkTerminal,
                                 accentColor: accentColor
                             )
@@ -749,6 +722,49 @@ struct ConsoleTerminalView: View {
                     exportedConfirmation = false
                 }
             }
+        }
+    }
+}
+
+/// Scoped 1-second timer leaf so only the elapsed/ETA labels re-render while a console job is active.
+private struct ConsoleElapsedETALeaf: View {
+    let startedAt: Date?
+    let completedAt: Date?
+    let progress: Double
+    let isRunning: Bool
+    let accentColor: Color
+
+    var body: some View {
+        if isRunning {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                content(now: context.date)
+            }
+        } else {
+            content(now: completedAt ?? Date())
+        }
+    }
+
+    @ViewBuilder
+    private func content(now: Date) -> some View {
+        if let elapsed = OperationStageMapper.formatElapsed(
+            startedAt: startedAt,
+            completedAt: isRunning ? nil : completedAt,
+            now: now
+        ) {
+            Label(elapsed, systemImage: "timer")
+                .font(.system(size: 13, weight: .medium, design: .monospaced))
+                .foregroundStyle(.secondary)
+        }
+
+        if let eta = OperationStageMapper.formatETA(
+            startedAt: startedAt,
+            progress: progress,
+            isRunning: isRunning,
+            now: now
+        ) {
+            Text("• \(eta)")
+                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                .foregroundStyle(accentColor)
         }
     }
 }

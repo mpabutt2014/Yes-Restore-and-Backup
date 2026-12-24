@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import os
 
 nonisolated enum IntelTDMDetectionConfidence: String, Equatable, Sendable {
     case verifiedVolume = "Verified: macOS Volume"
@@ -275,13 +276,29 @@ nonisolated enum IntelTDMModelDetector {
         return boardIDToModel[normalized]
     }
 
+    private static let modelIDRegex = try? NSRegularExpression(
+        pattern: #"\b(MacBookPro|MacBookAir|MacBook|iMacPro|iMac|Macmini|MacPro)\d+,\d+\b"#
+    )
+    private static let iBridgeRegex = try? NSRegularExpression(
+        pattern: #"\biBridge2,\d+\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let boardIDRegex = try? NSRegularExpression(
+        pattern: #"\bMac-[0-9A-Fa-f]{16}\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let jBoardRegex = try? NSRegularExpression(
+        pattern: #"\bJ\d{3}[A-Za-z]?AP\b"#,
+        options: [.caseInsensitive]
+    )
+
     /// Extracts ALL distinct Intel model identifiers resolved from direct model IDs and Apple EFI Board-IDs in `text`.
     static func extractAllIntelModels(in text: String) -> (directModels: Set<String>, boardModels: Set<String>) {
         var direct: Set<String> = []
-        if let modelRegex = try? NSRegularExpression(
-            pattern: #"\b(MacBookPro|MacBookAir|MacBook|iMacPro|iMac|Macmini|MacPro)\d+,\d+\b"#
-        ) {
-            let matches = modelRegex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        let fullRange = NSRange(text.startIndex..., in: text)
+
+        if let modelRegex = Self.modelIDRegex {
+            let matches = modelRegex.matches(in: text, range: fullRange)
             for match in matches {
                 guard let range = Range(match.range, in: text) else { continue }
                 let candidate = String(text[range])
@@ -291,11 +308,8 @@ nonisolated enum IntelTDMModelDetector {
             }
         }
 
-        if let iBridgeRegex = try? NSRegularExpression(
-            pattern: #"\biBridge2,\d+\b"#,
-            options: [.caseInsensitive]
-        ) {
-            let matches = iBridgeRegex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        if let iBridgeRegex = Self.iBridgeRegex {
+            let matches = iBridgeRegex.matches(in: text, range: fullRange)
             for match in matches {
                 guard let range = Range(match.range, in: text) else { continue }
                 let key = String(text[range]).uppercased()
@@ -306,11 +320,8 @@ nonisolated enum IntelTDMModelDetector {
         }
 
         var board: Set<String> = []
-        if let boardRegex = try? NSRegularExpression(
-            pattern: #"\bMac-[0-9A-Fa-f]{16}\b"#,
-            options: [.caseInsensitive]
-        ) {
-            let matches = boardRegex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        if let boardRegex = Self.boardIDRegex {
+            let matches = boardRegex.matches(in: text, range: fullRange)
             for match in matches {
                 guard let range = Range(match.range, in: text) else { continue }
                 let candidate = String(text[range])
@@ -320,11 +331,8 @@ nonisolated enum IntelTDMModelDetector {
             }
         }
 
-        if let jBoardRegex = try? NSRegularExpression(
-            pattern: #"\bJ\d{3}[A-Za-z]?AP\b"#,
-            options: [.caseInsensitive]
-        ) {
-            let matches = jBoardRegex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        if let jBoardRegex = Self.jBoardRegex {
+            let matches = jBoardRegex.matches(in: text, range: fullRange)
             for match in matches {
                 guard let range = Range(match.range, in: text) else { continue }
                 let key = String(text[range]).uppercased()
@@ -639,6 +647,42 @@ nonisolated enum IntelTDMModelDetector {
 
     // MARK: - Layer 2: Unencrypted APFS Preboot Probe (FileVault-Safe, Single-Board Strict)
 
+    private struct CachedPartitionProbe {
+        let result: IntelTDMDetectionResult
+        let probedAt: TimeInterval
+    }
+
+    private static let partitionProbeCacheLock = OSAllocatedUnfairLock(initialState: [String: CachedPartitionProbe]())
+    private static let partitionProbeCacheTTL: TimeInterval = 12.0
+
+    private static func cachedProbeResult(forKey key: String) -> IntelTDMDetectionResult? {
+        let now = ProcessInfo.processInfo.systemUptime
+        return partitionProbeCacheLock.withLock { cache in
+            guard let entry = cache[key] else { return nil }
+            if now - entry.probedAt <= partitionProbeCacheTTL {
+                return entry.result
+            }
+            cache.removeValue(forKey: key)
+            return nil
+        }
+    }
+
+    private static func storeProbeResult(_ result: IntelTDMDetectionResult, forKey key: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        partitionProbeCacheLock.withLock { cache in
+            cache[key] = CachedPartitionProbe(result: result, probedAt: now)
+            if cache.count > 64 {
+                cache = cache.filter { now - $0.value.probedAt <= partitionProbeCacheTTL }
+            }
+        }
+    }
+
+    private static func unmountResiliently(_ deviceID: String) {
+        if DiskDiscoveryService.runSync("/usr/sbin/diskutil", arguments: ["unmount", deviceID]) == nil {
+            _ = DiskDiscoveryService.runSync("/usr/sbin/diskutil", arguments: ["unmount", "force", deviceID])
+        }
+    }
+
     /// Inspects an eligible external/TDM disk's unencrypted APFS `Preboot` volume for single-machine
     /// Apple EFI Board-IDs / model metadata.
     ///
@@ -651,8 +695,12 @@ nonisolated enum IntelTDMModelDetector {
     ) -> IntelTDMDetectionResult {
         var mountPoint = existingMountPoint ?? ""
         var mountedByUs = false
+        let cacheKey = "preboot:\(prebootDeviceID)"
 
         if mountPoint.isEmpty {
+            if let cached = cachedProbeResult(forKey: cacheKey) {
+                return cached
+            }
             guard DiskDiscoveryService.runSync("/usr/sbin/diskutil", arguments: ["mount", "readOnly", prebootDeviceID]) != nil else {
                 return .empty
             }
@@ -662,18 +710,22 @@ nonisolated enum IntelTDMModelDetector {
                 mountPoint = mp
                 mountedByUs = true
             } else {
-                _ = DiskDiscoveryService.runSync("/usr/sbin/diskutil", arguments: ["unmount", prebootDeviceID])
+                unmountResiliently(prebootDeviceID)
                 return .empty
             }
         }
 
         defer {
             if mountedByUs {
-                _ = DiskDiscoveryService.runSync("/usr/sbin/diskutil", arguments: ["unmount", prebootDeviceID])
+                unmountResiliently(prebootDeviceID)
             }
         }
 
-        return inspectPrebootDirectory(at: URL(fileURLWithPath: mountPoint))
+        let result = inspectPrebootDirectory(at: URL(fileURLWithPath: mountPoint))
+        if mountedByUs {
+            storeProbeResult(result, forKey: cacheKey)
+        }
+        return result
     }
 
     /// Pure testable Preboot directory inspector (rejects `PlatformSupport.plist` and multi-model lists).
@@ -786,8 +838,12 @@ nonisolated enum IntelTDMModelDetector {
     ) -> IntelTDMDetectionResult {
         var mountPoint = existingMountPoint ?? ""
         var mountedByUs = false
+        let cacheKey = "efi:\(efiDeviceID)"
 
         if mountPoint.isEmpty {
+            if let cached = cachedProbeResult(forKey: cacheKey) {
+                return cached
+            }
             guard DiskDiscoveryService.runSync("/usr/sbin/diskutil", arguments: ["mount", "readOnly", efiDeviceID]) != nil else {
                 return .empty
             }
@@ -797,18 +853,22 @@ nonisolated enum IntelTDMModelDetector {
                 mountPoint = mp
                 mountedByUs = true
             } else {
-                _ = DiskDiscoveryService.runSync("/usr/sbin/diskutil", arguments: ["unmount", efiDeviceID])
+                unmountResiliently(efiDeviceID)
                 return .empty
             }
         }
 
         defer {
             if mountedByUs {
-                _ = DiskDiscoveryService.runSync("/usr/sbin/diskutil", arguments: ["unmount", efiDeviceID])
+                unmountResiliently(efiDeviceID)
             }
         }
 
-        return inspectEFIFirmwareDirectory(at: URL(fileURLWithPath: mountPoint))
+        let result = inspectEFIFirmwareDirectory(at: URL(fileURLWithPath: mountPoint))
+        if mountedByUs {
+            storeProbeResult(result, forKey: cacheKey)
+        }
+        return result
     }
 
     /// Pure testable EFI partition firmware capsule inspector (strictly requires 1 unique model across all capsules).

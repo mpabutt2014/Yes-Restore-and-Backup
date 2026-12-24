@@ -276,6 +276,7 @@ struct PermissionsView: View {
 
                 ProgressView(value: ratio)
                     .tint(summary.total == 0 ? .secondary : (allReady ? .green : .orange))
+                    .accessibilityLabel("Permission readiness: \(summary.granted) of \(summary.total) ready")
             }
             .padding(6)
         }
@@ -330,7 +331,7 @@ struct PermissionsView: View {
 
                 Divider()
 
-                HStack(spacing: 12) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 12)], spacing: 10) {
                     setupStepBadge(
                         step: "1",
                         title: "Full Disk Access",
@@ -401,6 +402,7 @@ struct PermissionsView: View {
                     Button(actionTitle, action: action)
                         .buttonStyle(.link)
                         .font(.caption2)
+                        .accessibilityLabel("\(title): \(actionTitle)")
                 } else if let doneLabel {
                     Text(doneLabel)
                         .font(.caption2.weight(.semibold))
@@ -496,6 +498,7 @@ struct PermissionsView: View {
                         controller.openSystemSettings(settingsURL)
                     }
                     .controlSize(.small)
+                    .accessibilityLabel("Open System Settings for \(item.title)")
                 }
             }
         }

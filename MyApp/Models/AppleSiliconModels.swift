@@ -370,9 +370,61 @@ nonisolated struct AppleSiliconMacModel: Codable, Identifiable, Hashable, Sendab
     let chipFamily: String
     let year: Int
     let minOSMajor: Int
+    let maxOSMajor: Int?
     let formFactor: String
     let dfuPortLocation: String
     let dfuEntrySteps: String
+
+    enum CodingKeys: String, CodingKey {
+        case modelIdentifier
+        case marketingName
+        case family
+        case chipFamily
+        case year
+        case minOSMajor
+        case maxOSMajor
+        case formFactor
+        case dfuPortLocation
+        case dfuEntrySteps
+    }
+
+    init(
+        modelIdentifier: String,
+        marketingName: String,
+        family: String,
+        chipFamily: String,
+        year: Int,
+        minOSMajor: Int,
+        maxOSMajor: Int? = nil,
+        formFactor: String,
+        dfuPortLocation: String,
+        dfuEntrySteps: String
+    ) {
+        self.modelIdentifier = modelIdentifier
+        self.marketingName = marketingName
+        self.family = family
+        self.chipFamily = chipFamily
+        self.year = year
+        self.minOSMajor = minOSMajor
+        self.maxOSMajor = maxOSMajor
+        self.formFactor = formFactor
+        self.dfuPortLocation = dfuPortLocation
+        self.dfuEntrySteps = dfuEntrySteps
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.modelIdentifier = try c.decode(String.self, forKey: .modelIdentifier)
+        self.marketingName = try c.decode(String.self, forKey: .marketingName)
+        self.family = try c.decode(String.self, forKey: .family)
+        self.chipFamily = try c.decode(String.self, forKey: .chipFamily)
+        self.year = try c.decode(Int.self, forKey: .year)
+        self.minOSMajor = try c.decode(Int.self, forKey: .minOSMajor)
+        self.maxOSMajor = try c.decodeIfPresent(Int.self, forKey: .maxOSMajor)
+        self.formFactor = try c.decode(String.self, forKey: .formFactor)
+        self.dfuPortLocation = try c.decode(String.self, forKey: .dfuPortLocation)
+        self.dfuEntrySteps = try c.decode(String.self, forKey: .dfuEntrySteps)
+    }
 
     var id: String { modelIdentifier }
 

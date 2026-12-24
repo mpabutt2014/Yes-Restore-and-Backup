@@ -1,7 +1,7 @@
 #!/usr/bin/env swift
 //
 //  generate_user_guide.swift
-//  Yes Restore & Backup — Official User & Technician Guide PDF Generator (v2.9.0)
+//  Yes Restore & Backup — Official User & Technician Guide PDF Generator (v3.0.0)
 //  Developed by Muhammad Muzammal Ashraf
 //
 
@@ -78,7 +78,7 @@ final class GuideBuilder {
                 )
             }
             drawText(
-                "Yes Restore & Backup • v2.9.0",
+                "Yes Restore & Backup • v3.0.0",
                 in: CGRect(x: pageWidth - marginX - 150, y: 26, width: 150, height: 14),
                 font: .systemFont(ofSize: 8.2, weight: .medium),
                 color: inkMuted,
@@ -199,106 +199,106 @@ final class GuideBuilder {
         let h = drawText(
             title,
             in: CGRect(x: marginX, y: cursorY, width: contentWidth, height: 18),
-            font: .systemFont(ofSize: 11.6, weight: .bold),
+            font: .systemFont(ofSize: 11.4, weight: .bold),
             color: color
         )
-        cursorY += h + 4
+        cursorY += h + 3
     }
 
-    func paragraph(_ text: String, spacingAfter: CGFloat = 8) {
+    func paragraph(_ text: String, spacingAfter: CGFloat = 7) {
         let h = drawText(
             text,
             in: CGRect(x: marginX, y: cursorY, width: contentWidth, height: 16),
-            font: .systemFont(ofSize: 9.4, weight: .regular),
+            font: .systemFont(ofSize: 9.2, weight: .regular),
             color: inkDark,
-            lineSpacing: 2.6
+            lineSpacing: 2.4
         )
         cursorY += h + spacingAfter
     }
 
-    func bulletList(_ items: [(bold: String, body: String)], bulletColor: NSColor = blueAccent, spacingAfter: CGFloat = 8) {
+    func bulletList(_ items: [(bold: String, body: String)], bulletColor: NSColor = blueAccent, spacingAfter: CGFloat = 7) {
         for item in items {
             let full = NSMutableAttributedString()
             let style = NSMutableParagraphStyle()
-            style.lineSpacing = 2.4
+            style.lineSpacing = 2.2
             full.append(NSAttributedString(string: "• ", attributes: [
-                .font: NSFont.systemFont(ofSize: 10, weight: .bold),
+                .font: NSFont.systemFont(ofSize: 9.8, weight: .bold),
                 .foregroundColor: bulletColor,
                 .paragraphStyle: style
             ]))
             if !item.bold.isEmpty {
                 full.append(NSAttributedString(string: item.bold + " ", attributes: [
-                    .font: NSFont.systemFont(ofSize: 9.2, weight: .semibold),
+                    .font: NSFont.systemFont(ofSize: 9.0, weight: .semibold),
                     .foregroundColor: inkDark,
                     .paragraphStyle: style
                 ]))
             }
             full.append(NSAttributedString(string: item.body, attributes: [
-                .font: NSFont.systemFont(ofSize: 9.2, weight: .regular),
+                .font: NSFont.systemFont(ofSize: 9.0, weight: .regular),
                 .foregroundColor: inkDark,
                 .paragraphStyle: style
             ]))
             let h = exactHeight(of: full, width: contentWidth - 10)
             full.draw(with: CGRect(x: marginX + 6, y: cursorY, width: contentWidth - 10, height: h + 6), options: [.usesLineFragmentOrigin, .usesFontLeading])
-            cursorY += h + 4
+            cursorY += h + 3.5
         }
         cursorY += spacingAfter
     }
 
-    func calloutBox(title: String, body: String, accent: NSColor, spacingAfter: CGFloat = 10) {
+    func calloutBox(title: String, body: String, accent: NSColor, spacingAfter: CGFloat = 9) {
         let innerW = contentWidth - 28
-        let titleH = measureText(title, width: innerW, font: .systemFont(ofSize: 9.8, weight: .bold))
-        let bodyH = measureText(body, width: innerW, font: .systemFont(ofSize: 9.0, weight: .regular), lineSpacing: 2.4)
-        let boxH = titleH + bodyH + 18
+        let titleH = measureText(title, width: innerW, font: .systemFont(ofSize: 9.6, weight: .bold))
+        let bodyH = measureText(body, width: innerW, font: .systemFont(ofSize: 8.8, weight: .regular), lineSpacing: 2.2)
+        let boxH = titleH + bodyH + 16
 
         let rect = CGRect(x: marginX, y: cursorY, width: contentWidth, height: boxH)
         fillRoundedRect(rect, radius: 6, fill: accent.withAlphaComponent(0.07), stroke: accent.withAlphaComponent(0.32), lineWidth: 0.9)
         fillRoundedRect(CGRect(x: marginX, y: cursorY, width: 4, height: boxH), radius: 2, fill: accent)
 
-        drawText(title, in: CGRect(x: marginX + 14, y: cursorY + 8, width: innerW, height: titleH), font: .systemFont(ofSize: 9.8, weight: .bold), color: accent)
-        drawText(body, in: CGRect(x: marginX + 14, y: cursorY + 10 + titleH, width: innerW, height: bodyH), font: .systemFont(ofSize: 9.0, weight: .regular), color: inkDark, lineSpacing: 2.4)
+        drawText(title, in: CGRect(x: marginX + 14, y: cursorY + 7, width: innerW, height: titleH), font: .systemFont(ofSize: 9.6, weight: .bold), color: accent)
+        drawText(body, in: CGRect(x: marginX + 14, y: cursorY + 9 + titleH, width: innerW, height: bodyH), font: .systemFont(ofSize: 8.8, weight: .regular), color: inkDark, lineSpacing: 2.2)
         cursorY += boxH + spacingAfter
     }
 
-    func codeBlock(_ lines: [String], spacingAfter: CGFloat = 10) {
+    func codeBlock(_ lines: [String], spacingAfter: CGFloat = 9) {
         let text = lines.joined(separator: "\n")
         let innerW = contentWidth - 22
-        let font = NSFont.monospacedSystemFont(ofSize: 8.2, weight: .regular)
-        let h = measureText(text, width: innerW, font: font, lineSpacing: 2.2)
-        let boxH = h + 16
+        let font = NSFont.monospacedSystemFont(ofSize: 8.1, weight: .regular)
+        let h = measureText(text, width: innerW, font: font, lineSpacing: 2.1)
+        let boxH = h + 15
         fillRoundedRect(CGRect(x: marginX, y: cursorY, width: contentWidth, height: boxH), radius: 6, fill: NSColor(calibratedRed: 0.11, green: 0.13, blue: 0.18, alpha: 1.0))
-        drawText(text, in: CGRect(x: marginX + 11, y: cursorY + 8, width: innerW, height: h), font: font, color: NSColor(calibratedRed: 0.88, green: 0.94, blue: 1.0, alpha: 1.0), lineSpacing: 2.2)
+        drawText(text, in: CGRect(x: marginX + 11, y: cursorY + 7, width: innerW, height: h), font: font, color: NSColor(calibratedRed: 0.88, green: 0.94, blue: 1.0, alpha: 1.0), lineSpacing: 2.1)
         cursorY += boxH + spacingAfter
     }
 
-    func table(headers: [String], rows: [[String]], colRatios: [CGFloat], spacingAfter: CGFloat = 10) {
+    func table(headers: [String], rows: [[String]], colRatios: [CGFloat], spacingAfter: CGFloat = 9) {
         let widths = colRatios.map { $0 * contentWidth }
-        let headerH: CGFloat = 22
+        let headerH: CGFloat = 21
         fillRoundedRect(CGRect(x: marginX, y: cursorY, width: contentWidth, height: headerH), radius: 4, fill: navyPrimary)
 
         var x = marginX
         for (i, h) in headers.enumerated() {
-            drawText(h, in: CGRect(x: x + 7, y: cursorY + 5, width: widths[i] - 14, height: 14), font: .systemFont(ofSize: 8.6, weight: .bold), color: .white)
+            drawText(h, in: CGRect(x: x + 7, y: cursorY + 4.5, width: widths[i] - 14, height: 14), font: .systemFont(ofSize: 8.4, weight: .bold), color: .white)
             x += widths[i]
         }
         cursorY += headerH
 
         for (rIdx, row) in rows.enumerated() {
-            var maxRowH: CGFloat = 15
+            var maxRowH: CGFloat = 14
             for (cIdx, cell) in row.enumerated() {
-                let f = cIdx == 0 ? NSFont.systemFont(ofSize: 8.5, weight: .semibold) : NSFont.systemFont(ofSize: 8.4, weight: .regular)
-                let h = measureText(cell, width: widths[cIdx] - 14, font: f, lineSpacing: 1.8)
+                let f = cIdx == 0 ? NSFont.systemFont(ofSize: 8.3, weight: .semibold) : NSFont.systemFont(ofSize: 8.2, weight: .regular)
+                let h = measureText(cell, width: widths[cIdx] - 14, font: f, lineSpacing: 1.7)
                 if h > maxRowH { maxRowH = h }
             }
-            let rowH = maxRowH + 8
+            let rowH = maxRowH + 7
             let bg = rIdx % 2 == 0 ? cardBG : NSColor.white
             fillRoundedRect(CGRect(x: marginX, y: cursorY, width: contentWidth, height: rowH), radius: 0, fill: bg, stroke: cardBorder, lineWidth: 0.5)
 
             var cx = marginX
             for (cIdx, cell) in row.enumerated() {
-                let f = cIdx == 0 ? NSFont.systemFont(ofSize: 8.5, weight: .semibold) : NSFont.systemFont(ofSize: 8.4, weight: .regular)
+                let f = cIdx == 0 ? NSFont.systemFont(ofSize: 8.3, weight: .semibold) : NSFont.systemFont(ofSize: 8.2, weight: .regular)
                 let c = cIdx == 0 ? navyPrimary : inkDark
-                drawText(cell, in: CGRect(x: cx + 7, y: cursorY + 4, width: widths[cIdx] - 14, height: maxRowH), font: f, color: c, lineSpacing: 1.8)
+                drawText(cell, in: CGRect(x: cx + 7, y: cursorY + 3.5, width: widths[cIdx] - 14, height: maxRowH), font: f, color: c, lineSpacing: 1.7)
                 cx += widths[cIdx]
             }
             cursorY += rowH
@@ -307,7 +307,7 @@ final class GuideBuilder {
     }
 }
 
-// MARK: - Build 8-Page Guide
+// MARK: - Build 8-Page Guide (v3.0.0)
 
 let guide = GuideBuilder()
 
@@ -317,10 +317,10 @@ guide.beginPage(isCover: true)
 guide.fillRoundedRect(CGRect(x: 0, y: 0, width: pageWidth, height: 315), radius: 0, fill: navyPrimary)
 guide.fillRoundedRect(CGRect(x: 0, y: 308, width: pageWidth, height: 7), radius: 0, fill: blueAccent)
 
-guide.fillRoundedRect(CGRect(x: marginX, y: 50, width: 320, height: 24), radius: 12, fill: blueAccent.withAlphaComponent(0.28), stroke: blueAccent, lineWidth: 0.8)
+guide.fillRoundedRect(CGRect(x: marginX, y: 50, width: 326, height: 24), radius: 12, fill: blueAccent.withAlphaComponent(0.28), stroke: blueAccent, lineWidth: 0.8)
 guide.drawText(
-    "OFFICIAL BENCH & TECHNICIAN MANUAL  •  VERSION 2.9.0",
-    in: CGRect(x: marginX + 12, y: 56, width: 300, height: 14),
+    "OFFICIAL BENCH & TECHNICIAN MANUAL  •  VERSION 3.0.0",
+    in: CGRect(x: marginX + 12, y: 56, width: 304, height: 14),
     font: .systemFont(ofSize: 9, weight: .bold),
     color: .white
 )
@@ -332,7 +332,7 @@ guide.drawText(
     color: .white
 )
 guide.drawText(
-    "Complete Enterprise Multi-Mac Refurbishing, DFU, TDM Imaging,\nRole-Based Access Control & Quality Certification Guide",
+    "Complete Enterprise Multi-Mac Refurbishing, DFU, TDM Imaging,\nRole-Based Access Control, QC Intake & Webhook Sync Guide",
     in: CGRect(x: marginX, y: 152, width: contentWidth, height: 48),
     font: .systemFont(ofSize: 13.5, weight: .medium),
     color: NSColor(calibratedRed: 0.80, green: 0.89, blue: 1.0, alpha: 1.0),
@@ -341,9 +341,9 @@ guide.drawText(
 
 let coverBadges: [(String, NSColor)] = [
     ("Universal macOS (arm64 + x86_64)", blueAccent),
-    ("Intel TDM & Recovery (44+ Models)", tealAccent),
+    ("Intel TDM & Recovery (47 Models)", tealAccent),
     ("Intel T2 BridgeOS DFU (16 Models)", amberAccent),
-    ("Apple Silicon M1–M4 DFU (47+ Models)", greenAccent)
+    ("Apple Silicon M1–M5 DFU (50 Models)", greenAccent)
 ]
 var bx = marginX
 var by: CGFloat = 224
@@ -359,26 +359,26 @@ for (idx, item) in coverBadges.enumerated() {
     }
 }
 
-guide.cursorY = 338
-guide.subHeading("What's New in v2.8.0 – v2.9.0", color: blueAccent)
+guide.cursorY = 334
+guide.subHeading("What's New in v3.0.0", color: blueAccent)
 guide.bulletList([
-    ("Permanent Full Disk Access (Free Local Bench Signer):", "1-click automated local code-signing authority locks macOS Full Disk Access permanently across every app update with zero Apple Developer fee and zero manual re-granting."),
-    ("Mandatory Login Gate & RBAC User Management:", "Admin and Standard Technician roles with PBKDF2-HMAC-SHA512 password hashing, Keychain HMAC tamper detection, self-service password change, and AES-GCM encrypted bench roster sync (.yesusers)."),
-    ("Simultaneous Multi-Mac Operations & Ready-to-Unplug Alerts:", "Run Intel TDM restores, Intel T2 DFU, Apple Silicon M-Series DFU, and ASR backups concurrently. Spoken voice and chime alerts plus a green Ready-to-Unplug banner announce every finished Mac."),
-    ("Live MB/s Transfer Speed & Slow USB-2.0 Cable Warning:", "Native IOKit link-speed inspection flags 480 Mb/s USB-2.0 cables in amber on TDM drives and displays live MB/s throughput on active restore and backup cards."),
-    ("Barcode Serial Fast-Entry (⌘B) & Thermal 2.25\"×1.25\" QR Stickers:", "USB/Bluetooth barcode scanners auto-strip Apple retail 'S' prefixes, decode Intel Mac models automatically, and print thermal QC QR stickers directly from Audit History.")
-], bulletColor: blueAccent, spacingAfter: 10)
+    ("Port Slot Cards & Safe-to-Unplug Overlay:", "High-visibility port slot cards track each connected Mac's live progress, transfer speed (MB/s), and slow USB-2.0 cable warnings, culminating in a bold Safe-to-Unplug completion overlay with voice and chime alerts."),
+    ("Hardware QC Intake Snapshot & Bench Health Strip:", "Automatically captures a pre-restore hardware QC intake snapshot (model, serial, SSD/SMART, link speed) while the persistent Bench Health Strip surfaces Host SSD headroom, FDA/Zero-Prompt readiness, and active slot load."),
+    ("Completion Webhook Sync (ERP / RMA / Inventory):", "Optionally POST signed JSON completion payloads to your shop's webhook endpoint whenever a restore, DFU flash, or backup finishes — enabling real-time inventory and grading sync."),
+    ("Standard User 5-Screen Workspace, Clear Data & Internet Recovery Rescue (⇧⌘R):", "Standard Technicians get a streamlined 5-screen workspace (Dashboard, Intel TDM, Intel T2 DFU, Apple Silicon DFU, Restore Images Library) plus Clear Data and the guided Internet Recovery Rescue wizard, while Audit History, Console, Backup, and Admin settings remain strictly Admin-only."),
+    ("Permanent Local Bench Signer FDA & M5 Readiness:", "Automated local code-signing authority locks Full Disk Access permanently across updates at zero cost, paired with Apple Silicon M5 (Mac17,*) catalog readiness and v3.0 engine/signing hardening.")
+], bulletColor: blueAccent, spacingAfter: 8)
 
-guide.fillRoundedRect(CGRect(x: marginX, y: 694, width: contentWidth, height: 62), radius: 8, fill: cardBG, stroke: cardBorder, lineWidth: 1)
-guide.drawText("Developed by Muhammad Muzammal Ashraf", in: CGRect(x: marginX + 16, y: 705, width: contentWidth - 32, height: 16), font: .systemFont(ofSize: 11, weight: .bold), color: navyPrimary)
-guide.drawText("Repository & Auto-Updates: https://github.com/mpabutt2014/Yes-Restore-and-Backup", in: CGRect(x: marginX + 16, y: 723, width: contentWidth - 32, height: 14), font: .systemFont(ofSize: 9.0, weight: .medium), color: blueAccent)
-guide.drawText("Minimum Host OS: macOS 14.0 Sonoma or newer (Apple Silicon & Intel Hosts supported)", in: CGRect(x: marginX + 16, y: 738, width: contentWidth - 32, height: 14), font: .systemFont(ofSize: 8.6, weight: .regular), color: inkMuted)
+guide.fillRoundedRect(CGRect(x: marginX, y: 696, width: contentWidth, height: 60), radius: 8, fill: cardBG, stroke: cardBorder, lineWidth: 1)
+guide.drawText("Developed by Muhammad Muzammal Ashraf", in: CGRect(x: marginX + 16, y: 706, width: contentWidth - 32, height: 16), font: .systemFont(ofSize: 11, weight: .bold), color: navyPrimary)
+guide.drawText("Repository & Auto-Updates: https://github.com/mpabutt2014/Yes-Restore-and-Backup", in: CGRect(x: marginX + 16, y: 724, width: contentWidth - 32, height: 14), font: .systemFont(ofSize: 9.0, weight: .medium), color: blueAccent)
+guide.drawText("Minimum Host OS: macOS 14.0 Sonoma or newer (Apple Silicon & Intel Hosts supported)", in: CGRect(x: marginX + 16, y: 739, width: contentWidth - 32, height: 14), font: .systemFont(ofSize: 8.6, weight: .regular), color: inkMuted)
 
 guide.endPage()
 
 // ===================== PAGE 2: ARCHITECTURE, DUAL WORKSPACE & PERMISSIONS =====================
 guide.beginPage(sectionTag: "Section 1 — Setup, Workspaces & Permanent Permissions")
-guide.sectionHeading("1.", "Bench Setup, Dual Workspace & Permanent Full Disk Access", subtitle: "Prepare any Host Mac for zero-friction, passwordless, update-safe bench operations.")
+guide.sectionHeading("1.", "Bench Setup, Bench Health Strip & Permanent Full Disk Access", subtitle: "Prepare any Host Mac for zero-friction, passwordless, update-safe bench operations.")
 
 guide.subHeading("1.1 Dual Workspace Architecture (Host SSD + External Imaging Drive)")
 guide.paragraph("Yes Restore & Backup operates seamlessly with both a local Host Mac workspace (~/YesRestoreBackup) and an external portable imaging SSD (e.g., /Volumes/os). Switch between libraries anytime from the Dashboard or Settings, or use the two-way Library Sync engine to mirror DMG images, IPSW firmware, and restore_history.csv audit logs with automatic SHA-256 verification.")
@@ -387,7 +387,7 @@ guide.table(
     headers: ["Folder", "Contents & Purpose"],
     rows: [
         ["imgs/", "Master macOS restore .dmg images (ULFO/UDZO) + optional .json manifests & .sha256 sidecars."],
-        ["ipsw/", "Signed Apple Silicon (M1–M4) macOS .ipsw & Intel T2 BridgeOS .ipsw firmware archives."],
+        ["ipsw/", "Signed Apple Silicon (M1–M5) macOS .ipsw & Intel T2 BridgeOS .ipsw firmware archives."],
         ["installers/", "Official Apple Install macOS *.app bundles & InstallAssistant.pkg files for USB/Drive creation."],
         ["logs/", "restore_history.csv (master technician audit log) + logs/jobs/ archived per-run console transcripts."],
         ["macdeploy", "Deployed Recovery Environment CLI launcher (works offline inside macOS Recovery Terminal)."]
@@ -395,8 +395,8 @@ guide.table(
     colRatios: [0.22, 0.78]
 )
 
-guide.subHeading("1.2 Automated Permanent Full Disk Access (Local Bench Signer)")
-guide.paragraph("Ad-hoc signed macOS apps change their CDHash on every update, causing macOS TCC to silently revoke Full Disk Access after updating. Yes Restore & Backup v2.9.0 fixes this permanently at zero cost:")
+guide.subHeading("1.2 Live Bench Health Strip & Permanent Full Disk Access")
+guide.paragraph("The persistent Bench Health Strip summarizes Host SSD free space (>= 60 GB recommended for IPSW extraction), Permanent Full Disk Access, Zero-Prompt status, and active restore slots at a glance. Ad-hoc signed macOS apps change their CDHash on every update, causing macOS TCC to revoke Full Disk Access — Yes Restore & Backup v3.0.0 solves this permanently at zero cost:")
 guide.bulletList([
     ("1-Click Auto-Fix & Lock Across Updates:", "Open Permissions -> Permanent Full Disk Access and click Auto-Fix & Lock Across Updates. The app creates a trusted local signing certificate ('Yes Restore & Backup Bench Signer') in /Library/Keychains/System.keychain, signs the bundle with a CDHash-free Designated Requirement anchored to that certificate's SHA-1 fingerprint, and clears stale TCC rows."),
     ("Automatic Update Re-Signing:", "Whenever the built-in Auto Updater downloads a new GitHub release, it automatically re-signs the incoming .app with your local Bench Signer (passwordless if Zero-Prompt Access is enabled, or inside the updater's single elevated swap) so macOS preserves Full Disk Access forever."),
@@ -412,113 +412,112 @@ guide.endPage()
 
 // ===================== PAGE 3: LOGIN GATE, RBAC & MULTI-BENCH SYNC =====================
 guide.beginPage(sectionTag: "Section 2 — Authentication, RBAC & Multi-Bench User Sync")
-guide.sectionHeading("2.", "Mandatory Login Gate, RBAC & Encrypted User Roster Sync", subtitle: "Accountability for every restored Mac with instant multi-bench technician onboarding.")
+guide.sectionHeading("2.", "Mandatory Login Gate, RBAC & Encrypted User Roster Sync", subtitle: "Strict Admin vs. Standard Technician separation with instant multi-bench onboarding.")
 
 guide.subHeading("2.1 First-Launch Admin Setup & Role Permissions")
-guide.paragraph("Every launch starts at the Login Gate. On first install, sign in with the seeded default Admin account (admin / admin123) and immediately set a strong permanent Admin password (minimum 8 characters, mixed complexity). All passwords are stored with per-user PBKDF2-HMAC-SHA512 (100,000 iterations) and the local user database is sealed with a macOS Keychain-backed HMAC-SHA256 signature to prevent tampering.")
+guide.paragraph("Every launch starts at the Login Gate. On first install, sign in with the seeded default Admin account (admin / admin123) and immediately set a strong permanent Admin password (minimum 8 characters, mixed complexity). Passwords use per-user PBKDF2-HMAC-SHA512 (100,000 iterations) and the local user store is sealed with a macOS Keychain HMAC-SHA256 signature. Standard Technicians receive a focused 5-screen bench workspace:")
 
 guide.table(
-    headers: ["Capability / Workspace Section", "Admin", "Standard Technician"],
+    headers: ["Capability / Workspace Section", "Administrator", "Standard User"],
     rows: [
         ["Dashboard, Intel TDM Restore, Intel T2 DFU, Apple Silicon DFU", "Full Access", "Full Access (Safe Defaults)"],
-        ["Audit History, Technician Analytics, PDF QC & QR Stickers", "Full Access", "Full Access (View / Print)"],
-        ["Self-Service Change My Password (Sidebar Key Icon)", "Allowed", "Allowed Anytime"],
-        ["Backup & Images, Master Drive Builder, Model Rules, Settings", "Full Access", "Locked (Admin Only)"],
-        ["Permissions Manager, Zero-Prompt Setup, App Updates", "Full Access", "Locked (Admin Only)"],
-        ["User Management & Encrypted Bench Roster (.yesusers)", "Full CRUD + Sync", "Locked (Admin Only)"]
+        ["Restore Images Library (Browse & Select Verified DMGs/IPSWs)", "Full Access (via Hub)", "Full Access (5th Screen)"],
+        ["Clear Data (OOBE / Sysprep) & Internet Recovery Rescue (⇧⌘R)", "Full Access", "Full Access"],
+        ["Fast Barcode Serial Entry (⌘B) & Change My Password", "Allowed", "Allowed Anytime"],
+        ["Audit History, Technician Analytics, PDF QC & QR Stickers", "Full Access", "Locked (Admin Only)"],
+        ["Live Console Output & Host OS Content Cache", "Full Access", "Locked (Admin Only)"],
+        ["Backup & Images Hub, Master Drive Builder, Model Rules, Settings", "Full Access", "Locked (Admin Only)"],
+        ["Permissions, Zero-Prompt Setup, App Updates, User Management", "Full Access + .yesusers", "Locked (Admin Only)"]
     ],
-    colRatios: [0.54, 0.21, 0.25]
+    colRatios: [0.54, 0.22, 0.24]
 )
 
 guide.subHeading("2.2 Self-Service Password Changes & Session Safety")
 guide.bulletList([
-    ("Change My Password:", "Both Standard Technicians and Admins can click the key icon next to their signed-in badge in the bottom-left sidebar at any time to change their own password."),
-    ("Non-Disruptive Sign-Out:", "Clicking Sign Out returns immediately to the Login Gate for shift handoff without cancelling or interrupting any active TDM, DFU, or Backup jobs running in the background."),
-    ("Automatic Operator Attribution:", "Every TDM restore, T2 DFU restore, M-Series DFU restore, and ASR backup automatically stamps Operator=<username> into restore_history.csv, QC Certificates, and thermal QR stickers.")
+    ("Change My Password:", "Both Standard Users and Admins can click the key icon next to their signed-in badge in the bottom-left sidebar at any time to change their own password."),
+    ("Non-Disruptive Sign-Out (⇧⌘L):", "Pressing ⇧⌘L or clicking Sign Out returns immediately to the Login Gate for shift handoff without cancelling or interrupting any active TDM, DFU, or Backup jobs running in the background."),
+    ("Automatic Operator Attribution:", "Every TDM restore, Clear Data run, T2 DFU restore, M-Series DFU restore, and ASR backup automatically stamps Operator=<username> into restore_history.csv, webhook payloads, QC Certificates, and thermal QR stickers.")
 ], bulletColor: tealAccent)
 
 guide.subHeading("2.3 Multi-Bench Encrypted Roster Transfer (.yesusers)")
-guide.paragraph("Running 3 or 10 refurbishing benches? Avoid recreating technician accounts manually on every Host Mac:")
 guide.bulletList([
-    ("Export on Bench A:", "Open User Management -> Bench Sync -> Export Encrypted Roster (.yesusers)... and enter a transfer passphrase. The entire user roster is encrypted with PBKDF2-HMAC-SHA512 + AES-256-GCM."),
-    ("Import on Bench B:", "Copy the .yesusers file via AirDrop or your imaging SSD and choose Import Roster (.yesusers)... in Merge (add new accounts) or Replace mode. Bench B decrypts the roster and automatically re-seals every account under its own local Keychain HMAC key so technicians can sign in immediately with their existing passwords.")
+    ("Export on Bench A:", "Open User Management -> Bench Sync -> Export Encrypted Roster (.yesusers)... and enter a transfer passphrase. The entire roster is encrypted with PBKDF2-HMAC-SHA512 + AES-256-GCM."),
+    ("Import on Bench B:", "Copy the .yesusers file via AirDrop or your imaging SSD and choose Import Roster (.yesusers)... in Merge or Replace mode. Bench B decrypts and re-seals every account under its local Keychain HMAC key immediately.")
 ], bulletColor: blueAccent)
 guide.endPage()
 
-// ===================== PAGE 4: INTEL TDM RESTORE & USB-2.0 TELEMETRY =====================
-guide.beginPage(sectionTag: "Section 3 — Intel Target Disk Mode (TDM) & Live Telemetry")
-guide.sectionHeading("3.", "Parallel Intel TDM Restore, Zero-⊘ Guard & Cable Telemetry", subtitle: "Restore 1–4 Intel Macs (2013–2020) simultaneously with hardware auto-ID and live speed monitoring.")
+// ===================== PAGE 4: INTEL TDM RESTORE, QC SNAPSHOT & SAFE-TO-UNPLUG =====================
+guide.beginPage(sectionTag: "Section 3 — Intel TDM, QC Intake Snapshot & Safe-to-Unplug")
+guide.sectionHeading("3.", "Parallel Intel TDM, Port Slot Cards & Safe-to-Unplug Overlay", subtitle: "Restore 1–4 Intel Macs (2013–2020) concurrently with QC intake capture and live telemetry.")
 
-guide.subHeading("3.1 Connecting Intel Macs in Target Disk Mode")
+guide.subHeading("3.1 Connecting Intel Macs, Hardware QC Intake Snapshot & Clear Data")
 guide.bulletList([
-    ("Boot Target Mac:", "Power on the target Intel Mac while holding the T key until the Thunderbolt / USB-C icon appears on screen, then connect via Thunderbolt 3/4 or high-speed USB-C data cable."),
-    ("Automatic Hardware Identification (Zero-⊘ Guard):", "Yes Restore & Backup walks native IOKit ancestors (<5 ms per disk), checks Preboot/Recovery/EFI capsules, decodes 12-char Intel serial EEEE codes, and consults the persistent Hardware Memory Cache. It automatically selects the highest officially supported macOS image and blocks incompatible OS builds to prevent the Prohibitory Sign (⊘)."),
-    ("Locked FileVault / Blank SSDs:", "FileVault-locked disks are flagged in red with 1-click Complete Security Erase support. For blank T2 Macs, use the Probe Blank T2 via USB button or scan the chassis barcode (⌘B)."),
-    ("APFS EFI Jumpstart (2013–2017 Non-T2 Macs):", "Built-in native yes-apfs-efi-embed automatically repairs missing APFS EFI boot loaders on older Intel Macs — eliminating '?' flashing folder errors.")
+    ("Boot Target Mac & Port Slot Cards:", "Power on the target Intel Mac while holding T until the Thunderbolt/USB-C icon appears. Each connected disk renders as a dedicated Port Slot Card showing model, negotiated bus speed, capacity, and FileVault status."),
+    ("Hardware QC Intake Snapshot:", "Before wiping or restoring, Yes Restore & Backup captures an intake QC snapshot — walking IOKit ancestors (<5 ms), checking Preboot/Recovery/EFI Board-IDs, decoding 12-char Intel serial EEEE codes, and recording SSD size, SMART health, and link speed into the audit record."),
+    ("Zero-⊘ Guard & APFS EFI Jumpstart:", "Automatically picks the highest compatible Intel macOS image (preventing Prohibitory Sign ⊘ errors) and runs bundled Universal yes-apfs-efi-embed + bless --noapfsdriver so 2013–2017 Non-T2 Intel Macs never show a flashing '?' folder."),
+    ("Clear Data (OOBE 'Hello' Screen) & Locked FileVault:", "Use Clear Data to wipe user accounts and reset a restored Mac to the 'Hello' screen without re-imaging macOS, or enable Complete Security Erase for FileVault-locked SSDs.")
 ], bulletColor: blueAccent)
 
 guide.subHeading("3.2 Live Transfer Speed (MB/s) & Slow USB-2.0 Cable Warning")
 guide.calloutBox(
     title: "Instant Slow USB-2.0 Cable Detection (480 Mb/s Warning)",
-    body: "Using native IOKit USB & Thunderbolt link inspection, Target Disk Restore displays each drive's negotiated link speed (e.g., THUNDERBOLT 40 Gb/s or USB 3.2 10 Gb/s). If a charge-only or USB-2.0 cable (480 Mb/s) is plugged in, an amber SLOW CABLE warning immediately alerts the technician to swap cables before starting a 30-minute slow restore!",
+    body: "Using native IOKit USB & Thunderbolt link inspection, each Port Slot Card displays the drive's negotiated link speed (e.g., THUNDERBOLT 40 Gb/s or USB 3.2 10 Gb/s). If a charge-only or USB-2.0 cable (480 Mb/s) is plugged in, an amber SLOW CABLE warning immediately alerts the technician before starting a slow restore.",
     accent: amberAccent
 )
-guide.paragraph("While any TDM restore or ASR backup runs, the live progress hero card and the top Active Operations Strip display real-time transfer speed (e.g., 420 MB/s or 1.25 GB/s) alongside elapsed time and dynamic ETA.")
 
-guide.subHeading("3.3 Multi-Mac Ready-to-Unplug Banner & Audio/Voice Alerts")
+guide.subHeading("3.3 Simultaneous Multi-Mac Bench & Safe-to-Unplug Overlay")
 guide.bulletList([
-    ("Simultaneous Cross-Mode Bench:", "Run Intel TDM restores, Intel T2 DFU restores, Apple Silicon DFU restores, and ASR backups all at the same time — monitored uniformly in the top Active Operations Strip."),
-    ("Ready-to-Unplug Banner:", "The moment any Mac completes, a green Ready-to-Unplug chip appears in the top bar with the device name and mode. Click Unplugged as you disconnect each machine."),
-    ("Chime & Spoken Voice Alerts:", "Configure Audio Chime and Spoken Voice Alerts ('MacBook Pro 16 complete, ready to unplug') in Settings & CLI Reference or toggle Voice directly from the top completion bar.")
+    ("Simultaneous Cross-Mode Execution:", "Run Intel TDM restores, Intel T2 DFU restores, Apple Silicon DFU restores, and ASR backups at the same time — monitored uniformly in Port Slot Cards and the top Active Operations Strip."),
+    ("Safe-to-Unplug Completion Overlay:", "The instant a Mac finishes and cleanly ejects, a high-contrast green Safe-to-Unplug overlay and top-bar chip confirm the device name, slot, and completion status so technicians never pull the wrong cable."),
+    ("Spoken Voice & Chime Alerts:", "Announces finished units aloud ('MacBook Pro 16 complete, ready to unplug') alongside audible chimes, toggleable directly from the top completion bar or Settings.")
 ], bulletColor: greenAccent)
 guide.endPage()
 
-// ===================== PAGE 5: INTEL T2 DFU & APPLE SILICON M-SERIES DFU =====================
-guide.beginPage(sectionTag: "Section 4 — Intel T2 & Apple Silicon (M1–M4) DFU Engines")
-guide.sectionHeading("4.", "Intel T2 BridgeOS DFU & Apple Silicon (M1–M4) DFU Restore", subtitle: "Strictly isolated DFU engines with 1-click USB-PD VDM entry and live AMRestore telemetry.")
+// ===================== PAGE 5: INTEL T2 DFU, APPLE SILICON M1-M5 DFU & INTERNET RECOVERY RESCUE =====================
+guide.beginPage(sectionTag: "Section 4 — Intel T2 DFU, Apple Silicon (M1–M5) & Rescue")
+guide.sectionHeading("4.", "Intel T2 DFU, Apple Silicon (M1–M5) & Internet Recovery Rescue", subtitle: "Strictly isolated DFU engines, 1-click USB-PD VDM control, and guided ⇧⌘R Rescue.")
 
-guide.subHeading("4.1 Intel T2 Security Chip DFU (16 Supported Models, 2018–2020)")
+guide.subHeading("4.1 Intel T2 Security Chip DFU (16 Models, 2018–2020)")
 guide.bulletList([
-    ("Built-In BridgeOS Auto-Firmware Engine:", "Automatically checks Apple's official BridgeOS feed, downloads signed BridgeOS IPSW packages into <Drive>/ipsw/, and supports offline reuse across unlimited benches."),
+    ("Built-In BridgeOS Auto-Firmware Engine:", "Checks Apple's official BridgeOS feed, caches signed BridgeOS IPSWs in <Drive>/ipsw/, and reuses them offline across benches."),
     ("Native USB CPID:0x8012 / BDID Hardware Probe:", "Identifies exact Intel T2 Mac models (e.g., A2141, A2179, A2251, A2289) even on completely bricked or blank-SSD machines."),
-    ("Interactive 3-Second T2 DFU Countdown & 1-Click VDM:", "Guides technicians through the exact T2 keyboard sequence or triggers DFU/Restart directly over USB-PD using the bundled Universal yes-vdm-helper binary."),
-    ("Seamless T2 DFU -> TDM Handoff:", "After BridgeOS Restore finishes, the verified T2 model is automatically passed to Target Disk Restore so macOS imaging starts in one click.")
+    ("Interactive T2 DFU Countdown, 1-Click VDM & TDM Handoff:", "Guides technicians through the T2 DFU key combo or triggers DFU/Restart via bundled Universal yes-vdm-helper, then passes the verified model straight to Target Disk Restore.")
 ], bulletColor: amberAccent)
 
-guide.subHeading("4.2 Apple Silicon (M1, M2, M3, M4 — 47+ Models)")
+guide.subHeading("4.2 Apple Silicon (M1, M2, M3, M4 & M5 Readiness — 50 Models)")
 guide.bulletList([
-    ("DFU Restore & Revive (cfgutil / Apple Configurator):", "Wipes and flashes signed macOS IPSW firmware onto 1–4 M-Series Macs in parallel with live AMRestore step parsing — eliminating 49% apparent freezes via unified log and ANRI bulk transfer telemetry."),
-    ("Built-In 1-Click USB-PD VDM DFU Entry:", "Put supported M-Series Macs into DFU mode or force-restart them directly from the Host Mac without pressing keyboard combos."),
-    ("Without-DFU Host OS Content Cache:", "Enable and monitor macOS Content Caching on your Host Mac so Recovery-mode M-Series Macs download macOS at full LAN/USB speed instead of saturating shop internet."),
-    ("Clean User Data & Remote OOBE ('Hello' Screen):", "Safely clear user accounts while protecting sole Volume Owners and reset M-Series Macs to the factory 'Hello' screen over direct USB/Thunderbolt SSH.")
+    ("Parallel DFU Restore & Revive (cfgutil):", "Flashes signed macOS IPSW firmware onto 1–4 M-Series Macs in parallel with live AMRestore step parsing — eliminating 49% apparent stalls via unified log and ANRI bulk transfer telemetry."),
+    ("Built-In 1-Click USB-PD VDM & 4-Layer '!' Rescue:", "Put supported M-Series Macs into DFU mode or force-restart them over USB-PD via yes-vdm-helper, and rescue Macs stuck in '!' iBoot Recovery using exact Apple 120694 DFU port guides."),
+    ("Clean User Data (OOBE) & Admin Host OS Content Cache:", "Standard and Admin users can clear user data while protecting sole Volume Owners; Admins can additionally operate the Without-DFU Host OS Content Cache accelerator.")
 ], bulletColor: greenAccent)
+
+guide.subHeading("4.3 Guided Internet Recovery Rescue Wizard (⇧⌘R)")
+guide.paragraph("Available to both Standard Users and Admins via Bench -> Internet Recovery Rescue (⇧⌘R) or directly from Intel TDM / T2 DFU views. Provides a step-by-step recovery & fallback rescue checklist for stubborn Intel/T2 units needing Option-Command-R (⌥⌘R) firmware/OS recovery or APFS EFI jumpstart repair.")
 
 guide.calloutBox(
     title: "Technical Note on USB Speed During DFU Mode",
-    body: "Apple Silicon and Intel T2 Macs legitimately enumerate over USB 2.0 (480 Mb/s) during Stage 1 DFU Boot ROM before transitioning to high-speed Recovery/ANRI bulk transfer. For this reason, Slow USB-2.0 Cable warnings are intentionally scoped to Target Disk Mode storage volumes to guarantee zero false positives on DFU benches.",
+    body: "Apple Silicon and Intel T2 Macs legitimately enumerate over USB 2.0 (480 Mb/s) during Stage 1 DFU Boot ROM before transitioning to high-speed Recovery/ANRI bulk transfer. Slow USB-2.0 Cable warnings are intentionally scoped to Target Disk Mode storage volumes to guarantee zero false positives on DFU benches.",
     accent: tealAccent
 )
 guide.endPage()
 
-// ===================== PAGE 6: BARCODE SCANNING, AUDIT ANALYTICS & QR STICKERS =====================
-guide.beginPage(sectionTag: "Section 5 — Barcode Fast-Entry, Analytics & Thermal QR Stickers")
-guide.sectionHeading("5.", "Barcode Scanning (⌘B), Audit Analytics & QC Label Printing", subtitle: "End-to-end shop-floor traceability from intake scan to printed 2.25\"×1.25\" thermal QC sticker.")
+// ===================== PAGE 6: BARCODE SCANNING, AUDIT ANALYTICS, QR STICKERS & WEBHOOKS =====================
+guide.beginPage(sectionTag: "Section 5 — Barcode Entry, Audit Analytics, QR Stickers & Webhooks")
+guide.sectionHeading("5.", "Barcode Scanning (⌘B), Admin Audit Analytics & Webhook Sync", subtitle: "End-to-end shop-floor traceability from intake scan to thermal QR sticker and live ERP webhook.")
 
 guide.subHeading("5.1 Fast Barcode Serial Entry (⌘B)")
-guide.paragraph("Press ⌘B from anywhere in the app (or click the barcode icon in Target Disk Restore or Audit History) to open the Fast Barcode Serial Entry sheet. Compatible with any USB HID or Bluetooth 1D/2D barcode scanner:")
+guide.paragraph("Press ⌘B from anywhere in the app to open the Fast Barcode Serial Entry sheet. Works with any USB HID or Bluetooth 1D/2D barcode scanner:")
 guide.bulletList([
     ("Automatic Apple Box Prefix Stripping:", "Scanning an Apple retail box barcode like SC02ZK123MD6R automatically strips the leading 'S', uppercases and cleans whitespace, yielding C02ZK123MD6R."),
-    ("Live Context Routing:", "In Target Disk Restore, scanning populates the target's QC serial and instantly decodes Intel 12-char EEEE model codes. In Audit History, scanning jumps straight to that unit's complete restore record.")
+    ("Live Context Routing:", "In Target Disk Restore, scanning populates the target's QC serial and instantly decodes Intel 12-char EEEE model codes. In Audit History (Admin), scanning jumps straight to that unit's complete restore record.")
 ], bulletColor: blueAccent)
 
-guide.subHeading("5.2 Technician Throughput Analytics & QC Certificates")
+guide.subHeading("5.2 Admin Audit Analytics, PDF QC Certificates & Thermal QR Stickers")
 guide.bulletList([
-    ("Per-Technician KPI Strip:", "Audit History displays clickable per-technician badges (e.g., @alex_tech • 14 today / 128 total • 98% pass) alongside a Technician dropdown filter."),
-    ("Full PDF Quality Control Certificates:", "Export single-page Letter PDF QC Certificates including hardware specs, SMART status, restored macOS image, Technician (Operator) attribution, and a pre-filled Verified By: @<operator> sign-off line.")
+    ("Per-Technician KPI Strip (Admin Only):", "Audit History displays clickable per-technician metrics (e.g., @alex_tech • 14 today / 128 total • 98% pass), mode/status/date filters, and filtered CSV export."),
+    ("PDF QC Certificates & 2.25\" × 1.25\" Thermal QR Stickers:", "Export single-page Letter PDF QC Certificates with hardware intake specs, SMART status, restored macOS, and Verified By: @<operator>, or print exact 162 × 90 pt vector QR labels directly to Dymo / Zebra / Rollo thermal printers.")
 ], bulletColor: tealAccent)
 
-guide.subHeading("5.3 Thermal 2.25\" × 1.25\" QC Sticker & QR Code Printing")
-guide.paragraph("Click the QR Label button on any Audit History row to print directly to a Dymo / Zebra / Rollo 2.25\" × 1.25\" (57mm × 32mm) thermal label printer, or export the exact 162 × 90 pt vector PDF sticker.")
 guide.table(
     headers: ["Sticker Field", "Printed Content"],
     rows: [
@@ -529,6 +528,9 @@ guide.table(
     ],
     colRatios: [0.26, 0.74]
 )
+
+guide.subHeading("5.3 Completion Webhook Sync (Settings -> Webhook Integration)")
+guide.paragraph("Admins can configure a Completion Webhook URL (HTTPS) and optional Bearer token / secret header in Settings. On every finished restore, DFU operation, Clear Data run, or backup, Yes Restore & Backup dispatches a structured JSON payload (serial, model, OS label, mode, status, duration, operator, timestamp, QC notes) to your ERP, RMA, or inventory dashboard without blocking bench operations.")
 guide.endPage()
 
 // ===================== PAGE 7: BACKUP, MASTER DRIVE BUILDER & RECOVERY CLI =====================
@@ -537,15 +539,15 @@ guide.sectionHeading("6.", "Backup Hub, Master Drive Builder & Offline Recovery 
 
 guide.subHeading("6.1 Backup, Master Images & Official Installers Hub (Admin)")
 guide.bulletList([
-    ("ASR Golden Image Capture:", "Capture any external macOS volume into a compressed ULFO or UDZO master .dmg with automatic Clean OOBE ('Hello' Screen) preparation and ASR scan-for-restore verification."),
-    ("Resumable Master Feed & Apple Installers:", "Download official Apple macOS installers directly via softwareupdate, or pull golden .dmg libraries from your shop's HTTPS master feed with SHA-256 verification."),
+    ("ASR Golden Image Capture:", "Capture any external macOS volume into a compressed ULFO or UDZO master .dmg with automatic Clean OOBE ('Hello' Screen) preparation, APFS EFI embedding, and ASR scan-for-restore verification."),
+    ("Resumable Master Feed & Apple Installers:", "Download official Apple macOS installers directly via softwareupdate, or pull golden .dmg libraries from your shop's HTTPS master feed with SHA-256 verification. Standard Users can browse and pick verified images from their Restore Images Library screen (⌘5)."),
     ("Automated Master Multi-Boot Bench Drive Builder:", "Partition and flash a single external SSD with multiple bootable macOS installers plus your portable Yes Restore & Backup.app and image library in one unattended pass.")
 ], bulletColor: blueAccent)
 
 guide.subHeading("6.2 Standalone Offline macOS Recovery Environment CLI")
 guide.paragraph("Click Deploy to External SSD in Dashboard or Settings to copy Yes Restore & Backup.app and the /Volumes/<Drive>/macdeploy launcher onto your bench SSD. Boot any Intel Mac into macOS Recovery (⌘R), open Utilities -> Terminal, and run:")
 guide.codeBlock([
-    "# Interactive Recovery Menu (works offline in Bash 3.2 Recovery shells)",
+    "# Interactive Recovery Menu (auto-falls back to Pure Bash 3.2 in legacy Recovery)",
     "/Volumes/os/macdeploy",
     "",
     "# Non-interactive Auto-Restore (auto-detects Intel model & picks highest safe OS)",
@@ -557,8 +559,8 @@ guide.codeBlock([
     "# 5-Second Intel APFS EFI Jumpstart Boot Repair (fixes '?' flashing folder)",
     "sudo /Volumes/os/macdeploy repair-intel-boot --disk /dev/disk4 --yes",
     "",
-    "# Safe 'Hello' Screen Sysprep on a freshly configured master Mac",
-    "sudo /Volumes/os/macdeploy sysprep --shutdown"
+    "# Clean User Data & Reset TDM Mac to 'Hello' Screen (keeps macOS intact)",
+    "sudo /Volumes/os/macdeploy sysprep-target --disk /dev/disk4 --yes"
 ])
 guide.endPage()
 
@@ -568,20 +570,22 @@ guide.sectionHeading("7.", "Safety Guardrails, Keyboard Shortcuts & Quick Refere
 
 guide.subHeading("7.1 Built-In Multi-Layer Safety Protections")
 guide.bulletList([
-    ("Host MacBook Hard Isolation:", "Your Host Mac's internal/boot SSD, serial number, Board-ID, and local IP addresses (127.0.0.1, ::1, LAN IPs) are permanently hidden and hard-blocked from every Restore, Erase, Backup, and Remote OOBE action."),
+    ("Host MacBook Hard Isolation:", "Your Host Mac's internal/boot SSD, serial number, Board-ID, and local IP addresses (127.0.0.1, ::1, LAN IPs) are permanently hidden and hard-blocked from every Restore, Erase, Clear Data, Backup, and Remote OOBE action."),
     ("Imaging Drive Write-Protection:", "The active external imaging drive holding your imgs/ library is automatically locked against accidental erase or TDM targeting."),
-    ("Dry-Run Safe Simulation Mode:", "Admins can toggle Dry-Run Mode in Settings to preview every destructive engine command end-to-end without modifying any physical disk."),
-    ("Automatic Sleep & App Nap Prevention:", "IOPMAssertion sleep protection keeps the Host Mac awake automatically whenever any TDM, DFU, Backup, Download, or Sync job is active.")
+    ("Dry-Run Safe Simulation & Sleep Prevention:", "Admins can toggle Dry-Run Mode in Settings to simulate commands without touching disks; IOPMAssertion sleep protection keeps the Host Mac awake automatically whenever any job is active.")
 ], bulletColor: greenAccent)
 
 guide.subHeading("7.2 Bench Keyboard Shortcuts")
 guide.table(
     headers: ["Shortcut", "Action"],
     rows: [
+        ["⌘1 – ⌘4", "Switch to Dashboard (⌘1), Intel TDM (⌘2), Intel T2 DFU (⌘3), Apple Silicon DFU (⌘4)"],
+        ["⌘5", "Restore Images Library (Standard User)  •  Backup & Images Hub (Admin)"],
+        ["⌘6 – ⌘8", "Model Rules (⌘6), Audit History (⌘7), User Management (⌘8) — Admin Only"],
         ["⌘B", "Open Fast Barcode Serial Entry sheet (auto-strips Apple 'S' prefix)"],
+        ["⇧⌘R", "Open Internet Recovery Rescue Wizard"],
         ["⌘R", "Refresh connected disks, DFU devices, images, and preflight checks"],
-        ["⌘,", "Open Settings & CLI Reference (Admin)"],
-        ["⌘+ / ⌘-", "Zoom Live Console output font size inside active job viewers"]
+        ["⇧⌘L", "Log Out current user (non-disruptive — active background jobs continue)"]
     ],
     colRatios: [0.22, 0.78]
 )
@@ -591,10 +595,10 @@ guide.table(
     headers: ["Symptom", "Recommended Fix"],
     rows: [
         ["FDA prompts reappear after app update", "Open Permissions -> Permanent Full Disk Access -> click Auto-Fix & Lock Across Updates once, grant FDA once, and relaunch."],
-        ["Slow TDM restore (~35 MB/s)", "Check for the amber SLOW CABLE (USB 2.0 480 Mb/s) badge in Target Disk Restore and swap to a Thunderbolt 3/4 or USB-3.2 10 Gb/s cable."],
-        ["2013–2017 Intel Mac shows '?' folder", "Connect in TDM and click Repair Intel Boot (apfs.efi) in Target Disk Restore (takes ~5 seconds)."],
-        ["M-Series / T2 DFU stalls around 49%", "Normal during ANRI bulk transfer — monitor live AMRestore telemetry steps in the Hero Card before unplugging."],
-        ["Blank Intel T2 Mac model unknown", "Click Probe Blank T2 via USB, scan the bottom-case barcode (⌘B), or type the A-Number (e.g., A2141, A2179)."]
+        ["Slow TDM restore (~35 MB/s)", "Check for the amber SLOW CABLE (USB 2.0 480 Mb/s) badge on the Port Slot Card and swap to a Thunderbolt 3/4 or USB-3.2 10 Gb/s cable."],
+        ["2013–2017 Intel Mac shows '?' folder", "Connect in TDM and click Repair Intel Boot (apfs.efi) in Target Disk Restore (~5 seconds)."],
+        ["M-Series / T2 DFU stalls around 49%", "Normal during ANRI bulk transfer — wait for the Safe-to-Unplug overlay before disconnecting."],
+        ["Blank Intel T2 Mac model unknown", "Click Probe Blank T2 via USB, scan the chassis barcode (⌘B), or launch Internet Recovery Rescue (⇧⌘R)."]
     ],
     colRatios: [0.34, 0.66]
 )

@@ -117,6 +117,8 @@ struct InternetRecoveryRescueSheet: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel(rescue.stage == .restoringTDM ? "Minimize Rescue Wizard" : "Close Rescue Wizard")
             .help(rescue.stage == .restoringTDM ? "Minimize (TDM Restore continues in background)" : "Close Rescue Wizard")
         }
         .padding(.horizontal, 20)
@@ -262,6 +264,7 @@ struct InternetRecoveryRescueSheet: View {
                             }
                         }
                         .labelsHidden()
+                        .accessibilityLabel("Host USB-C Port for Auto VDM DFU")
                         .frame(maxWidth: 280)
                     }
                 }
@@ -663,11 +666,11 @@ struct InternetRecoveryRescueSheet: View {
                     }
                 }
 
-                // Quick A-Number / Model Filter + Serial Auto-Decode
+                // Quick A-Number / Model Filter + Serial Auto-Decode (normalizes 13-char SC02... barcodes inline)
                 HStack(spacing: 8) {
                     TextField("Filter by A-Number or Year (e.g. A2141, 2019)…", text: $modelFilterText)
                         .textFieldStyle(.roundedBorder)
-                    TextField("Serial (Optional — Auto-Decodes Model)", text: Binding(
+                    TextField("Serial / Box Barcode (Auto-Decodes Model)", text: Binding(
                         get: { rescue.confirmSerialNumber },
                         set: { newVal in
                             rescue.confirmSerialNumber = newVal
@@ -699,6 +702,7 @@ struct InternetRecoveryRescueSheet: View {
                         }
                     }
                     .labelsHidden()
+                    .accessibilityLabel("Target Intel Mac Model")
                     .frame(maxWidth: .infinity)
                 }
 
@@ -723,6 +727,7 @@ struct InternetRecoveryRescueSheet: View {
                         }
                     }
                     .labelsHidden()
+                    .accessibilityLabel("macOS DMG Restore Image")
                     .frame(maxWidth: .infinity)
                 }
 
@@ -742,7 +747,9 @@ struct InternetRecoveryRescueSheet: View {
                 } else if selectedModel != nil && controller.images.isEmpty {
                     InlineNoticeBar(
                         icon: "exclamationmark.triangle.fill",
-                        message: "No macOS .dmg images found in \(controller.activeDrivePath)/imgs. Import or build a macOS DMG first.",
+                        message: controller.auth.isAdmin
+                            ? "No macOS .dmg images found in \(controller.activeDrivePath)/imgs. Import or build a macOS DMG in Backup & Images first."
+                            : "No macOS .dmg images found on the bench drive. Check Restore Images or ask an Administrator to import a macOS DMG.",
                         tone: .error
                     )
                 }
@@ -1041,11 +1048,13 @@ struct InternetRecoveryRescueSheet: View {
                     rescue.isSheetPresented = false
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
             case .completed, .failed:
                 Button("Done") {
                     rescue.isSheetPresented = false
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
             default:
                 EmptyView()
             }
@@ -1175,17 +1184,22 @@ struct InternetRecoveryRescueSheet: View {
     }
 
     private func decodeRescueSerialIfReady(_ rawSerial: String) {
-        let trimmed = rawSerial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard trimmed.count == 12,
-              IntelSerialModelDecoder.extractIntelEEEECode(from: trimmed) != nil else {
-            if trimmed.isEmpty {
-                serialDecodeBanner = nil
-            }
+        let normalized = SerialBarcodeNormalizer.normalize(rawSerial)
+        if normalized.isEmpty {
+            serialDecodeBanner = nil
+            return
+        }
+        let rawUpper = rawSerial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if rawUpper != normalized, SerialBarcodeNormalizer.isPlausibleAppleSerial(normalized) {
+            rescue.confirmSerialNumber = normalized
+        }
+        guard normalized.count == 12,
+              IntelSerialModelDecoder.extractIntelEEEECode(from: normalized) != nil else {
             return
         }
         Task {
-            guard let hit = await controller.decodeIntelSerialToModel(trimmed) else { return }
-            guard rescue.confirmSerialNumber.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == trimmed else { return }
+            guard let hit = await controller.decodeIntelSerialToModel(normalized) else { return }
+            guard SerialBarcodeNormalizer.normalize(rescue.confirmSerialNumber) == normalized else { return }
             rescue.updateConfirmModel(hit.modelID, app: controller)
             let aTag = IntelTDMModelDetector.aNumber(forModelIdentifier: hit.modelID).map { " (\($0))" } ?? ""
             serialDecodeBanner = "Decoded Serial → \(hit.modelID)\(aTag) (\(hit.source))"

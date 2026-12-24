@@ -14,6 +14,7 @@ import Observation
 final class AppleSiliconController {
     @ObservationIgnored var operatorUsernameProvider: (@MainActor () -> String)?
     @ObservationIgnored var onDeviceCompleted: (@MainActor (_ deviceLabel: String, _ modeLabel: String, _ detail: String, _ succeeded: Bool) -> Void)?
+    @ObservationIgnored var onAuditEntryRecorded: (@MainActor (_ csvRow: String, _ operatorUsername: String?) -> Void)?
     var selectedTab: AppleSiliconTab = .dfuRestore
     var models: [AppleSiliconMacModel] = []
     var readiness: AppleSiliconReadinessStatus?
@@ -104,7 +105,7 @@ final class AppleSiliconController {
     @ObservationIgnored private let firmwareEngine = DFUFirmwareEngineService()
     @ObservationIgnored private let oobeService = AppleSiliconOOBEService()
     @ObservationIgnored private let auditService = AuditAndSyncService()
-    @ObservationIgnored private let sleepManager = SleepPreventionManager()
+    @ObservationIgnored private let sleepManager = SleepPreventionManager.shared
 
     init() {
         self.models = service.loadCatalog()
@@ -464,6 +465,8 @@ final class AppleSiliconController {
     func runLocalOOBEPreflight() async {
         guard !isRunningOOBE else { return }
         isRunningOOBE = true
+        sleepManager.beginActivity(reason: "Apple Silicon OOBE pre-flight inspection")
+        defer { sleepManager.endActivity() }
         oobeDidFail = false
         oobeProgress = 0.25
         oobeCurrentStep = "Inspecting Apple Silicon hardware, Volume Owners & Find My status..."
@@ -491,6 +494,8 @@ final class AppleSiliconController {
     func launchLocalEraseAssistant(drivePath: String) async {
         guard !isRunningOOBE else { return }
         isRunningOOBE = true
+        sleepManager.beginActivity(reason: "Apple Silicon Erase All Content & Settings")
+        defer { sleepManager.endActivity() }
         oobeDidFail = false
         oobeProgress = 0.5
         oobeCurrentStep = "Launching Apple Erase All Content & Settings..."
@@ -522,6 +527,8 @@ final class AppleSiliconController {
         guard !isRunningOOBE else { return }
         let allUsers = oobePreflight?.localUsers ?? []
         isRunningOOBE = true
+        sleepManager.beginActivity(reason: "Apple Silicon secondary account cleanup")
+        defer { sleepManager.endActivity() }
         oobeDidFail = false
         oobeProgress = 0.35
         oobeCurrentStep = "Removing secondary account '\(user.username)' (preserving Volume Owner)..."
@@ -556,6 +563,8 @@ final class AppleSiliconController {
     func deployMOOBEHelpers(toDrive drivePath: String) async {
         guard !isRunningOOBE else { return }
         isRunningOOBE = true
+        sleepManager.beginActivity(reason: "Deploying Apple Silicon OOBE helpers")
+        defer { sleepManager.endActivity() }
         oobeDidFail = false
         oobeProgress = 0.4
         oobeCurrentStep = "Deploying m-oobe & M-Series OOBE Reset.command to \(drivePath)..."
@@ -580,6 +589,8 @@ final class AppleSiliconController {
     func runRemoteSSHInspect(host: String, adminUser: String) async {
         guard !isRunningOOBE else { return }
         isRunningOOBE = true
+        sleepManager.beginActivity(reason: "Apple Silicon remote SSH inspection")
+        defer { sleepManager.endActivity() }
         oobeDidFail = false
         oobeProgress = 0.4
         oobeCurrentStep = "Connecting via SSH to \(host)..."
@@ -604,6 +615,8 @@ final class AppleSiliconController {
     func runRemoteSSHLaunchEraseAssistant(host: String, adminUser: String, drivePath: String) async {
         guard !isRunningOOBE else { return }
         isRunningOOBE = true
+        sleepManager.beginActivity(reason: "Apple Silicon remote Erase Assistant")
+        defer { sleepManager.endActivity() }
         oobeDidFail = false
         oobeProgress = 0.5
         oobeCurrentStep = "Launching Erase Assistant on remote M-Series Mac (\(host))..."
@@ -757,7 +770,8 @@ final class AppleSiliconController {
         ipswDownloadCompletedAt = nil
         ipswDownloadDidFail = false
         ipswDownloadResult = nil
-        updateSleepProtection()
+        sleepManager.beginActivity(reason: "Downloading macOS IPSW \(entry.displayLabel)")
+        defer { sleepManager.endActivity() }
 
         let result = await firmwareEngine.downloadFirmware(
             entry: entry,
@@ -786,7 +800,6 @@ final class AppleSiliconController {
         if result.success { ipswDownloadProgress = 1.0 }
         activeDownloadJobID = nil
         statusMessage = result.message
-        updateSleepProtection()
         _ = await auditService.saveJobLog(
             title: "IPSW_Download_\(entry.productVersion)",
             lines: ipswDownloadLog.map(\.text),
@@ -804,6 +817,9 @@ final class AppleSiliconController {
     }
 
     func importIPSWs(urls: [URL], toDrive drivePath: String) async {
+        guard !urls.isEmpty else { return }
+        sleepManager.beginActivity(reason: "Importing Apple Silicon IPSW(s)")
+        defer { sleepManager.endActivity() }
         var imported = 0
         var lastError: String?
         for url in urls {
@@ -896,7 +912,9 @@ final class AppleSiliconController {
             launched.append((jobID, device))
         }
         selectedJobID = launched.first?.0
-        updateSleepProtection()
+        trimOldCompletedJobs()
+        sleepManager.beginActivity(reason: "Apple Silicon \(operation.displayTitle) (\(launched.count) device(s))")
+        defer { sleepManager.endActivity() }
 
         await withTaskGroup(of: Void.self) { group in
             for (jobID, device) in launched {
@@ -944,7 +962,7 @@ final class AppleSiliconController {
             }
         }
 
-        updateSleepProtection()
+        trimOldCompletedJobs()
         await onAuditUpdated()
         await refreshDevicesAndReadiness()
     }
@@ -1106,11 +1124,14 @@ final class AppleSiliconController {
         ]
         let csvRow = csvFields.map(Self.escapeCSV).joined(separator: ",")
         let operatorName = self.operatorUsernameProvider?()
-        _ = await auditService.appendRawAuditCSVRow(
+        let savedAudit = await auditService.appendRawAuditCSVRow(
             csvRow,
             toDrive: drivePath,
             operatorUsername: operatorName
         )
+        if savedAudit {
+            onAuditEntryRecorded?(csvRow, operatorName)
+        }
 
         // Archive full Apple Silicon DFU console log to <drivePath>/logs/jobs/
         if let job = jobs.first(where: { $0.id == jobID }) {
@@ -1118,15 +1139,31 @@ final class AppleSiliconController {
             let logTitle = "\(operation.rawValue)_\(device.displayName)_\(device.ecid)"
             _ = await auditService.saveJobLog(title: logTitle, lines: logLines, toDrive: drivePath)
         }
+        trimOldCompletedJobs()
     }
 
-    private func updateSleepProtection() {
-        if hasRunningJob {
-            if !sleepManager.isPreventingSleep {
-                sleepManager.beginActivity(reason: "Yes Restore & Backup — Apple Silicon DFU / IPSW operation in progress")
+    private func trimOldCompletedJobs() {
+        // Clear verbose raw diagnostic console buffers on older completed jobs (keep 3 most recent & selected)
+        var finishedSeen = 0
+        for idx in jobs.indices where !jobs[idx].isRunning {
+            finishedSeen += 1
+            if finishedSeen > 3 && jobs[idx].id != selectedJobID && !jobs[idx].rawConsoleLines.isEmpty {
+                jobs[idx].rawConsoleLines.removeAll()
             }
-        } else {
-            sleepManager.releaseAll()
+        }
+
+        // Cap retained finished jobs at 20 (oldest completed jobs are at the tail since new jobs insert at 0)
+        var finishedCount = jobs.filter { !$0.isRunning }.count
+        while finishedCount > 20 {
+            if let removeIdx = jobs.lastIndex(where: { !$0.isRunning && $0.id != selectedJobID }) {
+                jobs.remove(at: removeIdx)
+                finishedCount -= 1
+            } else if let removeIdx = jobs.lastIndex(where: { !$0.isRunning }) {
+                jobs.remove(at: removeIdx)
+                finishedCount -= 1
+            } else {
+                break
+            }
         }
     }
 

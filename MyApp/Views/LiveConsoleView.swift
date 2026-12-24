@@ -16,6 +16,7 @@ struct LiveConsoleView: View {
 
     @State private var isExpanded: Bool = true
     @State private var showingSavedLogsSheet = false
+    @State private var showCancelJobConfirmation = false
 
     private var selectedJob: ParallelJobState? {
         guard let id = controller.selectedJobID else { return controller.jobs.last }
@@ -46,6 +47,15 @@ struct LiveConsoleView: View {
         }
         .sheet(isPresented: $showingSavedLogsSheet) {
             SavedJobLogsSheet(controller: controller)
+        }
+        .alert("Cancel Running Operation?", isPresented: $showCancelJobConfirmation) {
+            Button("Keep Running", role: .cancel) {}
+            Button("Cancel Job", role: .destructive) {
+                Task { await controller.cancelActiveJob() }
+            }
+        } message: {
+            let jobTitle = controller.activeJob.title.isEmpty ? "the active job" : "\"\(controller.activeJob.title)\""
+            Text("Aborting \(jobTitle) mid-operation may leave a target Mac disk or image incomplete. Are you sure you want to stop it?")
         }
         .onAppear {
             if collapsibleWhenIdle && !controller.activeJob.isRunning && controller.consoleLines.isEmpty {
@@ -180,7 +190,7 @@ struct LiveConsoleView: View {
                     showingSavedLogsSheet = true
                 },
                 onCancel: controller.activeJob.isRunning ? {
-                    Task { await controller.cancelActiveJob() }
+                    showCancelJobConfirmation = true
                 } : nil,
                 isCancelling: isCancelling,
                 onClear: {
@@ -347,6 +357,7 @@ struct SavedJobLogsSheet: View {
                                 .controlSize(.small)
                                 .disabled(fontSize <= ConsoleFormatting.minFontSize)
                                 .help("Decrease font size")
+                                .accessibilityLabel("Decrease log font size")
 
                                 Text("\(Int(fontSize)) pt")
                                     .font(.caption.monospacedDigit())
@@ -358,6 +369,7 @@ struct SavedJobLogsSheet: View {
                                 .controlSize(.small)
                                 .disabled(fontSize >= ConsoleFormatting.maxFontSize)
                                 .help("Increase font size")
+                                .accessibilityLabel("Increase log font size")
                             }
 
                             Button {
@@ -367,6 +379,7 @@ struct SavedJobLogsSheet: View {
                             }
                             .controlSize(.small)
                             .help(useDarkTerminal ? "Switch to System terminal theme" : "Switch to Dark high-contrast theme")
+                            .accessibilityLabel(useDarkTerminal ? "Switch to Light terminal theme" : "Switch to Dark terminal theme")
                         }
 
                         ScrollView {

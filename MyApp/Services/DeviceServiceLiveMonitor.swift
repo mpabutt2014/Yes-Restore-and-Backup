@@ -45,6 +45,7 @@ nonisolated struct DeviceServiceUnifiedLogParser: Sendable {
     private var postASRDisconnectCount: Int = 0
 
     private var baselineTXBytes: UInt64?
+    private var cumulativeTXBytes: UInt64 = 0
     private var lastSampleTXBytes: UInt64 = 0
     private var lastSampleTime: TimeInterval?
     private var bulkQuietSince: TimeInterval?
@@ -287,16 +288,29 @@ nonisolated struct DeviceServiceUnifiedLogParser: Sendable {
         // Fresh `anri*` interfaces start near 0 bytes; if we attached mid-stream keep 0 baseline if < 50 MB
         if baselineTXBytes == nil {
             baselineTXBytes = (txBytes < 50_000_000) ? 0 : txBytes
+            cumulativeTXBytes = (txBytes < 50_000_000) ? txBytes : 0
             lastSampleTXBytes = txBytes
             lastSampleTime = sampleTime
             return nil
         }
 
-        let base = baselineTXBytes ?? 0
-        let transferred: UInt64 = txBytes >= base ? (txBytes - base) : txBytes
         let prevTime = lastSampleTime ?? sampleTime
         let dt = max(0.1, sampleTime - prevTime)
-        let deltaBytes: UInt64 = txBytes >= lastSampleTXBytes ? (txBytes - lastSampleTXBytes) : 0
+        let deltaBytes: UInt64
+        if txBytes >= lastSampleTXBytes {
+            deltaBytes = txBytes - lastSampleTXBytes
+        } else if lastSampleTXBytes <= UInt64(UInt32.max) && txBytes <= UInt64(UInt32.max) {
+            // Handle 32-bit interface byte counter wraparound cleanly past 4 GiB
+            deltaBytes = KernelInterfaceByteReader.accumulateCounterDelta(
+                previous: lastSampleTXBytes,
+                current: txBytes,
+                is32BitCounter: true
+            )
+        } else {
+            deltaBytes = 0
+        }
+        cumulativeTXBytes &+= deltaBytes
+        let transferred: UInt64 = cumulativeTXBytes
         let speedMBps = (Double(deltaBytes) / dt) / 1_000_000.0
 
         lastSampleTXBytes = txBytes
@@ -452,8 +466,25 @@ nonisolated struct DeviceServiceUnifiedLogParser: Sendable {
 
     // MARK: - Pure Parsing Helpers
 
+    private static let anriInterfaceRegex = try? NSRegularExpression(
+        pattern: #"%?(anri[0-9]+)"#,
+        options: [.caseInsensitive]
+    )
+
+    nonisolated static func accumulateCounterDelta(
+        previous: UInt64,
+        current: UInt64,
+        is32BitCounter: Bool
+    ) -> UInt64 {
+        KernelInterfaceByteReader.accumulateCounterDelta(
+            previous: previous,
+            current: current,
+            is32BitCounter: is32BitCounter
+        )
+    }
+
     nonisolated static func extractANRIInterface(from line: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: #"%?(anri[0-9]+)"#, options: [.caseInsensitive]) else {
+        guard let regex = Self.anriInterfaceRegex else {
             return nil
         }
         let range = NSRange(line.startIndex..<line.endIndex, in: line)
@@ -494,17 +525,122 @@ nonisolated struct DeviceServiceUnifiedLogParser: Sendable {
     }
 }
 
-/// Pure Darwin `getifaddrs` reader for macOS Apple Network Restore Interface (`anri*`) TX bytes.
-/// Runs in-process with zero subprocesses, zero sudo, and zero TCC prompts.
+/// Pure Darwin 64-bit `sysctl(NET_RT_IFLIST2)` reader (with 32-bit wraparound-safe `getifaddrs` fallback)
+/// for macOS Apple Network Restore Interface (`anri*`) TX bytes.
+/// Runs in-process with zero subprocesses, zero sudo, and zero TCC prompts, accurately tracking >4 GiB IPSW transfers.
 nonisolated enum KernelInterfaceByteReader {
+    private struct Fallback32State {
+        var lastRaw32: UInt64
+        var accumulated64: UInt64
+    }
+
+    private static let fallbackAccumulatorLock = OSAllocatedUnfairLock(initialState: [String: Fallback32State]())
+
+    /// Pure monotonic counter delta calculator supporting both 64-bit (`if_data64`) and 32-bit (`if_data`) counters.
+    static func accumulateCounterDelta(
+        previous: UInt64,
+        current: UInt64,
+        is32BitCounter: Bool
+    ) -> UInt64 {
+        if is32BitCounter {
+            return (current &- previous) & 0xFFFF_FFFF
+        }
+        return current >= previous ? (current - previous) : 0
+    }
+
     static func snapshotANRIInterfaces() -> [String: UInt64] {
+        if let sysctlResult = snapshotANRIInterfacesViaSysctl64() {
+            return sysctlResult
+        }
+        return snapshotANRIInterfacesViaGetifaddrs()
+    }
+
+    /// Queries macOS 64-bit interface statistics via `sysctl([CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0])`
+    /// (`if_msghdr2.ifm_data.ifi_obytes` is `UInt64`, eliminating 4 GiB wraparound on 15+ GB IPSW restores).
+    private static func snapshotANRIInterfacesViaSysctl64() -> [String: UInt64]? {
+        var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
+        var length: size_t = 0
+        guard sysctl(&mib, UInt32(mib.count), nil, &length, nil, 0) == 0, length > 0 else {
+            return nil
+        }
+
+        // Allocate with small headroom in case interfaces appear between size query and read
+        var bufferLength = length + 4096
+        var buffer = [UInt8](repeating: 0, count: bufferLength)
+        var actualLength = bufferLength
+        if sysctl(&mib, UInt32(mib.count), &buffer, &actualLength, nil, 0) != 0 {
+            // Retry once if buffer was still too small
+            guard errno == ENOMEM,
+                  sysctl(&mib, UInt32(mib.count), nil, &length, nil, 0) == 0,
+                  length > 0 else {
+                return nil
+            }
+            bufferLength = length + 8192
+            buffer = [UInt8](repeating: 0, count: bufferLength)
+            actualLength = bufferLength
+            guard sysctl(&mib, UInt32(mib.count), &buffer, &actualLength, nil, 0) == 0 else {
+                return nil
+            }
+        }
+
+        var result: [String: UInt64] = [:]
+        let hdrSize = MemoryLayout<if_msghdr>.size
+        let hdr2Size = MemoryLayout<if_msghdr2>.size
+        let sdlSize = MemoryLayout<sockaddr_dl>.size
+        let sdlDataOffset = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data) ?? 8
+
+        buffer.withUnsafeBytes { rawBuf in
+            var offset = 0
+            while offset + hdrSize <= actualLength {
+                let hdr = rawBuf.loadUnaligned(fromByteOffset: offset, as: if_msghdr.self)
+                let msgLen = Int(hdr.ifm_msglen)
+                guard msgLen > 0, offset + msgLen <= actualLength else { break }
+
+                if Int32(hdr.ifm_type) == RTM_IFINFO2, msgLen >= hdr2Size {
+                    let hdr2 = rawBuf.loadUnaligned(fromByteOffset: offset, as: if_msghdr2.self)
+                    var ifaceName: String?
+
+                    let sdlOffset = offset + hdr2Size
+                    if sdlOffset + sdlSize <= offset + msgLen {
+                        let sdl = rawBuf.loadUnaligned(fromByteOffset: sdlOffset, as: sockaddr_dl.self)
+                        if sdl.sdl_family == UInt8(AF_LINK), sdl.sdl_nlen > 0 {
+                            let nameStart = sdlOffset + sdlDataOffset
+                            let nameEnd = min(nameStart + Int(sdl.sdl_nlen), offset + msgLen)
+                            if nameStart < nameEnd {
+                                let slice = rawBuf[nameStart..<nameEnd]
+                                ifaceName = String(decoding: slice, as: UTF8.self)
+                            }
+                        }
+                    }
+
+                    if ifaceName == nil, hdr2.ifm_index > 0 {
+                        var nameBuf = [CChar](repeating: 0, count: Int(IFNAMSIZ))
+                        if if_indextoname(UInt32(hdr2.ifm_index), &nameBuf) != nil {
+                            ifaceName = String(cString: nameBuf)
+                        }
+                    }
+
+                    if let name = ifaceName, name.lowercased().hasPrefix("anri") {
+                        let obytes = hdr2.ifm_data.ifi_obytes
+                        result[name] = max(result[name] ?? 0, obytes)
+                    }
+                }
+
+                offset += msgLen
+            }
+        }
+
+        return result
+    }
+
+    private static func snapshotANRIInterfacesViaGetifaddrs() -> [String: UInt64] {
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else {
             return [:]
         }
         defer { freeifaddrs(first) }
 
-        var result: [String: UInt64] = [:]
+        var rawSamples: [String: UInt64] = [:]
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let current = cursor {
             defer { cursor = current.pointee.ifa_next }
@@ -517,10 +653,36 @@ nonisolated enum KernelInterfaceByteReader {
             let name = String(cString: namePtr)
             guard name.lowercased().hasPrefix("anri") else { continue }
             let ifData = dataPtr.assumingMemoryBound(to: if_data.self).pointee
-            let obytes = UInt64(ifData.ifi_obytes)
-            result[name] = max(result[name] ?? 0, obytes)
+            let obytes32 = UInt64(ifData.ifi_obytes)
+            rawSamples[name] = max(rawSamples[name] ?? 0, obytes32)
         }
-        return result
+
+        // Accumulate 32-bit wraparound monotonically per interface
+        let samplesSnapshot = rawSamples
+        return fallbackAccumulatorLock.withLock { table in
+            var result: [String: UInt64] = [:]
+            for (name, raw32) in samplesSnapshot {
+                if var existing = table[name] {
+                    let delta = accumulateCounterDelta(
+                        previous: existing.lastRaw32,
+                        current: raw32,
+                        is32BitCounter: true
+                    )
+                    existing.lastRaw32 = raw32
+                    existing.accumulated64 &+= delta
+                    table[name] = existing
+                    result[name] = existing.accumulated64
+                } else {
+                    table[name] = Fallback32State(lastRaw32: raw32, accumulated64: raw32)
+                    result[name] = raw32
+                }
+            }
+            // Prune disappeared interfaces so fresh reconnects start cleanly
+            for staleKey in table.keys where samplesSnapshot[staleKey] == nil {
+                table.removeValue(forKey: staleKey)
+            }
+            return result
+        }
     }
 }
 
@@ -535,9 +697,14 @@ nonisolated final class DeviceServiceLiveMonitor: @unchecked Sendable {
 
     private let stateLock = OSAllocatedUnfairLock(initialState: MonitorState())
 
+    private static let foreignECIDRegex = try? NSRegularExpression(
+        pattern: #"(?i)(?:ecid[:=\s]+(?:0x)?|0x)([0-9a-f]{10,16})\b"#
+    )
+
     private struct MonitorState {
         var stopped: Bool = false
         var process: Process?
+        var stdoutReadHandle: FileHandle?
         var pollingTask: Task<Void, Never>?
         var partialBuffer: String = ""
         var trackedInterface: String?
@@ -564,11 +731,14 @@ nonisolated final class DeviceServiceLiveMonitor: @unchecked Sendable {
         self.onInterfaceSample = onInterfaceSample
     }
 
+    deinit {
+        stop()
+    }
+
     private func lineBelongsToAnotherECID(_ line: String) -> Bool {
         guard let target = targetECIDNormalized else { return false }
         // Check explicit ECID mentions (e.g., ECID:0x... or 0x<10-16 hex>)
-        let pattern = #"(?i)(?:ecid[:=\s]+(?:0x)?|0x)([0-9a-f]{10,16})\b"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
+        guard let regex = Self.foreignECIDRegex else { return false }
         let nsRange = NSRange(line.startIndex..., in: line)
         let matches = regex.matches(in: line, range: nsRange)
         guard !matches.isEmpty else { return false }
@@ -596,17 +766,40 @@ nonisolated final class DeviceServiceLiveMonitor: @unchecked Sendable {
     }
 
     func stop() {
-        let (proc, task): (Process?, Task<Void, Never>?) = stateLock.withLock { st in
+        let (proc, task, readHandle): (Process?, Task<Void, Never>?, FileHandle?) = stateLock.withLock { st in
             st.stopped = true
             let p = st.process
             let t = st.pollingTask
+            let h = st.stdoutReadHandle
             st.process = nil
             st.pollingTask = nil
-            return (p, t)
+            st.stdoutReadHandle = nil
+            return (p, t, h)
         }
         task?.cancel()
-        if let proc, proc.isRunning {
+        if let readHandle {
+            readHandle.readabilityHandler = nil
+            try? readHandle.close()
+        }
+        if let proc {
+            Self.terminateAndReap(proc)
+        }
+    }
+
+    private static func terminateAndReap(_ proc: Process) {
+        if proc.isRunning {
             proc.terminate()
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let exitSem = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .utility).async {
+                proc.waitUntilExit()
+                exitSem.signal()
+            }
+            if exitSem.wait(timeout: .now() + 1.0) == .timedOut && proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+                _ = exitSem.wait(timeout: .now() + 1.0)
+            }
         }
     }
 
@@ -621,12 +814,25 @@ nonisolated final class DeviceServiceLiveMonitor: @unchecked Sendable {
             "compact"
         ]
         let outPipe = Pipe()
+        proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = outPipe
-        proc.standardError = Pipe()
+        proc.standardError = FileHandle.nullDevice
 
-        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        let readHandle = outPipe.fileHandleForReading
+        let writeHandle = outPipe.fileHandleForWriting
+
+        readHandle.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let self else { return }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                try? handle.close()
+                return
+            }
+            guard let self else {
+                handle.readabilityHandler = nil
+                try? handle.close()
+                return
+            }
             let text = String(decoding: data, as: UTF8.self)
             let completedLines: [String] = self.stateLock.withLock { st in
                 guard !st.stopped else { return [] }
@@ -652,15 +858,24 @@ nonisolated final class DeviceServiceLiveMonitor: @unchecked Sendable {
 
         do {
             try proc.run()
-            stateLock.withLock { st in
+            try? writeHandle.close()
+            let alreadyStopped: Bool = stateLock.withLock { st in
                 if st.stopped {
-                    proc.terminate()
-                } else {
-                    st.process = proc
+                    return true
                 }
+                st.process = proc
+                st.stdoutReadHandle = readHandle
+                return false
+            }
+            if alreadyStopped {
+                readHandle.readabilityHandler = nil
+                try? readHandle.close()
+                Self.terminateAndReap(proc)
             }
         } catch {
-            outPipe.fileHandleForReading.readabilityHandler = nil
+            readHandle.readabilityHandler = nil
+            try? writeHandle.close()
+            try? readHandle.close()
         }
     }
 

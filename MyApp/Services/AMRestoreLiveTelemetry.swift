@@ -615,16 +615,22 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
         }
     }
 
+    deinit {
+        stop()
+    }
+
     func stop() {
         let (attached, task) = stateLock.withLock { state -> (String?, Task<Void, Never>?) in
+            let wasStopped = state.stopped
             state.stopped = true
             let t = state.workerTask
             state.workerTask = nil
-            return (state.attachedPath, t)
+            return (wasStopped ? nil : state.attachedPath, t)
         }
         task?.cancel()
-        if let attached {
-            readAvailableChunk(from: attached)
+        if let attached, readLock.try() {
+            defer { readLock.unlock() }
+            readAvailableChunkLocked(from: attached)
         }
     }
 
@@ -635,6 +641,10 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
     private func readAvailableChunk(from path: String) {
         readLock.lock()
         defer { readLock.unlock() }
+        readAvailableChunkLocked(from: path)
+    }
+
+    private func readAvailableChunkLocked(from path: String) {
         guard let handle = FileHandle(forReadingAtPath: path) else { return }
         defer { try? handle.close() }
 
@@ -825,20 +835,57 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
         return mdate >= cutoff
     }
 
-    private nonisolated static func runQuickCapture(_ executable: String, arguments: [String]) -> String {
+    private nonisolated static func runQuickCapture(
+        _ executable: String,
+        arguments: [String],
+        timeout: TimeInterval = 3.0
+    ) -> String {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
+        proc.standardInput = FileHandle.nullDevice
         let outPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = FileHandle.nullDevice
+
+        let outBox = OSAllocatedUnfairLock(initialState: Data())
+        let readGroup = DispatchGroup()
+        let exitSem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in
+            exitSem.signal()
+        }
+
+        readGroup.enter()
         do {
             try proc.run()
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
-            return String(decoding: data, as: UTF8.self)
+            try? outPipe.fileHandleForWriting.close()
         } catch {
+            try? outPipe.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            readGroup.leave()
             return ""
         }
+
+        DispatchQueue.global(qos: .utility).async {
+            let data = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+            try? outPipe.fileHandleForReading.close()
+            outBox.withLock { $0 = data }
+            readGroup.leave()
+        }
+
+        if exitSem.wait(timeout: .now() + timeout) == .timedOut {
+            if proc.isRunning {
+                proc.terminate()
+                if exitSem.wait(timeout: .now() + 0.5) == .timedOut && proc.isRunning {
+                    kill(proc.processIdentifier, SIGKILL)
+                    _ = exitSem.wait(timeout: .now() + 0.5)
+                }
+            }
+        }
+        _ = readGroup.wait(timeout: .now() + 0.5)
+        try? outPipe.fileHandleForReading.close()
+
+        let data = outBox.withLock { $0 }
+        return String(decoding: data, as: UTF8.self)
     }
 }

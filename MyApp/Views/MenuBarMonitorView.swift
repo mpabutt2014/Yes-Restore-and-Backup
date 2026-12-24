@@ -13,6 +13,39 @@ struct MenuBarMonitorView: View {
     @Environment(\.openWindow) private var openWindow
     @State private var confirmCancelJobID: UUID?
 
+    private var visibleRunningJobs: [ParallelJobState] {
+        if controller.auth.isAdmin {
+            return controller.runningJobs
+        }
+        return controller.runningJobs.filter { job in
+            job.category == .tdmRestore || job.ownerRole == .standard
+        }
+    }
+
+    private var visibleT2Jobs: [IntelT2JobState] {
+        controller.auth.canAccess(.intelT2DFU) ? controller.intelT2DFU.runningJobs : []
+    }
+
+    private var visibleMSeriesJobs: [AppleSiliconJobState] {
+        controller.auth.canAccess(.appleSilicon) ? controller.appleSilicon.runningJobs : []
+    }
+
+    private var showRescueInMenuBar: Bool {
+        controller.internetRecoveryRescue.isActive && controller.auth.canAccess(.tdmRestore)
+    }
+
+    private var showSyncInMenuBar: Bool {
+        controller.auth.isAdmin && controller.isSyncingImages && controller.syncProgress != nil
+    }
+
+    private var hasVisibleActiveOperation: Bool {
+        showRescueInMenuBar
+            || !visibleRunningJobs.isEmpty
+            || !visibleT2Jobs.isEmpty
+            || !visibleMSeriesJobs.isEmpty
+            || showSyncInMenuBar
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
@@ -108,7 +141,7 @@ struct MenuBarMonitorView: View {
                     }
                 }
 
-                if controller.auth.isAdmin, let release = controller.availableUpdateRelease {
+                if controller.auth.isAdmin, controller.auth.canAccess(.updates), let release = controller.availableUpdateRelease {
                     Button {
                         openMain(section: .updates)
                     } label: {
@@ -119,79 +152,77 @@ struct MenuBarMonitorView: View {
                     .controlSize(.small)
                 }
 
-                if controller.hasAnyActiveOperation {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 6) {
-                                if controller.internetRecoveryRescue.isActive {
-                                    Button {
-                                        openMain(section: controller.selectedSection)
-                                        controller.internetRecoveryRescue.isSheetPresented = true
-                                    } label: {
-                                        HStack(spacing: 8) {
-                                            ProgressView().controlSize(.mini)
-                                            VStack(alignment: .leading, spacing: 1) {
-                                                Text("Internet Recovery Rescue")
-                                                    .font(.caption.bold())
-                                                Text(controller.internetRecoveryRescue.stage.title)
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            Spacer()
-                                            Image(systemName: "chevron.right")
+                if hasVisibleActiveOperation {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if showRescueInMenuBar {
+                                Button {
+                                    openMain(section: controller.selectedSection)
+                                    controller.internetRecoveryRescue.isSheetPresented = true
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        ProgressView().controlSize(.mini)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text("Internet Recovery Rescue")
+                                                .font(.caption.bold())
+                                            Text(controller.internetRecoveryRescue.stage.title)
                                                 .font(.caption2)
                                                 .foregroundStyle(.secondary)
                                         }
-                                        .padding(7)
-                                        .background(Color.pink.opacity(0.11))
-                                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
                                     }
-                                    .buttonStyle(.plain)
+                                    .padding(7)
+                                    .background(Color.pink.opacity(0.11))
+                                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
                                 }
+                                .buttonStyle(.plain)
+                            }
 
-                                ForEach(controller.runningJobs) { job in
-                                    runningJobRow(job: job, now: context.date)
+                            ForEach(visibleRunningJobs) { job in
+                                runningJobRow(job: job)
+                            }
+
+                            ForEach(visibleT2Jobs) { job in
+                                clickableJobCard(
+                                    title: "T2 DFU: \(job.deviceDisplayName)",
+                                    step: job.currentStep,
+                                    progress: job.progress,
+                                    startedAt: job.startedAt,
+                                    tint: .orange
+                                ) {
+                                    openMain(section: .intelT2DFU)
                                 }
+                            }
 
-                                ForEach(controller.intelT2DFU.runningJobs) { job in
-                                    clickableJobCard(
-                                        title: "T2 DFU: \(job.deviceDisplayName)",
-                                        step: job.currentStep,
-                                        progress: job.progress,
-                                        elapsed: OperationStageMapper.formatElapsed(startedAt: job.startedAt, completedAt: nil, now: context.date),
-                                        tint: .orange
-                                    ) {
-                                        openMain(section: .intelT2DFU)
-                                    }
+                            ForEach(visibleMSeriesJobs) { job in
+                                clickableJobCard(
+                                    title: "M-Series: \(job.deviceLabel)",
+                                    step: job.currentStep,
+                                    progress: job.progress,
+                                    startedAt: job.startedAt,
+                                    tint: .indigo
+                                ) {
+                                    openMain(section: .appleSilicon)
                                 }
+                            }
 
-                                ForEach(controller.appleSilicon.runningJobs) { job in
-                                    clickableJobCard(
-                                        title: "M-Series: \(job.deviceLabel)",
-                                        step: job.currentStep,
-                                        progress: job.progress,
-                                        elapsed: OperationStageMapper.formatElapsed(startedAt: job.startedAt, completedAt: nil, now: context.date),
-                                        tint: .indigo
-                                    ) {
-                                        openMain(section: .appleSilicon)
-                                    }
-                                }
-
-                                if controller.auth.isAdmin, controller.isSyncingImages, let prog = controller.syncProgress {
-                                    clickableJobCard(
-                                        title: "Library Sync (\(prog.completedFiles)/\(max(1, prog.totalFiles)))",
-                                        step: prog.currentFileName,
-                                        progress: prog.fraction,
-                                        elapsed: nil,
-                                        tint: .teal
-                                    ) {
-                                        openMain(section: .dashboard)
-                                    }
+                            if showSyncInMenuBar, let prog = controller.syncProgress {
+                                clickableJobCard(
+                                    title: "Library Sync (\(prog.completedFiles)/\(max(1, prog.totalFiles)))",
+                                    step: prog.currentFileName,
+                                    progress: prog.fraction,
+                                    startedAt: nil,
+                                    tint: .teal
+                                ) {
+                                    openMain(section: .dashboard)
                                 }
                             }
                         }
-                        .frame(maxHeight: 205)
                     }
+                    .frame(maxHeight: 205)
                 }
 
                 Divider()
@@ -200,15 +231,20 @@ struct MenuBarMonitorView: View {
                     MenuBarActionRow(title: "Open \(AppMetadata.appName)", systemImage: "macwindow") {
                         openMain(section: nil)
                     }
-                    MenuBarActionRow(
-                        title: "Internet Recovery Rescue…",
-                        systemImage: "wand.and.stars.inverse",
-                        tint: .pink
-                    ) {
-                        openMain(section: nil)
-                        controller.internetRecoveryRescue.openWizard(origin: controller.selectedSection == .intelT2DFU ? .intelT2DFU : .tdmRestore, app: controller)
+                    if controller.auth.canAccess(.tdmRestore) {
+                        MenuBarActionRow(
+                            title: "Internet Recovery Rescue…",
+                            systemImage: "wand.and.stars.inverse",
+                            tint: .pink
+                        ) {
+                            openMain(section: nil)
+                            controller.internetRecoveryRescue.openWizard(
+                                origin: controller.selectedSection == .intelT2DFU ? .intelT2DFU : .tdmRestore,
+                                app: controller
+                            )
+                        }
                     }
-                    if !controller.auth.isAdmin {
+                    if !controller.auth.isAdmin && controller.auth.canAccess(.restoreImages) {
                         MenuBarActionRow(
                             title: "Restore Images…",
                             systemImage: "opticaldiscdrive.fill",
@@ -225,28 +261,35 @@ struct MenuBarMonitorView: View {
                         Task { await controller.refreshAll() }
                     }
                     if controller.auth.isAdmin {
-                        MenuBarActionRow(
-                            title: "Permission Manager",
-                            systemImage: "lock.shield",
-                            tint: controller.permissionsActionRequiredCount > 0 ? .orange : nil,
-                            badge: controller.permissionsActionRequiredCount > 0 ? "\(controller.permissionsActionRequiredCount)" : nil
-                        ) {
-                            openMain(section: .permissions)
+                        if controller.auth.canAccess(.permissions) {
+                            MenuBarActionRow(
+                                title: "Permission Manager",
+                                systemImage: "lock.shield",
+                                tint: controller.permissionsActionRequiredCount > 0 ? .orange : nil,
+                                badge: controller.permissionsActionRequiredCount > 0 ? "\(controller.permissionsActionRequiredCount)" : nil
+                            ) {
+                                openMain(section: .permissions)
+                            }
                         }
-                        MenuBarActionRow(
-                            title: "Check for Updates…",
-                            systemImage: "arrow.down.app",
-                            disabled: controller.isUpdating
-                        ) {
-                            openMain(section: .updates)
-                            Task { await controller.checkForUpdates(userInitiated: true) }
+                        if controller.auth.canAccess(.updates) {
+                            MenuBarActionRow(
+                                title: "Check for Updates…",
+                                systemImage: "arrow.down.app",
+                                disabled: controller.isUpdating
+                            ) {
+                                openMain(section: .updates)
+                                Task { await controller.checkForUpdates(userInitiated: true) }
+                            }
                         }
                     }
                     MenuBarActionRow(
-                        title: "Log Out (\(controller.auth.currentUsername))",
+                        title: "Sign Out (\(controller.auth.currentUsername))",
                         systemImage: "rectangle.portrait.and.arrow.right"
                     ) {
-                        controller.logoutCurrentUser()
+                        if controller.hasAnyActiveOperation {
+                            openMain(section: nil)
+                        }
+                        controller.requestSignOut()
                     }
                 }
             }
@@ -266,7 +309,7 @@ struct MenuBarMonitorView: View {
     }
 
     private func openMain(section: AppSection?) {
-        if let section, controller.auth.canAccess(section) {
+        if let section, controller.auth.isAuthenticated, controller.auth.canAccess(section) {
             controller.selectedSection = section
         }
         NSApp.activate(ignoringOtherApps: true)
@@ -290,7 +333,7 @@ struct MenuBarMonitorView: View {
         title: String,
         step: String,
         progress: Double,
-        elapsed: String?,
+        startedAt: Date?,
         tint: Color,
         action: @escaping () -> Void
     ) -> some View {
@@ -310,9 +353,7 @@ struct MenuBarMonitorView: View {
                     Text(step)
                         .lineLimit(1)
                     Spacer()
-                    if let elapsed {
-                        Text(elapsed).monospacedDigit()
-                    }
+                    MenuBarElapsedText(startedAt: startedAt)
                 }
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -325,22 +366,29 @@ struct MenuBarMonitorView: View {
     }
 
     @ViewBuilder
-    private func runningJobRow(job: ParallelJobState, now: Date) -> some View {
+    private func runningJobRow(job: ParallelJobState) -> some View {
         let isCancelling = controller.cancellingJobIDs.contains(job.id)
         let targetSection: AppSection = job.category == .tdmRestore ? .tdmRestore : .backupAndImages
-        let elapsed = OperationStageMapper.formatElapsed(startedAt: job.startedAt, completedAt: nil, now: now)
+        let canJump = controller.auth.canAccess(targetSection)
+        let canCancel = controller.auth.isAdmin || job.ownerRole == .standard
 
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
-                Button {
-                    controller.selectJob(job.id)
-                    openMain(section: targetSection)
-                } label: {
+                if canJump {
+                    Button {
+                        controller.selectJob(job.id)
+                        openMain(section: targetSection)
+                    } label: {
+                        Text(job.title)
+                            .font(.caption.bold())
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                } else {
                     Text(job.title)
                         .font(.caption.bold())
                         .lineLimit(1)
                 }
-                .buttonStyle(.plain)
 
                 Spacer()
 
@@ -348,32 +396,36 @@ struct MenuBarMonitorView: View {
                     .font(.caption2.monospacedDigit().bold())
                     .foregroundStyle(Color.accentColor)
 
-                if confirmCancelJobID == job.id {
-                    Button("Stop?") {
-                        confirmCancelJobID = nil
-                        Task { await controller.cancelJob(id: job.id) }
-                    }
-                    .font(.caption2.bold())
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .controlSize(.mini)
-                    .disabled(isCancelling)
-                } else {
-                    Button {
-                        confirmCancelJobID = job.id
-                        Task {
-                            try? await Task.sleep(for: .seconds(3.5))
-                            if confirmCancelJobID == job.id {
-                                confirmCancelJobID = nil
-                            }
+                if canCancel {
+                    if confirmCancelJobID == job.id {
+                        Button("Stop?") {
+                            confirmCancelJobID = nil
+                            Task { await controller.cancelJob(id: job.id) }
                         }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(isCancelling ? Color.secondary : Color.red.opacity(0.8))
+                        .font(.caption2.bold())
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .controlSize(.mini)
+                        .disabled(isCancelling)
+                        .accessibilityLabel("Confirm cancel \(job.title)")
+                    } else {
+                        Button {
+                            confirmCancelJobID = job.id
+                            Task {
+                                try? await Task.sleep(for: .seconds(3.5))
+                                if confirmCancelJobID == job.id {
+                                    confirmCancelJobID = nil
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(isCancelling ? Color.secondary : Color.red.opacity(0.8))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isCancelling)
+                        .help(isCancelling ? "Cancelling…" : "Click to confirm cancelling this job")
+                        .accessibilityLabel(isCancelling ? "Cancelling \(job.title)" : "Cancel \(job.title)")
                     }
-                    .buttonStyle(.plain)
-                    .disabled(isCancelling)
-                    .help(isCancelling ? "Cancelling…" : "Click to confirm cancelling this job")
                 }
             }
             ProgressView(value: max(0, min(1, job.progress)))
@@ -381,9 +433,7 @@ struct MenuBarMonitorView: View {
                 Text(job.currentStep)
                     .lineLimit(1)
                 Spacer()
-                if let elapsed {
-                    Text(elapsed).monospacedDigit()
-                }
+                MenuBarElapsedText(startedAt: job.startedAt)
             }
             .font(.caption2)
             .foregroundStyle(.secondary)
@@ -391,5 +441,24 @@ struct MenuBarMonitorView: View {
         .padding(7)
         .background(Color.accentColor.opacity(0.08))
         .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+    }
+}
+
+/// Isolated 1-second timer leaf so only the elapsed-time text ticks in the Menu Bar popover.
+private struct MenuBarElapsedText: View {
+    let startedAt: Date?
+
+    var body: some View {
+        if let startedAt {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                if let elapsed = OperationStageMapper.formatElapsed(
+                    startedAt: startedAt,
+                    completedAt: nil,
+                    now: context.date
+                ) {
+                    Text(elapsed).monospacedDigit()
+                }
+            }
+        }
     }
 }

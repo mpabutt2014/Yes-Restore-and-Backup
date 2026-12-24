@@ -13,6 +13,15 @@ struct SettingsAndCLIView: View {
     @State private var cliSearchText: String = ""
     @State private var copiedCommandID: String?
     @State private var expandedGroups: Set<String> = ["Restore & Boot Repair"]
+    @State private var webhookDraft: CompletionWebhookConfig = .default
+    @State private var isTestingWebhook: Bool = false
+
+    private var hasUnsavedWebhookChanges: Bool {
+        var normalizedDraft = webhookDraft
+        normalizedDraft.endpointURL = webhookDraft.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalizedDraft.authBearerToken = webhookDraft.authBearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        return normalizedDraft != controller.completionWebhookConfig
+    }
 
     private var bundledCLIPath: String {
         Bundle.main.url(forResource: "macdeploy", withExtension: "sh")?.path ?? "Not found"
@@ -94,12 +103,21 @@ struct SettingsAndCLIView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 generalConfigCard
+                if controller.auth.isAdmin {
+                    completionWebhookCard
+                }
                 cliReferenceCard
                 aboutCard
             }
             .padding(20)
         }
         .navigationTitle("Settings & CLI Reference")
+        .onAppear {
+            webhookDraft = controller.completionWebhookConfig
+        }
+        .onChange(of: controller.completionWebhookConfig) { _, updated in
+            webhookDraft = updated
+        }
     }
 
     private var generalConfigCard: some View {
@@ -129,6 +147,7 @@ struct SettingsAndCLIView: View {
                     }
                     .buttonStyle(.borderless)
                     .help("Reveal Host Workspace in Finder")
+                    .accessibilityLabel("Reveal Host Workspace in Finder")
                     Button("Change…") { controller.pickHostWorkspaceFolder() }
                         .disabled(controller.hasAnyActiveOperation)
                 }
@@ -149,6 +168,7 @@ struct SettingsAndCLIView: View {
                     }
                     .buttonStyle(.borderless)
                     .help("Reveal External Drive in Finder")
+                    .accessibilityLabel("Reveal External Drive in Finder")
                     Button("Change…") { controller.pickDriveFolder() }
                         .disabled(controller.hasAnyActiveOperation)
                 }
@@ -165,6 +185,7 @@ struct SettingsAndCLIView: View {
                         }
                     }
                     .labelsHidden()
+                    .accessibilityLabel("Active Library")
                     .pickerStyle(.segmented)
                     .frame(width: 240)
                     .disabled(controller.hasAnyActiveOperation)
@@ -182,6 +203,7 @@ struct SettingsAndCLIView: View {
                         }
                     }
                     .labelsHidden()
+                    .accessibilityLabel("Default DMG Format")
                     .frame(maxWidth: 320)
                     Spacer()
                 }
@@ -254,6 +276,159 @@ struct SettingsAndCLIView: View {
         }
     }
 
+    private var completionWebhookCard: some View {
+        let trimmedURL = webhookDraft.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isURLInvalid = !trimmedURL.isEmpty && !webhookDraft.hasValidHTTPSURL
+        let isArmed = controller.completionWebhookConfig.isEnabled && controller.completionWebhookConfig.hasValidHTTPSURL
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.up.right.square.fill")
+                        .foregroundStyle(isArmed ? .green : .blue)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Text("Completion Webhook / ERP / Google Sheets Sync")
+                                .font(.headline)
+                            StatusPill(
+                                text: isArmed ? "ARMED" : (controller.completionWebhookConfig.isEnabled ? "URL REQUIRED" : "DISABLED"),
+                                color: isArmed ? .green : (controller.completionWebhookConfig.isEnabled ? .orange : .secondary)
+                            )
+                        }
+                        Text("Automatically POST signed JSON completion events (serial, model, OS, duration, operator, and optional Hardware QC) to your ERP, Google Apps Script, Zapier, or workshop server.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                if let statusMsg = controller.lastWebhookStatus, !statusMsg.isEmpty {
+                    InlineNoticeBar(
+                        icon: webhookStatusIcon(for: statusMsg),
+                        message: statusMsg,
+                        tone: webhookStatusTone(for: statusMsg)
+                    ) {
+                        Button {
+                            controller.lastWebhookStatus = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Dismiss webhook status")
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text("Webhook Dispatch:")
+                        .frame(width: 160, alignment: .trailing)
+                    Toggle("Enable automatic JSON POST on every completed job", isOn: $webhookDraft.isEnabled)
+                    Spacer()
+                }
+
+                HStack(spacing: 8) {
+                    Text("Endpoint URL:")
+                        .frame(width: 160, alignment: .trailing)
+                    TextField("https://erp.yourshop.com/api/mac-qc  or  http://localhost:8080/hook", text: $webhookDraft.endpointURL)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                if isURLInvalid {
+                    HStack(spacing: 6) {
+                        Text("")
+                            .frame(width: 160, alignment: .trailing)
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Text("HTTPS is enforced for remote endpoints (http:// is allowed only for localhost / 127.0.0.1).")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text("Bearer Token:")
+                        .frame(width: 160, alignment: .trailing)
+                    SecureField("Optional API / Bearer token (stored securely in macOS Keychain)", text: $webhookDraft.authBearerToken)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                HStack(spacing: 8) {
+                    Text("Payload & Printing:")
+                        .frame(width: 160, alignment: .trailing)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("Include Hardware QC snapshot (SSD SMART, Battery health, Activation Lock)", isOn: $webhookDraft.includeHardwareQC)
+                        Toggle("Auto-print 2.25\" × 1.25\" thermal QR QC sticker on successful restore", isOn: $webhookDraft.autoPrintQRStickerOnSuccess)
+                    }
+                    Spacer()
+                }
+
+                HStack(spacing: 8) {
+                    Label("Bearer tokens are stored in macOS Keychain (never in UserDefaults or CSV logs). HTTPS (or localhost) is enforced.", systemImage: "lock.shield")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+
+                    Button {
+                        Task {
+                            isTestingWebhook = true
+                            if hasUnsavedWebhookChanges {
+                                controller.saveCompletionWebhookConfig(webhookDraft)
+                            }
+                            await controller.testCompletionWebhook()
+                            isTestingWebhook = false
+                        }
+                    } label: {
+                        if isTestingWebhook {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("Testing…")
+                            }
+                        } else {
+                            Label("Send Test Webhook", systemImage: "paperplane")
+                        }
+                    }
+                    .disabled(isTestingWebhook || !webhookDraft.hasValidHTTPSURL)
+                    .help(webhookDraft.hasValidHTTPSURL ? "Send a sample JSON test event to verify endpoint connectivity and auth" : "Enter a valid https:// (or localhost) URL first")
+
+                    Button {
+                        controller.saveCompletionWebhookConfig(webhookDraft)
+                    } label: {
+                        Label("Save Settings", systemImage: "checkmark.circle")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!hasUnsavedWebhookChanges)
+                }
+            }
+            .padding(8)
+        }
+    }
+
+    private func webhookStatusIcon(for message: String) -> String {
+        let lower = message.lowercased()
+        if lower.contains("failed") || lower.contains("error") || lower.contains("invalid") || lower.contains("rejected") {
+            return "exclamationmark.triangle.fill"
+        }
+        if lower.contains("armed") || lower.contains("200") || lower.contains("201") || lower.contains("202") || lower.contains("204") || lower.contains("delivered") || lower.contains("succeeded") {
+            return "checkmark.circle.fill"
+        }
+        return "info.circle.fill"
+    }
+
+    private func webhookStatusTone(for message: String) -> NoticeTone {
+        let lower = message.lowercased()
+        if lower.contains("failed") || lower.contains("error") || lower.contains("rejected") {
+            return .error
+        }
+        if lower.contains("enter a valid") || lower.contains("invalid") {
+            return .warning
+        }
+        if lower.contains("armed") || lower.contains("200") || lower.contains("201") || lower.contains("202") || lower.contains("204") || lower.contains("delivered") || lower.contains("succeeded") {
+            return .success
+        }
+        return .info
+    }
+
     private var cliReferenceCard: some View {
         let isSearching = !cliSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return GroupBox {
@@ -280,6 +455,7 @@ struct SettingsAndCLIView: View {
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Clear CLI command search")
                         }
                     }
                     .padding(.horizontal, 8)
@@ -385,6 +561,7 @@ struct SettingsAndCLIView: View {
             }
             .buttonStyle(.borderless)
             .help("Copy command")
+            .accessibilityLabel(isCopied ? "Copied \(item.label)" : "Copy \(item.label) command")
         }
         .padding(8)
         .background(Color(nsColor: .textBackgroundColor))

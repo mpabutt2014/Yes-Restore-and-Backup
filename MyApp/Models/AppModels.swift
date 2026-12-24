@@ -6,12 +6,13 @@
 //
 
 import Foundation
+import Observation
 import os
 
 nonisolated enum AppMetadata {
     static let appName = "Yes Restore & Backup"
     static let author = "Muhammad Muzammal Ashraf"
-    static let baseVersion = "2.9.0"
+    static let baseVersion = "3.0.0"
     static var version: String {
         if let bundleVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !bundleVer.isEmpty,
@@ -21,7 +22,7 @@ nonisolated enum AppMetadata {
         }
         return baseVersion
     }
-    static let targetArchitecture = "Universal — Intel (TDM + T2 DFU) & Apple Silicon (M1–M4)"
+    static let targetArchitecture = "Universal — Intel (TDM + T2 DFU) & Apple Silicon (M1–M5)"
 }
 
 nonisolated enum AppSection: String, CaseIterable, Identifiable, Sendable {
@@ -115,13 +116,21 @@ nonisolated struct IntelMacModel: Codable, Identifiable, Hashable, Sendable {
             return (10, 15, "macOS 10.15 Catalina")
         }
         if year == 2019 {
-            // Late-2019 16-inch MBP (MacBookPro16,1) and MacPro7,1 shipped with Catalina 10.15
-            if modelIdentifier == "MacBookPro16,1" || modelIdentifier == "MacPro7,1" {
+            // Late-2019 16-inch MBP (MacBookPro16,1 / MacBookPro16,4 5600M) and MacPro7,1 shipped with Catalina 10.15
+            if modelIdentifier == "MacBookPro16,1" || modelIdentifier == "MacBookPro16,4" || modelIdentifier == "MacPro7,1" {
                 return (10, 15, "macOS 10.15 Catalina")
             }
             return (10, 14, "macOS 10.14 Mojave")
         }
         if year == 2018 {
+            // Oct 2018 MacBook Air Retina (MacBookAir8,1) and Mac mini (Macmini8,1) shipped with Mojave 10.14.1
+            if modelIdentifier == "MacBookAir8,1" || modelIdentifier == "Macmini8,1" {
+                return (10, 14, "macOS 10.14 Mojave")
+            }
+            return (10, 13, "macOS 10.13 High Sierra")
+        }
+        if modelIdentifier == "iMacPro1,1" {
+            // Dec 2017 iMac Pro shipped with High Sierra 10.13.2
             return (10, 13, "macOS 10.13 High Sierra")
         }
         return (10, 12, "macOS 10.12 Sierra")
@@ -973,9 +982,56 @@ nonisolated struct ActiveJobState: Sendable {
     }
 }
 
+nonisolated enum ConsoleLineSeverity: Equatable, Hashable, Sendable {
+    case error
+    case warning
+    case success
+    case milestone
+    case info
+
+    private static let milestoneRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\[[0-9]+/[0-9]+\]"#)
+
+    nonisolated static func classify(_ text: String) -> ConsoleLineSeverity {
+        let upper = text.uppercased()
+        if text.contains("[ERROR]")
+            || upper.contains("FAILED")
+            || text.contains("AMRestoreErrorDomain")
+            || text.contains("❌")
+            || text.localizedCaseInsensitiveContains("error:") {
+            return .error
+        }
+        if text.contains("[WARN]")
+            || upper.contains("WARNING")
+            || text.contains("⚠️") {
+            return .warning
+        }
+        if text.contains("[DONE]")
+            || text.contains("[OK]")
+            || text.contains("✅")
+            || text.localizedCaseInsensitiveContains("succeeded")
+            || text.localizedCaseInsensitiveContains("completed successfully") {
+            return .success
+        }
+        if text.hasPrefix("===")
+            || text.contains("[STEP ")
+            || text.hasPrefix("[DRY-RUN]")
+            || (milestoneRegex?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil) {
+            return .milestone
+        }
+        return .info
+    }
+}
+
 nonisolated struct ConsoleLine: Identifiable, Hashable, Sendable {
     let id: Int
     let text: String
+    let severity: ConsoleLineSeverity
+
+    nonisolated init(id: Int, text: String, severity: ConsoleLineSeverity? = nil) {
+        self.id = id
+        self.text = text
+        self.severity = severity ?? ConsoleLineSeverity.classify(text)
+    }
 }
 
 nonisolated struct ParallelJobState: Identifiable, Sendable {
@@ -996,6 +1052,11 @@ nonisolated struct ParallelJobState: Identifiable, Sendable {
     var savedLogURL: URL?
     var estimatedTotalBytes: Int64 = 0
     var throughputMBps: Double? = nil
+    var ownerRole: AppUserRole = .admin
+    var ownerUsername: String = ""
+    var targetModelLabel: String? = nil
+    var targetSerial: String? = nil
+    var hardwareQCSnapshot: HardwareQCSnapshot? = nil
 
     nonisolated func asActiveJobState() -> ActiveJobState {
         ActiveJobState(
@@ -1013,6 +1074,162 @@ nonisolated struct ParallelJobState: Identifiable, Sendable {
             throughputMBps: throughputMBps
         )
     }
+}
+
+// MARK: - v3.0.0 Barcode Dispatch, Hardware QC Snapshot, Webhook & Persistent Draft Models
+
+nonisolated struct BarcodeDispatchToken: Equatable, Sendable {
+    let nonce: UUID
+    let serial: String
+    let targetSection: AppSection?
+    let scannedAt: Date
+
+    nonisolated init(serial: String, targetSection: AppSection? = nil, nonce: UUID = UUID(), scannedAt: Date = Date()) {
+        self.nonce = nonce
+        self.serial = serial
+        self.targetSection = targetSection
+        self.scannedAt = scannedAt
+    }
+}
+
+nonisolated struct HardwareQCSnapshot: Codable, Equatable, Hashable, Sendable {
+    let smartStatus: String
+    let ssdMediaName: String?
+    let ssdCapacityBytes: Int64?
+    let batteryCycleCount: Int?
+    let batteryMaxCapacityPercent: Int?
+    let activationLockSummary: String?
+    let capturedAt: Date
+
+    var compactSummary: String {
+        var parts: [String] = []
+        if !smartStatus.isEmpty {
+            parts.append("SMART: \(smartStatus)")
+        }
+        if let pct = batteryMaxCapacityPercent {
+            if let cycles = batteryCycleCount {
+                parts.append("Battery: \(pct)% (\(cycles) cyc)")
+            } else {
+                parts.append("Battery: \(pct)%")
+            }
+        }
+        if let lock = activationLockSummary, !lock.isEmpty {
+            parts.append("Lock: \(lock)")
+        }
+        return parts.joined(separator: " • ")
+    }
+}
+
+nonisolated struct CompletionWebhookConfig: Codable, Equatable, Sendable {
+    var isEnabled: Bool
+    var endpointURL: String
+    var authBearerToken: String
+    var includeHardwareQC: Bool
+    var autoPrintQRStickerOnSuccess: Bool
+
+    static let `default` = CompletionWebhookConfig(
+        isEnabled: false,
+        endpointURL: "",
+        authBearerToken: "",
+        includeHardwareQC: true,
+        autoPrintQRStickerOnSuccess: false
+    )
+
+    var hasValidHTTPSURL: Bool {
+        let trimmed = endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "https" || (scheme == "http" && (url.host == "localhost" || url.host == "127.0.0.1"))),
+              url.host != nil else {
+            return false
+        }
+        return true
+    }
+}
+
+nonisolated struct CompletionWebhookPayload: Codable, Equatable, Sendable {
+    let event: String
+    let timestamp: String
+    let appVersion: String
+    let hostMac: String
+    let operatorUsername: String
+    let action: String
+    let status: String
+    let modelID: String
+    let modelName: String
+    let serial: String
+    let osName: String
+    let osVersion: String
+    let targetDisk: String
+    let imageFile: String
+    let durationSec: Int
+    let details: String
+    let hardwareQC: HardwareQCSnapshot?
+}
+
+/// Persistent TDM workbench draft so switching sidebar tabs never wipes selections,
+/// per-disk serials, model overrides, or deliberately unchecked disks.
+@Observable
+@MainActor
+final class TDMRestoreDraftState {
+    var selectedDiskIDs: Set<String> = []
+    var perDiskModelIDs: [String: String] = [:]
+    var perDiskOverrideImageIDs: [String: String] = [:]
+    var perDiskSerialInputs: [String: String] = [:]
+    var manuallyEditedModelDiskIDs: Set<String> = []
+    var knownAutoHandledDiskIDs: Set<String> = []
+    var serialInput: String = ""
+    var notesInput: String = ""
+    var forceCompleteSecurityErase: Bool = false
+    var verifyChecksumAfterRestore: Bool = false
+    var autoEjectWhenFinished: Bool = true
+    var renameToMacintoshHD: Bool = true
+    var cleanDataEraseMode: Bool = false
+}
+
+/// Persistent Apple Silicon workbench draft across tab switches.
+@Observable
+@MainActor
+final class AppleSiliconDraftState {
+    var selectedECIDs: Set<String> = []
+    var perECIDSerialInputs: [String: String] = [:]
+    var remoteSSHHost: String = ""
+    var remoteSSHUser: String = "admin"
+    var guideModelID: String = ""
+}
+
+/// Persistent Backup & Images workbench draft across tab switches.
+@Observable
+@MainActor
+final class BackupImagesDraftState {
+    var selectedSourceVolumeIDs: Set<String> = []
+    var backupFileName: String = ""
+    var cleanOOBEInImage: Bool = false
+    var selectedMasterFeedIDs: Set<String> = []
+    var directMasterURL: String = ""
+    var directMasterFileName: String = ""
+    var directMasterSHA256: String = ""
+    var librarySearchText: String = ""
+}
+
+/// Persistent Audit History filters across tab switches.
+@Observable
+@MainActor
+final class AuditFilterDraftState {
+    var searchText: String = ""
+    var selectedStatus: String = "All"
+    var selectedCategory: String = "All"
+    var selectedOperator: String = "All"
+    var selectedDateRange: String = "All Time"
+}
+
+/// Persistent Model Rules filters across tab switches.
+@Observable
+@MainActor
+final class ModelRulesDraftState {
+    var selectedPlatform: String = "Intel"
+    var searchText: String = ""
+    var selectedFamily: String = "All"
 }
 
 // MARK: - Permission Manager Models

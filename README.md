@@ -1,81 +1,55 @@
 # Yes Restore & Backup
 
-**Standalone Intel Mac (`x86_64`) & Apple Silicon (`M1`–`M4`) macOS Restore, 1-Click DFU / Restart VDM Control, `!` iBoot Recovery Rescue, Parallel Target Disk Mode, Target Disk Sysprep ("Hello" Screen), APFS SSV Backup & Recovery CLI Workbench**
+**Standalone Intel Mac (`x86_64`), Intel T2 BridgeOS DFU & Apple Silicon (`M1`–`M5`) macOS Restore, 1-Click DFU / Restart VDM Control, Simultaneous Multi-Mac Port Slot Cards, RBAC & Login Gate, Hardware QC Intake Snapshot, Completion Webhook Sync, Target Disk Sysprep ("Hello" Screen), APFS SSV Backup & Recovery CLI Workbench**
 
-> **Version:** `2.5.0`  
-> **Latest Release:** [GitHub Releases (`v2.5.0`)](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/latest)  
-> **Intel-Only Archive Release:** [`v2.2.10 — Intel Only`](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/tag/v2.2.10) (preserved permanently on GitHub Releases)  
+> **Version:** `3.0.0`  
+> **Latest Release:** [GitHub Releases (`v3.0.0`)](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/latest)  
+> **Preserved Archive Releases:** [`v2.5.1 — Core Stable`](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/tag/v2.5.1) and [`v2.2.10 — Intel Only`](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/tag/v2.2.10) (preserved permanently alongside full Git release history)  
 > **Author:** Muhammad Muzammal Ashraf  
-> **Target Hardware:** **Intel Mac Series (`x86_64`)** (44 models, 2013–2020, TDM / Recovery / APFS `.dmg`) **+ Dedicated Isolated Apple Silicon (`M1`–`M4`) Section** (47-model official Apple `120694` DFU port guide, built-in 1-Click `Put Mac into DFU` & `Restart Target Mac` USB-PD VDM engine, 4-Layer `!` iBoot Recovery Rescue, parallel ECID DFU `.ipsw` Restore/Revive, and Zero-USB / Zero-`.app` Host OS Cache Accelerator for Without-DFU restores). **Both Apple Silicon (`arm64`) and Intel (`x86_64`) Macs can run the Host Desktop App**.  
+> **Target Hardware:** **Intel Mac Series (`x86_64`)** (47 models, 2013–2020, TDM / Recovery / APFS `.dmg`) **+ Dedicated Intel T2 Security Chip DFU Engine** (16 models, 2018–2020, BridgeOS `.ipsw` + USB `CPID:0x8012` / `BDID` hardware probe) **+ Dedicated Isolated Apple Silicon (`M1`–`M5`) Section** (50-model official Apple `120694` DFU port guide with M5 `Mac17,*` readiness, built-in 1-Click `Put Mac into DFU` & `Restart Target Mac` USB-PD VDM engine, 4-Layer `!` iBoot Recovery Rescue, parallel ECID DFU `.ipsw` Restore/Revive, and Zero-USB / Zero-`.app` Host OS Cache Accelerator). **Both Apple Silicon (`arm64`) and Intel (`x86_64`) Macs can run the Host Desktop App**.  
 > **Requirements:** macOS 14.0+ (SwiftUI Desktop App) · macOS Recovery (Zsh + Pure Bash 3.2 fallback) · **Zero third-party dependencies** (no Homebrew, Python, `jq`, `macvdmtool`, or `mist-cli`).  
 > **Printable User Guide (PDF):** [docs/Yes_Restore_and_Backup_User_Guide.pdf](docs/Yes_Restore_and_Backup_User_Guide.pdf)
 
 ---
 
-## What's New in `v2.5.0`
+## What's New in `v3.0.0`
 
-- **Unified High-Readability Large-Font Live Console (`ConsoleTerminalView` — Intel + Apple Silicon):**
-  - **Bench-Readable Typography:** Upgrades Intel (`LiveConsoleView`), Apple Silicon (`AppleSiliconRestoreView`), and `SavedJobLogsSheet` from tiny 10–11 pt boxes to a crisp **14 pt default monospace terminal** with `4 pt` line spacing, persistent **`A−` / `A+` zoom (`12 pt` → `22 pt`)**, high-contrast **Dark Pro Terminal / System theme toggle**, **Standard (`300 pt`) ↔ Tall (`520 pt`) ↔ Pop-Out Full-Screen Console Sheet**, **Auto-Scroll Lock + Jump to Latest**, **`All / Milestones / Errors & Warns`** filter + inline search, **Copy**, **Export `.log`**, and a large bench-readable **Active-Step Hero Banner** with live `Elapsed` & `ETA`.
-  - **Clean Apple Silicon `cfgutil` Milestone Formatter & Auto-Archived Logs:** Collapses noisy multi-line OpenStep plist progress dumps (`}{ Progress = ...; Step = ...; Type = Progress; }`) into clean timestamped milestones (`[HH:mm:ss] [STEP 4/4 • 33%] Installing System`) with a **Raw Output** toggle for debugging. Wires live large-font consoles into **all** M-Series surfaces (DFU Queue, Official IPSW Downloader, Clean User Data/OOBE, and Host Content Cache) and automatically archives M-Series logs to `logs/jobs/`.
-- **Intel Target Disk Mode — 4-Layer Automatic Model Detection & Latest Available Compatible OS Auto-Selection:**
-  - **4-Layer `IntelTDMModelDetector`:** Automatically identifies connected Intel TDM Macs using (1) Thunderbolt/USB IORegistry hardware bus descriptors, (2) unencrypted APFS **`Preboot` Apple EFI Board-ID** lookup covering all 44 Intel Macs (works **even when FileVault is locked!**), and (3) deep mounted macOS volume probing (`DiagnosticReports/*.ips/.diag`, `/Users/*/Library/Preferences/com.apple.SystemProfiler.plist` `CPU Names`, MDM activation records, and `install.log`).
-  - **Zero-Click Auto-Bind & True Latest Available OS Resolution:** Newly connected Thunderbolt TDM Macs automatically bind their detected model and resolve the **highest compatible Intel `.dmg` actually present on your drive** (across both manifest-backed and legacy `.dmg` images, breaking ties by verified manifest and numeric point version like `13.7.8 > 13.6.9`) with transparent detection-source and match-quality badges.
-- **Apple Silicon (`M1`–`M4`) Clean User Data & Factory OOBE (`"Hello"` Screen) Engine (`AppleSiliconOOBEService`):**
-  - **Mode 1 — Instant Hardware-Clean Factory OOBE (~2 min, Keeps OS):** Pre-flight inspector (`chip/model`, `macOS`, `FileVault`, `Find My`, `AC Power`, and APFS **Volume Owners** via `diskutil apfs listUsers /`), 1-click **Erase This Mac → `'Hello'` Screen** (`Erase Assistant.app`), bench-deployable **`/Volumes/os/m-oobe` + clickable `M-Series OOBE Reset.command`** (plus `macdeploy m-oobe` CLI), and **Safe Extra-User Cleanup** (`sysadminctl -deleteUser`) with a **hard Secure Enclave guard** that blocks deleting the sole Volume Owner.
-  - **Mode 2 — Zero-Password Clean Wipe (`USB-C DFU`):** 1-click jump to DFU Restore with local cached `.ipsw` for locked/unknown-password Macs.
-  - **Mode 3 — Remote Host → Target OOBE (`Thunderbolt Bridge / LAN SSH`) & Recovery Guide:** Remote inspection, remote `Erase Assistant` launch, interactive SSH Terminal handoff, and Recovery `Erase Mac` + Host Cache workflow.
-- **63 Automated Swift Testing Unit & Integration Tests:** All 55 existing tests + 8 new `v2.5.0` tests passing with **0 errors and 0 compiler warnings**.
+- **Port Slot Cards & Safe-to-Unplug Completion Overlay:**
+  - Dedicated **Port Slot Cards** surface every connected Intel TDM, Intel T2 DFU, and Apple Silicon DFU Mac with negotiated bus speed (`THUNDERBOLT 40 Gb/s`, `USB 3.2 10 Gb/s`, or amber **`SLOW CABLE` USB 2.0 480 Mb/s** warning), live `MB/s` transfer speed, elapsed time, and dynamic ETA.
+  - When a Mac finishes and cleanly ejects, a high-contrast green **Safe-to-Unplug Overlay** (paired with top-bar ready chips, audible chimes, and optional spoken voice alerts) confirms the exact unit and slot so technicians never unplug an active machine.
+- **Hardware QC Intake Snapshot:**
+  - Captures a pre-restore hardware fingerprint & intake QC snapshot (model identifier, serial / 12-char Intel `EEEE` decode, storage capacity, SMART health, bus protocol, and link speed) automatically into the audit log and QC certificates.
+- **Persistent Bench Health Strip:**
+  - Live top-of-window telemetry summarizing Host SSD unallocated free space (`>= 60 GB` recommended for IPSW extraction), Permanent Full Disk Access status, Zero-Prompt Runner readiness, and active concurrent slot load.
+- **Completion Webhook Sync (ERP / RMA / Inventory Integration):**
+  - Admins can configure an HTTPS webhook endpoint (with optional authorization header/secret) in **Settings** to automatically POST structured JSON completion payloads (`serial`, `modelID`, `osLabel`, `mode`, `status`, `durationSeconds`, `operator`, `timestamp`, `notes`) whenever a restore, DFU flash, Clear Data run, or backup finishes.
+- **Apple Silicon M5 Readiness (`Mac17,*`) & `maxOSMajor` Schema:**
+  - `AppleSiliconMacModel` now supports optional `maxOSMajor: Int?` (`decodeIfPresent` backwards-compatible) and `apple_silicon_models.json` expands to **50 models** with M5 readiness entries (`Mac17,2`, `Mac17,6`, `Mac17,7` with `minOSMajor: 26`).
+- **v3.0 Engine, Helper & Release Hardening:**
+  - Shell engine hardening (`macdeploy.sh`, `recovery_restore.sh`, `sysprep.sh`), C helper hardening (`yes-vdm-helper` & `yes-apfs-efi-embed`), inside-out `codesign` (removing deprecated `--deep`), optional Developer ID + `xcrun notarytool` support, CI retry/detach logic for `hdiutil create`, `NSAppleEventsUsageDescription` in `Info.plist`, and full Git tag/release history preservation in CI.
 
-### `v2.4.0` Highlights
+### `v2.6.0` – `v2.9.0` Enterprise Bench Highlights (Included in `v3.0.0`)
 
-- **CRITICAL Intel Boot Fix (`MacBookPro14,2` & All 2013–2017 Non-T2 Intel Macs — Native `yes-apfs-efi-embed` + `bless --noapfsdriver`):**
-  - **Root Cause Solved:** On macOS 26/27 Apple Silicon hosts, Apple stubbed `APFSContainerEFIEmbed` inside `APFS.framework` to unconditionally return `49197` (`ENOTSUP`), causing `asr` to leave `nx_efi_jumpstart == 0` and skip post-replication Preboot blessing—resulting in a flashing `?` folder and an empty Option (`⌥`) Boot Picker on 2013–2017 Non-T2 Intel Macs.
-  - **Bundled Pure-C Universal `yes-apfs-efi-embed` (`Helpers/yes_apfs_efi_embed.c`):** Zero-dependency `arm64 + x86_64` helper that extracts Apple's own signed `/usr/standalone/i386/apfs.efi` from the restored Intel macOS volume, allocates blocks safely in APFS `spaceman` (64 MB to 16 TB+ containers, CAB+CIB aware), writes the official `nx_efi_jumpstart_t` (`JSDR` v1) record at superblock offset `0x4F8` with Fletcher-64 checksums, runs `/usr/sbin/bless --noapfsdriver --bootefi` on Preboot, and validates the container with `/sbin/fsck_apfs -n` (**zero warnings**). Wired automatically into both `tdm`/`restore` AND `backup`!
-  - **1-Click 5-Second `Repair Intel Boot (apfs.efi + Bless)` Button (`macdeploy repair-intel-boot`):** Non-destructively fixes already-restored Intel Macs stuck on the flashing `?` folder without re-copying macOS.
-- **Host Mac Setup & Dual Workspace (`~/YesRestoreBackup` + `Change…`):**
-  - 1-click **Setup on Host Mac** card on the Dashboard installs the app into `/Applications` (if needed), initializes your local Host Mac Workspace (`~/YesRestoreBackup` by default, changeable via `Change…`), and adds an instant **Host Mac ↔ External Drive** active workspace switcher.
-- **Smart External Drive Picker & Two-Way Image Sync (`Host ↔ Drive`):**
-  - Clicking **Deploy & Sync (Host ↔ Drive)** checks whether your connected external device already has a workspace; if not, it automatically prompts you to select a mounted external volume, choose a folder, or launch the Master Drive Builder.
-  - Pure Swift streamed 4 MB atomic `.yes_sync_part` Two-Way Sync with `< 2 ms` 3-point 64 KB fingerprint conflict detection (`Keep Newer` / `Keep Host` / `Keep Drive` / `Keep Both` / `Skip`), sidecar `.json` manifest pairing, real unallocated free-space reserve guards (`25 GB` Host / `5 GB` Drive), deduplicated append-only `restore_history.csv` merge, live MB/s progress + clean Cancel, and **zero auto-delete**.
-- **Automated Whole-Disk Master Multi-Boot Bench Drive Builder (`macdeploy build-master-drive`) & Non-Destructive Batch Installers:**
-  - Automatically detects your physical external SSD/HDD size (or accepts a custom total GB budget) and dynamically sizes & partitions the drive into **Bootable macOS USB Installers (`JHFS+` via `createinstallmedia`)**, **Bootable Live macOS Systems (`APFS` restored from your own Golden Master `.dmg` images via isolated slice `asr` + `yes-apfs-efi-embed` + `bless --noapfsdriver`)**, and your **Main `os` Imaging Partition (`JHFS+` default or `APFS`, `R` remainder)** with automated App/CLI deployment and image sync in a single-password pipeline.
-  - Includes hard source-vs-target disk collision protection, Rosetta 2 check for older `x86_64`-only `createinstallmedia` binaries, and a non-destructive **Batch Installers** sheet for pre-existing external partitions.
-- **55 Automated Swift Testing Unit & Live Integration Tests:** Including live `/tmp` APFS sparseimage `yes-apfs-efi-embed` + `fsck_apfs -n` validation, full Two-Way Sync + Conflict + Atomic Rollback + CSV Merge tests, and Master Drive Auto-Sizing + Collision Guard tests (**0 errors, 0 compiler warnings**).
+- **Mandatory Login Gate, RBAC & Standard User 5-Screen Workspace:**
+  - Every launch starts at the **Login Gate** with per-user **PBKDF2-HMAC-SHA512 (100,000 iterations)** password hashing, macOS **Keychain HMAC-SHA256** store tamper detection, self-service **Change My Password**, non-disruptive **Log Out (`⇧⌘L`)** (background jobs continue uninterrupted), automatic `Operator=<username>` attribution, and **AES-256-GCM encrypted `.yesusers` multi-bench roster sync**.
+  - **Standard User 5-Screen Workspace:** Streamlined access to **Dashboard (`⌘1`)**, **Intel Target Disk Restore (`⌘2`)**, **Intel T2 DFU (`⌘3`)**, **Apple Silicon DFU (`⌘4`)**, and **Restore Images Library (`⌘5`)**, plus **Clear Data (OOBE / Sysprep)**, **Internet Recovery Rescue (`⇧⌘R`)**, and **Fast Barcode Serial Entry (`⌘B`)**.
+  - **Strict Admin Isolation:** **Audit History (`⌘7`)**, **Live Console Output**, **Backup & Images Hub (`⌘5`)**, **Master Drive Builder**, **Model Rules (`⌘6`)**, **Host OS Content Cache**, **Permissions & Zero-Prompt Setup**, **Settings**, **App Updates**, and **User Management (`⌘8`)** are strictly **Admin-only**.
+- **Simultaneous Multi-Mac Cross-Mode Execution:**
+  - Run **Intel TDM restores**, **Intel T2 BridgeOS DFU restores**, **Apple Silicon M-Series DFU restores**, and **ASR master backups** concurrently on the same Host Mac, monitored uniformly in the top Active Operations Strip and Menu Bar monitor.
+- **Permanent Full Disk Access (Free Local Bench Signer) & Zero-Prompt Root Runner:**
+  - 1-click **Auto-Fix & Lock Across Updates** creates a trusted local certificate (`Yes Restore & Backup Bench Signer`) in `/Library/Keychains/System.keychain` with a CDHash-free Designated Requirement so macOS Full Disk Access survives every Auto-Update permanently at zero cost, plus MDM `.mobileconfig` export.
+  - Optional **Zero-Prompt Admin Access** installs a codesign-verified root runner (`/usr/local/libexec/yes-restore-root-runner`) to eliminate repetitive password dialogs on high-volume benches.
+- **Intel T2 Security Chip BridgeOS DFU Engine (16 Models) & Internet Recovery Rescue (`⇧⌘R`):**
+  - Dedicated isolated T2 DFU workbench with native USB `CPID:0x8012` / `BDID` blank-Mac identification, official BridgeOS IPSW auto-downloader, 1-click VDM DFU/Restart, seamless T2 DFU → TDM handoff, and the guided **Internet Recovery Rescue Wizard (`⇧⌘R`)**.
+- **Barcode Serial Fast-Entry (`⌘B`), Technician Analytics & 2.25"×1.25" Thermal QR Stickers:**
+  - Auto-strips Apple retail box `'S'` prefixes, decodes Intel 12-char `EEEE` model codes, tracks per-technician daily/total pass rates (Admin Audit History), exports 1-page PDF QC Certificates, and prints exact `162 × 90 pt` vector QR stickers for Dymo / Zebra / Rollo printers.
 
-### `v2.3.2` Highlights
+### Earlier Milestone Highlights (`v2.2.8` – `v2.5.1`)
 
-- **Intel ASR Backup APFS EFI Embed `error 49197` Fix (`v2.3.2`):**
-  - **Strict `error 49197` Verification Guard in `cmd_backup`:** Fixes Intel Golden Master `.dmg` backups failing at Step `[4/6]` with `Couldn't embed the APFS EFI driver - error 49197` on Apple Silicon macOS 26/27 Host Macs (Catalina 10.15, Monterey 12, Ventura 13, Sonoma 14, Sequoia 15). When Apple `asr` finishes 100% APFS volume group replication before returning benign `ENOTSUP` (`49197`) on legacy Intel `apfs.efi` embedding, `macdeploy.sh` strictly verifies the staged `System`, `Data`, `Preboot` (`boot.efi`), and `Recovery` volumes and proceeds seamlessly to `hdiutil convert` + `asr imagescan`.
-  - **Backup Staging Resilience:** Sizes the staging `.sparsebundle` using full source APFS container usage (`Capacity In Use By Volumes + 15 GB`), suppresses Spotlight on the staging mount before `asr`, automatically retries against an empty unmounted APFS staging container if the mounted target fails pre-replication, and cleanly unmounts the synthesized staging container before `hdiutil detach` / `hdiutil convert`.
-  - **52 Automated Swift Testing Tests:** Zero errors, zero compiler warnings.
-
-### `v2.3.1` Highlights
-
-- **Apple Silicon DFU Step 4 Progress & Post-Flash Transition Hardening (`v2.3.1`):**
-  - **OpenStep Plist & 4-Step Progress Mapping:** Parses Apple's native `cfgutil --progress` OpenStep plist lines (`Progress = "0.33";`, `Step 4 of 4: Installing System`) across all 4 steps so `Step 4/4` reflects true overall progress and clearly notifies you when `cfgutil` pauses console output while flashing NAND and rebooting.
-  - **Smart Post-Step-4 Transition Timeout Detection (`Error 4042` / `Code -402652943`):** Distinguishes early DFU failures from Apple `DeviceService`'s 10-minute post-flash `RestoreOS → BootedOS` USB reconnect timeout (`CHECK TARGET SCREEN` badge + 1-click **`Allow Accessories → Always`** shortcut to Privacy & Security).
-  - **Accurate Host SSD Free-Space Guard & 1-Click Apple Configurator Cache Rescue:** Reads real unallocated free space on the Host boot SSD (without APFS purgeable snapshots hiding a full disk), warns before starting DFU Restore when `< 60 GB` free, and adds 1-click **`Move Mac IPSW to Drive`** (moves cached `UniversalMac_*.ipsw` straight into `/Volumes/os/ipsw/`) and **`Clear Configurator Cache`** buttons.
-  - **51 Automated Swift Testing Tests:** Zero errors, zero warnings, zero Intel side code modified.
-
-### `v2.3.0` Highlights
-
-- **Dedicated Isolated `Apple Silicon (M-Series)` Section (`v2.3.0`):** Completely isolated from Intel Target Disk Mode (zero Intel restore/erase/backup/catalog/sysprep code modified), built with zero third-party dependencies:
-  1. **Tab 1 — With DFU Mode (Clean OS + Firmware `.ipsw`):**
-     - **Built-In 1-Click `Put Mac into DFU (1-Click)` & `Restart Target Mac` (`yes-vdm-helper`):** Bundled Universal (`arm64` + `x86_64`) native IOKit C helper compiled directly from [`Helpers/yes_vdm_helper.c`](Helpers/yes_vdm_helper.c) using Apple's built-in `AppleHPM` / `AppleHPMLib.plugin` USB-PD VDM stack (SIP stays ON, zero external tools). Enumerates Host USB-C ports (`RID 0/1/2…`, auto-filtering MagSafe), sends Apple's USB-PD DFU VDM or Reboot VDM with a single click, and auto-polls until the target enters true `DFU` mode.
-     - **4-Layer `!` (`iBoot Recovery`) Rescue System:** Detects target Macs stuck in **`! iBoot Recovery (Not True DFU)`** (`cfgutil` `Recovery` mode / `0x1281`), highlights them with an orange warning badge and `Fix ! Recovery` button, warns before restoring a Recovery-mode Mac, opens the inline **DFU Entry & `!` iBoot Recovery Rescue Assistant** (Method A: 1-Click Force DFU VDM; Method B: Exact Apple Support Article `120694` 47-model DFU port finder + interactive 10-second visual countdown ring + 2-second auto-poll), verifies Host `>= 60 GB` free disk space before IPSW extraction, and displays a smart post-failure diagnostic card for `Error 4042`, `Error 21 (0x15)`, `Error 4013`, Host disk space, and Apple TSS issues.
-     - **Parallel ECID-Targeted DFU Restore & Revive:** Powered by Apple's official `cfgutil`, with strict M-Series-only device whitelisting (hard-blocks iPhones, iPads, Watches, TVs, and Intel T2 `iBridge`), local `/Volumes/os/ipsw/` library with native `BuildManifest.plist` compatibility checking, official `mesu.apple.com` `UniversalMac` IPSW resumable downloader with streamed SHA-1 verification, Apple TSS (`gs.apple.com`) pre-flight check, Apple Configurator GUI conflict guard, sleep protection, and shared CSV audit logging (`M_SERIES_DFU_RESTORE` / `M_SERIES_DFU_REVIVE`).
-  2. **Tab 2 — Without DFU Mode (No USB Installer, No `.app` Installer):**
-     - **Host OS Cache Accelerator (`/usr/bin/AssetCacheManagerUtil`):** Turn your Host Mac into a native Apple Content Caching server with live JSON telemetry (`Active`, `CacheUsed`, `CacheFree`, `TotalBytesReturnedToClients`, `LocalSubnetsOnly`), **Start/Stop Cache**, **1-Click Thunderbolt Bridge NAT Fix** (`LocalSubnetsOnly = false` + `reloadSettings`), **Move Cache to Imaging Drive**, **Flush Shared Cache**, and **Open Internet Sharing Settings**.
-     - Guided bench checklists for **Erase All Content & Settings** (Instant Hello Screen, no download) and **Recovery Assistant → Erase Mac → Reinstall macOS via Host Cache** (100% OS-only clean install without USB sticks or `.app` installers).
-- **Combined `Model Rules` Page (Intel 44 + Apple Silicon 47):** Unified segmented view keeping all 44 Intel models & custom `.dmg` override logic untouched alongside all 47 Apple Silicon M1–M4 models with chip badges, minimum macOS, exact Apple `120694` DFU ports, and local IPSW compatibility status.
-- **Preserved `v2.2.10 — Intel Only` Release:** GitHub Actions keeps `v2.2.10` permanently live on GitHub Releases titled **`Yes Restore & Backup v2.2.10 — Intel Only`** alongside **`v2.3.0`**.
-- **50 Automated Swift Testing Unit & Integration Tests:** All 46 Intel/core tests + 4 comprehensive Apple Silicon tests (47-model Apple `120694` DFU ports, strict device filtering, `cfgutil` / `yes-vdm-helper` / `AssetCacheManagerUtil` JSON parsers, `!` iBoot Recovery & `Error 4042/21/4013` diagnostics, IPSW manifest/feed & SHA-1) pass with **0 errors and 0 compiler warnings**.
-
-### Previous Highlights (`v2.2.8`–`v2.2.10`)
-
-- **Separate `Clean User Data & Sysprep (Hello Screen)` Button on the Restore Page (`v2.2.10`):** Select any restored Target Disk Mode Intel Mac (no OS `.dmg` needed) and wipe all existing user accounts (`UID >= 500`), `/Users/*` home folders, auto-login/keychain caches, Setup Assistant markers, and cached Preboot user records—while keeping macOS intact—so the Intel Mac boots straight to the clean macOS **"Hello"** Setup Assistant for fresh user creation. Powered by the standalone [`macdeploy sysprep-target`](#12-sysprep-target--clean-user-data--sysprep-a-target-disk-mode-mac-to-hello-screen) CLI engine subcommand.
-- **macOS 26/27 Apple Silicon Host `asr` Hardening (`v2.2.9`):** Automatically attaches raw `UDRW` and read-only `.dmg` images with a temporary `-shadow` file (eliminating `EROFS` errors), streams live `PINF`/`PSTT`/`PSTP` progress, and verifies genuine APFS Sealed System Volume restores when Apple Silicon's `APFSContainerEFIEmbed` returns benign error `49197` on Intel targets.
-- **TCC-Preserving `sudo` Elevation & UDRW APFS Restore (`v2.2.8`):** Uses native `sudo -S -A` elevation (with `osascript` fallback) so `Yes Restore & Backup.app`'s Full Disk Access permission is inherited by `asr` and `hdiutil` without Apple `authtrampoline` TCC drops or `Resource busy` stalls.
+- **`v2.5.0`–`v2.5.1`:** Unified large-font **Live Console (`ConsoleTerminalView`)** with `A−`/`A+` zoom, Dark Pro Terminal theme, Pop-Out sheet, and clean `cfgutil` milestone formatter; 4-layer `IntelTDMModelDetector` (works even on FileVault-locked disks via unencrypted APFS `Preboot` Board-IDs); Apple Silicon **Clean User Data (OOBE)** with sole Volume Owner Secure Enclave guard.
+- **`v2.4.0`:** Native Pure-C Universal **`yes-apfs-efi-embed`** (`Helpers/yes_apfs_efi_embed.c`) + `bless --noapfsdriver` fixing flashing `?` folder / empty Option Boot Picker on 2013–2017 Non-T2 Intel Macs restored from macOS 26/27 Apple Silicon hosts; 1-click 5-second **`Repair Intel Boot (apfs.efi)`**; Dual Workspace (`~/YesRestoreBackup` ↔ External Drive) with atomic Two-Way Sync; Automated **Master Multi-Boot Bench Drive Builder**.
+- **`v2.3.0`–`v2.3.2`:** Isolated **Apple Silicon DFU / VDM / Host OS Cache** workbench (`yes-vdm-helper`, 4-layer `!` iBoot Recovery Rescue, AMRestore telemetry, `error 49197` SSV verification guard).
+- **`v2.2.8`–`v2.2.10`:** TCC-preserving `sudo -S -A` elevation, raw `UDRW` `-shadow` restore pathway, and standalone `sysprep-target` ("Hello" screen) cleanup.
 
 ---
 
@@ -84,29 +58,30 @@
 1. [Architecture & Dual-Environment Design](#architecture--dual-environment-design)
 2. [Imaging Drive Folder Layout](#imaging-drive-folder-layout)
 3. [Method of Use — Full macOS Desktop App (GUI)](#method-of-use--full-macos-desktop-app-gui)
-4. [Method of Use — CLI in Full macOS Terminal](#method-of-use--cli-in-full-macos-terminal)
-5. [Method of Use — CLI in macOS Recovery (`⌘R` / `⌥⌘R`)](#method-of-use--cli-in-macos-recovery-r--r)
-6. [Complete CLI Command Reference (`macdeploy` / `macdeploy.sh`)](#complete-cli-command-reference-macdeploy--macdeploysh)
-7. [Pure Bash 3.2 Recovery Fallback Engine (`recovery_restore.sh`)](#pure-bash-32-recovery-fallback-engine-recovery_restoresh)
-8. [Standalone Safe OOBE Sysprep (`sysprep.sh`)](#standalone-safe-oobe-sysprep-sysprepsh)
-9. [Built-In Safety Locks & Protections](#built-in-safety-locks--protections)
-10. [Troubleshooting & Bench Cheat Sheet](#troubleshooting--bench-cheat-sheet)
-11. [Project Structure, Building & Testing](#project-structure-building--testing)
+4. [Keyboard Shortcuts Reference](#keyboard-shortcuts-reference)
+5. [Method of Use — CLI in Full macOS Terminal](#method-of-use--cli-in-full-macos-terminal)
+6. [Method of Use — CLI in macOS Recovery (`⌘R` / `⌥⌘R`)](#method-of-use--cli-in-macos-recovery-r--r)
+7. [Complete CLI Command Reference (`macdeploy` / `macdeploy.sh`)](#complete-cli-command-reference-macdeploy--macdeploysh)
+8. [Pure Bash 3.2 Recovery Fallback Engine (`recovery_restore.sh`)](#pure-bash-32-recovery-fallback-engine-recovery_restoresh)
+9. [Standalone Safe OOBE Sysprep (`sysprep.sh`)](#standalone-safe-oobe-sysprep-sysprepsh)
+10. [Built-In Safety Locks & Protections](#built-in-safety-locks--protections)
+11. [Troubleshooting & Bench Cheat Sheet](#troubleshooting--bench-cheat-sheet)
+12. [Project Structure, Building & Testing](#project-structure-building--testing)
 
 ---
 
 ## Architecture & Dual-Environment Design
 
-**Yes Restore & Backup** ships as a single self-contained Universal macOS application (`Yes Restore & Backup.app`) with bundled, zero-dependency CLI scripts and a native Universal USB-PD VDM helper inside `Contents/Resources/`:
+**Yes Restore & Backup** ships as a single self-contained Universal macOS application (`Yes Restore & Backup.app`) with bundled, zero-dependency CLI scripts and two native Universal C helpers inside `Contents/Resources/`:
 
 | Component | Shell / Runtime | Where It Runs | Role |
 | :--- | :--- | :--- | :--- |
-| **`Yes Restore & Backup.app`** | SwiftUI (`arm64` + `x86_64`) | Full macOS 14.0+ (Apple Silicon & Intel Hosts) | Full GUI workbench: Parallel Intel TDM Restore, 1-Click Target Disk Clean Sysprep ("Hello" Screen), Isolated Apple Silicon (M-Series) DFU & No-DFU Host Cache Workbench, 4-Tab Backup/Images/Installers Hub, Combined Intel & M-Series Model Rules, Audit History & PDF QC Certificates, Permissions, Auto Updater |
+| **`Yes Restore & Backup.app`** | SwiftUI (`arm64` + `x86_64`) | Full macOS 14.0+ (Apple Silicon & Intel Hosts) | Full RBAC GUI workbench: Login Gate, Bench Health Strip, Port Slot Cards + Safe-to-Unplug Overlay, Simultaneous Intel TDM / Intel T2 DFU / Apple Silicon M1–M5 DFU / ASR Backup, Hardware QC Intake Snapshot, Standard User 5-Screen Workspace + Restore Images Library, Clear Data, Internet Recovery Rescue (`⇧⌘R`), Admin Audit History / PDF QC / Thermal QR Stickers, Completion Webhook Sync, Permanent Bench Signer FDA, Auto Updater |
 | **`yes-vdm-helper`** | Pure C + `IOKit` (`arm64` + `x86_64`) | Apple Silicon Host Macs (macOS 14.0+, SIP ON) | Native zero-dependency AppleHPM USB-PD VDM controller powering 1-Click **`Put Mac into DFU (1-Click)`**, **`Restart Target Mac`**, and read-only Host USB-C port (`RID`) enumeration |
 | **`yes-apfs-efi-embed`** | Pure C (`arm64` + `x86_64`) | Apple Silicon & Intel Host Macs (macOS 14.0+) | Native zero-dependency APFS EFI Jumpstart (`nx_efi_jumpstart` / `JSDR`) embedder that embeds Apple-signed `apfs.efi` + validates with `fsck_apfs` so 2013–2017 Intel Macs boot cleanly from macOS 26/27 Apple Silicon restores |
 | **`/Volumes/<drive>/macdeploy`** | `/bin/bash` smart launcher | Full macOS Terminal & **every** Intel macOS Recovery | Auto-selects `macdeploy.sh` when `/bin/zsh` exists, or transparently falls back to `recovery_restore.sh` (Pure Bash 3.2) on older Recovery images lacking `/bin/zsh` |
-| **`macdeploy.sh`** | `/bin/zsh -f` | Full macOS Terminal & modern macOS Recovery (Catalina 10.15+) | Full **18-command** Intel CLI engine (`v2.4.0`) powering both the GUI and terminal automation |
-| **`recovery_restore.sh`** | `/bin/bash` (Bash 3.2) | **All** Intel macOS Recovery environments (High Sierra 10.13 – Tahoe 26+) | Lightweight Pure Bash 3.2 Intel Recovery fallback (`v2.4.0`) for `menu`, `info`, `restore`, and `logs` |
+| **`macdeploy.sh`** | `/bin/zsh -f` | Full macOS Terminal & modern macOS Recovery (Catalina 10.15+) | Full **18-command** Intel CLI engine (`v3.0.0`) powering both the GUI and terminal automation |
+| **`recovery_restore.sh`** | `/bin/bash` (Bash 3.2) | **All** Intel macOS Recovery environments (High Sierra 10.13 – Tahoe 26+) | Lightweight Pure Bash 3.2 Intel Recovery fallback (`v3.0.0`) for `menu`, `info`, `restore`, and `logs` |
 | **`sysprep.sh`** | `/bin/zsh` | Full macOS (on a freshly prepared Intel master Mac) | Safe OOBE / *"Hello"* screen reset (removes temp user, `.AppleSetupDone`, NVRAM `boot-args`, local snapshots, Trash) without breaking SIP |
 
 ---
@@ -117,24 +92,26 @@ When you click **Deploy App & CLI to Drive** in the app (e.g., to `/Volumes/os`)
 
 ```text
 /Volumes/os/
-├── Yes Restore & Backup.app/          # Standalone Universal macOS app + bundled CLI, VDM helper & model catalogs
+├── Yes Restore & Backup.app/          # Standalone Universal macOS app + bundled CLI, C helpers & model catalogs
 │   └── Contents/Resources/
-│       ├── macdeploy.sh               # Full 16-command Zsh Intel CLI engine (v2.3.0)
-│       ├── recovery_restore.sh        # Pure Bash 3.2 Intel Recovery fallback engine (v2.3.0)
+│       ├── macdeploy.sh               # Full 18-command Zsh Intel CLI engine (v3.0.0)
+│       ├── recovery_restore.sh        # Pure Bash 3.2 Intel Recovery fallback engine (v3.0.0)
 │       ├── sysprep.sh                 # Safe OOBE "Hello"-screen sysprep script
 │       ├── yes-vdm-helper             # Universal arm64+x86_64 AppleHPM USB-PD DFU/Restart helper
-│       ├── intel_models.json          # 44 Intel Mac models (SwiftUI app)
-│       ├── intel_models.tsv           # 44 Intel Mac models (zero-dependency CLI/Recovery)
-│       └── apple_silicon_models.json  # 47 Apple Silicon M1–M4 models + Apple 120694 DFU port guide
+│       ├── yes-apfs-efi-embed         # Universal arm64+x86_64 APFS EFI Jumpstart embedder
+│       ├── intel_models.json          # 47 Intel Mac models (SwiftUI app)
+│       ├── intel_models.tsv           # 47 Intel Mac models (zero-dependency CLI/Recovery)
+│       ├── intel_t2_models.json       # 16 Intel T2 Security Chip BridgeOS DFU models
+│       └── apple_silicon_models.json  # 50 Apple Silicon M1–M5 models + Apple 120694 DFU port guide
 ├── macdeploy                          # Executable Recovery & Terminal launcher (+x)
 ├── imgs/                              # Intel Golden Master .dmg restore images & sidecar .json manifests
 │   ├── Sequoia.dmg
 │   ├── Sequoia.json
 │   └── ...
-├── ipsw/                              # Apple Silicon UniversalMac_*_Restore.ipsw images (separate from Intel DMGs)
+├── ipsw/                              # Apple Silicon UniversalMac_*_Restore.ipsw & Intel T2 BridgeOS IPSWs
 ├── installers/                        # Optional local Install macOS *.app, InstallAssistant.pkg, or .dmg files
 └── logs/
-    ├── restore_history.csv            # Shared 15-column RFC-4180 audit log (Intel TDM + Recovery + M-Series DFU + Backup)
+    ├── restore_history.csv            # Shared 15-column RFC-4180 audit log (Intel TDM + T2 + M-Series DFU + Backup)
     └── jobs/                          # Per-job text transcripts
 ```
 
@@ -142,69 +119,57 @@ When you click **Deploy App & CLI to Drive** in the app (e.g., to `/Volumes/os`)
 
 ## Method of Use — Full macOS Desktop App (GUI)
 
-### 1. First Launch & Permissions Setup
+### 1. First Launch, Login Gate & Permanent Permissions Setup
 1. Open **`Yes Restore & Backup.app`** on any Host Mac (Apple Silicon or Intel, macOS 14.0+ — macOS 26/27 Tahoe fully supported).
-2. Open **Permissions** in the sidebar and review the 6 readiness checks:
-   - **Full Disk Access:** Add `Yes Restore & Backup.app` in *System Settings → Privacy & Security → Full Disk Access* so privileged `asr` restores can stream `.dmg` files and inspect Preboot/Cryptexes directly without macOS TCC restrictions.
-   - **Removable & External Volumes:** Allow access to `/Volumes` so the app can enumerate external SSDs and TDM targets.
-   - **Notifications:** Click **Request** for completion alerts on long restores/backups.
-   - **Administrator Privileges:** Click **Test Admin Auth** to verify TCC-preserving `sudo` / `osascript` elevation.
-   - **Bundled CLI Executable Bits (`+x`):** Click **Repair** if any script lost executable bits.
-   - **Imaging Drive Write Access:** Confirms your selected drive (default `/Volumes/os`) is mounted read-write.
-3. Open **Dashboard**, select your external imaging SSD, and click **Deploy App & CLI to Drive**.
+2. At the **Login Gate**, sign in with the seeded default Admin account (`admin` / `admin123`) and immediately set a strong permanent Admin password.
+3. Open **Permissions** (Admin) and review readiness:
+   - **Permanent Full Disk Access (Local Bench Signer):** Click **Auto-Fix & Lock Across Updates** once to sign the app with a local trusted certificate in `System.keychain` so macOS never revokes Full Disk Access after updates.
+   - **Zero-Prompt Admin Access:** Enable once per bench to install the codesign-verified root runner and eliminate repeated password prompts during batch operations.
+   - **Removable Volumes, Notifications, CLI `+x` Bits, and Imaging Drive Write Access:** Verified automatically and surfaced in the persistent **Bench Health Strip**.
+4. Open **User Management (`⌘8`)** to create Standard Technician accounts or export/import an encrypted **`.yesusers`** bench roster across additional Host Macs.
+5. Open **Dashboard (`⌘1`)**, select your Host Workspace (`~/YesRestoreBackup`) or external imaging SSD (`/Volumes/os`), and click **Deploy & Sync (Host ↔ Drive)**.
 
-### 2. Restoring 1–4 Intel Macs in Target Disk Mode (or External SSDs)
-1. Shut down each target Intel Mac completely, connect a **Thunderbolt 3/4/5 data cable** (or USB-C/Thunderbolt enclosure for an external SSD) to your Host Mac, press Power on the target Intel Mac, and immediately hold **`T`** until the Thunderbolt icon appears on screen.
-2. Open **Target Disk Restore** in the sidebar and click **Scan Disks**.
-3. Check **1 to 4 eligible target disks** (Host boot, internal disks, and the active imaging drive are automatically locked).
-4. For each target disk:
-   - Confirm the auto-detected Intel model or select a manual Intel model override from the 44-model catalog.
-   - Confirm the auto-matched `.dmg` restore image or pick a specific image from `imgs/`.
-   - Optionally enter Serial Number / Bench Notes (recorded in `restore_history.csv`).
-   - Enable **Complete Security Erase** if the target Mac is FileVault-encrypted/locked (wipes APFS containers without needing a password or Recovery Key).
-   - Optionally enable **Strict Checksum Verify (`--verify`)**, **Rename to `Macintosh HD`**, and **Auto-Eject When Finished**.
-5. Click **Erase & Restore** (one single Administrator password prompt authorizes the entire parallel batch, with live 1%–100% `asr --puppetstrings` / `PINF` progress, ETA, and automatic sleep prevention).
+### 2. Standard User 5-Screen Bench Workspace vs. Administrator Workspace
+- **Standard Users** see a streamlined, mistake-proof 5-screen workspace:
+  1. **Dashboard (`⌘1`)** — Bench Health Strip, active jobs, and quick launch cards.
+  2. **Intel Target Disk Restore (`⌘2`)** — Port Slot Cards, Hardware QC Intake Snapshot, Zero-⊘ Guard, Erase & Restore, Clear Data (OOBE), and Safe-to-Unplug overlay.
+  3. **Intel T2 DFU (`⌘3`)** — 16-model BridgeOS DFU restore/revive, USB `CPID:0x8012`/`BDID` probe, and 1-click VDM DFU/Restart.
+  4. **Apple Silicon DFU (`⌘4`)** — 50-model M1–M5 DFU restore/revive, 1-click VDM, `!` iBoot Recovery Rescue, and Clean User Data (OOBE).
+  5. **Restore Images (`⌘5`)** — Browse and select verified local `.dmg` and `.ipsw` restore images (read-only selection; library mutations remain Admin-only).
+  - Standard Users also have full access to **Clear Data**, **Internet Recovery Rescue (`⇧⌘R`)**, **Fast Barcode Serial Entry (`⌘B`)**, **Change My Password**, and **Log Out (`⇧⌘L`)**.
+- **Administrators** additionally unlock **Backup & Images Hub (`⌘5`)**, **Model Rules (`⌘6`)**, **Audit History & PDF QC / Thermal QR Stickers (`⌘7`)**, **User Management (`⌘8`)**, **Live Console Output**, **Host OS Content Cache**, **Completion Webhook Sync**, **Permissions**, **Settings**, and **App Updates**.
 
-### 2b. Clean User Data & Sysprep to *"Hello"* Screen (Separate Button on Restore Page)
-If you restored an image that already had an existing user account/data—or want to factory-prep any Target Disk Mode Intel Mac without re-erasing macOS:
-1. Keep (or reconnect) the restored Intel Mac in **Target Disk Mode** and select its disk in **Target Disk Restore** (no OS `.dmg` selection required).
-2. Click the separate purple **`Clean User Data & Sysprep (Hello Screen)`** button in the action bar and confirm.
-3. Under a single admin prompt (honoring **Auto-Eject** and **Dry-Run** mode), the engine cleanly:
-   - Deletes all non-system user records (`UID >= 500`) from the target's `dslocal` database and removes them from `admin.plist` & `staff.plist` (preserving `root`, `_*`, `daemon`, `nobody`, `Guest`).
-   - Deletes all user home directories under `/Users/*` (clearing `uchg` flags first, strictly preserving `Shared`, `Guest`, `.localized`, and `.DS_Store`) and empties target root `.Trash`.
-   - Removes `.AppleSetupDone`, `.AppleLanguageSetupDone`, `.AppleDiagnosticsSetupDone`, `.AppleBuddySetupDone`, `/private/etc/kcpassword`, Setup Assistant preferences, and clears `autoLoginUser` / `lastUserName` from `com.apple.loginwindow.plist`.
-   - Architecture-safely prunes cached `UID >= 500` user plists and `AdminUserRecoveryInfo.plist` on the target APFS `Preboot` volume without running cross-arch `updatePreboot` and without touching `boot.efi` or `cryptex1`.
-   - Syncs and cleanly ejects the target Mac so it boots straight to the macOS **"Hello"** Setup Assistant where the user can create a brand-new account.
+### 3. Restoring 1–4 Intel Macs in Target Disk Mode (Simultaneously with DFU / Backup)
+1. Shut down each target Intel Mac completely, connect a **Thunderbolt 3/4/5 data cable** (or USB-C/Thunderbolt enclosure) to your Host Mac, press Power on the target Intel Mac, and immediately hold **`T`** until the Thunderbolt icon appears.
+2. Open **Intel Target Disk Restore (`⌘2`)** and click **Scan Disks** (or press **`⌘R`**).
+3. Review each **Port Slot Card**: verify bus link speed (swap any cable flagged with amber **`SLOW CABLE` 480 Mb/s**), inspect the **Hardware QC Intake Snapshot**, confirm the auto-detected Intel model and highest compatible `.dmg` image, and optionally scan the chassis barcode (**`⌘B`**).
+4. Enable **Complete Security Erase** for FileVault-locked Macs, or click **Clean User Data & Sysprep (Hello Screen)** to clear user accounts while keeping macOS intact.
+5. Click **Erase & Restore** — wait for the green **Safe-to-Unplug Overlay** and chime/voice announcement before disconnecting.
 
-### 3. Apple Silicon (`M1`–`M4`) Restore, 1-Click DFU / Restart & `!` Recovery Rescue
-Open **Apple Silicon (M-Series)** in the sidebar (completely isolated from Intel TDM):
+### 4. Intel T2 DFU (`⌘3`), Apple Silicon M1–M5 DFU (`⌘4`) & Internet Recovery Rescue (`⇧⌘R`)
+- **Intel T2 DFU (`⌘3`):** Probe blank/bricked T2 Macs via native USB `CPID:0x8012`/`BDID`, auto-download/reuse cached BridgeOS `.ipsw` packages, trigger DFU/Restart via `yes-vdm-helper`, and hand off the verified model straight to Target Disk Restore.
+- **Apple Silicon M1–M5 DFU (`⌘4`):** Run parallel ECID DFU Restore/Revive via `cfgutil` with live `AMRestore` telemetry, 1-Click USB-PD VDM DFU/Restart, 4-Layer `!` iBoot Recovery Rescue, Clean User Data (OOBE), and (Admin) Without-DFU Host OS Content Cache.
+- **Internet Recovery Rescue (`⇧⌘R`):** Guided rescue wizard accessible to both Standard Users and Admins for stubborn Intel/T2 units needing `⌥⌘R` Internet Recovery or APFS EFI jumpstart recovery.
 
-- **Tab 1 — With DFU Mode (Clean OS + Firmware `.ipsw`):**
-  1. **Host Readiness Check:** Verifies Apple `cfgutil`, Apple TSS (`gs.apple.com`), Host Boot Volume free space (`>= 60 GB` recommended for IPSW extraction), Apple Configurator GUI conflict lock, and the bundled `yes-vdm-helper` 1-Click VDM engine.
-  2. **1-Click Target Mac DFU & Restart Control (Apple Silicon Host):** Connect a USB-C data cable directly to the target M-Series Mac's designated DFU port (per Apple `120694`), select the connected Host USB-C port (`RID 0/1/2…`), and click:
-     - **`Put Mac into DFU (1-Click)`** — Sends Apple's native USB-PD DFU VDM over `AppleHPM` and auto-polls for up to 20 seconds until the target switches into true `DFU` mode (accept *"Allow accessory to connect?"* on the Host if prompted).
-     - **`Restart Target Mac`** — Sends Apple's native USB-PD Reboot VDM to reboot a hung or `!` Recovery target cleanly without touching the keyboard.
-  3. **4-Layer `!` (`iBoot Recovery`) Rescue:** If a target Mac enters **`! iBoot Recovery (Not True DFU)`** instead of true DFU, the device card displays an orange warning badge and **`Fix ! Recovery`** button, opening the inline Rescue Assistant with Method A (1-Click VDM) and Method B (exact 47-model Apple `120694` DFU Port Finder + 10-second interactive countdown ring + 2-second auto-poll).
-  4. **IPSW Library & Official Apple Downloader:** Store `.ipsw` files in `/Volumes/os/ipsw/` or download official `UniversalMac_*_Restore.ipsw` builds directly from `mesu.apple.com` with resumable download + streamed SHA-1 verification + `BuildManifest.plist` compatibility checking.
-  5. **Parallel ECID Restore or Revive:** Select 1 or more M-Series Macs in `DFU` mode and run **`DFU Restore (Clean OS + Hello Screen)`** or **`DFU Revive (Keep Data)`** with live console streaming, smart `Error 4042 / 21 / 4013` diagnostics on failure, and shared CSV audit logging.
+### 5. Admin Hub: Backup & Images (`⌘5`), Model Rules (`⌘6`), Audit History (`⌘7`) & Webhook Sync
+- **Backup & Images Hub (`⌘5`):** 4-tab Admin suite covering Image Library (import, SHA-256 verify, rename/delete, `ULFO`/`UDZO` recompress, stale staging purge), parallel APFS SSV Golden Master Capture (`--clean-oobe`), Resumable Master Downloader (`images.json`), and Installers / Multi-Boot Master Drive Builder.
+- **Model Rules (`⌘6`):** Unified 3-platform rulebook covering **47 Intel Mac models**, **16 Intel T2 DFU models**, and **50 Apple Silicon M1–M5 models** (with custom `.dmg` override pinning and Apple `120694` DFU port locations).
+- **Audit History (`⌘7`):** Filter all operations by technician (`Operator`), mode, status, date range, or barcode scan (`⌘B`); export filtered CSV; generate 1-page **PDF QC Certificates**; and print **2.25" × 1.25" Thermal QR Stickers**.
+- **Completion Webhook Sync:** Configure an HTTPS webhook endpoint in **Settings** to push real-time JSON job completion records to your shop ERP, RMA tracker, or inventory system.
 
-- **Tab 2 — Without DFU Mode (No USB Installer, No `.app` Installer):**
-  1. **Host OS Cache Accelerator (`AssetCacheManagerUtil`):** Click **Start Cache** to activate macOS's built-in Content Caching service, click **Fix Thunderbolt Bridge NAT** (`LocalSubnetsOnly = false` + `reloadSettings`) so target Macs connected via Thunderbolt Bridge/Internet Sharing pull macOS from your Host Mac at LAN/Thunderbolt speed, or click **Move Cache to Drive** to place the cache on your imaging SSD.
-  2. **Workflow A (`Erase All Content & Settings`):** Instant clean *"Hello"* screen on booted M-Series Macs with zero OS download.
-  3. **Workflow B (`Recovery Assistant → Erase Mac → Reinstall macOS via Host Cache`):** Clean OS-only reinstall pulled over your Host OS Cache without USB installers or `.app` installers.
+---
 
-### 4. Backup & Images Hub (4 Tabs)
-- **Tab 1 — Image Library:** Drag-and-drop `.dmg` files to import, inspect sidecar `.json` manifests, batch-verify SHA-256 checksums (`CryptoKit`), rename/delete images (automatically updating manifests and model overrides), re-compress between `ULFO` (LZFSE, fastest/smallest) and `UDZO` (zlib, widest compatibility), and purge stale staging temp files.
-- **Tab 2 — Backup & Capture:** Select 1 or more mounted Intel macOS volumes and capture APFS Sealed System Volume (SSV) `asr`-scanned master `.dmg` backups in parallel. Enable **Clean OOBE in Captured Image (`--clean-oobe`)** to strip `.AppleSetupDone` inside the captured image *without* touching the live source Mac.
-- **Tab 3 — Master Downloader:** Stream resumable *"Hello"*-screen Golden Master `.dmg` images from a workshop `images.json` catalog feed (NAS / S3 / R2 / HTTPS) or direct URL with SHA-256 verification and automatic `asr imagescan`, or click **Export My Drive as `images.json`** to publish your drive as a team catalog.
-- **Tab 4 — Installers & USB Builder:** Scan `/Applications` and `<drive>/installers/`, drop any `.app` / `InstallAssistant.pkg` / `.dmg`, or fetch official Apple installers via `softwareupdate`:
-  - **`Install → External Drive`:** Choose **Prepare Drive + Open Installer (`--mode gui`)**, **Direct Headless CLI (`--mode cli`)**, or **Bootable External Drive (`create-usb`)**.
-  - **`Flash → USB / Drive`:** Create a bootable macOS installer on a **Whole External Drive (Erase All)** OR a **Single External Partition (`--volume /Volumes/<Part>`)** while keeping all other partitions untouched.
+## Keyboard Shortcuts Reference
 
-### 5. Combined Model Rules, Audit History, PDF QC Certificates & Auto Updater
-- **Combined `Model Rules` (Intel + Apple Silicon):** Switch cleanly between **Intel Macs (44 models)** (Big Sur 11 through Tahoe 26, T2 status, custom `.dmg` override pinning) and **Apple Silicon M-Series (47 models)** (M1–M4 chip families, Min macOS, exact Apple `120694` DFU port locations, and local `.ipsw` compatibility).
-- **Audit History:** Filter all Recovery, TDM, M-Series DFU, Backup, and Installer logs by mode, pass/fail status, date range, or serial/model search; export filtered CSV; or generate **1-click Batch 1-Page PDF QC Certificates**.
-- **Auto App Updater:** Check GitHub Releases (`mpabutt2014/Yes-Restore-and-Backup`), custom `update.json` feeds, or offline `.zip`/`.dmg` bundles with SHA-256 verification and atomic self-relaunch.
+| Shortcut | Scope | Action |
+| :--- | :--- | :--- |
+| **`⌘1`** – **`⌘4`** | All Signed-In Users | Switch to **Dashboard (`⌘1`)**, **Intel TDM Restore (`⌘2`)**, **Intel T2 DFU (`⌘3`)**, **Apple Silicon DFU (`⌘4`)** |
+| **`⌘5`** | Role-Aware | **Restore Images Library** (Standard User) · **Backup & Images Hub** (Admin) |
+| **`⌘6`** – **`⌘8`** | Admin Only | **Model Rules (`⌘6`)**, **Audit History (`⌘7`)**, **User Management (`⌘8`)** |
+| **`⌘B`** | All Signed-In Users | Open **Fast Barcode Serial Entry** sheet (auto-strips Apple `'S'` box prefix) |
+| **`⇧⌘R`** | All Signed-In Users | Open **Internet Recovery Rescue Wizard** |
+| **`⌘R`** | All Signed-In Users | Refresh connected disks, DFU devices, images, and preflight checks |
+| **`⇧⌘L`** | All Signed-In Users | Log Out current user (non-disruptive — active background jobs continue) |
 
 ---
 
@@ -276,7 +241,7 @@ You can invoke the CLI engine from **Terminal.app** on any macOS host in two way
 | Command | Full macOS | macOS Recovery | Needs `sudo` (Full macOS) | Purpose |
 | :--- | :---: | :---: | :---: | :--- |
 | `macdeploy` *(no args)* | Yes | Yes (Zsh & Bash) | Optional | Launches the interactive technician menu |
-| `info` | Yes | Yes (Zsh & Bash) | No | Displays hardware diagnostics, SMART status, T2 chip, battery cycles, 44-model catalog match & matched `.dmg` |
+| `info` | Yes | Yes (Zsh & Bash) | No | Displays hardware diagnostics, SMART status, T2 chip, battery cycles, 47-model catalog match & matched `.dmg` |
 | `restore` | Yes* | **Primary** (Zsh & Bash) | Yes | Restores an Intel Mac's internal SSD (or explicit `--target`) using auto-matched or chosen `.dmg` |
 | `tdm` | **Primary** | Yes (Zsh) | Yes | Restores a Target Disk Mode Intel Mac or external SSD (`/dev/diskN`) with full safety locks, `apfs.efi` Jumpstart embed & Preboot bless |
 | `repair-intel-boot` | **Primary** | Yes (Zsh) | Yes | 5-second non-destructive Intel boot repair: embeds `apfs.efi` Jumpstart + `bless --noapfsdriver` + `fsck_apfs` (fixes `?` folder & empty Option menu) |
@@ -577,7 +542,7 @@ On older Intel Macs booted into **High Sierra (10.13) / Mojave (10.14)** BaseSys
 # Launch interactive Pure Bash 3.2 Recovery menu
 /bin/bash "/Volumes/os/Yes Restore & Backup.app/Contents/Resources/recovery_restore.sh"
 
-# Hardware & 44-model Intel catalog diagnostics
+# Hardware & 47-model Intel catalog diagnostics
 /bin/bash "/Volumes/os/Yes Restore & Backup.app/Contents/Resources/recovery_restore.sh" info --drive /Volumes/os
 
 # Auto-restore internal Intel SSD (or specify --image / --target)
@@ -588,7 +553,7 @@ On older Intel Macs booted into **High Sierra (10.13) / Mojave (10.14)** BaseSys
 /bin/bash "/Volumes/os/Yes Restore & Backup.app/Contents/Resources/recovery_restore.sh" logs --drive /Volumes/os --limit 20
 ```
 
-- Shares the exact same 44-model `intel_models.tsv` catalog, APFS backing-disk safety guards (`get_backing_whole_disks`, `disk_matches_any`), Intel-only `.dmg` guard (`is_dmg_intel_compatible`), `Macintosh HD` auto-renaming, and 15-column `logs/restore_history.csv` schema as `macdeploy.sh`.
+- Shares the exact same 47-model `intel_models.tsv` catalog, APFS backing-disk safety guards (`get_backing_whole_disks`, `disk_matches_any`), Intel-only `.dmg` guard (`is_dmg_intel_compatible`), `Macintosh HD` auto-renaming, and 15-column `logs/restore_history.csv` schema as `macdeploy.sh`.
 
 ---
 
@@ -621,12 +586,12 @@ sudo "/Volumes/os/Yes Restore & Backup.app/Contents/Resources/sysprep.sh" \
 
 ## Built-In Safety Locks & Protections
 
-- **Strict Intel / Apple Silicon Isolation:** Intel TDM (`TargetDiskRestoreView`, `DiskDiscoveryService`, `macdeploy.sh`, `recovery_restore.sh`) and Apple Silicon (`AppleSiliconRestoreView`, `AppleSiliconController`, `AppleSiliconService`, `yes-vdm-helper`) run in completely separate pipelines; Intel tools refuse Apple Silicon targets and Apple Silicon DFU tools hard-block non-Mac devices (iPhones, iPads, Watches, TVs) and Intel T2 (`iBridge`) Macs.
+- **Strict Platform Isolation:** Intel TDM (`TargetDiskRestoreView`, `DiskDiscoveryService`, `macdeploy.sh`, `recovery_restore.sh`), Intel T2 DFU (`IntelT2DFUController`, `IntelT2DFUService`), and Apple Silicon M1–M5 DFU (`AppleSiliconRestoreView`, `AppleSiliconController`, `AppleSiliconService`, `yes-vdm-helper`) run in isolated pipelines; Apple Silicon DFU hard-blocks non-Mac devices (iPhones, iPads, Watches, TVs) and Intel T2 (`iBridge`) Macs.
 - **Host Mac & Imaging Drive Hard Lock:** Both Swift (`DiskDiscoveryService`) and Shell (`get_backing_whole_disks` + `disk_matches_any`) resolve **both** synthesized APFS container disks (`disk3`) **and** their underlying physical store whole disks (`disk0`) so neither `/` (Host OS), any internal disk (in TDM/USB/install-os/sysprep-target mode), nor the active imaging SSD (`/Volumes/os`) can ever be erased or modified.
-- **Pre-Restore Capacity & Host Free-Space Guards:** Intel TDM verifies target SSD byte capacity ≥ `.dmg` byte size before erasing; Apple Silicon DFU checks Host Boot Volume free space (`>= 60 GB` recommended for IPSW extraction) before running `cfgutil`.
-- **TCC-Preserving Elevation:** Uses native `sudo -S -A` elevation (with `osascript` fallback) so Full Disk Access granted to `Yes Restore & Backup.app` stays active across privileged `asr` and `hdiutil` calls.
-- **Cross-Architecture Host & macOS 26/27 Support:** Automatically detects Apple Silicon (`arm64`) Host Macs, passes `--no-personalization` to `asr`, attaches `UDRW`/read-only DMGs with a temporary `-shadow` file (`EROFS`-safe), and verifies APFS Sealed System Volume restores when Apple Silicon's `APFSContainerEFIEmbed` returns benign error `49197` on Intel targets.
-- **Cross-Arch Preboot-Safe Target Sysprep:** `sysprep-target` cleans cached `UID >= 500` user plists on the target APFS `Preboot` volume directly without running cross-architecture `diskutil apfs updatePreboot` and without touching `boot.efi` or `cryptex1`.
+- **Pre-Restore Capacity & Host Free-Space Guards:** Intel TDM verifies target SSD byte capacity ≥ `.dmg` byte size before erasing; Apple Silicon DFU and the Bench Health Strip verify Host Boot Volume free space (`>= 60 GB` recommended for IPSW extraction) before running `cfgutil`.
+- **RBAC & Tamper-Evident User Store:** Mandatory Login Gate, PBKDF2-HMAC-SHA512 hashing, macOS Keychain HMAC-SHA256 tamper protection, and strict Admin gating for Audit History, Console, Backup, Settings, Permissions, and User Management.
+- **Permanent Local Bench Signer & TCC-Preserving Elevation:** Local certificate signing preserves Full Disk Access across updates; Zero-Prompt root runner and `sudo -S -A` keep TCC active across `asr` and `hdiutil`.
+- **Cross-Architecture Host & macOS 26/27 Support:** Automatically detects Apple Silicon (`arm64`) Host Macs, passes `--no-personalization` to `asr`, embeds Apple-signed `apfs.efi` via `yes-apfs-efi-embed` + `bless --noapfsdriver`, attaches `UDRW`/read-only DMGs with a temporary `-shadow` file (`EROFS`-safe), and verifies APFS Sealed System Volume restores when `APFSContainerEFIEmbed` returns `49197`.
 - **Apple Configurator GUI Conflict Guard & Sleep/Quit Protection:** Prevents concurrent USB claim collisions with Apple Configurator GUI, blocks Mac idle sleep (`IOPMAssertion` / `ProcessInfo.beginActivity`), and prompts before quitting while disk or DFU jobs are active.
 
 ---
@@ -635,16 +600,15 @@ sudo "/Volumes/os/Yes Restore & Backup.app/Contents/Resources/sysprep.sh" \
 
 | Symptom | Fix |
 | :--- | :--- |
-| **Apple Silicon Mac shows `!` (`support.apple.com/mac/restore`) or `Recovery` badge instead of `DFU`** | The Mac is in `iBoot Recovery`, not true `DFU`. Click **`Put Mac into DFU (1-Click)`** in the **1-Click Target Mac DFU & Restart** card (using the exact Apple `120694` DFU port + USB-C data cable), or click **`Fix ! Recovery`** to run the 10-second interactive countdown ring. |
-| **Apple Silicon DFU fails with `Error 4042` / `Error 21 (0x15)` / `Error 4013`** | Check the automatic **Smart Diagnostic Card** in Tab 1: `Error 4042` = stuck in `!` Recovery (use 1-Click DFU), `Error 21` = cable/hub/Accessory dialog (plug directly Host→Target with a USB-C data cable and accept *"Allow accessory to connect?"*), `Error 4013` = Host disk space (`>= 60 GB` free) or hardware/cable drop. |
-| **Apple Silicon No-DFU Recovery Reinstall isn't hitting the Host OS Cache over Thunderbolt Bridge** | In **Apple Silicon → Without DFU Mode**, click **`Fix Thunderbolt Bridge NAT`** (sets `LocalSubnetsOnly = false` and runs `AssetCacheManagerUtil reloadSettings`) and verify Internet Sharing is enabled on Thunderbolt Bridge. |
-| **Restored Intel Mac boots to an old user login instead of the *"Hello"* screen** | Select the restored Intel Mac in **Target Disk Restore** and click the purple **`Clean User Data & Sysprep (Hello Screen)`** button (or run `sudo /Volumes/os/macdeploy sysprep-target --disk /dev/diskN --yes`). |
-| **`Operation not permitted` reading `.dmg` or writing logs on external SSD** | Grant **Full Disk Access** to `Yes Restore & Backup.app` in *System Settings → Privacy & Security → Full Disk Access* (`v2.2.8+` preserves TCC via `sudo -S -A` and automatically falls back to `hdiutil` attach + host app audit forwarding). |
-| **Raw `UDRW` `.dmg` or macOS 26/27 Apple Silicon host `EROFS` / error `49197`** | Handled automatically in `v2.2.9+` via temporary `-shadow` attach, attached APFS restore pathway, and APFS Sealed System Volume verification guard. |
-| **Target Disk Mode Mac does not appear** | Use a true **Thunderbolt 3/4/5 data cable** (USB-C charging cables do not carry Thunderbolt TDM), power off the Intel Mac completely, hold **`T`** immediately after pressing Power, and check *System Settings → Privacy & Security → Allow accessories to connect*. |
+| **FDA prompts reappear after app update** | Open **Permissions → Permanent Full Disk Access** (Admin) and click **Auto-Fix & Lock Across Updates** once, grant FDA once, and relaunch. |
+| **Slow Intel TDM restore (~35 MB/s)** | Look for the amber **`SLOW CABLE` (USB 2.0 480 Mb/s)** badge on the Port Slot Card and swap to a Thunderbolt 3/4/5 or USB-3.2 10 Gb/s data cable. |
+| **2013–2017 Non-T2 Intel Mac shows `?` folder or empty Option menu** | Connect in TDM and click **`Repair Intel Boot (apfs.efi + Bless)`** (takes ~5 seconds), or run `sudo /Volumes/os/macdeploy repair-intel-boot --disk /dev/diskN --yes`. |
+| **Apple Silicon Mac shows `!` (`support.apple.com/mac/restore`) or `Recovery` badge instead of `DFU`** | The Mac is in `iBoot Recovery`, not true `DFU`. Click **`Put Mac into DFU (1-Click)`** (using the exact Apple `120694` DFU port + USB-C data cable), or click **`Fix ! Recovery`** to run the 10-second interactive countdown ring. |
+| **Apple Silicon DFU fails with `Error 4042` / `Error 21 (0x15)` / `Error 4013`** | Check the **Smart Diagnostic Card**: `Error 4042` = stuck in `!` Recovery (use 1-Click DFU) or post-flash reconnect timeout (check target screen), `Error 21` = cable/hub/Accessory dialog (plug directly Host→Target and accept *"Allow accessory to connect?"*), `Error 4013` = Host disk space (`>= 60 GB` free) or hardware/cable drop. |
+| **Blank Intel T2 Mac model unknown** | Click **`Probe Blank T2 via USB`**, scan the bottom-case barcode (**`⌘B`**), or open **Internet Recovery Rescue (`⇧⌘R`)**. |
+| **Restored Intel Mac boots to an old user login instead of the *"Hello"* screen** | Select the restored Intel Mac in **Intel Target Disk Restore** and click **`Clean User Data & Sysprep (Hello Screen)`** (or run `sudo /Volumes/os/macdeploy sysprep-target --disk /dev/diskN --yes`). |
 | **Target Intel Mac is FileVault-encrypted / asks for password** | Dismiss the macOS password prompt and enable **Complete Security Erase** (`--force-erase-locked`) to cryptographically wipe locked APFS containers before restore. |
 | **Older Intel Mac in Recovery says `zsh: not found`** | Always run `/Volumes/os/macdeploy` (not `macdeploy.sh` directly) — the launcher automatically runs Pure Bash 3.2 `recovery_restore.sh`. |
-| **Host is running macOS 15.2 and `asr` fails with `Resource busy`** | Known Apple macOS 15.2 `asr` bug fixed in macOS 15.3+. Update the Host Mac to macOS 15.3 or newer. |
 
 ---
 
@@ -653,57 +617,41 @@ sudo "/Volumes/os/Yes Restore & Backup.app/Contents/Resources/sysprep.sh" \
 ```text
 Yes Restore & Backup.xcodeproj/        # Xcode project (MyApp + YesRestoreBackupTests + shared scheme)
 Helpers/
-└── yes_vdm_helper.c                   # Native C + IOKit AppleHPM USB-PD DFU/Restart helper source
+├── yes_vdm_helper.c                   # Native C + IOKit AppleHPM USB-PD DFU/Restart helper source
+└── yes_apfs_efi_embed.c               # Native C APFS EFI Jumpstart (nx_efi_jumpstart / JSDR) embedder source
 docs/
 └── Yes_Restore_and_Backup_User_Guide.pdf
 scripts/
-└── build_release.sh                   # Universal arm64 + x86_64 .app, yes-vdm-helper, .zip, .dmg, SHA256SUMS.txt & update.json builder
+├── build_release.sh                   # Universal arm64 + x86_64 .app, C helpers, inside-out signing, .zip, .dmg, SHA256SUMS.txt & update.json
+└── generate_user_guide.swift          # CLI PDF User & Technician Manual generator (v3.0.0)
 MyApp/
-├── MyApp.swift                        # Single-window app entry, MenuBarExtra & quit-guard delegate
-├── ContentView.swift                  # NavigationSplitView shell & global status banner
+├── MyApp.swift                        # Single-window app entry, Bench menu shortcuts, MenuBarExtra & quit-guard delegate
+├── ContentView.swift                  # Login Gate, NavigationSplitView, Bench Health Strip & Safe-to-Unplug overlay
 ├── Models/
-│   ├── AppModels.swift                # Core data models, Intel catalog types, jobs, audit & updates
-│   └── AppleSiliconModels.swift       # Isolated Apple Silicon M-Series DFU, VDM, Recovery & Host Cache models
+│   ├── AppAuthModels.swift            # RBAC roles, Standard User 5-screen workspace, PBKDF2/HMAC store models
+│   ├── AppModels.swift                # Core data models, Intel catalog types, jobs, QC snapshot, webhook, audit & updates
+│   ├── AppleSiliconModels.swift       # Isolated Apple Silicon M1–M5 DFU, VDM, Recovery & Host Cache models
+│   └── IntelT2Models.swift            # Isolated Intel T2 Security Chip DFU models
 ├── Resources/
-│   ├── apple_silicon_models.json      # 47 Apple Silicon M1–M4 models + Apple 120694 DFU port guide
-│   ├── intel_models.json              # 44 Intel Mac models (JSON)
-│   ├── intel_models.tsv               # 44 Intel Mac models (Recovery-safe TSV)
-│   ├── macdeploy.sh                   # Full 16-command Zsh Intel CLI engine (v2.3.0)
-│   ├── recovery_restore.sh            # Pure Bash 3.2 Intel Recovery fallback engine (v2.3.0)
+│   ├── apple_silicon_models.json      # 50 Apple Silicon M1–M5 models + Apple 120694 DFU port guide
+│   ├── intel_models.json              # 47 Intel Mac models (JSON)
+│   ├── intel_models.tsv               # 47 Intel Mac models (Recovery-safe TSV)
+│   ├── intel_t2_models.json           # 16 Intel T2 BridgeOS DFU models
+│   ├── macdeploy.sh                   # Full 18-command Zsh Intel CLI engine (v3.0.0)
+│   ├── recovery_restore.sh            # Pure Bash 3.2 Intel Recovery fallback engine (v3.0.0)
 │   ├── sysprep.sh                     # Safe OOBE "Hello"-screen sysprep script
-│   └── yes-vdm-helper                 # Bundled Universal arm64 + x86_64 AppleHPM VDM helper
-├── Services/
-│   ├── AppController.swift
-│   ├── AppUpdateService.swift
-│   ├── AppleSiliconController.swift   # Isolated Apple Silicon controller (DFU, VDM, Countdown, Host Cache)
-│   ├── AppleSiliconService.swift      # cfgutil, yes-vdm-helper, mesu.apple.com IPSW, AssetCacheManagerUtil
-│   ├── AuditAndSyncService.swift
-│   ├── CommandExecutionService.swift
-│   ├── DiskDiscoveryService.swift
-│   ├── ImageLibraryAndDownloaderService.swift
-│   ├── ModelCatalogService.swift
-│   ├── PermissionManagerService.swift
-│   └── SystemPowerAndReportService.swift
-└── Views/
-    ├── AppUpdaterView.swift
-    ├── AppleSiliconRestoreView.swift  # Isolated M-Series Tab 1 (DFU + 1-Click VDM + ! Rescue) & Tab 2 (Host Cache)
-    ├── AuditHistoryView.swift
-    ├── BackupAndImagesView.swift
-    ├── DashboardView.swift
-    ├── LiveConsoleView.swift
-    ├── MenuBarMonitorView.swift
-    ├── ModelRulesView.swift           # Combined Intel (44) + Apple Silicon (47) Model Rules workbench
-    ├── PermissionsView.swift
-    ├── SettingsAndCLIView.swift
-    └── TargetDiskRestoreView.swift
+│   ├── yes-vdm-helper                 # Bundled Universal arm64 + x86_64 AppleHPM VDM helper
+│   └── yes-apfs-efi-embed             # Bundled Universal arm64 + x86_64 APFS EFI Jumpstart helper
+├── Services/                          # AppController, Auth, BenchCodeSigning, ZeroPrompt, TDM/T2/M-Series DFU, Sync, Audit, Webhooks
+└── Views/                             # Dashboard, TargetDiskRestore, IntelT2DFU, AppleSiliconRestore, RestoreImagesLibrary, BackupAndImages, ModelRules, AuditHistory, UserManagement, Permissions, Settings, Updates
 YesRestoreBackupTests/
-└── YesRestoreBackupTests.swift        # 50 Swift Testing unit & integration tests
+└── YesRestoreBackupTests.swift        # Automated Swift Testing unit & integration test suite
 ```
 
 ### Building & Testing in Xcode
 1. Open **`Yes Restore & Backup.xcodeproj`** in Xcode on macOS 14.0+.
 2. Select the **`Yes Restore & Backup`** scheme and press **`⌘R`** to build and run.
-3. Press **`⌘U`** (or run CLI below) to execute all **50 automated unit & integration tests**:
+3. Press **`⌘U`** (or run CLI below) to execute the automated unit & integration test suite:
    ```zsh
    xcodebuild test \
      -project "Yes Restore & Backup.xcodeproj" \
@@ -711,15 +659,33 @@ YesRestoreBackupTests/
      -destination "platform=macOS"
    ```
 
+### Rebuilding the Universal Native C Helpers (`Helpers/*.c` → `MyApp/Resources/`)
+`scripts/build_release.sh` automatically compiles both Universal (`arm64` + `x86_64`) C helpers during release packaging. When iterating locally in Xcode after editing `Helpers/yes_vdm_helper.c` or `Helpers/yes_apfs_efi_embed.c`, rebuild the bundled Universal binaries into `MyApp/Resources/` with:
+```zsh
+SDK="$(xcrun --sdk macosx --show-sdk-path)"
+for arch in arm64 x86_64; do
+  xcrun clang -Wall -Wextra -Werror -O2 -isysroot "$SDK" -mmacosx-version-min=14.0 -arch "$arch" \
+    Helpers/yes_vdm_helper.c -framework IOKit -framework CoreFoundation -o "/tmp/yes-vdm-helper_${arch}"
+  xcrun clang -Wall -Wextra -Werror -O2 -isysroot "$SDK" -mmacosx-version-min=14.0 -arch "$arch" \
+    Helpers/yes_apfs_efi_embed.c -o "/tmp/yes-apfs-efi-embed_${arch}"
+done
+lipo -create /tmp/yes-vdm-helper_arm64 /tmp/yes-vdm-helper_x86_64 -output MyApp/Resources/yes-vdm-helper
+lipo -create /tmp/yes-apfs-efi-embed_arm64 /tmp/yes-apfs-efi-embed_x86_64 -output MyApp/Resources/yes-apfs-efi-embed
+chmod 755 MyApp/Resources/yes-vdm-helper MyApp/Resources/yes-apfs-efi-embed
+```
+
 ### Building a Universal (`arm64` + `x86_64`) Release Package
 ```zsh
-./scripts/build_release.sh --version 2.3.1 --build 23
+./scripts/build_release.sh --version 3.0.0 --build 1
 ```
+Optionally pass `CODESIGN_IDENTITY="Developer ID Application: ..."` and `NOTARY_KEYCHAIN_PROFILE="..."` (or `NOTARY_APPLE_ID` / `NOTARY_TEAM_ID` / `NOTARY_APP_PASSWORD`) to enable Hardened Runtime inside-out Developer ID signing and Apple notarization.
+
 Produces in `dist/`:
-- `Yes Restore & Backup.app` (ad-hoc signed Universal binary + Universal `yes-vdm-helper`)
-- `Yes-Restore-and-Backup-v2.3.1-macOS-Universal.zip`
-- `Yes-Restore-and-Backup-v2.3.1-macOS-Universal.dmg`
-- `SHA256SUMS.txt` & `update.json`
+- `Yes Restore & Backup.app` (inside-out signed Universal binary + Universal `yes-vdm-helper` + Universal `yes-apfs-efi-embed`)
+- `Yes-Restore-and-Backup-v3.0.0-macOS-Universal.zip`
+- `Yes-Restore-and-Backup-v3.0.0-macOS-Universal.dmg`
+- `Yes_Restore_and_Backup_User_Guide.pdf`
+- `SHA256SUMS.txt` (includes `.zip`, `.dmg`, and User Guide `.pdf`) & `update.json`
 
 ---
 

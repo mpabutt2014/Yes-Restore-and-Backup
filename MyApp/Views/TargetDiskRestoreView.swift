@@ -5,17 +5,16 @@
 //  Developed by Muhammad Muzammal Ashraf
 //
 
+import AppKit
 import SwiftUI
 
 struct TargetDiskRestoreView: View {
     @Bindable var controller: AppController
 
-    // TDM Disk multi-selection & Mixed-Model Per-Disk Assignment
-    @State private var selectedDiskIDs: Set<String> = []
-    @State private var perDiskModelIDs: [String: String] = [:]
-    @State private var perDiskOverrideImageIDs: [String: String] = [:]
-    @State private var manuallyEditedModelDiskIDs: Set<String> = []
-    @State private var knownAutoHandledDiskIDs: Set<String> = []
+    private var draft: TDMRestoreDraftState {
+        controller.tdmDraft
+    }
+
     @AppStorage("YesRestoreBackup.AutoSelectTDMDisks") private var autoSelectNewTDMDisks: Bool = true
 
     // Default model / fallback image selection
@@ -24,18 +23,14 @@ struct TargetDiskRestoreView: View {
     @State private var manualImageID: String?
     @State private var modelSearchText: String = ""
 
-    // Restore Options & QC Metadata
-    @State private var serialInput: String = ""
-    @State private var notesInput: String = ""
-    @State private var forceCompleteSecurityErase: Bool = false
-    @State private var verifyChecksumAfterRestore: Bool = false
-    @State private var autoEjectWhenFinished: Bool = true
-    @State private var renameToMacintoshHD: Bool = true
+    // Confirmation / Modal / Slot Focus UI state
     @State private var showingEraseConfirmation: Bool = false
     @State private var showingSysprepConfirmation: Bool = false
     @State private var showingRepairBootConfirmation: Bool = false
     @State private var showingAddUserSheet: Bool = false
     @State private var pendingCancelTDMJob: ParallelJobState?
+    @State private var focusedBarcodeDiskID: String? = nil
+    @State private var dismissedSafeToUnplugJobIDs: Set<UUID> = []
 
     // Compact progressive-disclosure & live-scroll UI state
     @State private var showingTDMGuidePopover: Bool = false
@@ -46,10 +41,27 @@ struct TargetDiskRestoreView: View {
 
     private var selectedDisks: [ConnectedDiskInfo] {
         controller.externalConnectedDisks.filter {
-            selectedDiskIDs.contains($0.id)
+            draft.selectedDiskIDs.contains($0.id)
             && $0.isTDMTargetAllowed
             && !controller.runningTargetDiskIDs.contains($0.id)
         }
+    }
+
+    private var activeBarcodeTargetDisk: ConnectedDiskInfo? {
+        if let focused = focusedBarcodeDiskID,
+           let match = selectedDisks.first(where: { $0.id == focused }) {
+            return match
+        }
+        if let firstEmpty = selectedDisks.first(where: {
+            (draft.perDiskSerialInputs[$0.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) {
+            return firstEmpty
+        }
+        return selectedDisks.first
+    }
+
+    private var completedSafeToUnplugJobs: [ParallelJobState] {
+        activeOrRecentTDMJobs.filter { !$0.isRunning && !$0.didFail && !dismissedSafeToUnplugJobIDs.contains($0.id) }
     }
 
     private var eligibleIdleDisks: [ConnectedDiskInfo] {
@@ -78,12 +90,33 @@ struct TargetDiskRestoreView: View {
     }
 
     private func assignedModel(for disk: ConnectedDiskInfo) -> IntelMacModel? {
-        let modelID = perDiskModelIDs[disk.id] ?? selectedModelID
+        let modelID = draft.perDiskModelIDs[disk.id] ?? selectedModelID
         return controller.intelModels.first { $0.modelIdentifier == modelID } ?? selectedModel
     }
 
+    private func assignedSerial(for disk: ConnectedDiskInfo) -> String? {
+        let slotRaw = draft.perDiskSerialInputs[disk.id] ?? ""
+        let slotNormalized = SerialBarcodeNormalizer.normalize(slotRaw)
+        if !slotNormalized.isEmpty { return slotNormalized }
+        if selectedDisks.count == 1 {
+            let singleNormalized = SerialBarcodeNormalizer.normalize(draft.serialInput)
+            if !singleNormalized.isEmpty { return singleNormalized }
+        }
+        if let hint = disk.detectedSerialHint, !hint.isEmpty {
+            return hint
+        }
+        return nil
+    }
+
+    private func slotNumber(for disk: ConnectedDiskInfo) -> Int? {
+        guard let idx = controller.externalConnectedDisks.filter(\.isTDMTargetAllowed).firstIndex(where: { $0.id == disk.id }) else {
+            return nil
+        }
+        return idx + 1
+    }
+
     private func resolvedImageMatch(for disk: ConnectedDiskInfo) -> ResolvedImageMatch? {
-        if let perDiskImgID = perDiskOverrideImageIDs[disk.id],
+        if let perDiskImgID = draft.perDiskOverrideImageIDs[disk.id],
            !perDiskImgID.isEmpty,
            let perDiskImg = controller.images.first(where: { $0.id == perDiskImgID }) {
             return ResolvedImageMatch(image: perDiskImg, quality: .customOverride)
@@ -106,7 +139,7 @@ struct TargetDiskRestoreView: View {
     }
 
     private func needsAmbiguousOSConfirmation(for disk: ConnectedDiskInfo) -> Bool {
-        disk.requiresModelConfirmation && !manuallyEditedModelDiskIDs.contains(disk.id)
+        disk.requiresModelConfirmation && !draft.manuallyEditedModelDiskIDs.contains(disk.id)
     }
 
     private func incompatibilityStatus(for disk: ConnectedDiskInfo) -> ModelImageCompatibilityStatus {
@@ -166,7 +199,7 @@ struct TargetDiskRestoreView: View {
                 AddTargetUserSheet(
                     targetDisks: selectedDisks,
                     isDryRun: controller.dryRunMode,
-                    defaultAutoEject: autoEjectWhenFinished
+                    defaultAutoEject: draft.autoEjectWhenFinished
                 ) { config in
                     startConfirmedAddUser(config: config)
                 }
@@ -215,9 +248,12 @@ struct TargetDiskRestoreView: View {
 
     private var bodyWithRescueObservers: some View {
         bodyWithDataObservers
-            .onChange(of: selectedDiskIDs) { _, _ in
-                if serialInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            .onChange(of: controller.tdmDraft.selectedDiskIDs) { _, _ in
+                if draft.serialInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && selectedDisks.isEmpty {
                     serialDecodeBanner = nil
+                }
+                if let focused = focusedBarcodeDiskID, !draft.selectedDiskIDs.contains(focused) {
+                    focusedBarcodeDiskID = nil
                 }
             }
             .onChange(of: controller.rescuePreselectedDiskID) { _, newDiskID in
@@ -232,6 +268,9 @@ struct TargetDiskRestoreView: View {
         mainScrollView
             .navigationTitle("Target Disk Mode Restore (Intel)")
             .onAppear(perform: handleViewAppear)
+            .onChange(of: controller.pendingBarcodeDispatch) { _, _ in
+                consumePendingBarcodeIfNeeded()
+            }
             .onChange(of: controller.connectedDisks) { _, newDisks in
                 handleConnectedDisksChange(newDisks)
             }
@@ -241,14 +280,8 @@ struct TargetDiskRestoreView: View {
             .onChange(of: modelSearchText) { _, newQuery in
                 handleModelSearchChange(newQuery)
             }
-            .onChange(of: serialInput) { _, newSerial in
+            .onChange(of: controller.tdmDraft.serialInput) { _, newSerial in
                 handleSerialInputChange(newSerial)
-            }
-            .onChange(of: controller.lastScannedBarcodeSerial) { _, scanned in
-                guard let scanned, !scanned.isEmpty, selectedDisks.count <= 1 else { return }
-                if serialInput != scanned {
-                    serialInput = scanned
-                }
             }
             .onChange(of: controller.preferredTDMOverrideImageID) { _, newID in
                 syncPreferredTDMOverride(newID)
@@ -273,11 +306,19 @@ struct TargetDiskRestoreView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     compactReadinessStrips
                         .id("tdmLiveTrackerTop")
+                    if !completedSafeToUnplugJobs.isEmpty {
+                        ForEach(completedSafeToUnplugJobs.prefix(3)) { job in
+                            tdmSafeToUnplugCard(for: job)
+                        }
+                    }
                     if !activeOrRecentTDMJobs.isEmpty {
                         liveRestoreActivityHero(scrollProxy: scrollProxy)
                     }
                     diskSelectionSection
                     restoreOptionsAndQCSection
+                    if !selectedDisks.isEmpty {
+                        preRestoreDiffSummaryTable
+                    }
                     modelAndImageSection
                     if controller.auth.isAdmin {
                         LiveConsoleView(
@@ -351,7 +392,7 @@ struct TargetDiskRestoreView: View {
     }
 
     private var eraseAlertTitle: String {
-        (hasLockedDiskSelected || forceCompleteSecurityErase)
+        (hasLockedDiskSelected || draft.forceCompleteSecurityErase)
             ? "Locked SSD — Confirm Complete Security Erase & Restore"
             : "Confirm Destructive Erase & Restore"
     }
@@ -361,7 +402,7 @@ struct TargetDiskRestoreView: View {
         if controller.dryRunMode {
             return "Run Dry-Run Simulation (\(count))"
         }
-        if hasLockedDiskSelected || forceCompleteSecurityErase {
+        if hasLockedDiskSelected || draft.forceCompleteSecurityErase {
             return "Complete Security Erase & Restore (\(count))"
         }
         return count == 1 ? "Erase & Restore Now" : "Erase & Restore \(count) Macs"
@@ -390,6 +431,33 @@ struct TargetDiskRestoreView: View {
         }
         applyAutomaticTDMDetection(for: controller.externalConnectedDisks)
         applyRescuePreselection(diskID: controller.rescuePreselectedDiskID, modelID: controller.rescuePreselectedModelID)
+        consumePendingBarcodeIfNeeded()
+    }
+
+    private func consumePendingBarcodeIfNeeded() {
+        guard let raw = controller.consumePendingBarcode(for: .tdmRestore) else { return }
+        let normalized = SerialBarcodeNormalizer.normalize(raw)
+        guard !normalized.isEmpty else { return }
+
+        if selectedDisks.count > 1, let target = activeBarcodeTargetDisk {
+            draft.perDiskSerialInputs[target.id] = normalized
+            let slotPrefix = slotNumber(for: target).map { "Slot \($0) (\(target.deviceIdentifier))" } ?? target.deviceIdentifier
+            serialDecodeBanner = "Paired Serial \(normalized) → \(slotPrefix)"
+            decodeAndApplySerial(normalized, targetDisk: target)
+            if let nextUnpaired = selectedDisks.first(where: {
+                $0.id != target.id && (draft.perDiskSerialInputs[$0.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }) {
+                focusedBarcodeDiskID = nextUnpaired.id
+            } else {
+                focusedBarcodeDiskID = target.id
+            }
+        } else {
+            draft.serialInput = normalized
+            if let only = selectedDisks.first {
+                draft.perDiskSerialInputs[only.id] = normalized
+            }
+            decodeAndApplySerial(normalized, targetDisk: selectedDisks.first)
+        }
     }
 
     private func syncPreferredTDMOverride(_ preferredID: String?) {
@@ -415,22 +483,23 @@ struct TargetDiskRestoreView: View {
               let disk = controller.externalConnectedDisks.first(where: { $0.id == diskID && $0.isTDMTargetAllowed }) else {
             return
         }
-        selectedDiskIDs.insert(disk.id)
+        draft.selectedDiskIDs.insert(disk.id)
         if let modelID, !modelID.isEmpty,
            controller.intelModels.contains(where: { $0.modelIdentifier == modelID }) {
-            perDiskModelIDs[disk.id] = modelID
-            manuallyEditedModelDiskIDs.insert(disk.id)
+            draft.perDiskModelIDs[disk.id] = modelID
+            draft.manuallyEditedModelDiskIDs.insert(disk.id)
             selectedModelID = modelID
         }
     }
 
     private func handleConnectedDisksChange(_ newDisks: [ConnectedDiskInfo]) {
         let validIDs = Set(newDisks.filter { $0.isTDMTargetAllowed && !controller.runningTargetDiskIDs.contains($0.id) }.map(\.id))
-        selectedDiskIDs.formIntersection(validIDs)
-        perDiskModelIDs = perDiskModelIDs.filter { validIDs.contains($0.key) }
-        perDiskOverrideImageIDs = perDiskOverrideImageIDs.filter { validIDs.contains($0.key) }
-        manuallyEditedModelDiskIDs.formIntersection(validIDs)
-        knownAutoHandledDiskIDs.formIntersection(validIDs)
+        draft.selectedDiskIDs.formIntersection(validIDs)
+        draft.perDiskModelIDs = draft.perDiskModelIDs.filter { validIDs.contains($0.key) }
+        draft.perDiskOverrideImageIDs = draft.perDiskOverrideImageIDs.filter { validIDs.contains($0.key) }
+        draft.perDiskSerialInputs = draft.perDiskSerialInputs.filter { validIDs.contains($0.key) }
+        draft.manuallyEditedModelDiskIDs.formIntersection(validIDs)
+        draft.knownAutoHandledDiskIDs.formIntersection(validIDs)
         applyAutomaticTDMDetection(for: controller.externalConnectedDisks)
     }
 
@@ -439,7 +508,7 @@ struct TargetDiskRestoreView: View {
         if let manualID = manualImageID, !validImageIDs.contains(manualID) {
             manualImageID = nil
         }
-        perDiskOverrideImageIDs = perDiskOverrideImageIDs.filter { $0.value.isEmpty || validImageIDs.contains($0.value) }
+        draft.perDiskOverrideImageIDs = draft.perDiskOverrideImageIDs.filter { $0.value.isEmpty || validImageIDs.contains($0.value) }
     }
 
     private func handleModelSearchChange(_ newQuery: String) {
@@ -451,33 +520,82 @@ struct TargetDiskRestoreView: View {
         if !trimmed.isEmpty, filteredModels.count == 1, let exact = filteredModels.first {
             selectedModelID = exact.modelIdentifier
             for disk in selectedDisks where disk.detectedModelHint == nil {
-                perDiskModelIDs[disk.id] = exact.modelIdentifier
-                manuallyEditedModelDiskIDs.insert(disk.id)
+                draft.perDiskModelIDs[disk.id] = exact.modelIdentifier
+                draft.manuallyEditedModelDiskIDs.insert(disk.id)
                 controller.rememberConfirmedTDMModel(exact.modelIdentifier, for: disk)
             }
         }
     }
 
     private func handleSerialInputChange(_ rawSerial: String) {
-        let trimmed = rawSerial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard trimmed.count == 12,
-              IntelSerialModelDecoder.extractIntelEEEECode(from: trimmed) != nil else {
-            if trimmed.isEmpty {
+        let normalized = SerialBarcodeNormalizer.normalize(rawSerial)
+        if normalized.isEmpty {
+            if selectedDisks.count <= 1 {
                 serialDecodeBanner = nil
             }
             return
         }
+        // Auto-strip leading 'S' box barcode prefix inline (e.g. 13-char SC02... -> 12-char C02...)
+        let rawUpper = rawSerial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if rawUpper != normalized, SerialBarcodeNormalizer.isPlausibleAppleSerial(normalized) {
+            draft.serialInput = normalized
+        }
+        if selectedDisks.count == 1, let only = selectedDisks.first {
+            if draft.perDiskSerialInputs[only.id] != normalized {
+                draft.perDiskSerialInputs[only.id] = normalized
+            }
+        }
+        decodeAndApplySerial(normalized, targetDisk: activeBarcodeTargetDisk)
+    }
+
+    private func handlePerDiskSerialInputChange(_ rawSerial: String, for disk: ConnectedDiskInfo) {
+        let normalized = SerialBarcodeNormalizer.normalize(rawSerial)
+        let rawUpper = rawSerial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if rawUpper != normalized, SerialBarcodeNormalizer.isPlausibleAppleSerial(normalized) {
+            draft.perDiskSerialInputs[disk.id] = normalized
+        } else {
+            draft.perDiskSerialInputs[disk.id] = rawSerial
+        }
+        if selectedDisks.count == 1, draft.serialInput != normalized {
+            draft.serialInput = normalized
+        }
+        if !normalized.isEmpty {
+            decodeAndApplySerial(normalized, targetDisk: disk)
+        }
+    }
+
+    private func decodeAndApplySerial(_ normalized: String, targetDisk: ConnectedDiskInfo?) {
+        guard normalized.count == 12,
+              IntelSerialModelDecoder.extractIntelEEEECode(from: normalized) != nil else {
+            return
+        }
+        let diskID = targetDisk?.id
         Task {
-            guard let hit = await controller.decodeIntelSerialToModel(trimmed) else { return }
-            guard serialInput.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == trimmed else { return }
-            selectedModelID = hit.modelID
+            guard let hit = await controller.decodeIntelSerialToModel(normalized) else { return }
             let aNum = IntelTDMModelDetector.aNumber(forModelIdentifier: hit.modelID) ?? ""
             let aSuffix = aNum.isEmpty ? "" : " (\(aNum))"
-            serialDecodeBanner = "Auto-decoded from Serial: \(hit.modelID)\(aSuffix) • \(hit.source)"
-            for disk in selectedDisks where disk.detectedModelHint == nil {
-                perDiskModelIDs[disk.id] = hit.modelID
-                manuallyEditedModelDiskIDs.insert(disk.id)
-                controller.rememberConfirmedTDMModel(hit.modelID, for: disk, serial: trimmed)
+            if let diskID, let disk = selectedDisks.first(where: { $0.id == diskID }) {
+                let currentSlot = SerialBarcodeNormalizer.normalize(draft.perDiskSerialInputs[diskID] ?? draft.serialInput)
+                guard currentSlot == normalized else { return }
+                let slotTag = slotNumber(for: disk).map { "Slot \($0) (\(disk.deviceIdentifier)) → " } ?? ""
+                serialDecodeBanner = "Auto-decoded \(slotTag)\(hit.modelID)\(aSuffix) • \(hit.source)"
+                if selectedDisks.count == 1 {
+                    selectedModelID = hit.modelID
+                }
+                if disk.detectedModelHint == nil {
+                    draft.perDiskModelIDs[disk.id] = hit.modelID
+                    draft.manuallyEditedModelDiskIDs.insert(disk.id)
+                    controller.rememberConfirmedTDMModel(hit.modelID, for: disk, serial: normalized)
+                }
+            } else {
+                guard SerialBarcodeNormalizer.normalize(draft.serialInput) == normalized else { return }
+                selectedModelID = hit.modelID
+                serialDecodeBanner = "Auto-decoded from Serial: \(hit.modelID)\(aSuffix) • \(hit.source)"
+                for disk in selectedDisks where disk.detectedModelHint == nil {
+                    draft.perDiskModelIDs[disk.id] = hit.modelID
+                    draft.manuallyEditedModelDiskIDs.insert(disk.id)
+                    controller.rememberConfirmedTDMModel(hit.modelID, for: disk, serial: normalized)
+                }
             }
         }
     }
@@ -485,16 +603,18 @@ struct TargetDiskRestoreView: View {
     private func startConfirmedTDMRestore() {
         let assignments = buildTargetAssignments()
         let options = TDMRestoreOptions(
-            verifyChecksum: verifyChecksumAfterRestore,
-            autoEject: autoEjectWhenFinished,
-            renameToMacintoshHD: renameToMacintoshHD,
-            notes: notesInput
+            verifyChecksum: draft.verifyChecksumAfterRestore,
+            autoEject: draft.autoEjectWhenFinished,
+            renameToMacintoshHD: draft.renameToMacintoshHD,
+            notes: draft.notesInput
         )
-        selectedDiskIDs.removeAll()
-        perDiskModelIDs.removeAll()
-        perDiskOverrideImageIDs.removeAll()
-        serialInput = ""
-        notesInput = ""
+        draft.selectedDiskIDs.removeAll()
+        draft.perDiskModelIDs.removeAll()
+        draft.perDiskOverrideImageIDs.removeAll()
+        draft.perDiskSerialInputs.removeAll()
+        draft.serialInput = ""
+        draft.notesInput = ""
+        focusedBarcodeDiskID = nil
         liveTrackerScrollTrigger += 1
         Task {
             await controller.runParallelTDMRestores(
@@ -506,10 +626,12 @@ struct TargetDiskRestoreView: View {
 
     private func startConfirmedSysprep() {
         let targets = selectedDisks
-        let ejectAfter = autoEjectWhenFinished
-        selectedDiskIDs.removeAll()
-        perDiskModelIDs.removeAll()
-        perDiskOverrideImageIDs.removeAll()
+        let ejectAfter = draft.autoEjectWhenFinished
+        draft.selectedDiskIDs.removeAll()
+        draft.perDiskModelIDs.removeAll()
+        draft.perDiskOverrideImageIDs.removeAll()
+        draft.perDiskSerialInputs.removeAll()
+        focusedBarcodeDiskID = nil
         liveTrackerScrollTrigger += 1
         Task {
             await controller.runTargetDiskSysprep(
@@ -521,10 +643,12 @@ struct TargetDiskRestoreView: View {
 
     private func startConfirmedRepairBoot() {
         let targets = selectedDisks
-        let ejectAfter = autoEjectWhenFinished
-        selectedDiskIDs.removeAll()
-        perDiskModelIDs.removeAll()
-        perDiskOverrideImageIDs.removeAll()
+        let ejectAfter = draft.autoEjectWhenFinished
+        draft.selectedDiskIDs.removeAll()
+        draft.perDiskModelIDs.removeAll()
+        draft.perDiskOverrideImageIDs.removeAll()
+        draft.perDiskSerialInputs.removeAll()
+        focusedBarcodeDiskID = nil
         liveTrackerScrollTrigger += 1
         Task {
             for disk in targets {
@@ -535,9 +659,11 @@ struct TargetDiskRestoreView: View {
 
     private func startConfirmedAddUser(config: TargetUserProvisioningConfig) {
         let targets = selectedDisks
-        selectedDiskIDs.removeAll()
-        perDiskModelIDs.removeAll()
-        perDiskOverrideImageIDs.removeAll()
+        draft.selectedDiskIDs.removeAll()
+        draft.perDiskModelIDs.removeAll()
+        draft.perDiskOverrideImageIDs.removeAll()
+        draft.perDiskSerialInputs.removeAll()
+        focusedBarcodeDiskID = nil
         liveTrackerScrollTrigger += 1
         Task {
             await controller.runTargetDiskAddUser(
@@ -548,11 +674,10 @@ struct TargetDiskRestoreView: View {
     }
 
     private func buildTargetAssignments() -> [TDMTargetAssignment] {
-        let singleSerial = selectedDisks.count == 1 ? serialInput : nil
         return selectedDisks.map { disk in
             let model = assignedModel(for: disk)
             let explicitOverride: OSImageItem? = {
-                if let perDiskImgID = perDiskOverrideImageIDs[disk.id],
+                if let perDiskImgID = draft.perDiskOverrideImageIDs[disk.id],
                    !perDiskImgID.isEmpty,
                    let img = controller.images.first(where: { $0.id == perDiskImgID }) {
                     return img
@@ -566,8 +691,8 @@ struct TargetDiskRestoreView: View {
                 disk: disk,
                 model: model,
                 overrideImage: explicitOverride,
-                serialOverride: singleSerial ?? disk.detectedSerialHint,
-                forceEraseLocked: forceCompleteSecurityErase || disk.isFileVaultLocked
+                serialOverride: assignedSerial(for: disk),
+                forceEraseLocked: draft.forceCompleteSecurityErase || disk.isFileVaultLocked
             )
         }
     }
@@ -577,17 +702,18 @@ struct TargetDiskRestoreView: View {
         let targetLines = selectedDisks.map { disk -> String in
             let modelLabel = assignedModel(for: disk)?.modelIdentifier ?? "Manual"
             let imgLabel = resolvedImage(for: disk)?.fileName ?? "Unknown DMG"
-            return "• \(disk.deviceNode) (\(disk.mediaName) — \(disk.formattedSize)) → \(modelLabel) [\(imgLabel)]"
+            let snTag = assignedSerial(for: disk).map { " • SN: \($0)" } ?? ""
+            return "• \(disk.deviceNode) (\(disk.mediaName) — \(disk.formattedSize)) → \(modelLabel)\(snTag) [\(imgLabel)]"
         }.joined(separator: "\n")
 
         var notices: [String] = []
         if selectedDisks.count > 1 && !controller.dryRunMode {
             notices.append("SINGLE ADMIN PROMPT: All \(selectedDisks.count) parallel restores will authorize together with one macOS Administrator password prompt.")
         }
-        if hasLockedDiskSelected || forceCompleteSecurityErase {
+        if hasLockedDiskSelected || draft.forceCompleteSecurityErase {
             notices.append("SECURITY COMPLETE ERASE: No password or FileVault Recovery Key is required. Locked APFS containers and partition tables will be wiped cleanly before restoring macOS.")
         }
-        if verifyChecksumAfterRestore {
+        if draft.verifyChecksumAfterRestore {
             notices.append("CHECKSUM VERIFICATION ENABLED: Apple ASR will verify the full image checksum after block copy (slower, strict QA).")
         }
         if selectedDisks.contains(where: \.hasSMARTWarning) {
@@ -736,80 +862,40 @@ struct TargetDiskRestoreView: View {
     private var diskSelectionSection: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 10) {
-                    Text("1. Select Target Disk(s)")
-                        .font(.headline)
-                    StatusPill(text: "Host Mac Protected", icon: "lock.shield.fill", tint: .green)
-                    Spacer()
-                    Button {
-                        controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
-                    } label: {
-                        Label(
-                            controller.internetRecoveryRescue.isActive ? "Active Rescue…" : "Rescue Stuck Mac",
-                            systemImage: "wand.and.stars.inverse"
-                        )
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        diskSelectionHeaderTitle
+                        Spacer(minLength: 6)
+                        diskSelectionHeaderControls
                     }
-                    .buttonStyle(BenchSecondaryButtonStyle(tint: .pink, compact: true))
-                    .help("Guided Internet Recovery Rescue for Intel Macs stuck on Globe / -2003F / -1008F")
-
-                    Toggle("Auto-Select Thunderbolt TDM", isOn: $autoSelectNewTDMDisks)
-                        .toggleStyle(.checkbox)
-                        .controlSize(.small)
-                        .help("Automatically selects newly connected Intel Macs in Thunderbolt Target Disk Mode, detects their model, and picks the latest compatible macOS .dmg on your drive.")
-                    if eligibleIdleDisks.count > 1 {
-                        Button("Select All (\(eligibleIdleDisks.count))") {
-                            for disk in eligibleIdleDisks {
-                                selectDisk(disk)
-                            }
+                    VStack(alignment: .leading, spacing: 6) {
+                        diskSelectionHeaderTitle
+                        HStack(spacing: 8) {
+                            diskSelectionHeaderControls
+                            Spacer()
                         }
-                        .buttonStyle(BenchSecondaryButtonStyle(tint: .blue, compact: true))
-                    }
-                    if !selectedDiskIDs.isEmpty {
-                        Button("Clear") {
-                            selectedDiskIDs.removeAll()
-                        }
-                        .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
                     }
                 }
                 .padding(.bottom, 2)
 
-                HStack(spacing: 8) {
-                    TextField("Quick Identify: Type A-Number (A2179) or scan 12-char Serial…", text: $modelSearchText)
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.small)
-                    TextField("Scan Serial (QC + Auto-Model)…", text: $serialInput)
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.small)
-                        .frame(maxWidth: 210)
-                        .disabled(selectedDisks.count > 1)
-                    Button {
-                        controller.isBarcodeScannerPresented = true
-                    } label: {
-                        Label("Scan", systemImage: "barcode.viewfinder")
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        quickIdentifySearchField
+                        quickSerialInputField
+                            .frame(maxWidth: 220)
+                        quickIdentifyActionButtons
                     }
-                    .buttonStyle(BenchSecondaryButtonStyle(tint: .blue, compact: true))
-                    .help("Fast Barcode Serial Entry (⌘B) — strips Apple box 'S' prefix automatically")
-                    .disabled(selectedDisks.count > 1)
-                    Button {
-                        Task {
-                            if let hit = await controller.probeBlankT2ModelViaUSB() {
-                                selectedModelID = hit.modelID
-                                for disk in selectedDisks {
-                                    perDiskModelIDs[disk.id] = hit.modelID
-                                    manuallyEditedModelDiskIDs.insert(disk.id)
-                                    controller.rememberConfirmedTDMModel(hit.modelID, for: disk)
-                                }
-                            }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            quickIdentifySearchField
+                            quickSerialInputField
+                                .frame(maxWidth: 220)
                         }
-                    } label: {
-                        Label(
-                            controller.isProbingBlankT2Model ? "Probing…" : "Probe Blank T2",
-                            systemImage: "wave.3.right.circle.fill"
-                        )
+                        HStack(spacing: 8) {
+                            quickIdentifyActionButtons
+                            Spacer()
+                        }
                     }
-                    .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
-                    .disabled(controller.isProbingBlankT2Model)
-                    .help("Read-only USB CPID:8012 / BDID hardware probe to identify a wiped Intel T2 Mac automatically.")
                 }
 
                 if let banner = serialDecodeBanner {
@@ -828,167 +914,379 @@ struct TargetDiskRestoreView: View {
                     .padding(8)
                 } else {
                     ForEach(controller.externalConnectedDisks) { disk in
-                        let isBusy = controller.runningTargetDiskIDs.contains(disk.id)
-                        let isSelected = selectedDiskIDs.contains(disk.id)
-                        let canSelect = disk.isTDMTargetAllowed && !isBusy
-                        let diskImage = isSelected ? resolvedImage(for: disk) : nil
-                        let tooSmall = isSelected && isCapacityTooSmall(disk: disk, image: diskImage)
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            Button {
-                                guard canSelect else { return }
-                                toggleDiskSelection(disk)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: isBusy
-                                          ? "arrow.triangle.2.circlepath.circle.fill"
-                                          : (disk.isTDMTargetAllowed
-                                             ? (isSelected ? "checkmark.square.fill" : "square")
-                                             : "lock.fill"))
-                                        .foregroundStyle(isBusy ? .orange : (disk.isTDMTargetAllowed ? .blue : .secondary))
-
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        HStack(spacing: 6) {
-                                            Text("\(disk.deviceNode) — \(disk.mediaName)")
-                                                .font(.subheadline.weight(.semibold))
-                                            if disk.isThunderbolt {
-                                                if let spd = disk.usbLinkSpeed, spd.speedMbps >= 20_000 {
-                                                    badge("THUNDERBOLT \(spd.speedMbps / 1000) Gb/s", color: .blue)
-                                                } else {
-                                                    badge("THUNDERBOLT", color: .blue)
-                                                }
-                                            }
-                                            if let link = disk.usbLinkSpeed {
-                                                if link.isSlowUSB2 {
-                                                    badge("SLOW CABLE • \(link.label)", color: .orange)
-                                                } else if !disk.isThunderbolt {
-                                                    badge(link.label, color: .teal)
-                                                }
-                                            }
-                                            if isBusy {
-                                                badge("RESTORING", color: .orange)
-                                            }
-                                            if disk.isFileVaultLocked {
-                                                badge("LOCKED / NO PASSWORD", color: .red)
-                                            } else if disk.encryptedVolumeCount > 0 && disk.isTDMTargetAllowed {
-                                                badge("FILEVAULT", color: .orange)
-                                            }
-                                            if tooSmall {
-                                                badge("CAPACITY TOO SMALL", color: .red)
-                                            }
-                                            if disk.hasSMARTWarning {
-                                                badge("SMART FAILING", color: .red)
-                                            }
-                                            if disk.hasMDMProfile {
-                                                badge("MDM / DEP", color: .orange)
-                                            }
-                                            diskDetectionBadge(for: disk)
-                                            if let sn = disk.detectedSerialHint {
-                                                badge("SN: \(sn)", color: .teal)
-                                            }
-                                        }
-                                        HStack(spacing: 8) {
-                                            Text("\(disk.formattedSize) • Bus: \(disk.busProtocol) • SMART: \(disk.smartStatus)")
-                                            if let osDesc = disk.detectedOSDescription {
-                                                Text("• Installed: \(osDesc)")
-                                            } else if disk.isFileVaultLocked {
-                                                Text("• Encrypted APFS locked (complete erase available)")
-                                                    .foregroundStyle(.red)
-                                            }
-                                        }
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        if let link = disk.usbLinkSpeed, link.isSlowUSB2 {
-                                            HStack(spacing: 4) {
-                                                Image(systemName: "cable.connector.slash")
-                                                Text("Slow \(link.label) cable detected — swap to a USB-3 / Thunderbolt data cable for up to 10× faster restores.")
-                                            }
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(.orange)
-                                        }
-                                    }
-                                    Spacer()
-                                    if isBusy {
-                                        Text("Active Job")
-                                            .font(.caption2.bold())
-                                            .foregroundStyle(.orange)
-                                    } else if let block = disk.safetyBlockReason {
-                                        Text(block)
-                                            .font(.caption2)
-                                            .foregroundStyle(.orange)
-                                    } else {
-                                        Text(isSelected ? "Queued" : "Eligible Target")
-                                            .font(.caption2.bold())
-                                            .foregroundStyle(isSelected ? .blue : .green)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(!canSelect)
-
-                            // Inline Per-Disk Model & Image Assignment (enables Mixed-Model Parallel Restore)
-                            if isSelected && !isBusy {
-                                Divider()
-                                HStack(spacing: 10) {
-                                    Text("Model:")
-                                        .font(.caption.bold())
-                                        .foregroundStyle(.secondary)
-                                    Picker("Disk Model", selection: Binding(
-                                        get: { perDiskModelIDs[disk.id] ?? selectedModelID },
-                                        set: {
-                                            perDiskModelIDs[disk.id] = $0
-                                            manuallyEditedModelDiskIDs.insert(disk.id)
-                                            controller.rememberConfirmedTDMModel($0, for: disk)
-                                        }
-                                    )) {
-                                        ForEach(controller.intelModels) { model in
-                                            Text("\(model.modelIdentifier) — \(model.marketingName) (\(model.latestOSLabel))")
-                                                .tag(model.modelIdentifier)
-                                        }
-                                    }
-                                    .labelsHidden()
-                                    .controlSize(.small)
-                                    .frame(maxWidth: 320)
-
-                                    Text("Image:")
-                                        .font(.caption.bold())
-                                        .foregroundStyle(.secondary)
-                                    Picker("Disk Image", selection: Binding(
-                                        get: { perDiskOverrideImageIDs[disk.id] ?? "" },
-                                        set: { perDiskOverrideImageIDs[disk.id] = $0 }
-                                    )) {
-                                        Text("Auto (Latest Compatible OS)").tag("")
-                                        ForEach(controller.images) { img in
-                                            let compatTag: String = {
-                                                guard let model = assignedModel(for: disk) else { return "" }
-                                                return controller.compatibilityStatus(for: img, on: model).isIncompatible
-                                                    ? " [⊘ Incompatible]"
-                                                    : " [✓ Compatible]"
-                                            }()
-                                            Text("\(img.fileName) (\(img.formattedSize))\(compatTag)").tag(img.id)
-                                        }
-                                    }
-                                    .labelsHidden()
-                                    .controlSize(.small)
-                                    .frame(maxWidth: 260)
-
-                                    Spacer()
-
-                                    diskResolvedImageBadge(for: disk, tooSmall: tooSmall)
-                                }
-                                .padding(.leading, 26)
-
-                                diskBlankDiagnosticAndGuardRows(for: disk)
-                            }
-                        }
-                        .padding(8)
-                        .background(isSelected ? Color.accentColor.opacity(0.10) : Color.clear)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        diskSlotCard(disk)
                     }
                 }
             }
             .padding(4)
+        }
+    }
+
+    private var diskSelectionHeaderTitle: some View {
+        HStack(spacing: 8) {
+            Text("1. Select Target Disk(s)")
+                .font(.headline)
+            StatusPill(text: "Host Mac Protected", icon: "lock.shield.fill", tint: .green)
+        }
+    }
+
+    @ViewBuilder
+    private var diskSelectionHeaderControls: some View {
+        Button {
+            controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
+        } label: {
+            Label(
+                controller.internetRecoveryRescue.isActive ? "Active Rescue…" : "Rescue Stuck Mac",
+                systemImage: "wand.and.stars.inverse"
+            )
+        }
+        .buttonStyle(BenchSecondaryButtonStyle(tint: .pink, compact: true))
+        .help("Guided Internet Recovery Rescue for Intel Macs stuck on Globe / -2003F / -1008F")
+
+        Toggle("Auto-Select Thunderbolt TDM", isOn: $autoSelectNewTDMDisks)
+            .toggleStyle(.checkbox)
+            .controlSize(.small)
+            .help("Automatically selects newly connected Intel Macs in Thunderbolt Target Disk Mode, detects their model, and picks the latest compatible macOS .dmg on your drive.")
+        if eligibleIdleDisks.count > 1 {
+            Button("Select All (\(eligibleIdleDisks.count))") {
+                for disk in eligibleIdleDisks {
+                    selectDisk(disk)
+                }
+            }
+            .buttonStyle(BenchSecondaryButtonStyle(tint: .blue, compact: true))
+        }
+        if !draft.selectedDiskIDs.isEmpty {
+            Button("Clear") {
+                draft.selectedDiskIDs.removeAll()
+                focusedBarcodeDiskID = nil
+            }
+            .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
+        }
+    }
+
+    private var quickIdentifySearchField: some View {
+        TextField("Quick Identify: Type A-Number (A2179) or Model (MacBookAir9,1)…", text: $modelSearchText)
+            .textFieldStyle(.roundedBorder)
+            .controlSize(.small)
+    }
+
+    private var quickSerialInputField: some View {
+        let multiPlaceholder: String = {
+            if selectedDisks.count > 1, let target = activeBarcodeTargetDisk, let slot = slotNumber(for: target) {
+                return "Scan → Slot \(slot) (\(target.deviceIdentifier))…"
+            }
+            return "Scan Serial / SC02… Box Barcode"
+        }()
+        return TextField(multiPlaceholder, text: Binding(
+            get: {
+                if selectedDisks.count > 1, let target = activeBarcodeTargetDisk {
+                    return draft.perDiskSerialInputs[target.id] ?? ""
+                }
+                return draft.serialInput
+            },
+            set: { newVal in
+                if selectedDisks.count > 1, let target = activeBarcodeTargetDisk {
+                    handlePerDiskSerialInputChange(newVal, for: target)
+                } else {
+                    draft.serialInput = newVal
+                }
+            }
+        ))
+        .textFieldStyle(.roundedBorder)
+        .controlSize(.small)
+    }
+
+    @ViewBuilder
+    private var quickIdentifyActionButtons: some View {
+        Button {
+            controller.isBarcodeScannerPresented = true
+        } label: {
+            if selectedDisks.count > 1, let target = activeBarcodeTargetDisk, let slot = slotNumber(for: target) {
+                Label("Scan → Slot \(slot)", systemImage: "barcode.viewfinder")
+            } else {
+                Label("Scan (⌘B)", systemImage: "barcode.viewfinder")
+            }
+        }
+        .buttonStyle(BenchSecondaryButtonStyle(tint: .blue, compact: true))
+        .help("Fast Barcode Serial Entry (⌘B) — auto-strips Apple box 'S' prefix & pairs to the active Mac slot")
+
+        Button {
+            Task {
+                if let hit = await controller.probeBlankT2ModelViaUSB() {
+                    selectedModelID = hit.modelID
+                    for disk in selectedDisks {
+                        draft.perDiskModelIDs[disk.id] = hit.modelID
+                        draft.manuallyEditedModelDiskIDs.insert(disk.id)
+                        controller.rememberConfirmedTDMModel(hit.modelID, for: disk)
+                    }
+                }
+            }
+        } label: {
+            Label(
+                controller.isProbingBlankT2Model ? "Probing…" : "Probe Blank T2",
+                systemImage: "wave.3.right.circle.fill"
+            )
+        }
+        .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
+        .disabled(controller.isProbingBlankT2Model)
+        .help("Read-only USB CPID:8012 / BDID hardware probe to identify a wiped Intel T2 Mac automatically.")
+    }
+
+    private func diskSlotCard(_ disk: ConnectedDiskInfo) -> some View {
+        let isBusy = controller.runningTargetDiskIDs.contains(disk.id)
+        let isSelected = draft.selectedDiskIDs.contains(disk.id)
+        let canSelect = disk.isTDMTargetAllowed && !isBusy
+        let diskImage = isSelected ? resolvedImage(for: disk) : nil
+        let tooSmall = isSelected && isCapacityTooSmall(disk: disk, image: diskImage)
+        let slotNum = slotNumber(for: disk)
+        let isBarcodeSlotTarget = isSelected && (activeBarcodeTargetDisk?.id == disk.id)
+        let effectiveSerial = assignedSerial(for: disk)
+
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                guard canSelect else { return }
+                toggleDiskSelection(disk)
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: isBusy
+                          ? "arrow.triangle.2.circlepath.circle.fill"
+                          : (disk.isTDMTargetAllowed
+                             ? (isSelected ? "checkmark.square.fill" : "square")
+                             : "lock.fill"))
+                        .foregroundStyle(isBusy ? .orange : (disk.isTDMTargetAllowed ? .blue : .secondary))
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 6) {
+                                diskHeaderTitleAndBadges(disk: disk, slotNum: slotNum, isBusy: isBusy, tooSmall: tooSmall, effectiveSerial: effectiveSerial)
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    if let slotNum {
+                                        badge("SLOT \(slotNum)", color: isSelected ? .blue : .secondary)
+                                    }
+                                    Text("\(disk.deviceNode) — \(disk.mediaName)")
+                                        .font(.subheadline.weight(.semibold))
+                                }
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 6, alignment: .leading)], alignment: .leading, spacing: 4) {
+                                    diskStatusBadgesOnly(disk: disk, isBusy: isBusy, tooSmall: tooSmall, effectiveSerial: effectiveSerial)
+                                }
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            Text("\(disk.formattedSize) • Bus: \(disk.busProtocol) • SMART: \(disk.smartStatus)")
+                            if let osDesc = disk.detectedOSDescription {
+                                Text("• Installed: \(osDesc)")
+                            } else if disk.isFileVaultLocked {
+                                Text("• Encrypted APFS locked (complete erase available)")
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                        if let link = disk.usbLinkSpeed, link.isSlowUSB2 {
+                            HStack(spacing: 4) {
+                                Image(systemName: "cable.connector.slash")
+                                Text("Slow \(link.label) cable detected — swap to a USB-3 / Thunderbolt data cable for up to 10× faster restores.")
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        }
+                    }
+                    Spacer()
+                    if isBusy {
+                        Text("Active Job")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.orange)
+                    } else if let block = disk.safetyBlockReason {
+                        Text(block)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    } else {
+                        Text(isSelected ? "Queued" : "Eligible Target")
+                            .font(.caption2.bold())
+                            .foregroundStyle(isSelected ? .blue : .green)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSelect)
+
+            // Inline Per-Disk Model, Image & Per-Slot Barcode Pairing (Mixed-Model Parallel Restore)
+            if isSelected && !isBusy {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) {
+                            diskModelPickerRow(for: disk)
+                            diskImagePickerRow(for: disk)
+                            Spacer(minLength: 4)
+                            diskResolvedImageBadge(for: disk, tooSmall: tooSmall)
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 10) {
+                                diskModelPickerRow(for: disk)
+                                Spacer(minLength: 4)
+                                diskResolvedImageBadge(for: disk, tooSmall: tooSmall)
+                            }
+                            HStack(spacing: 10) {
+                                diskImagePickerRow(for: disk)
+                                Spacer()
+                            }
+                        }
+                    }
+
+                    // Per-Slot Serial / Barcode Pairing Row (always enabled even in multi-Mac batches)
+                    HStack(spacing: 8) {
+                        Text("Slot Serial:")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        TextField(
+                            "Scan or type Serial for \(disk.deviceIdentifier) (auto-strips SC02…)…",
+                            text: Binding(
+                                get: { draft.perDiskSerialInputs[disk.id] ?? "" },
+                                set: { handlePerDiskSerialInputChange($0, for: disk) }
+                            )
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .font(.caption.monospaced())
+                        .frame(maxWidth: 250)
+
+                        if selectedDisks.count > 1 {
+                            Button {
+                                focusedBarcodeDiskID = disk.id
+                            } label: {
+                                Label(
+                                    isBarcodeSlotTarget ? "⌘B Scan Target" : "Target for ⌘B",
+                                    systemImage: isBarcodeSlotTarget ? "barcode.viewfinder" : "scope"
+                                )
+                            }
+                            .buttonStyle(BenchSecondaryButtonStyle(tint: isBarcodeSlotTarget ? .blue : .secondary, compact: true))
+                            .help("Assign the next ⌘B scanned barcode directly to this disk slot.")
+                        }
+
+                        Spacer()
+                    }
+                }
+                .padding(.leading, 26)
+
+                diskBlankDiagnosticAndGuardRows(for: disk)
+            }
+        }
+        .padding(8)
+        .background(isSelected ? Color.accentColor.opacity(0.10) : Color.clear)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(
+                    isBarcodeSlotTarget && selectedDisks.count > 1 ? Color.blue.opacity(0.55) : Color.clear,
+                    lineWidth: 1.25
+                )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    @ViewBuilder
+    private func diskHeaderTitleAndBadges(disk: ConnectedDiskInfo, slotNum: Int?, isBusy: Bool, tooSmall: Bool, effectiveSerial: String?) -> some View {
+        if let slotNum {
+            badge("SLOT \(slotNum)", color: draft.selectedDiskIDs.contains(disk.id) ? .blue : .secondary)
+        }
+        Text("\(disk.deviceNode) — \(disk.mediaName)")
+            .font(.subheadline.weight(.semibold))
+        diskStatusBadgesOnly(disk: disk, isBusy: isBusy, tooSmall: tooSmall, effectiveSerial: effectiveSerial)
+    }
+
+    @ViewBuilder
+    private func diskStatusBadgesOnly(disk: ConnectedDiskInfo, isBusy: Bool, tooSmall: Bool, effectiveSerial: String?) -> some View {
+        if disk.isThunderbolt {
+            if let spd = disk.usbLinkSpeed, spd.speedMbps >= 20_000 {
+                badge("THUNDERBOLT \(spd.speedMbps / 1000) Gb/s", color: .blue)
+            } else {
+                badge("THUNDERBOLT", color: .blue)
+            }
+        }
+        if let link = disk.usbLinkSpeed {
+            if link.isSlowUSB2 {
+                badge("SLOW CABLE • \(link.label)", color: .orange)
+            } else if !disk.isThunderbolt {
+                badge(link.label, color: .teal)
+            }
+        }
+        if isBusy {
+            badge("RESTORING", color: .orange)
+        }
+        if disk.isFileVaultLocked {
+            badge("LOCKED / NO PASSWORD", color: .red)
+        } else if disk.encryptedVolumeCount > 0 && disk.isTDMTargetAllowed {
+            badge("FILEVAULT", color: .orange)
+        }
+        if tooSmall {
+            badge("CAPACITY TOO SMALL", color: .red)
+        }
+        if disk.hasSMARTWarning {
+            badge("SMART FAILING", color: .red)
+        }
+        if disk.hasMDMProfile {
+            badge("MDM / DEP", color: .orange)
+        }
+        diskDetectionBadge(for: disk)
+        if let sn = effectiveSerial, !sn.isEmpty {
+            badge("SN: \(sn)", color: .teal)
+        }
+    }
+
+    private func diskModelPickerRow(for disk: ConnectedDiskInfo) -> some View {
+        HStack(spacing: 6) {
+            Text("Model:")
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+            Picker("Disk Model", selection: Binding(
+                get: { draft.perDiskModelIDs[disk.id] ?? selectedModelID },
+                set: {
+                    draft.perDiskModelIDs[disk.id] = $0
+                    draft.manuallyEditedModelDiskIDs.insert(disk.id)
+                    controller.rememberConfirmedTDMModel($0, for: disk)
+                }
+            )) {
+                ForEach(controller.intelModels) { model in
+                    Text("\(model.modelIdentifier) — \(model.marketingName) (\(model.latestOSLabel))")
+                        .tag(model.modelIdentifier)
+                }
+            }
+            .labelsHidden()
+            .accessibilityLabel("Target Mac Model for \(disk.deviceIdentifier)")
+            .controlSize(.small)
+            .frame(maxWidth: 300)
+        }
+    }
+
+    private func diskImagePickerRow(for disk: ConnectedDiskInfo) -> some View {
+        HStack(spacing: 6) {
+            Text("Image:")
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+            Picker("Disk Image", selection: Binding(
+                get: { draft.perDiskOverrideImageIDs[disk.id] ?? "" },
+                set: { draft.perDiskOverrideImageIDs[disk.id] = $0 }
+            )) {
+                Text("Auto (Latest Compatible OS)").tag("")
+                ForEach(controller.images) { img in
+                    let compatTag: String = {
+                        guard let model = assignedModel(for: disk) else { return "" }
+                        return controller.compatibilityStatus(for: img, on: model).isIncompatible
+                            ? " [⊘ Incompatible]"
+                            : " [✓ Compatible]"
+                    }()
+                    Text("\(img.fileName) (\(img.formattedSize))\(compatTag)").tag(img.id)
+                }
+            }
+            .labelsHidden()
+            .accessibilityLabel("Restore DMG Image for \(disk.deviceIdentifier)")
+            .controlSize(.small)
+            .frame(maxWidth: 250)
         }
     }
 
@@ -998,8 +1296,8 @@ struct TargetDiskRestoreView: View {
             let aTag = IntelTDMModelDetector.aNumber(forModelIdentifier: hint).map { " (\($0))" } ?? ""
             let srcSuffix = disk.detectedModelSource.map { " • \($0)" } ?? ""
             badge("Verified: \(hint)\(aTag)\(srcSuffix)", color: .green)
-        } else if manuallyEditedModelDiskIDs.contains(disk.id),
-                  let chosen = perDiskModelIDs[disk.id] {
+        } else if draft.manuallyEditedModelDiskIDs.contains(disk.id),
+                  let chosen = draft.perDiskModelIDs[disk.id] {
             let aTag = IntelTDMModelDetector.aNumber(forModelIdentifier: chosen).map { " (\($0))" } ?? ""
             badge("Confirmed: \(chosen)\(aTag)", color: .green)
         } else if let res = disk.hardwareCandidateResolution, res.tier == .hardwareUniformOS {
@@ -1051,7 +1349,7 @@ struct TargetDiskRestoreView: View {
                     .foregroundStyle(.red)
                 Spacer()
                 Button("Use Auto Compatible OS") {
-                    perDiskOverrideImageIDs[disk.id] = ""
+                    draft.perDiskOverrideImageIDs[disk.id] = ""
                     useManualImageOverride = false
                 }
                 .controlSize(.small)
@@ -1078,8 +1376,8 @@ struct TargetDiskRestoreView: View {
                 HStack(spacing: 8) {
                     ForEach(res.quickConfirmBranches) { branch in
                         Button(branch.label) {
-                            perDiskModelIDs[disk.id] = branch.representativeModelID
-                            manuallyEditedModelDiskIDs.insert(disk.id)
+                            draft.perDiskModelIDs[disk.id] = branch.representativeModelID
+                            draft.manuallyEditedModelDiskIDs.insert(disk.id)
                             if selectedDisks.count == 1 {
                                 selectedModelID = branch.representativeModelID
                             }
@@ -1125,33 +1423,41 @@ struct TargetDiskRestoreView: View {
     }
 
     private func selectDisk(_ disk: ConnectedDiskInfo) {
-        selectedDiskIDs.insert(disk.id)
-        if perDiskModelIDs[disk.id] == nil {
+        draft.selectedDiskIDs.insert(disk.id)
+        if draft.perDiskModelIDs[disk.id] == nil {
             if let hint = disk.detectedModelHint,
                controller.intelModels.contains(where: { $0.modelIdentifier == hint }) {
-                perDiskModelIDs[disk.id] = hint
-                if selectedDiskIDs.count == 1 {
+                draft.perDiskModelIDs[disk.id] = hint
+                if draft.selectedDiskIDs.count == 1 {
                     selectedModelID = hint
                 }
             } else if let firstCandidate = disk.narrowedCandidateModelIDs.first,
                       controller.intelModels.contains(where: { $0.modelIdentifier == firstCandidate }) {
-                perDiskModelIDs[disk.id] = firstCandidate
-                if selectedDiskIDs.count == 1 {
+                draft.perDiskModelIDs[disk.id] = firstCandidate
+                if draft.selectedDiskIDs.count == 1 {
                     selectedModelID = firstCandidate
                 }
             } else {
-                perDiskModelIDs[disk.id] = selectedModelID
+                draft.perDiskModelIDs[disk.id] = selectedModelID
             }
         }
-        if selectedDiskIDs.count == 1, let sn = disk.detectedSerialHint, !sn.isEmpty {
-            serialInput = sn
+        if let sn = disk.detectedSerialHint, !sn.isEmpty {
+            if (draft.perDiskSerialInputs[disk.id] ?? "").isEmpty {
+                draft.perDiskSerialInputs[disk.id] = sn
+            }
+            if draft.selectedDiskIDs.count == 1 && draft.serialInput.isEmpty {
+                draft.serialInput = sn
+            }
         }
     }
 
     private func toggleDiskSelection(_ disk: ConnectedDiskInfo) {
-        if selectedDiskIDs.contains(disk.id) {
-            selectedDiskIDs.remove(disk.id)
-            knownAutoHandledDiskIDs.insert(disk.id)
+        if draft.selectedDiskIDs.contains(disk.id) {
+            draft.selectedDiskIDs.remove(disk.id)
+            draft.knownAutoHandledDiskIDs.insert(disk.id)
+            if focusedBarcodeDiskID == disk.id {
+                focusedBarcodeDiskID = nil
+            }
         } else {
             selectDisk(disk)
         }
@@ -1161,20 +1467,20 @@ struct TargetDiskRestoreView: View {
         let eligible = disks.filter { $0.isTDMTargetAllowed && !controller.runningTargetDiskIDs.contains($0.id) }
         for disk in eligible {
             // Auto-assign detected Intel model unless technician manually edited this disk's model
-            if !manuallyEditedModelDiskIDs.contains(disk.id) {
+            if !draft.manuallyEditedModelDiskIDs.contains(disk.id) {
                 if let hint = disk.detectedModelHint,
                    controller.intelModels.contains(where: { $0.modelIdentifier == hint }) {
-                    perDiskModelIDs[disk.id] = hint
+                    draft.perDiskModelIDs[disk.id] = hint
                 } else if disk.detectionConfidenceTier == .hardwareUniformOS,
                           let firstCandidate = disk.narrowedCandidateModelIDs.first,
                           controller.intelModels.contains(where: { $0.modelIdentifier == firstCandidate }) {
-                    perDiskModelIDs[disk.id] = firstCandidate
+                    draft.perDiskModelIDs[disk.id] = firstCandidate
                 }
             }
 
             // Auto-select newly plugged Thunderbolt TDM Macs when Auto-Select is enabled
-            if autoSelectNewTDMDisks && disk.isThunderbolt && !knownAutoHandledDiskIDs.contains(disk.id) {
-                knownAutoHandledDiskIDs.insert(disk.id)
+            if autoSelectNewTDMDisks && disk.isThunderbolt && !draft.knownAutoHandledDiskIDs.contains(disk.id) {
+                draft.knownAutoHandledDiskIDs.insert(disk.id)
                 selectDisk(disk)
                 showingTDMGuidePopover = false
             }
@@ -1182,12 +1488,15 @@ struct TargetDiskRestoreView: View {
 
         // Keep default model picker & serial synced when a single auto-detected TDM disk is selected
         if selectedDisks.count == 1, let only = selectedDisks.first {
-            if let assigned = perDiskModelIDs[only.id],
+            if let assigned = draft.perDiskModelIDs[only.id],
                controller.intelModels.contains(where: { $0.modelIdentifier == assigned }) {
                 selectedModelID = assigned
             }
-            if serialInput.isEmpty, let sn = only.detectedSerialHint, !sn.isEmpty {
-                serialInput = sn
+            if draft.serialInput.isEmpty {
+                let slotSN = draft.perDiskSerialInputs[only.id] ?? only.detectedSerialHint ?? ""
+                if !slotSN.isEmpty {
+                    draft.serialInput = slotSN
+                }
             }
         }
     }
@@ -1200,47 +1509,19 @@ struct TargetDiskRestoreView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Divider()
                         .padding(.vertical, 2)
-                HStack {
-                    TextField("Enter bottom-case A-Number (e.g. A2179, A2141) or Model (MacBookAir9,1)…", text: $modelSearchText)
-                        .textFieldStyle(.roundedBorder)
-                    Picker("Model", selection: $selectedModelID) {
-                        ForEach(filteredModels) { model in
-                            Text("\(model.modelIdentifier) — \(model.marketingName) (\(model.latestOSLabel))")
-                                .tag(model.modelIdentifier)
-                        }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        fallbackModelSearchAndPicker
+                        fallbackModelActionButtons
                     }
-                    .labelsHidden()
-
-                    Button {
-                        Task {
-                            if let hit = await controller.probeBlankT2ModelViaUSB() {
-                                selectedModelID = hit.modelID
-                                for disk in selectedDisks {
-                                    perDiskModelIDs[disk.id] = hit.modelID
-                                    manuallyEditedModelDiskIDs.insert(disk.id)
-                                    controller.rememberConfirmedTDMModel(hit.modelID, for: disk)
-                                }
-                            }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            fallbackModelSearchAndPicker
                         }
-                    } label: {
-                        Label(
-                            controller.isProbingBlankT2Model ? "Probing T2..." : "Identify Blank T2 (DFU Probe)",
-                            systemImage: "wave.3.right.circle.fill"
-                        )
-                    }
-                    .controlSize(.small)
-                    .disabled(controller.isProbingBlankT2Model)
-                    .help("Read-only USB CPID:8012 / BDID hardware probe to identify a wiped Intel T2 Mac automatically.")
-
-                    if !selectedDisks.isEmpty {
-                        Button("Apply to All Selected") {
-                            for disk in selectedDisks {
-                                perDiskModelIDs[disk.id] = selectedModelID
-                                manuallyEditedModelDiskIDs.insert(disk.id)
-                                controller.rememberConfirmedTDMModel(selectedModelID, for: disk)
-                            }
+                        HStack(spacing: 8) {
+                            fallbackModelActionButtons
+                            Spacer()
                         }
-                        .controlSize(.small)
                     }
                 }
 
@@ -1349,18 +1630,79 @@ struct TargetDiskRestoreView: View {
         }
     }
 
+    @ViewBuilder
+    private var fallbackModelSearchAndPicker: some View {
+        TextField("Enter bottom-case A-Number (e.g. A2179, A2141) or Model (MacBookAir9,1)…", text: $modelSearchText)
+            .textFieldStyle(.roundedBorder)
+        Picker("Model", selection: $selectedModelID) {
+            ForEach(filteredModels) { model in
+                Text("\(model.modelIdentifier) — \(model.marketingName) (\(model.latestOSLabel))")
+                    .tag(model.modelIdentifier)
+            }
+        }
+        .labelsHidden()
+        .accessibilityLabel("Fallback Intel Mac Model")
+    }
+
+    @ViewBuilder
+    private var fallbackModelActionButtons: some View {
+        Button {
+            Task {
+                if let hit = await controller.probeBlankT2ModelViaUSB() {
+                    selectedModelID = hit.modelID
+                    for disk in selectedDisks {
+                        draft.perDiskModelIDs[disk.id] = hit.modelID
+                        draft.manuallyEditedModelDiskIDs.insert(disk.id)
+                        controller.rememberConfirmedTDMModel(hit.modelID, for: disk)
+                    }
+                }
+            }
+        } label: {
+            Label(
+                controller.isProbingBlankT2Model ? "Probing T2..." : "Identify Blank T2 (DFU Probe)",
+                systemImage: "wave.3.right.circle.fill"
+            )
+        }
+        .controlSize(.small)
+        .disabled(controller.isProbingBlankT2Model)
+        .help("Read-only USB CPID:8012 / BDID hardware probe to identify a wiped Intel T2 Mac automatically.")
+
+        if !selectedDisks.isEmpty {
+            Button("Apply to All Selected") {
+                for disk in selectedDisks {
+                    draft.perDiskModelIDs[disk.id] = selectedModelID
+                    draft.manuallyEditedModelDiskIDs.insert(disk.id)
+                    controller.rememberConfirmedTDMModel(selectedModelID, for: disk)
+                }
+            }
+            .controlSize(.small)
+        }
+    }
+
     // MARK: - 2. Safety, Verification, Handoff & QC Metadata
 
     private var restoreOptionsAndQCSection: some View {
         GroupBox("2. Restore Options & QC Notes") {
             VStack(alignment: .leading, spacing: 10) {
-                LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 8) {
-                    Toggle("Complete Security Erase (No Password)", isOn: $forceCompleteSecurityErase)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), alignment: .leading)], spacing: 8) {
+                    Toggle("Complete Security Erase (No Password)", isOn: Binding(
+                        get: { draft.forceCompleteSecurityErase },
+                        set: { draft.forceCompleteSecurityErase = $0 }
+                    ))
                         .help("Destroys FileVault-locked APFS containers and wipes partition tables before restoring. Always enabled automatically for locked disks.")
-                    Toggle("Verify Checksum After Restore (Strict QA)", isOn: $verifyChecksumAfterRestore)
+                    Toggle("Verify Checksum After Restore (Strict QA)", isOn: Binding(
+                        get: { draft.verifyChecksumAfterRestore },
+                        set: { draft.verifyChecksumAfterRestore = $0 }
+                    ))
                         .help("Runs full ASR block verification on checksummed UDZO/ULFO images. Legacy UDRW images automatically switch to --noverify.")
-                    Toggle("Auto-Eject Target Disk When Finished", isOn: $autoEjectWhenFinished)
-                    Toggle("Rename Restored Volume to \"Macintosh HD\"", isOn: $renameToMacintoshHD)
+                    Toggle("Auto-Eject Target Disk When Finished", isOn: Binding(
+                        get: { draft.autoEjectWhenFinished },
+                        set: { draft.autoEjectWhenFinished = $0 }
+                    ))
+                    Toggle("Rename Restored Volume to \"Macintosh HD\"", isOn: Binding(
+                        get: { draft.renameToMacintoshHD },
+                        set: { draft.renameToMacintoshHD = $0 }
+                    ))
                 }
                 .font(.subheadline)
 
@@ -1368,7 +1710,10 @@ struct TargetDiskRestoreView: View {
                     Text("QC Notes:")
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
-                    TextField("e.g. Battery replaced, screen clean, Grade A", text: $notesInput)
+                    TextField("e.g. Battery replaced, screen clean, Grade A", text: Binding(
+                        get: { draft.notesInput },
+                        set: { draft.notesInput = $0 }
+                    ))
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
                 }
@@ -1377,110 +1722,388 @@ struct TargetDiskRestoreView: View {
         }
     }
 
+    // MARK: - 3. Compact 3-Column Pre-Restore Diff Summary Table
+
+    private var preRestoreDiffSummaryTable: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Label("3. Pre-Restore Batch Verification (\(selectedDisks.count) Mac\(selectedDisks.count == 1 ? "" : "s"))", systemImage: "checklist")
+                        .font(.subheadline.bold())
+                    Spacer()
+                    StatusPill(
+                        text: allSelectedDisksReady ? "Batch Verified Ready" : "Action Needed",
+                        icon: allSelectedDisksReady ? "checkmark.seal.fill" : "exclamationmark.triangle.fill",
+                        tint: allSelectedDisksReady ? .green : .orange
+                    )
+                }
+
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+                    GridRow {
+                        Text("Port / Disk")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.secondary)
+                        Text("Model + Serial")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.secondary)
+                        Text("Image + Erase Mode")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.secondary)
+                    }
+                    Divider()
+
+                    ForEach(selectedDisks) { disk in
+                        let slotText = slotNumber(for: disk).map { "Slot \($0) • " } ?? ""
+                        let model = assignedModel(for: disk)
+                        let aNum = model.flatMap { IntelTDMModelDetector.aNumber(forModelIdentifier: $0.modelIdentifier) }
+                        let serial = assignedSerial(for: disk)
+                        let img = resolvedImage(for: disk)
+                        let compat = incompatibilityStatus(for: disk)
+                        let needsConfirm = needsAmbiguousOSConfirmation(for: disk)
+                        let isSecErase = draft.forceCompleteSecurityErase || disk.isFileVaultLocked
+
+                        GridRow(alignment: .top) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(slotText)\(disk.deviceIdentifier)")
+                                    .font(.caption.monospaced().bold())
+                                Text("\(disk.formattedSize) • \(disk.usbLinkSpeed?.label ?? disk.busProtocol)")
+                                    .font(.caption2)
+                                    .foregroundStyle(disk.usbLinkSpeed?.isSlowUSB2 == true ? .orange : .secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 4) {
+                                    Text(model?.modelIdentifier ?? "Unconfirmed")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(needsConfirm ? .orange : .primary)
+                                    if let aNum {
+                                        Text("(\(aNum))")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                if let serial, !serial.isEmpty {
+                                    Text("SN: \(serial)")
+                                        .font(.caption2.monospaced().weight(.medium))
+                                        .foregroundStyle(.teal)
+                                } else {
+                                    Text("No serial paired")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                if compat.isIncompatible {
+                                    Text("⊘ Incompatible DMG")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.red)
+                                } else if needsConfirm {
+                                    Text("Confirm Model First")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.orange)
+                                } else if let img {
+                                    Text(img.fileName)
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                } else {
+                                    Text("Missing Compatible DMG")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.orange)
+                                }
+                                HStack(spacing: 5) {
+                                    Text(isSecErase ? "Security Erase" : "Clean Erase")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(isSecErase ? .red : .secondary)
+                                    if draft.autoEjectWhenFinished {
+                                        Text("• Auto-Eject")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if draft.verifyChecksumAfterRestore {
+                                        Text("• Verify")
+                                            .font(.caption2)
+                                            .foregroundStyle(.blue)
+                                    }
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+            }
+            .padding(4)
+        }
+    }
+
+    // MARK: - High-Visibility SAFE TO UNPLUG Completion Card + Hardware QC Snapshot
+
+    private func tdmSafeToUnplugCard(for job: ParallelJobState) -> some View {
+        let autoEjected = draft.autoEjectWhenFinished
+            || (job.lastResultMessage?.localizedCaseInsensitiveContains("eject") == true)
+        let elapsed = job.asActiveJobState().formattedElapsed()
+        let qcSummary = job.hardwareQCSnapshot?.compactSummary ?? ""
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 12) {
+                tdmSafeToUnplugDetails(job: job, autoEjected: autoEjected, elapsed: elapsed, qcSummary: qcSummary)
+                Spacer(minLength: 8)
+                tdmSafeToUnplugActions(job: job, qcSummary: qcSummary)
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                tdmSafeToUnplugDetails(job: job, autoEjected: autoEjected, elapsed: elapsed, qcSummary: qcSummary)
+                HStack(spacing: 8) {
+                    tdmSafeToUnplugActions(job: job, qcSummary: qcSummary)
+                    Spacer()
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.green.opacity(0.14))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous)
+                .stroke(Color.green.opacity(0.65), lineWidth: 1.5)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous))
+    }
+
+    private func tdmSafeToUnplugDetails(job: ParallelJobState, autoEjected: Bool, elapsed: String, qcSummary: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "checkmark.seal.fill")
+                .font(.system(size: 30, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .background(Color.green)
+                .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text("SAFE TO UNPLUG")
+                        .font(.headline.bold())
+                        .foregroundStyle(.green)
+                    if job.isDryRun {
+                        StatusPill(text: "DRY-RUN", tint: .orange)
+                    }
+                    if autoEjected {
+                        StatusPill(text: "Auto-Ejected", icon: "eject.fill", tint: .green)
+                    }
+                    if let sn = job.targetSerial, !sn.isEmpty {
+                        StatusPill(text: "SN: \(sn)", icon: "barcode", tint: .teal)
+                    }
+                    StatusPill(text: elapsed, icon: "clock", tint: .secondary)
+                }
+
+                Text(job.targetModelLabel ?? job.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+
+                if !qcSummary.isEmpty {
+                    Text("Hardware QC: \(qcSummary)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                } else if let res = job.lastResultMessage, !res.isEmpty {
+                    Text(res)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func tdmSafeToUnplugActions(job: ParallelJobState, qcSummary: String) -> some View {
+        Button {
+            printTDMQCLabel(for: job)
+        } label: {
+            Label("Print QC QR Sticker", systemImage: "qrcode")
+        }
+        .buttonStyle(BenchPrimaryButtonStyle(tint: .green, compact: true))
+
+        Button {
+            copyTDMQCSummary(for: job, qcSummary: qcSummary)
+        } label: {
+            Label("Copy QC", systemImage: "doc.on.doc")
+        }
+        .buttonStyle(BenchSecondaryButtonStyle(tint: .teal, compact: true))
+        .help("Copy restore & Hardware QC summary to clipboard")
+
+        Button {
+            dismissedSafeToUnplugJobIDs.insert(job.id)
+        } label: {
+            Image(systemName: "xmark.circle.fill")
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Dismiss Safe to Unplug card for \(job.targetModelLabel ?? job.title)")
+        .help("Dismiss card")
+    }
+
+    private func printTDMQCLabel(for job: ParallelJobState) {
+        if let serial = job.targetSerial, !serial.isEmpty,
+           let matched = controller.auditEntries.first(where: { $0.serial.caseInsensitiveCompare(serial) == .orderedSame }) {
+            _ = QCLabelGenerator.printThermalLabel(for: matched)
+            return
+        }
+        let durationSec = max(1, Int((job.completedAt ?? Date()).timeIntervalSince(job.startedAt)))
+        let opUser = job.ownerUsername.isEmpty ? (controller.auth.currentUsername.isEmpty ? "tech" : controller.auth.currentUsername) : job.ownerUsername
+        let qc = job.hardwareQCSnapshot
+        let entry = AuditLogEntry(
+            id: job.id,
+            timestamp: ISO8601DateFormatter().string(from: job.completedAt ?? Date()),
+            mode: "TDM_RESTORE",
+            serial: job.targetSerial ?? "",
+            modelID: job.targetModelLabel ?? job.title,
+            modelName: job.targetModelLabel ?? job.title,
+            cpu: "Intel",
+            ramGB: "",
+            ssd: qc?.ssdMediaName ?? "Internal SSD",
+            smart: qc?.smartStatus ?? "Verified",
+            batteryCycles: qc?.batteryCycleCount.map { "\($0)" } ?? "",
+            image: job.title,
+            osLabel: job.lastResultMessage ?? "macOS Restored",
+            durationSeconds: durationSec,
+            status: "SUCCESS",
+            notes: [qc?.compactSummary, "Operator=\(opUser)"].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " | ")
+        )
+        _ = QCLabelGenerator.printThermalLabel(for: entry)
+    }
+
+    private func copyTDMQCSummary(for job: ParallelJobState, qcSummary: String) {
+        var parts = ["SAFE TO UNPLUG — \(job.targetModelLabel ?? job.title)"]
+        if let sn = job.targetSerial, !sn.isEmpty { parts.append("Serial: \(sn)") }
+        if !qcSummary.isEmpty { parts.append("QC: \(qcSummary)") }
+        parts.append("Elapsed: \(job.asActiveJobState().formattedElapsed())")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(parts.joined(separator: " | "), forType: .string)
+        controller.statusBanner = "Copied QC summary for \(job.targetModelLabel ?? job.title) to clipboard."
+    }
+
     // MARK: - Action Row
 
     private var actionRow: some View {
-        HStack(spacing: 8) {
-            if hasAnyIncompatibleOSWarning {
-                Label("Zero-⊘ Guard: DMG exceeds Mac's max supported macOS.", systemImage: "nosign")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.red)
-                    .lineLimit(2)
-            } else if hasAnyAmbiguousUnconfirmedDisk {
-                Label("Confirm blank Mac model above or scan Serial to enable Restore.", systemImage: "exclamationmark.shield.fill")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.orange)
-                    .lineLimit(2)
-            } else if hasCapacityWarning {
-                Label("Capacity Guard: Selected disk is smaller than the assigned DMG.", systemImage: "xmark.octagon.fill")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.red)
-                    .lineLimit(2)
-            } else if hasLockedDiskSelected {
-                Label("FileVault-locked SSD: Complete Security Erase runs automatically.", systemImage: "lock.trianglebadge.exclamationmark.fill")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.orange)
-                    .lineLimit(2)
-            } else if hasAnyT2Selected {
-                Label("T2 Mac (TDM): Use Medium/No Security in Startup Security Utility if prompted.", systemImage: "info.circle")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            } else if selectedDisks.isEmpty {
-                Text("Select a target disk above to enable restore actions.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                Label("\(selectedDisks.count) target\(selectedDisks.count == 1 ? "" : "s") ready", systemImage: "checkmark.circle.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.green)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                actionRowStatusLabel
+                Spacer(minLength: 6)
+                actionRowButtons(compact: false)
             }
-
-            Spacer(minLength: 6)
-
-            if controller.auth.isAdmin {
-                Button {
-                    showingRepairBootConfirmation = true
-                } label: {
-                    let count = selectedDisks.count
-                    let repairLabel = controller.dryRunMode
-                        ? (count > 1 ? "Sim Boot Repair (\(count))" : "Sim Boot Repair")
-                        : (count > 1 ? "Repair Boot (\(count))" : "Repair Boot (5s)")
-                    Label(repairLabel, systemImage: "wrench.and.screwdriver.fill")
+            VStack(alignment: .leading, spacing: 6) {
+                actionRowStatusLabel
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    actionRowButtons(compact: true)
                 }
-                .buttonStyle(BenchSecondaryButtonStyle(tint: .teal))
-                .disabled(selectedDisks.isEmpty)
-                .help("Fixes flashing '?' folder & missing Option (⌥) Boot Picker drive on 2013–2017 Intel Macs in ~5 seconds without erasing macOS.")
-
-                Button {
-                    showingAddUserSheet = true
-                } label: {
-                    let count = selectedDisks.count
-                    let addUserLabel = controller.dryRunMode
-                        ? (count > 1 ? "Sim Add User (\(count))" : "Sim Add User")
-                        : (count > 1 ? "Add User (\(count))" : "Add User")
-                    Label(addUserLabel, systemImage: "person.badge.plus")
-                }
-                .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo))
-                .disabled(selectedDisks.isEmpty || hasLockedDiskSelected)
-                .help(hasLockedDiskSelected
-                      ? "Add User requires an unlocked macOS volume and never erases drives. Unlock the drive first or use Erase & Restore."
-                      : "Adds a local Administrator account (default: admin / hello) to the selected drive without erasing macOS or any files.")
             }
+        }
+    }
 
+    @ViewBuilder
+    private var actionRowStatusLabel: some View {
+        if hasAnyIncompatibleOSWarning {
+            Label("Zero-⊘ Guard: DMG exceeds Mac's max supported macOS.", systemImage: "nosign")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.red)
+                .lineLimit(2)
+        } else if hasAnyAmbiguousUnconfirmedDisk {
+            Label("Confirm blank Mac model above or scan Serial to enable Restore.", systemImage: "exclamationmark.shield.fill")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.orange)
+                .lineLimit(2)
+        } else if hasCapacityWarning {
+            Label("Capacity Guard: Selected disk is smaller than the assigned DMG.", systemImage: "xmark.octagon.fill")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.red)
+                .lineLimit(2)
+        } else if hasLockedDiskSelected {
+            Label("FileVault-locked SSD: Complete Security Erase runs automatically.", systemImage: "lock.trianglebadge.exclamationmark.fill")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.orange)
+                .lineLimit(2)
+        } else if hasAnyT2Selected {
+            Label("T2 Mac (TDM): Use Medium/No Security in Startup Security Utility if prompted.", systemImage: "info.circle")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        } else if selectedDisks.isEmpty {
+            Text("Select a target disk above to enable restore actions.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            Label("\(selectedDisks.count) target\(selectedDisks.count == 1 ? "" : "s") ready", systemImage: "checkmark.circle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.green)
+        }
+    }
+
+    @ViewBuilder
+    private func actionRowButtons(compact: Bool) -> some View {
+        if controller.auth.isAdmin {
             Button {
-                showingSysprepConfirmation = true
+                showingRepairBootConfirmation = true
             } label: {
                 let count = selectedDisks.count
-                let sysprepLabel = controller.dryRunMode
-                    ? (count > 1 ? "Sim Clean Data (\(count))" : "Sim Clean Data")
-                    : (count > 1 ? "Clean User Data (\(count) → Hello)" : "Clean User Data (Sysprep → Hello)")
-                Label(sysprepLabel, systemImage: "sparkles")
+                let repairLabel = controller.dryRunMode
+                    ? (count > 1 ? "Sim Boot Repair (\(count))" : "Sim Boot Repair")
+                    : (count > 1 ? "Repair Boot (\(count))" : "Repair Boot (5s)")
+                Label(repairLabel, systemImage: "wrench.and.screwdriver.fill")
             }
-            .buttonStyle(BenchPrimaryButtonStyle(tint: .purple))
+            .buttonStyle(BenchSecondaryButtonStyle(tint: .teal, compact: compact))
+            .disabled(selectedDisks.isEmpty)
+            .help("Fixes flashing '?' folder & missing Option (⌥) Boot Picker drive on 2013–2017 Intel Macs in ~5 seconds without erasing macOS.")
+
+            Button {
+                showingAddUserSheet = true
+            } label: {
+                let count = selectedDisks.count
+                let addUserLabel = controller.dryRunMode
+                    ? (count > 1 ? "Sim Add User (\(count))" : "Sim Add User")
+                    : (count > 1 ? "Add User (\(count))" : "Add User")
+                Label(addUserLabel, systemImage: "person.badge.plus")
+            }
+            .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo, compact: compact))
             .disabled(selectedDisks.isEmpty || hasLockedDiskSelected)
             .help(hasLockedDiskSelected
-                  ? "Clean User Data (Sysprep) requires an unlocked macOS volume. For FileVault-locked SSDs, use Complete Security Erase & Restore."
-                  : "Deletes existing user accounts & home data and resets Setup Assistant to the 'Hello' screen without erasing macOS.")
-
-            Button {
-                showingEraseConfirmation = true
-            } label: {
-                let count = selectedDisks.count
-                let labelText: String = {
-                    if controller.dryRunMode {
-                        return count > 1 ? "Simulate Restore (\(count))" : "Simulate Restore"
-                    }
-                    if hasLockedDiskSelected || forceCompleteSecurityErase {
-                        return count > 1 ? "Security Erase & Restore (\(count))" : "Security Erase & Restore"
-                    }
-                    return count > 1 ? "Erase & Restore (\(count) Parallel)" : "Erase & Restore"
-                }()
-                Label(labelText, systemImage: "bolt.fill")
-            }
-            .buttonStyle(BenchPrimaryButtonStyle(tint: controller.dryRunMode ? .orange : .red))
-            .disabled(!allSelectedDisksReady)
+                  ? "Add User requires an unlocked macOS volume and never erases drives. Unlock the drive first or use Erase & Restore."
+                  : "Adds a local Administrator account (default: admin / hello) to the selected drive without erasing macOS or any files.")
         }
+
+        Button {
+            showingSysprepConfirmation = true
+        } label: {
+            let count = selectedDisks.count
+            let sysprepLabel = controller.dryRunMode
+                ? (count > 1 ? "Sim Clean Data (\(count))" : "Sim Clean Data")
+                : (count > 1 ? "Clean User Data (\(count) → Hello)" : "Clean User Data (Sysprep → Hello)")
+            Label(sysprepLabel, systemImage: "sparkles")
+        }
+        .buttonStyle(BenchPrimaryButtonStyle(tint: .purple, compact: compact))
+        .disabled(selectedDisks.isEmpty || hasLockedDiskSelected)
+        .help(hasLockedDiskSelected
+              ? "Clean User Data (Sysprep) requires an unlocked macOS volume. For FileVault-locked SSDs, use Complete Security Erase & Restore."
+              : "Deletes existing user accounts & home data and resets Setup Assistant to the 'Hello' screen without erasing macOS.")
+
+        Button {
+            showingEraseConfirmation = true
+        } label: {
+            let count = selectedDisks.count
+            let labelText: String = {
+                if controller.dryRunMode {
+                    return count > 1 ? "Simulate Restore (\(count))" : "Simulate Restore"
+                }
+                if hasLockedDiskSelected || draft.forceCompleteSecurityErase {
+                    return count > 1 ? "Security Erase & Restore (\(count))" : "Security Erase & Restore"
+                }
+                return count > 1 ? "Erase & Restore (\(count) Parallel)" : "Erase & Restore"
+            }()
+            Label(labelText, systemImage: "bolt.fill")
+        }
+        .buttonStyle(BenchPrimaryButtonStyle(tint: controller.dryRunMode ? .orange : .red, compact: compact))
+        .disabled(!allSelectedDisksReady)
     }
 
     // MARK: - Prominent Top-of-Screen Live Restore Activity Tracker (Unified Progress Hero)

@@ -54,9 +54,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Strictly validate TEMP_USER (case-insensitive for APFS) to prevent path traversal or deleting system accounts
+# Strictly validate TEMP_USER (case-insensitive for APFS) to prevent path traversal, leading dash/dot flags, or deleting system accounts
 TEMP_USER_LOWER="${TEMP_USER:l}"
-if [[ ! "$TEMP_USER" =~ ^[A-Za-z0-9._-]+$ ]] || \
+if [[ ! "$TEMP_USER" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || \
    [[ "$TEMP_USER_LOWER" == "." || "$TEMP_USER_LOWER" == ".." || "$TEMP_USER_LOWER" == "root" || "$TEMP_USER_LOWER" == "shared" || "$TEMP_USER_LOWER" == "guest" || "$TEMP_USER_LOWER" == "deleted users" || "$TEMP_USER" == _* ]]; then
     echo "ERROR: Refusing unsafe or system username '$TEMP_USER'." >&2
     exit 1
@@ -122,15 +122,18 @@ if id "$TEMP_USER" >/dev/null 2>&1; then
     run_cmd /usr/sbin/dseditgroup -o edit -d "$TEMP_USER" -t user admin >/dev/null 2>&1 || true
     run_cmd /usr/bin/dscl . -delete "/Users/$TEMP_USER" || true
 fi
-if [[ -d "/Users/$TEMP_USER" ]]; then
-    if ! run_cmd /bin/rm -rf "/Users/$TEMP_USER"; then
-        echo "WARN: Some TCC-protected files under /Users/$TEMP_USER could not be deleted; continuing to OOBE reset." >&2
+TARGET_HOME="/Users/$TEMP_USER"
+if [[ -d "$TARGET_HOME" && ! -L "$TARGET_HOME" ]]; then
+    if ! run_cmd /bin/rm -rf -- "$TARGET_HOME"; then
+        echo "WARN: Some TCC-protected files under $TARGET_HOME could not be deleted; continuing to OOBE reset." >&2
     fi
+elif [[ -L "$TARGET_HOME" ]]; then
+    echo "WARN: Refusing to follow or remove symlink at $TARGET_HOME." >&2
 fi
 
 # 2. Remove .AppleSetupDone so macOS boots to the "Hello" Setup Assistant
 echo "[2/5] Resetting Setup Assistant trigger (/var/db/.AppleSetupDone)..."
-run_cmd /bin/rm -f /var/db/.AppleSetupDone /private/var/db/.AppleSetupDone
+run_cmd /bin/rm -f -- /var/db/.AppleSetupDone /private/var/db/.AppleSetupDone
 
 # 3. Clear custom NVRAM boot-args (ignore errors on systems where NVRAM is locked)
 echo "[3/5] Clearing NVRAM boot-args..."
@@ -150,14 +153,14 @@ if [[ -x /usr/bin/tmutil ]]; then
     fi
 fi
 
-# 5. Empty Trash folders safely (including dotfiles, zero NOMATCH noise)
+# 5. Empty Trash folders safely (including dotfiles, zero NOMATCH noise, never follow symlinks)
 echo "[5/5] Emptying Trash folders..."
 for trash_dir in /Users/*/.Trash /private/var/root/.Trash; do
-    if [[ -d "$trash_dir" ]]; then
+    if [[ -d "$trash_dir" && ! -L "$trash_dir" ]]; then
         if [[ "$DRY_RUN" -eq 1 ]]; then
-            echo "[DRY-RUN] /usr/bin/find $trash_dir -mindepth 1 -delete"
+            echo "[DRY-RUN] /usr/bin/find -P $trash_dir -mindepth 1 -delete"
         else
-            /usr/bin/find "$trash_dir" -mindepth 1 -delete 2>/dev/null || true
+            /usr/bin/find -P "$trash_dir" -mindepth 1 -delete 2>/dev/null || true
         fi
     fi
 done

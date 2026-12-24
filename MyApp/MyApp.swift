@@ -65,27 +65,32 @@ struct YesRestoreBackupApp: App {
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") {
-                    guard controller.auth.isAdmin else { return }
+                    guard controller.auth.isAuthenticated, controller.auth.canAccess(.updates) else { return }
                     controller.selectedSection = .updates
                     openWindow(id: "main")
                     NSApp.activate(ignoringOtherApps: true)
                     Task { await controller.checkForUpdates(userInitiated: true) }
                 }
-                .disabled(!controller.auth.isAdmin)
+                .disabled(!controller.auth.isAuthenticated || !controller.auth.canAccess(.updates))
 
                 Button("Permission Manager…") {
-                    guard controller.auth.isAdmin else { return }
+                    guard controller.auth.isAuthenticated, controller.auth.canAccess(.permissions) else { return }
                     controller.selectedSection = .permissions
                     openWindow(id: "main")
                     NSApp.activate(ignoringOtherApps: true)
                     Task { await controller.refreshPermissions() }
                 }
-                .disabled(!controller.auth.isAdmin)
+                .disabled(!controller.auth.isAuthenticated || !controller.auth.canAccess(.permissions))
 
                 Divider()
 
-                Button("Log Out\(controller.auth.currentUsername.isEmpty ? "" : " (\(controller.auth.currentUsername))")") {
-                    controller.logoutCurrentUser()
+                Button("Sign Out\(controller.auth.currentUsername.isEmpty ? "" : " (\(controller.auth.currentUsername))")") {
+                    guard controller.auth.isAuthenticated else { return }
+                    if controller.hasAnyActiveOperation {
+                        openWindow(id: "main")
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                    controller.requestSignOut()
                 }
                 .keyboardShortcut("l", modifiers: [.command, .shift])
                 .disabled(!controller.auth.isAuthenticated)
@@ -94,39 +99,45 @@ struct YesRestoreBackupApp: App {
             CommandMenu("Bench") {
                 Button("Dashboard") { navigate(.dashboard) }
                     .keyboardShortcut("1", modifiers: .command)
-                    .disabled(!controller.auth.canAccess(.dashboard))
+                    .disabled(!controller.auth.isAuthenticated || !controller.auth.canAccess(.dashboard))
                 Button("Intel Target Disk Restore") { navigate(.tdmRestore) }
                     .keyboardShortcut("2", modifiers: .command)
-                    .disabled(!controller.auth.canAccess(.tdmRestore))
+                    .disabled(!controller.auth.isAuthenticated || !controller.auth.canAccess(.tdmRestore))
                 Button("Intel T2 DFU Restore") { navigate(.intelT2DFU) }
                     .keyboardShortcut("3", modifiers: .command)
-                    .disabled(!controller.auth.canAccess(.intelT2DFU))
+                    .disabled(!controller.auth.isAuthenticated || !controller.auth.canAccess(.intelT2DFU))
                 Button("Apple Silicon (M-Series)") { navigate(.appleSilicon) }
                     .keyboardShortcut("4", modifiers: .command)
-                    .disabled(!controller.auth.canAccess(.appleSilicon))
+                    .disabled(!controller.auth.isAuthenticated || !controller.auth.canAccess(.appleSilicon))
 
-                if !controller.auth.isAdmin {
+                if controller.auth.isAuthenticated && !controller.auth.isAdmin {
                     Button("Restore Images") { navigate(.restoreImages) }
                         .keyboardShortcut("5", modifiers: .command)
                         .disabled(!controller.auth.canAccess(.restoreImages))
                 }
 
-                if controller.auth.isAdmin {
+                if controller.auth.isAuthenticated && controller.auth.isAdmin {
                     Divider()
                     Button("Backup & Images") { navigate(.backupAndImages) }
                         .keyboardShortcut("5", modifiers: .command)
+                        .disabled(!controller.auth.canAccess(.backupAndImages))
                     Button("Model Rules") { navigate(.modelRules) }
                         .keyboardShortcut("6", modifiers: .command)
+                        .disabled(!controller.auth.canAccess(.modelRules))
                     Button("Audit History") { navigate(.auditHistory) }
                         .keyboardShortcut("7", modifiers: .command)
+                        .disabled(!controller.auth.canAccess(.auditHistory))
                     Button("User Management") { navigate(.userManagement) }
                         .keyboardShortcut("8", modifiers: .command)
+                        .disabled(!controller.auth.canAccess(.userManagement))
                 }
 
                 Divider()
 
                 Button("Scan Serial Barcode…") {
                     guard controller.auth.isAuthenticated else { return }
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
                     controller.isBarcodeScannerPresented = true
                 }
                 .keyboardShortcut("b", modifiers: .command)
@@ -135,13 +146,16 @@ struct YesRestoreBackupApp: App {
                 Divider()
 
                 Button("Internet Recovery Rescue…") {
-                    guard controller.auth.isAuthenticated else { return }
+                    guard controller.auth.isAuthenticated, controller.auth.canAccess(.tdmRestore) else { return }
                     openWindow(id: "main")
                     NSApp.activate(ignoringOtherApps: true)
-                    controller.internetRecoveryRescue.openWizard(origin: controller.selectedSection == .intelT2DFU ? .intelT2DFU : .tdmRestore, app: controller)
+                    controller.internetRecoveryRescue.openWizard(
+                        origin: controller.selectedSection == .intelT2DFU ? .intelT2DFU : .tdmRestore,
+                        app: controller
+                    )
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
-                .disabled(!controller.auth.isAuthenticated)
+                .disabled(!controller.auth.isAuthenticated || !controller.auth.canAccess(.tdmRestore))
 
                 Button("Refresh Disks & Devices") {
                     guard controller.auth.isAuthenticated else { return }
@@ -183,7 +197,7 @@ struct YesRestoreBackupApp: App {
     }
 
     private func navigate(_ section: AppSection) {
-        guard controller.auth.canAccess(section) else { return }
+        guard controller.auth.isAuthenticated, controller.auth.canAccess(section) else { return }
         controller.selectedSection = section
         openWindow(id: "main")
         NSApp.activate(ignoringOtherApps: true)

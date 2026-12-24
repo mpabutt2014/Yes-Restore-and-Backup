@@ -223,6 +223,7 @@ struct DeployAndTwoWaySyncSheet: View {
                             }
                         }
                         .labelsHidden()
+                        .accessibilityLabel("Sync Direction")
                         .pickerStyle(.segmented)
                         .disabled(controller.isSyncingImages)
                     }
@@ -477,6 +478,7 @@ struct DeployAndTwoWaySyncSheet: View {
                     )
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(!canRunSync)
             }
         }
@@ -504,6 +506,7 @@ struct DeployAndTwoWaySyncSheet: View {
                     }
                 ))
                 .labelsHidden()
+                .accessibilityLabel("Include \(item.fileName) in sync")
                 .disabled(controller.isSyncingImages)
             } else {
                 Image(systemName: "checkmark.circle.fill")
@@ -553,6 +556,7 @@ struct DeployAndTwoWaySyncSheet: View {
                     }
                 }
                 .labelsHidden()
+                .accessibilityLabel("Conflict resolution for \(item.fileName)")
                 .controlSize(.small)
                 .frame(width: 120)
                 .disabled(controller.isSyncingImages)
@@ -844,6 +848,7 @@ struct MasterDriveBuilderSheet: View {
                                         }
                                     }
                                     .labelsHidden()
+                                    .accessibilityLabel("Target External Disk")
                                 }
                             }
 
@@ -901,6 +906,7 @@ struct MasterDriveBuilderSheet: View {
                                             }
                                         ))
                                         .labelsHidden()
+                                        .accessibilityLabel("Include installer \(slot.displayName)")
                                         VStack(alignment: .leading, spacing: 1) {
                                             HStack(spacing: 6) {
                                                 Text(slot.displayName).font(.caption.bold())
@@ -983,6 +989,7 @@ struct MasterDriveBuilderSheet: View {
                                             }
                                         ))
                                         .labelsHidden()
+                                        .accessibilityLabel("Include Live OS \(slot.bootLabel)")
                                         VStack(alignment: .leading, spacing: 1) {
                                             HStack(spacing: 6) {
                                                 Text(slot.bootLabel).font(.caption.bold())
@@ -1029,6 +1036,7 @@ struct MasterDriveBuilderSheet: View {
                                     }
                                 }
                                 .labelsHidden()
+                                .accessibilityLabel("Main Volume Filesystem")
                             }
 
                             HStack(spacing: 16) {
@@ -1337,6 +1345,7 @@ struct BatchExistingPartitionInstallersSheet: View {
                                         }
                                     }
                                     .labelsHidden()
+                                    .accessibilityLabel("Installer for partition \(vol.volumeName)")
                                     .frame(width: 300)
                                 }
                                 if let capIssue {

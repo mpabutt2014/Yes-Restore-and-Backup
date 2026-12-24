@@ -121,53 +121,70 @@ struct UserManagementView: View {
         }
     }
 
-    private var headerRow: some View {
-        HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("User Management")
-                    .font(.largeTitle.bold())
-                Text("Create technician accounts, assign Administrator or Standard User roles, and control bench access.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+    private var headerTitleBlock: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("User Management")
+                .font(.largeTitle.bold())
+            Text("Create technician accounts, assign Administrator or Standard User roles, and control bench access.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var headerActions: some View {
+        HStack(spacing: 8) {
+            Menu {
+                Button {
+                    showExportRosterSheet = true
+                } label: {
+                    Label("Export Encrypted Roster (.yesusers)…", systemImage: "square.and.arrow.up")
+                }
+                Button {
+                    showImportRosterSheet = true
+                } label: {
+                    Label("Import Roster (.yesusers)…", systemImage: "square.and.arrow.down")
+                }
+            } label: {
+                Label("Bench Sync", systemImage: "arrow.triangle.2.circlepath.circle")
             }
-            Spacer()
-            if controller.auth.isAdmin {
-                HStack(spacing: 8) {
-                    Menu {
-                        Button {
-                            showExportRosterSheet = true
-                        } label: {
-                            Label("Export Encrypted Roster (.yesusers)…", systemImage: "square.and.arrow.up")
-                        }
-                        Button {
-                            showImportRosterSheet = true
-                        } label: {
-                            Label("Import Roster (.yesusers)…", systemImage: "square.and.arrow.down")
-                        }
-                    } label: {
-                        Label("Bench Sync", systemImage: "arrow.triangle.2.circlepath.circle")
-                    }
-                    .help("Clone or sync encrypted technician accounts across multiple bench Macs")
+            .help("Clone or sync encrypted technician accounts across multiple bench Macs")
 
-                    Button {
-                        showChangeOwnPasswordSheet = true
-                    } label: {
-                        Label("My Password", systemImage: "key")
-                    }
+            Button {
+                showChangeOwnPasswordSheet = true
+            } label: {
+                Label("My Password", systemImage: "key")
+            }
 
-                    Button {
-                        showCreateSheet = true
-                    } label: {
-                        Label("New User", systemImage: "person.badge.plus")
-                    }
-                    .buttonStyle(.borderedProminent)
+            Button {
+                showCreateSheet = true
+            } label: {
+                Label("New User", systemImage: "person.badge.plus")
+            }
+            .buttonStyle(.borderedProminent)
+        }
+    }
+
+    private var headerRow: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 12) {
+                headerTitleBlock
+                Spacer()
+                if controller.auth.isAdmin {
+                    headerActions
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                headerTitleBlock
+                if controller.auth.isAdmin {
+                    headerActions
                 }
             }
         }
     }
 
     private var kpiAndSecurityRow: some View {
-        HStack(spacing: 12) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 12)], spacing: 12) {
             kpiCard(title: "Total Accounts", value: "\(controller.auth.users.count)", icon: "person.2.fill", tint: .blue)
             kpiCard(title: "Administrators", value: "\(adminCount)", icon: "person.badge.shield.checkmark.fill", tint: .indigo)
             kpiCard(title: "Standard Users", value: "\(standardCount)", icon: "person.fill", tint: .teal)
@@ -178,6 +195,7 @@ struct UserManagementView: View {
                     Label("Auto-Lock Idle Session", systemImage: "timer")
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     Picker(
                         "Inactivity Auto-Lock",
                         selection: Binding(
@@ -191,12 +209,12 @@ struct UserManagementView: View {
                         Text("30 minutes").tag(30)
                     }
                     .labelsHidden()
+                    .accessibilityLabel("Inactivity Auto-Lock")
                     .pickerStyle(.menu)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(4)
             }
-            .frame(minWidth: 180)
         }
     }
 
@@ -221,38 +239,52 @@ struct UserManagementView: View {
         }
     }
 
+    private var adminRoleSummary: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: AppUserRole.admin.systemImage)
+                    .foregroundStyle(.indigo)
+                Text("Administrator")
+                    .font(.subheadline.bold())
+                StatusPill(text: "Full Access", tint: .indigo)
+            }
+            Text("Access to all 11 sections including Backup & Images, Model Rules, Audit History, Permissions, Settings, Live Consoles, Dry-Run, and User Management.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var standardRoleSummary: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: AppUserRole.standard.systemImage)
+                    .foregroundStyle(.teal)
+                Text("Standard User")
+                    .font(.subheadline.bold())
+                StatusPill(text: "Simplified Restore", tint: .teal)
+            }
+            Text("Simplified 5-screen Restore layout (Dashboard, Intel TDM, Intel T2 DFU, Apple Silicon DFU, Restore Images) with built-in stage progress bars only — no Backup tools, no console output, no system settings.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var roleComparisonCard: some View {
         GroupBox {
-            HStack(alignment: .top, spacing: 18) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Image(systemName: AppUserRole.admin.systemImage)
-                            .foregroundStyle(.indigo)
-                        Text("Administrator")
-                            .font(.subheadline.bold())
-                        StatusPill(text: "Full Access", tint: .indigo)
-                    }
-                    Text("Access to all 11 sections including Backup & Images, Model Rules, Audit History, Permissions, Settings, Live Consoles, Dry-Run, and User Management.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 18) {
+                    adminRoleSummary
+                    Divider()
+                    standardRoleSummary
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
 
-                Divider()
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Image(systemName: AppUserRole.standard.systemImage)
-                            .foregroundStyle(.teal)
-                        Text("Standard User")
-                            .font(.subheadline.bold())
-                        StatusPill(text: "Simplified Restore", tint: .teal)
-                    }
-                    Text("Simplified 4-screen Restore layout (Dashboard, Intel TDM, Intel T2 DFU, Apple Silicon M-Series) with built-in stage progress bars only — no Backup tools, no console output, no system settings.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 12) {
+                    adminRoleSummary
+                    Divider()
+                    standardRoleSummary
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(6)
         }
@@ -267,7 +299,7 @@ struct UserManagementView: View {
                     Spacer()
                     TextField("Filter by username, name, or role…", text: $searchText)
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 260)
+                        .frame(minWidth: 180, maxWidth: 260)
                 }
 
                 Divider()
@@ -289,11 +321,8 @@ struct UserManagementView: View {
         }
     }
 
-    private func userRow(_ user: AppUserAccount) -> some View {
-        let isSelf = controller.auth.currentUser?.id == user.id
-        let isLastActiveAdmin = user.role == .admin && user.isActive && controller.auth.activeAdminCount <= 1
-
-        return HStack(spacing: 12) {
+    private func userIdentityBlock(_ user: AppUserAccount, isSelf: Bool) -> some View {
+        HStack(spacing: 12) {
             ZStack {
                 Circle()
                     .fill((user.role == .admin ? Color.indigo : Color.teal).opacity(user.isActive ? 0.16 : 0.08))
@@ -307,9 +336,11 @@ struct UserManagementView: View {
                     Text(user.effectiveDisplayName)
                         .font(.subheadline.bold())
                         .foregroundStyle(user.isActive ? .primary : .secondary)
+                        .lineLimit(1)
                     Text("@\(user.username)")
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     if isSelf {
                         StatusPill(text: "You", tint: .blue)
                     }
@@ -335,10 +366,13 @@ struct UserManagementView: View {
                 }
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
             }
+        }
+    }
 
-            Spacer()
-
+    private func userActionsBlock(_ user: AppUserAccount, isSelf: Bool, isLastActiveAdmin: Bool) -> some View {
+        HStack(spacing: 8) {
             Menu {
                 ForEach(AppUserRole.allCases) { role in
                     Button {
@@ -360,6 +394,7 @@ struct UserManagementView: View {
             .frame(width: 124)
             .disabled(isLastActiveAdmin)
             .help(isLastActiveAdmin ? "Cannot demote the last active Administrator" : "Change user role")
+            .accessibilityLabel("Role for \(user.username)")
 
             Button("Reset Password") {
                 resetTargetUser = user
@@ -382,6 +417,27 @@ struct UserManagementView: View {
             .disabled(isSelf || isLastActiveAdmin)
             .help(isSelf ? "You cannot delete your own account" : (isLastActiveAdmin ? "Cannot delete the last active Administrator" : "Delete user account"))
             .accessibilityLabel("Delete \(user.username)")
+        }
+    }
+
+    private func userRow(_ user: AppUserAccount) -> some View {
+        let isSelf = controller.auth.currentUser?.id == user.id
+        let isLastActiveAdmin = user.role == .admin && user.isActive && controller.auth.activeAdminCount <= 1
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                userIdentityBlock(user, isSelf: isSelf)
+                Spacer(minLength: 8)
+                userActionsBlock(user, isSelf: isSelf, isLastActiveAdmin: isLastActiveAdmin)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                userIdentityBlock(user, isSelf: isSelf)
+                HStack {
+                    Spacer(minLength: 0)
+                    userActionsBlock(user, isSelf: isSelf, isLastActiveAdmin: isLastActiveAdmin)
+                }
+            }
         }
         .padding(10)
         .background(
@@ -476,6 +532,7 @@ private struct CreateUserAccountSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
                 Button("Create Account") {
                     do {
                         let created = try controller.auth.createUser(
@@ -532,6 +589,7 @@ private struct ResetUserPasswordSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
                 Button("Save Password") {
                     do {
                         try controller.auth.resetUserPassword(
@@ -585,6 +643,7 @@ struct ChangeOwnPasswordSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
                 Button("Update Password") {
                     do {
                         try controller.auth.changeOwnPassword(
@@ -671,6 +730,7 @@ private struct EncryptedRosterTransferSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
                 Button(mode == .export ? "Export .yesusers…" : "Import Roster") {
                     performTransfer()
                 }

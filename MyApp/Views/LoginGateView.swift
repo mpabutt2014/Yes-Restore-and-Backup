@@ -48,37 +48,42 @@ struct LoginGateView: View {
             )
             .ignoresSafeArea()
 
-            VStack(spacing: 18) {
-                if controller.hasAnyActiveOperation {
-                    activeBackgroundBanner
-                }
+            GeometryReader { geo in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 18) {
+                        if controller.hasAnyActiveOperation {
+                            activeBackgroundBanner
+                        }
 
-                VStack(spacing: 20) {
-                    headerSection
+                        VStack(spacing: 20) {
+                            headerSection
 
-                    if let tamperWarning = controller.auth.storeTamperWarning {
-                        tamperRecoveryCard(message: tamperWarning)
-                    } else if let pendingUser = controller.auth.pendingPasswordChangeUser {
-                        forcedPasswordChangeForm(for: pendingUser)
-                    } else {
-                        standardLoginForm
+                            if let tamperWarning = controller.auth.storeTamperWarning {
+                                tamperRecoveryCard(message: tamperWarning)
+                            } else if let pendingUser = controller.auth.pendingPasswordChangeUser {
+                                forcedPasswordChangeForm(for: pendingUser)
+                            } else {
+                                standardLoginForm
+                            }
+                        }
+                        .padding(28)
+                        .frame(maxWidth: 440)
+                        .background(.regularMaterial)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(Color.primary.opacity(0.09), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(0.12), radius: 20, y: 8)
+
+                        Text("\(AppMetadata.appName) v\(AppUpdateService.currentAppVersion) • \(AppMetadata.author)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
+                    .padding(32)
+                    .frame(minWidth: geo.size.width, minHeight: geo.size.height)
                 }
-                .padding(28)
-                .frame(maxWidth: 440)
-                .background(.regularMaterial)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(Color.primary.opacity(0.09), lineWidth: 1)
-                )
-                .shadow(color: .black.opacity(0.12), radius: 20, y: 8)
-
-                Text("\(AppMetadata.appName) v\(AppUpdateService.currentAppVersion) • \(AppMetadata.author)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
-            .padding(32)
         }
         .frame(minWidth: 980, minHeight: 650)
         .onAppear {
@@ -267,6 +272,7 @@ struct LoginGateView: View {
                             .frame(width: 24, height: 24)
                     }
                     .buttonStyle(.borderless)
+                    .help(showNewPassword ? "Hide new password" : "Show new password")
                     .accessibilityLabel(showNewPassword ? "Hide new password" : "Show new password")
                 }
             }
@@ -298,6 +304,7 @@ struct LoginGateView: View {
                     focusedField = .username
                 }
                 .controlSize(.large)
+                .keyboardShortcut(.cancelAction)
 
                 Button {
                     attemptForcedPasswordChange()
@@ -359,6 +366,7 @@ struct LoginGateView: View {
                     .foregroundStyle(.secondary)
                 SecureField("New password", text: $recoveryPassword)
                     .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("New App Admin Password")
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -367,6 +375,7 @@ struct LoginGateView: View {
                     .foregroundStyle(.secondary)
                 SecureField("Confirm password", text: $recoveryConfirmPassword)
                     .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Confirm New App Admin Password")
             }
 
             HStack {
@@ -374,6 +383,7 @@ struct LoginGateView: View {
                 Button("Cancel") {
                     showRecoverySheet = false
                 }
+                .keyboardShortcut(.cancelAction)
                 .disabled(isRecovering)
 
                 Button {
@@ -386,6 +396,7 @@ struct LoginGateView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(isRecovering || recoveryPassword.isEmpty || recoveryConfirmPassword.isEmpty)
             }
         }

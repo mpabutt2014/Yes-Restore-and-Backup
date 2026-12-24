@@ -15,6 +15,7 @@ nonisolated final class RecentT2DFUHandoffStore: @unchecked Sendable {
     static let shared = RecentT2DFUHandoffStore()
 
     private let lock = OSAllocatedUnfairLock(initialState: [RecentT2DFUHandoffRecord]())
+    private let persistQueue = DispatchQueue(label: "com.yesrestorebackup.t2handoff.persist", qos: .utility)
     private let defaults: UserDefaults
     private let defaultsKey: String
 
@@ -28,17 +29,20 @@ nonisolated final class RecentT2DFUHandoffStore: @unchecked Sendable {
         }
     }
 
+    convenience init(defaults: UserDefaults, storageKey: String) {
+        self.init(defaults: defaults, defaultsKey: storageKey)
+    }
+
     func record(_ entry: RecentT2DFUHandoffRecord) {
-        let updated: [RecentT2DFUHandoffRecord] = lock.withLock { records in
+        lock.withLock { records in
             var next = records.filter { $0.isFresh && $0.ecid != entry.ecid }
             next.insert(entry, at: 0)
             if next.count > 10 {
                 next = Array(next.prefix(10))
             }
             records = next
-            return next
         }
-        persist(updated)
+        persistLatest()
     }
 
     func latestFreshRecord() -> RecentT2DFUHandoffRecord? {
@@ -58,7 +62,7 @@ nonisolated final class RecentT2DFUHandoffStore: @unchecked Sendable {
 
     func markConsumed(ecid: String, diskID: String) {
         let normTarget = IntelT2DFUService.normalizeECID(ecid)
-        let updated: [RecentT2DFUHandoffRecord] = lock.withLock { records in
+        lock.withLock { records in
             let next = records.filter(\.isFresh).map { rec -> RecentT2DFUHandoffRecord in
                 guard IntelT2DFUService.normalizeECID(rec.ecid) == normTarget else { return rec }
                 return RecentT2DFUHandoffRecord(
@@ -74,19 +78,23 @@ nonisolated final class RecentT2DFUHandoffStore: @unchecked Sendable {
                 )
             }
             records = next
-            return next
         }
-        persist(updated)
+        persistLatest()
     }
 
     func clearAll() {
-        lock.withLock { $0.removeAll() }
-        defaults.removeObject(forKey: defaultsKey)
+        persistQueue.sync {
+            lock.withLock { $0.removeAll() }
+            defaults.removeObject(forKey: defaultsKey)
+        }
     }
 
-    private func persist(_ records: [RecentT2DFUHandoffRecord]) {
-        if let data = try? JSONEncoder().encode(records) {
-            defaults.set(data, forKey: defaultsKey)
+    private func persistLatest() {
+        persistQueue.sync {
+            let snapshot = lock.withLock { $0 }
+            if let data = try? JSONEncoder().encode(snapshot) {
+                defaults.set(data, forKey: defaultsKey)
+            }
         }
     }
 }
@@ -447,284 +455,361 @@ nonisolated final class IntelT2DFUService: Sendable {
             return (127, msg, Self.diagnoseT2CfgutilError(exitCode: 127, logText: msg))
         }
 
-        return await Task.detached(priority: .userInitiated) { () -> (exitCode: Int32, summary: String, diagnosis: DFUErrorDiagnosis?) in
-            onLine("======================================================================")
-            onLine("  Yes Restore & Backup (v\(AppMetadata.version)) — Intel T2 DFU Engine")
-            onLine("  Developed by Muhammad Muzammal Ashraf")
-            onLine("======================================================================")
-            onLine("[INFO] Operation : \(operation.displayTitle)")
-            onLine("[INFO] Target    : \(device.displayName) (\(device.displaySubtitle))")
-            onLine("[INFO] State     : \(device.bootState.rawValue)")
-            onLine("[INFO] BridgeOS  : \(ipsw?.fileURL.path ?? "Latest signed BridgeOS from Apple")")
-            onLine("[INFO] Launching : \(cfgPath) \(args.joined(separator: " "))")
-            onProgress(0.05, "Connecting to Intel T2 Security Chip in \(device.bootState.rawValue)...")
+        onLine("======================================================================")
+        onLine("  Yes Restore & Backup (v\(AppMetadata.version)) — Intel T2 DFU Engine")
+        onLine("  Developed by Muhammad Muzammal Ashraf")
+        onLine("======================================================================")
+        onLine("[INFO] Operation : \(operation.displayTitle)")
+        onLine("[INFO] Target    : \(device.displayName) (\(device.displaySubtitle))")
+        onLine("[INFO] State     : \(device.bootState.rawValue)")
+        onLine("[INFO] BridgeOS  : \(ipsw?.fileURL.path ?? "Latest signed BridgeOS from Apple")")
+        onLine("[INFO] Launching : \(cfgPath) \(args.joined(separator: " "))")
+        onProgress(0.05, "Connecting to Intel T2 Security Chip in \(device.bootState.rawValue)...")
 
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: cfgPath)
-            proc.arguments = args
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: cfgPath)
+        proc.arguments = args
+        proc.standardInput = FileHandle.nullDevice
 
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
-            proc.standardOutput = stdoutPipe
-            proc.standardError = stderrPipe
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        proc.standardOutput = stdoutPipe
+        proc.standardError = stderrPipe
 
-            let restoreStartedAt = Date()
-            let expectedIPSWBytes: UInt64? = ipsw.map { UInt64(max(0, $0.sizeBytes)) }
-            let stateLock = OSAllocatedUnfairLock(
-                initialState: (
-                    progress: 0.05,
-                    stepIndex: 0,
-                    stepTotal: 4,
-                    lastStep: "Connecting to T2 Security Chip...",
-                    allLogs: [String](),
-                    formatter: AppleSiliconService.CfgutilLogFormatter(),
-                    amRestoreParser: AMRestoreLiveLogParser(
-                        targetKind: .intelT2BridgeOS,
-                        isRevive: operation == .dfuRevive
-                    ),
-                    unifiedParser: DeviceServiceUnifiedLogParser(
-                        targetKind: .intelT2BridgeOS,
-                        isRevive: operation == .dfuRevive,
-                        expectedPayloadBytes: expectedIPSWBytes
-                    ),
-                    liveAMRestoreActive: false,
-                    liveUnifiedActive: false,
-                    lastTelemetryAt: restoreStartedAt
+        let restoreStartedAt = Date()
+        let expectedIPSWBytes: UInt64? = ipsw.map { UInt64(max(0, $0.sizeBytes)) }
+        let stateLock = OSAllocatedUnfairLock(
+            initialState: (
+                progress: 0.05,
+                stepIndex: 0,
+                stepTotal: 4,
+                lastStep: "Connecting to T2 Security Chip...",
+                allLogs: [String](),
+                formatter: AppleSiliconService.CfgutilLogFormatter(),
+                amRestoreParser: AMRestoreLiveLogParser(
+                    targetKind: .intelT2BridgeOS,
+                    isRevive: operation == .dfuRevive
+                ),
+                unifiedParser: DeviceServiceUnifiedLogParser(
+                    targetKind: .intelT2BridgeOS,
+                    isRevive: operation == .dfuRevive,
+                    expectedPayloadBytes: expectedIPSWBytes
+                ),
+                liveAMRestoreActive: false,
+                liveUnifiedActive: false,
+                lastTelemetryAt: restoreStartedAt
+            )
+        )
+
+        let handleAMRestoreLine: @Sendable (String) -> Void = { rawLine in
+            let update: AMRestoreProgressUpdate? = stateLock.withLock { st in
+                st.lastTelemetryAt = Date()
+                guard let parsed = st.amRestoreParser.consume(rawLine) else { return nil }
+                st.liveAMRestoreActive = true
+                let monotonic = max(st.progress, parsed.progress)
+                st.progress = monotonic
+                st.lastStep = parsed.stepLabel
+                return AMRestoreProgressUpdate(
+                    progress: monotonic,
+                    stepLabel: parsed.stepLabel,
+                    stageIndex: parsed.stageIndex,
+                    consoleLine: parsed.consoleLine
                 )
-            )
-
-            let handleAMRestoreLine: @Sendable (String) -> Void = { rawLine in
-                let update: AMRestoreProgressUpdate? = stateLock.withLock { st in
-                    st.lastTelemetryAt = Date()
-                    guard let parsed = st.amRestoreParser.consume(rawLine) else { return nil }
-                    st.liveAMRestoreActive = true
-                    let monotonic = max(st.progress, parsed.progress)
-                    st.progress = monotonic
-                    st.lastStep = parsed.stepLabel
-                    return AMRestoreProgressUpdate(
-                        progress: monotonic,
-                        stepLabel: parsed.stepLabel,
-                        stageIndex: parsed.stageIndex,
-                        consoleLine: parsed.consoleLine
-                    )
-                }
-                if let update {
-                    if let line = update.consoleLine {
-                        onLine(line)
-                    }
-                    onProgress(update.progress, update.stepLabel)
-                }
             }
-
-            let handleUnifiedLogLine: @Sendable (String) -> Void = { rawLine in
-                let update: AMRestoreProgressUpdate? = stateLock.withLock { st in
-                    guard !st.liveAMRestoreActive else { return nil }
-                    guard let parsed = st.unifiedParser.consumeLogLine(rawLine) else { return nil }
-                    st.liveUnifiedActive = true
-                    st.lastTelemetryAt = Date()
-                    let monotonic = max(st.progress, parsed.progress)
-                    st.progress = monotonic
-                    st.lastStep = parsed.stepLabel
-                    return AMRestoreProgressUpdate(
-                        progress: monotonic,
-                        stepLabel: parsed.stepLabel,
-                        stageIndex: parsed.stageIndex,
-                        consoleLine: parsed.consoleLine
-                    )
+            if let update {
+                if let line = update.consoleLine {
+                    onLine(line)
                 }
-                if let update {
-                    if let line = update.consoleLine {
-                        onLine(line)
-                    }
-                    onProgress(update.progress, update.stepLabel)
-                }
+                onProgress(update.progress, update.stepLabel)
             }
+        }
 
-            let handleInterfaceSample: @Sendable (String, UInt64, TimeInterval) -> Void = { iface, txBytes, elapsed in
-                let update: AMRestoreProgressUpdate? = stateLock.withLock { st in
-                    guard !st.liveAMRestoreActive else { return nil }
-                    guard let parsed = st.unifiedParser.consumeInterfaceSample(
-                        interfaceName: iface,
-                        txBytes: txBytes,
-                        sampleTime: elapsed
-                    ) else { return nil }
-                    st.liveUnifiedActive = true
-                    st.lastTelemetryAt = Date()
-                    let monotonic = max(st.progress, parsed.progress)
-                    st.progress = monotonic
-                    st.lastStep = parsed.stepLabel
-                    return AMRestoreProgressUpdate(
-                        progress: monotonic,
-                        stepLabel: parsed.stepLabel,
-                        stageIndex: parsed.stageIndex,
-                        consoleLine: parsed.consoleLine
-                    )
-                }
-                if let update {
-                    if let line = update.consoleLine {
-                        onLine(line)
-                    }
-                    onProgress(update.progress, update.stepLabel)
-                }
+        let handleUnifiedLogLine: @Sendable (String) -> Void = { rawLine in
+            let update: AMRestoreProgressUpdate? = stateLock.withLock { st in
+                guard !st.liveAMRestoreActive else { return nil }
+                guard let parsed = st.unifiedParser.consumeLogLine(rawLine) else { return nil }
+                st.liveUnifiedActive = true
+                st.lastTelemetryAt = Date()
+                let monotonic = max(st.progress, parsed.progress)
+                st.progress = monotonic
+                st.lastStep = parsed.stepLabel
+                return AMRestoreProgressUpdate(
+                    progress: monotonic,
+                    stepLabel: parsed.stepLabel,
+                    stageIndex: parsed.stageIndex,
+                    consoleLine: parsed.consoleLine
+                )
             }
+            if let update {
+                if let line = update.consoleLine {
+                    onLine(line)
+                }
+                onProgress(update.progress, update.stepLabel)
+            }
+        }
 
-            let liveTailer = AMRestoreLiveLogTailer(
-                ecid: device.ecid,
-                targetKind: .intelT2BridgeOS,
-                startedAt: restoreStartedAt,
-                onAttachedPath: { path in
-                    onLine("[LIVE] Attached to Apple BridgeOS telemetry stream: \((path as NSString).lastPathComponent)")
-                },
-                onRawLogLine: handleAMRestoreLine
-            )
+        let handleInterfaceSample: @Sendable (String, UInt64, TimeInterval) -> Void = { iface, txBytes, elapsed in
+            let update: AMRestoreProgressUpdate? = stateLock.withLock { st in
+                guard !st.liveAMRestoreActive else { return nil }
+                guard let parsed = st.unifiedParser.consumeInterfaceSample(
+                    interfaceName: iface,
+                    txBytes: txBytes,
+                    sampleTime: elapsed
+                ) else { return nil }
+                st.liveUnifiedActive = true
+                st.lastTelemetryAt = Date()
+                let monotonic = max(st.progress, parsed.progress)
+                st.progress = monotonic
+                st.lastStep = parsed.stepLabel
+                return AMRestoreProgressUpdate(
+                    progress: monotonic,
+                    stepLabel: parsed.stepLabel,
+                    stageIndex: parsed.stageIndex,
+                    consoleLine: parsed.consoleLine
+                )
+            }
+            if let update {
+                if let line = update.consoleLine {
+                    onLine(line)
+                }
+                onProgress(update.progress, update.stepLabel)
+            }
+        }
 
-            let unifiedMonitor = DeviceServiceLiveMonitor(
-                targetECID: device.ecid,
-                startedAt: restoreStartedAt,
-                onLogLine: handleUnifiedLogLine,
-                onInterfaceSample: handleInterfaceSample
-            )
+        let liveTailer = AMRestoreLiveLogTailer(
+            ecid: device.ecid,
+            targetKind: .intelT2BridgeOS,
+            startedAt: restoreStartedAt,
+            onAttachedPath: { path in
+                onLine("[LIVE] Attached to Apple BridgeOS telemetry stream: \((path as NSString).lastPathComponent)")
+            },
+            onRawLogLine: handleAMRestoreLine
+        )
 
-            let handleChunk: @Sendable (Data) -> Void = { data in
-                guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-                for raw in text.components(separatedBy: CharacterSet(charactersIn: "\r\n")) {
-                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { continue }
-                    let parsed = AppleSiliconService.parseCfgutilProgressLine(trimmed)
-                    let stepMeta = AppleSiliconService.parseCfgutilStepFraction(from: trimmed)
+        let unifiedMonitor = DeviceServiceLiveMonitor(
+            targetECID: device.ecid,
+            startedAt: restoreStartedAt,
+            onLogLine: handleUnifiedLogLine,
+            onInterfaceSample: handleInterfaceSample
+        )
 
-                    let formatted: String? = stateLock.withLock { st in
-                        st.lastTelemetryAt = Date()
-                        st.allLogs.append(trimmed)
-                        if st.allLogs.count > 200 {
-                            st.allLogs.removeFirst(st.allLogs.count - 200)
-                        }
-                        return st.formatter.consume(trimmed)
+        let handleChunk: @Sendable (Data) -> Void = { data in
+            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+            for raw in text.components(separatedBy: CharacterSet(charactersIn: "\r\n")) {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let parsed = AppleSiliconService.parseCfgutilProgressLine(trimmed)
+                let stepMeta = AppleSiliconService.parseCfgutilStepFraction(from: trimmed)
+
+                let formatted: String? = stateLock.withLock { st in
+                    st.lastTelemetryAt = Date()
+                    st.allLogs.append(trimmed)
+                    if st.allLogs.count > 200 {
+                        st.allLogs.removeFirst(st.allLogs.count - 200)
                     }
-                    if let formatted {
-                        onLine(formatted)
-                    }
+                    return st.formatter.consume(trimmed)
+                }
+                if let formatted {
+                    onLine(formatted)
+                }
 
-                    let progressUpdate: (Double, String)? = stateLock.withLock { st in
-                        if let stepMeta {
-                            st.stepIndex = stepMeta.current
-                            st.stepTotal = max(1, stepMeta.total)
-                        }
-                        if st.liveAMRestoreActive || st.liveUnifiedActive {
-                            return nil
-                        }
-                        var changed = false
-                        if let step = parsed.step, !step.isEmpty {
-                            st.lastStep = step
+                let progressUpdate: (Double, String)? = stateLock.withLock { st in
+                    if let stepMeta {
+                        st.stepIndex = stepMeta.current
+                        st.stepTotal = max(1, stepMeta.total)
+                    }
+                    if st.liveAMRestoreActive || st.liveUnifiedActive {
+                        return nil
+                    }
+                    var changed = false
+                    if let step = parsed.step, !step.isEmpty {
+                        st.lastStep = step
+                        changed = true
+                    }
+                    if let frac = parsed.progress {
+                        let overall = AppleSiliconService.mapCfgutilOverallProgress(
+                            stepIndex: st.stepIndex,
+                            stepTotal: st.stepTotal,
+                            stepFraction: frac
+                        )
+                        let clamped = min(0.98, max(st.progress, overall))
+                        if abs(clamped - st.progress) >= 0.005 {
+                            st.progress = clamped
                             changed = true
                         }
-                        if let frac = parsed.progress {
-                            let overall = AppleSiliconService.mapCfgutilOverallProgress(
-                                stepIndex: st.stepIndex,
-                                stepTotal: st.stepTotal,
-                                stepFraction: frac
-                            )
-                            let clamped = min(0.98, max(st.progress, overall))
-                            if abs(clamped - st.progress) >= 0.005 {
-                                st.progress = clamped
-                                changed = true
+                    }
+                    return changed ? (st.progress, st.lastStep) : nil
+                }
+                if let progressUpdate {
+                    onProgress(progressUpdate.0, progressUpdate.1)
+                }
+            }
+        }
+
+        let outRead = stdoutPipe.fileHandleForReading
+        let errRead = stderrPipe.fileHandleForReading
+        let outWrite = stdoutPipe.fileHandleForWriting
+        let errWrite = stderrPipe.fileHandleForWriting
+
+        outRead.readabilityHandler = { h in
+            let d = h.availableData
+            if d.isEmpty {
+                h.readabilityHandler = nil
+                return
+            }
+            handleChunk(d)
+        }
+        errRead.readabilityHandler = { h in
+            let d = h.availableData
+            if d.isEmpty {
+                h.readabilityHandler = nil
+                return
+            }
+            handleChunk(d)
+        }
+
+        let launchOutcome: Result<Int32, Error> = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let resumed = OSAllocatedUnfairLock(initialState: false)
+                let heartbeatBox = OSAllocatedUnfairLock(initialState: Task<Void, Never>?.none)
+
+                let resumeOnce: @Sendable (Result<Int32, Error>) -> Void = { result in
+                    let shouldResume = resumed.withLock { already -> Bool in
+                        if already { return false }
+                        already = true
+                        return true
+                    }
+                    if shouldResume {
+                        continuation.resume(returning: result)
+                    }
+                }
+
+                proc.terminationHandler = { [processRegistry = self.processRegistry] finishedProc in
+                    heartbeatBox.withLock { $0?.cancel(); $0 = nil }
+                    unifiedMonitor.stop()
+                    liveTailer.stop()
+                    processRegistry.unregister(for: jobID)
+
+                    outRead.readabilityHandler = nil
+                    errRead.readabilityHandler = nil
+
+                    let drainGroup = DispatchGroup()
+                    drainGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        if let trailingOut = try? outRead.readToEnd(), !trailingOut.isEmpty {
+                            handleChunk(trailingOut)
+                        }
+                        try? outRead.close()
+                        drainGroup.leave()
+                    }
+                    drainGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        if let trailingErr = try? errRead.readToEnd(), !trailingErr.isEmpty {
+                            handleChunk(trailingErr)
+                        }
+                        try? errRead.close()
+                        drainGroup.leave()
+                    }
+                    _ = drainGroup.wait(timeout: .now() + 2.0)
+                    try? outRead.close()
+                    try? errRead.close()
+
+                    resumeOnce(.success(finishedProc.terminationStatus))
+                }
+
+                do {
+                    try proc.run()
+                    try? outWrite.close()
+                    try? errWrite.close()
+                    self.processRegistry.register(proc, for: jobID)
+                    liveTailer.start()
+                    unifiedMonitor.start()
+                    let runningPID = proc.processIdentifier
+                    let hbTask = Task.detached(priority: .utility) {
+                        while !Task.isCancelled && proc.isRunning {
+                            try? await Task.sleep(for: .seconds(30))
+                            if Task.isCancelled || !proc.isRunning { break }
+                            let silentInfo: (Double, String, Int, UInt64)? = stateLock.withLock { st in
+                                let silentSec = Int(Date().timeIntervalSince(st.lastTelemetryAt))
+                                guard silentSec >= 45 else { return nil }
+                                let totalSec = Int(Date().timeIntervalSince(restoreStartedAt))
+                                return (st.progress, st.lastStep, totalSec, st.unifiedParser.lastBytesTransferred)
+                            }
+                            if let (prog, stepLabel, totalSec, sentBytes) = silentInfo {
+                                let mins = totalSec / 60
+                                let secs = totalSec % 60
+                                let xferSuffix = sentBytes > 5_000_000
+                                    ? " • \(DeviceServiceUnifiedLogParser.formatGB(sentBytes)) sent over USB-C"
+                                    : ""
+                                onLine(String(format: "[HEARTBEAT] BridgeOS DFU active (cfgutil PID %d • %dm %02ds elapsed%@) — %@", runningPID, mins, secs, xferSuffix, stepLabel))
+                                onProgress(prog, stepLabel)
                             }
                         }
-                        return changed ? (st.progress, st.lastStep) : nil
                     }
-                    if let progressUpdate {
-                        onProgress(progressUpdate.0, progressUpdate.1)
+                    heartbeatBox.withLock { $0 = hbTask }
+                    if Task.isCancelled && proc.isRunning {
+                        proc.terminate()
                     }
+                } catch {
+                    heartbeatBox.withLock { $0?.cancel(); $0 = nil }
+                    unifiedMonitor.stop()
+                    liveTailer.stop()
+                    outRead.readabilityHandler = nil
+                    errRead.readabilityHandler = nil
+                    try? outWrite.close()
+                    try? errWrite.close()
+                    try? outRead.close()
+                    try? errRead.close()
+                    self.processRegistry.unregister(for: jobID)
+                    resumeOnce(.failure(error))
                 }
             }
-
-            stdoutPipe.fileHandleForReading.readabilityHandler = { h in handleChunk(h.availableData) }
-            stderrPipe.fileHandleForReading.readabilityHandler = { h in handleChunk(h.availableData) }
-
-            var heartbeatTask: Task<Void, Never>?
-            do {
-                try proc.run()
-                self.processRegistry.register(proc, for: jobID)
-                liveTailer.start()
-                unifiedMonitor.start()
-                let runningPID = proc.processIdentifier
-                heartbeatTask = Task.detached(priority: .utility) {
-                    while !Task.isCancelled && proc.isRunning {
-                        try? await Task.sleep(for: .seconds(30))
-                        if Task.isCancelled || !proc.isRunning { break }
-                        let silentInfo: (Double, String, Int, UInt64)? = stateLock.withLock { st in
-                            let silentSec = Int(Date().timeIntervalSince(st.lastTelemetryAt))
-                            guard silentSec >= 45 else { return nil }
-                            let totalSec = Int(Date().timeIntervalSince(restoreStartedAt))
-                            return (st.progress, st.lastStep, totalSec, st.unifiedParser.lastBytesTransferred)
-                        }
-                        if let (prog, stepLabel, totalSec, sentBytes) = silentInfo {
-                            let mins = totalSec / 60
-                            let secs = totalSec % 60
-                            let xferSuffix = sentBytes > 5_000_000
-                                ? " • \(DeviceServiceUnifiedLogParser.formatGB(sentBytes)) sent over USB-C"
-                                : ""
-                            onLine(String(format: "[HEARTBEAT] BridgeOS DFU active (cfgutil PID %d • %dm %02ds elapsed%@) — %@", runningPID, mins, secs, xferSuffix, stepLabel))
-                            onProgress(prog, stepLabel)
-                        }
-                    }
-                }
-                proc.waitUntilExit()
-                heartbeatTask?.cancel()
-                unifiedMonitor.stop()
-                liveTailer.stop()
-                self.processRegistry.unregister(for: jobID)
-            } catch {
-                heartbeatTask?.cancel()
-                unifiedMonitor.stop()
-                liveTailer.stop()
-                stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                stderrPipe.fileHandleForReading.readabilityHandler = nil
-                self.processRegistry.unregister(for: jobID)
-                let msg = "Failed to launch cfgutil: \(error.localizedDescription)"
-                onLine("[ERROR] \(msg)")
-                return (1, msg, Self.diagnoseT2CfgutilError(exitCode: 1, logText: msg))
+        } onCancel: {
+            if proc.isRunning {
+                proc.terminate()
             }
+        }
 
-            stdoutPipe.fileHandleForReading.readabilityHandler = nil
-            stderrPipe.fileHandleForReading.readabilityHandler = nil
-            let trailingOut = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            let trailingErr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            if !trailingOut.isEmpty { handleChunk(trailingOut) }
-            if !trailingErr.isEmpty { handleChunk(trailingErr) }
+        let rc: Int32
+        switch launchOutcome {
+        case .success(let code):
+            rc = code
+        case .failure(let error):
+            let msg = "Failed to launch cfgutil: \(error.localizedDescription)"
+            onLine("[ERROR] \(msg)")
+            return (1, msg, Self.diagnoseT2CfgutilError(exitCode: 1, logText: msg))
+        }
 
-            let rc = proc.terminationStatus
-            let combinedLogs = stateLock.withLock { $0.allLogs.joined(separator: "\n") }
+        let combinedLogs = stateLock.withLock { $0.allLogs.joined(separator: "\n") }
 
-            if rc == 0 {
-                onProgress(1.0, "BridgeOS Complete")
-                onLine("[DONE] Intel T2 \(operation.displayTitle) succeeded on \(device.displayName).")
-                if operation == .dfuRestore {
-                    onLine("[NEXT STEP] T2 BridgeOS is restored & SSD is cleanly wiped. Hold 'T' at power-on to enter Target Disk Mode and restore macOS in 2–4 minutes — your exact model (\(device.matchedModel?.macModelIdentifier ?? device.iBridgeType)) is pre-loaded!")
-                }
-                if let model = device.matchedModel {
-                    RecentT2DFUHandoffStore.shared.record(
-                        RecentT2DFUHandoffRecord(
-                            macModelIdentifier: model.macModelIdentifier,
-                            iBridgeIdentifier: model.iBridgeIdentifier,
-                            marketingName: model.marketingName,
-                            aNumber: model.aNumber,
-                            ecid: device.ecid,
-                            sourceLabel: "Intel T2 DFU Restore",
-                            recordedAt: Date()
-                        )
+        if rc == 0 {
+            onProgress(1.0, "BridgeOS Complete")
+            onLine("[DONE] Intel T2 \(operation.displayTitle) succeeded on \(device.displayName).")
+            if operation == .dfuRestore {
+                onLine("[NEXT STEP] T2 BridgeOS is restored & SSD is cleanly wiped. Hold 'T' at power-on to enter Target Disk Mode and restore macOS in 2–4 minutes — your exact model (\(device.matchedModel?.macModelIdentifier ?? device.iBridgeType)) is pre-loaded!")
+            }
+            if let model = device.matchedModel {
+                RecentT2DFUHandoffStore.shared.record(
+                    RecentT2DFUHandoffRecord(
+                        macModelIdentifier: model.macModelIdentifier,
+                        iBridgeIdentifier: model.iBridgeIdentifier,
+                        marketingName: model.marketingName,
+                        aNumber: model.aNumber,
+                        ecid: device.ecid,
+                        sourceLabel: "Intel T2 DFU Restore",
+                        recordedAt: Date()
                     )
-                }
-                return (0, "Intel T2 \(operation.displayTitle) completed on \(device.displayName).", nil)
+                )
             }
+            return (0, "Intel T2 \(operation.displayTitle) completed on \(device.displayName).", nil)
+        }
 
-            let diag = Self.diagnoseT2CfgutilError(exitCode: rc, logText: combinedLogs)
-            onLine("[ERROR] T2 DFU operation exited with code \(rc).")
-            if let diag {
-                onLine("[DIAGNOSIS] \(diag.code): \(diag.title) — \(diag.cause)")
-            }
-            return (rc, diag?.title ?? "T2 DFU operation failed (exit \(rc)).", diag)
-        }.value
+        let diag = Self.diagnoseT2CfgutilError(exitCode: rc, logText: combinedLogs)
+        onLine("[ERROR] T2 DFU operation exited with code \(rc).")
+        if let diag {
+            onLine("[DIAGNOSIS] \(diag.code): \(diag.title) — \(diag.cause)")
+        }
+        return (rc, diag?.title ?? "T2 DFU operation failed (exit \(rc)).", diag)
     }
 
     nonisolated func cancelJob(id: UUID) {
@@ -802,20 +887,28 @@ nonisolated final class IntelT2DFUService: Sendable {
 
         do {
             try proc.run()
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForWriting.close()
         } catch {
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
             return SyncCommandResult(exitCode: 127, stdout: "", stderr: error.localizedDescription)
         }
 
         let group = DispatchGroup()
         group.enter()
         DispatchQueue.global(qos: .utility).async {
-            let d = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let d = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+            try? outPipe.fileHandleForReading.close()
             outLock.withLock { $0 = d }
             group.leave()
         }
         group.enter()
         DispatchQueue.global(qos: .utility).async {
-            let d = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let d = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+            try? errPipe.fileHandleForReading.close()
             errLock.withLock { $0 = d }
             group.leave()
         }

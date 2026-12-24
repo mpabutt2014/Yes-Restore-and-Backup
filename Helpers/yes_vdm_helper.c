@@ -15,6 +15,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOCFPlugIn.h>
 #include <IOKit/IOKitLib.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,6 +23,23 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+static volatile sig_atomic_t g_cancelled = 0;
+
+static void handle_cancel_signal(int sig) {
+    (void)sig;
+    g_cancelled = 1;
+}
+
+static void install_signal_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_cancel_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+}
 
 /* AppleHPMLib.plugin IOCFPlugIn UUIDs */
 #define kAppleHPMLibType CFUUIDGetConstantUUIDWithBytes(NULL, \
@@ -198,11 +216,17 @@ static void print_json_escaped(const char *s) {
     putchar('"');
     if (s) {
         for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
-            if (*p == '"' || *p == '\\') {
+            unsigned char c = *p;
+            if (c == '"' || c == '\\') {
                 putchar('\\');
-                putchar(*p);
-            } else if (*p >= 0x20 && *p < 0x7f) {
-                putchar(*p);
+                putchar(c);
+            } else if (c < 0x20u) {
+                printf("\\u00%02x", (unsigned int)c);
+            } else if (c == 0x7fu) {
+                printf("\\u007f");
+            } else {
+                /* Printable ASCII (0x20..0x7e) and valid UTF-8 bytes (>= 0x80) */
+                putchar(c);
             }
         }
     }
@@ -314,6 +338,10 @@ static bool hpm_unlock_ace(AppleHPMLib **dev, uint32_t key) {
         return false;
     }
     usleep(500000);
+    if (g_cancelled) {
+        fprintf(stderr, "[VDM] Interrupted by signal during Ace unlock.\n");
+        return false;
+    }
     if (hpm_command(dev, 'LOCK', &key, sizeof(key)) != kIOReturnSuccess) {
         fprintf(stderr, "[ERROR] Failed to unlock HPM controller after reset.\n");
         return false;
@@ -349,7 +377,15 @@ static bool hpm_send_vdm(AppleHPMLib **dev, const uint32_t *words, size_t count,
      * Emit explicit [VDM_ACK] vs [VDM_NO_ACK] telemetry so the host app can distinguish
      * a confirmed peer ACK from an unacknowledged transmit (M3/M4 instant reboot OR wrong port/cable). */
     for (int attempt = 0; attempt < 15; ++attempt) {
+        if (g_cancelled) {
+            fprintf(stderr, "[VDM] Interrupted by signal while awaiting VDM ACK; cleaning up.\n");
+            return false;
+        }
         usleep(100000);
+        if (g_cancelled) {
+            fprintf(stderr, "[VDM] Interrupted by signal while awaiting VDM ACK; cleaning up.\n");
+            return false;
+        }
         uint8_t rx[64];
         if (hpm_read_reg(dev, 0x4d, rx, sizeof(rx), &rlen) == kIOReturnSuccess && rx[0] != rxSeqBefore) {
             uint32_t replyHdr = 0;
@@ -400,7 +436,9 @@ static io_service_t find_hpm_service_for_rid(int targetRID, char *outClass, size
     return matched;
 }
 
-static int cmd_send_action(const char *action, int targetRID) {
+static int cmd_send_action(const char *action, int targetRID, bool keepDBMa) {
+    install_signal_handlers();
+
     if (!is_apple_silicon_host()) {
         fprintf(stderr, "[ERROR] Native USB-PD VDM DFU requires an Apple Silicon (M1–M4) Host Mac. Intel Host Macs do not expose AppleHPMARM USB-PD controllers.\n");
         return 2;
@@ -434,7 +472,7 @@ static int cmd_send_action(const char *action, int targetRID) {
     AppleHPMLib **device = NULL;
     SInt32 score = 0;
     int exitCode = 1;
-    bool enteredDBMaByUs = false;
+    bool touchedDBMa = false;
 
     IOReturn kr = IOCreatePlugInInterfaceForService(
         service,
@@ -464,7 +502,14 @@ static int cmd_send_action(const char *action, int targetRID) {
     /* Check register 0x3f (Power Status) to verify a USB-C peer is physically attached on this RID */
     uint8_t pwr[64];
     uint64_t rlen = 0;
-    if (hpm_read_reg(device, 0x3f, pwr, sizeof(pwr), &rlen) == kIOReturnSuccess) {
+    IOReturn pwrRet = hpm_read_reg(device, 0x3f, pwr, sizeof(pwr), &rlen);
+    if (pwrRet != kIOReturnSuccess || rlen < 1) {
+        fprintf(stderr, "[ERROR] Failed to read Port RID %d Power Status register 0x3f (IOReturn=0x%08x, len=%llu).\n",
+                targetRID, (unsigned int)pwrRet, (unsigned long long)rlen);
+        exitCode = 5;
+        goto cleanup;
+    }
+    {
         bool connected = (pwr[0] & 0x01u) != 0;
         const char *role = (pwr[0] & 0x02u) ? "Source" : "Sink";
         printf("[VDM] Port RID %d Power Status: %s (%s)\n", targetRID, connected ? "Connected" : "Disconnected", role);
@@ -484,7 +529,7 @@ static int cmd_send_action(const char *action, int targetRID) {
 
     if (strncmp(mode, "DBMa", 4) != 0) {
         if (!hpm_unlock_ace(device, unlockKey)) {
-            exitCode = 7;
+            exitCode = g_cancelled ? 130 : 7;
             goto cleanup;
         }
 
@@ -497,12 +542,27 @@ static int cmd_send_action(const char *action, int targetRID) {
             exitCode = 8;
             goto cleanup;
         }
-        enteredDBMaByUs = true;
+        touchedDBMa = true;
         usleep(100000);
+        if (g_cancelled) {
+            fprintf(stderr, "[VDM] Interrupted by signal after entering DBMa mode; cleaning up.\n");
+            exitCode = 130;
+            goto cleanup;
+        }
         if (hpm_read_mode(device, mode)) {
             printf("[VDM] Active controller mode: %s\n", mode);
             fflush(stdout);
         }
+    } else {
+        /* Ace controller was already in DBMa (e.g. from a prior interrupted run).
+         * Always exit DBMa in cleanup unless --keep-dbma was explicitly requested. */
+        touchedDBMa = true;
+    }
+
+    if (g_cancelled) {
+        fprintf(stderr, "[VDM] Interrupted by signal before sending VDM; cleaning up.\n");
+        exitCode = 130;
+        goto cleanup;
     }
 
     if (strcmp(action, "dfu") == 0) {
@@ -511,7 +571,7 @@ static int cmd_send_action(const char *action, int targetRID) {
         printf("[VDM] Sending Apple USB-PD DFU trigger to target Mac...\n");
         fflush(stdout);
         if (!hpm_send_vdm(device, dfuVDM, 3, &acked)) {
-            exitCode = 9;
+            exitCode = g_cancelled ? 130 : 9;
             goto cleanup;
         }
         if (acked) {
@@ -526,7 +586,7 @@ static int cmd_send_action(const char *action, int targetRID) {
         printf("[VDM] Sending Apple USB-PD Reboot trigger to target Mac...\n");
         fflush(stdout);
         if (!hpm_send_vdm(device, rebootVDM, 3, &acked)) {
-            exitCode = 9;
+            exitCode = g_cancelled ? 130 : 9;
             goto cleanup;
         }
         if (acked) {
@@ -541,11 +601,14 @@ static int cmd_send_action(const char *action, int targetRID) {
     }
 
 cleanup:
-    if (enteredDBMaByUs && device) {
+    if (touchedDBMa && !keepDBMa && device) {
         uint8_t disableFlag = 0x00;
         printf("[VDM] Exiting DBMa mode cleanly...\n");
         fflush(stdout);
-        (void)hpm_command(device, 'DBMa', &disableFlag, 1);
+        IOReturn exitRet = hpm_command(device, 'DBMa', &disableFlag, 1);
+        if (exitRet != kIOReturnSuccess) {
+            fprintf(stderr, "[WARN] Failed exiting DBMa mode (IOReturn=0x%08x).\n", (unsigned int)exitRet);
+        }
     }
     if (device) {
         (*device)->Release(device);
@@ -560,8 +623,8 @@ static void print_usage(void) {
     fprintf(stderr,
         "Usage:\n"
         "  yes-vdm-helper list\n"
-        "  yes-vdm-helper dfu [--rid <N>]\n"
-        "  yes-vdm-helper reboot [--rid <N>]\n"
+        "  yes-vdm-helper dfu [--rid <N>] [--keep-dbma]\n"
+        "  yes-vdm-helper reboot [--rid <N>] [--keep-dbma]\n"
     );
 }
 
@@ -572,12 +635,17 @@ int main(int argc, char **argv) {
     }
 
     const char *cmd = argv[1];
+    if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0) {
+        print_usage();
+        return 0;
+    }
     if (strcmp(cmd, "list") == 0) {
         return cmd_list();
     }
 
     if (strcmp(cmd, "dfu") == 0 || strcmp(cmd, "reboot") == 0) {
         int rid = 0;
+        bool keepDBMa = false;
         for (int i = 2; i < argc; ++i) {
             if (strcmp(argv[i], "--rid") == 0 && i + 1 < argc) {
                 char *endp = NULL;
@@ -587,13 +655,18 @@ int main(int argc, char **argv) {
                     return 64;
                 }
                 rid = (int)val;
+            } else if (strcmp(argv[i], "--keep-dbma") == 0) {
+                keepDBMa = true;
+            } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+                print_usage();
+                return 0;
             } else {
                 fprintf(stderr, "[ERROR] Unknown argument: %s\n", argv[i]);
                 print_usage();
                 return 64;
             }
         }
-        return cmd_send_action(cmd, rid);
+        return cmd_send_action(cmd, rid, keepDBMa);
     }
 
     print_usage();

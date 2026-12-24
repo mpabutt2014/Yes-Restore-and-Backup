@@ -159,6 +159,7 @@ nonisolated final class KnownHardwareCacheService: @unchecked Sendable {
     static let shared = KnownHardwareCacheService()
 
     private let lock = OSAllocatedUnfairLock(initialState: [KnownHardwareRecord]())
+    private let persistQueue = DispatchQueue(label: "com.yesrestorebackup.knownhardware.persist", qos: .utility)
     private let storageURL: URL
 
     init(storageURL: URL? = nil) {
@@ -182,11 +183,14 @@ nonisolated final class KnownHardwareCacheService: @unchecked Sendable {
         lock.withLock { $0 = decoded }
     }
 
-    private func persist(_ records: [KnownHardwareRecord]) {
-        let dir = storageURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(records) {
-            try? data.write(to: storageURL, options: .atomic)
+    private func persistLatest() {
+        persistQueue.sync {
+            let latest = lock.withLock { $0 }
+            let dir = storageURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if let data = try? JSONEncoder().encode(latest) {
+                try? data.write(to: storageURL, options: .atomic)
+            }
         }
     }
 
@@ -236,7 +240,7 @@ nonisolated final class KnownHardwareCacheService: @unchecked Sendable {
             updatedAt: Date()
         )
 
-        let snapshot: [KnownHardwareRecord] = lock.withLock { records in
+        lock.withLock { records in
             var next = records.filter { existing in
                 let sameSSD = cleanSSD != nil && Self.normalizeHardwareKey(existing.ssdHardwareSerial) == cleanSSD
                 let sameUID = cleanUID != nil && Self.normalizeHardwareKey(existing.thunderboltSwitchUID) == cleanUID
@@ -247,14 +251,15 @@ nonisolated final class KnownHardwareCacheService: @unchecked Sendable {
                 next = Array(next.prefix(500))
             }
             records = next
-            return next
         }
-        persist(snapshot)
+        persistLatest()
     }
 
     func clearAll() {
-        lock.withLock { $0.removeAll() }
-        try? FileManager.default.removeItem(at: storageURL)
+        persistQueue.sync {
+            lock.withLock { $0.removeAll() }
+            try? FileManager.default.removeItem(at: storageURL)
+        }
     }
 
     private static func normalizeHardwareKey(_ raw: String?) -> String? {
@@ -306,6 +311,7 @@ nonisolated final class IntelSerialModelDecoder: @unchecked Sendable {
     ]
 
     private let lock = OSAllocatedUnfairLock(initialState: [String: String]())
+    private let persistQueue = DispatchQueue(label: "com.yesrestorebackup.eeeedecoder.persist", qos: .utility)
     private let cacheURL: URL
 
     init(cacheURL: URL? = nil) {
@@ -329,11 +335,14 @@ nonisolated final class IntelSerialModelDecoder: @unchecked Sendable {
         lock.withLock { $0 = decoded }
     }
 
-    private func persistCache(_ map: [String: String]) {
-        let dir = cacheURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(map) {
-            try? data.write(to: cacheURL, options: .atomic)
+    private func persistLatestCache() {
+        persistQueue.sync {
+            let latest = lock.withLock { $0 }
+            let dir = cacheURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if let data = try? JSONEncoder().encode(latest) {
+                try? data.write(to: cacheURL, options: .atomic)
+            }
         }
     }
 
@@ -373,11 +382,10 @@ nonisolated final class IntelSerialModelDecoder: @unchecked Sendable {
               !DiskDiscoveryService.isAppleSiliconModelIdentifier(model) else {
             return
         }
-        let updated: [String: String] = lock.withLock { map in
+        lock.withLock { map in
             map[code] = model
-            return map
         }
-        persistCache(updated)
+        persistLatestCache()
     }
 
     /// Parses Apple's public `support-sp.apple.com/sp/product?cc=<last4>` XML response (`<configCode>...</configCode>`).
@@ -492,12 +500,16 @@ nonisolated enum TDMHardwareFingerprintEngine {
         }
 
         var current: io_registry_entry_t = mediaEntry
+        defer {
+            if current != IO_OBJECT_NULL {
+                IOObjectRelease(current)
+            }
+        }
         var hop = 0
 
-        while current != 0 && hop < 22 {
+        while current != IO_OBJECT_NULL && hop < 22 {
             let className = ioClassName(of: current)
             if hostRootStopClasses.contains(className) {
-                IOObjectRelease(current)
                 break
             }
 
@@ -513,7 +525,6 @@ nonisolated enum TDMHardwareFingerprintEngine {
                 || className == "AppleT6040USBXHCI"
                 || className.hasSuffix("USBXHCI")
             if isHostBusRoot {
-                IOObjectRelease(current)
                 break
             }
 
@@ -636,10 +647,11 @@ nonisolated enum TDMHardwareFingerprintEngine {
                 directIDs.insert(unique.model)
             }
 
-            var parent: io_registry_entry_t = 0
+            var parent: io_registry_entry_t = IO_OBJECT_NULL
             let kr = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent)
             IOObjectRelease(current)
-            if kr != KERN_SUCCESS || parent == 0 {
+            current = IO_OBJECT_NULL
+            if kr != KERN_SUCCESS || parent == IO_OBJECT_NULL {
                 break
             }
             current = parent
@@ -1025,9 +1037,9 @@ nonisolated enum TDMHardwareFingerprintEngine {
             // PCI IDs in IORegistry are little-endian 2- or 4-byte buffers
             let val: UInt32
             if data.count >= 4 {
-                val = data.withUnsafeBytes { $0.load(as: UInt32.self) }.littleEndian
+                val = data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }.littleEndian
             } else {
-                val = UInt32(data.withUnsafeBytes { $0.load(as: UInt16.self) }.littleEndian)
+                val = UInt32(data.withUnsafeBytes { $0.loadUnaligned(as: UInt16.self) }.littleEndian)
             }
             return String(format: "0x%04x", val & 0xFFFF)
         }

@@ -246,6 +246,7 @@ struct AppUpdaterView: View {
                         }
                     }
                     .labelsHidden()
+                    .accessibilityLabel("Auto-Check Schedule")
                     .frame(width: 180)
                     Spacer()
                 }

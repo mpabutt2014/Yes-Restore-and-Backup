@@ -13,16 +13,66 @@ private enum ModelRulesPlatformTab: String, CaseIterable, Identifiable {
     case appleSilicon = "Apple Silicon (M-Series)"
 
     var id: String { rawValue }
+
+    var draftKey: String {
+        switch self {
+        case .intel: return "Intel"
+        case .intelT2DFU: return "IntelT2DFU"
+        case .appleSilicon: return "AppleSilicon"
+        }
+    }
+
+    static func fromDraftKey(_ key: String) -> ModelRulesPlatformTab {
+        switch key {
+        case "IntelT2DFU", ModelRulesPlatformTab.intelT2DFU.rawValue:
+            return .intelT2DFU
+        case "AppleSilicon", ModelRulesPlatformTab.appleSilicon.rawValue:
+            return .appleSilicon
+        default:
+            return .intel
+        }
+    }
 }
 
 struct ModelRulesView: View {
     @Bindable var controller: AppController
-    @State private var selectedPlatform: ModelRulesPlatformTab = .intel
-    @State private var searchText = ""
-    @State private var selectedFamily = "All"
     @State private var cachedIntelFamilies: [String] = ["All"]
     @State private var cachedT2Families: [String] = ["All"]
     @State private var cachedMSeriesFamilies: [String] = ["All"]
+    @State private var showResetOverridesConfirm: Bool = false
+
+    private var selectedPlatform: ModelRulesPlatformTab {
+        ModelRulesPlatformTab.fromDraftKey(controller.modelRulesDraft.selectedPlatform)
+    }
+
+    private var platformBinding: Binding<ModelRulesPlatformTab> {
+        Binding(
+            get: { ModelRulesPlatformTab.fromDraftKey(controller.modelRulesDraft.selectedPlatform) },
+            set: { newTab in
+                if controller.modelRulesDraft.selectedPlatform != newTab.draftKey {
+                    controller.modelRulesDraft.selectedPlatform = newTab.draftKey
+                    controller.modelRulesDraft.selectedFamily = "All"
+                }
+            }
+        )
+    }
+
+    private var searchTextBinding: Binding<String> {
+        Binding(
+            get: { controller.modelRulesDraft.searchText },
+            set: { controller.modelRulesDraft.searchText = $0 }
+        )
+    }
+
+    private var selectedFamilyBinding: Binding<String> {
+        Binding(
+            get: { controller.modelRulesDraft.selectedFamily },
+            set: { controller.modelRulesDraft.selectedFamily = $0 }
+        )
+    }
+
+    private var searchText: String { controller.modelRulesDraft.searchText }
+    private var selectedFamily: String { controller.modelRulesDraft.selectedFamily }
 
     private var activeFamilies: [String] {
         switch selectedPlatform {
@@ -99,22 +149,19 @@ struct ModelRulesView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Picker("Architecture", selection: $selectedPlatform) {
+            Picker("Architecture", selection: platformBinding) {
                 Text("Intel Macs (\(controller.intelModels.count))").tag(ModelRulesPlatformTab.intel)
                 Text("Intel T2 DFU (\(controller.intelT2DFU.models.count))").tag(ModelRulesPlatformTab.intelT2DFU)
                 Text("Apple Silicon (\(controller.appleSilicon.models.count))").tag(ModelRulesPlatformTab.appleSilicon)
             }
             .pickerStyle(.segmented)
             .padding([.horizontal, .top], 20)
-            .onChange(of: selectedPlatform) { _, _ in
-                selectedFamily = "All"
-            }
 
             HStack(spacing: 10) {
-                TextField(searchPlaceholder, text: $searchText)
+                TextField(searchPlaceholder, text: searchTextBinding)
                     .textFieldStyle(.roundedBorder)
 
-                Picker("Family", selection: $selectedFamily) {
+                Picker("Family", selection: selectedFamilyBinding) {
                     ForEach(activeFamilies, id: \.self) { fam in
                         Text(fam).tag(fam)
                     }
@@ -128,8 +175,8 @@ struct ModelRulesView: View {
 
                 if hasActiveFilters {
                     Button("Clear") {
-                        searchText = ""
-                        selectedFamily = "All"
+                        controller.modelRulesDraft.searchText = ""
+                        controller.modelRulesDraft.selectedFamily = "All"
                     }
                     .controlSize(.small)
                 }
@@ -150,11 +197,7 @@ struct ModelRulesView: View {
             ToolbarItemGroup {
                 if selectedPlatform == .intel && !controller.modelOverrides.isEmpty {
                     Button {
-                        Task {
-                            for key in Array(controller.modelOverrides.keys) {
-                                await controller.setOverride(imageName: nil, forModelID: key)
-                            }
-                        }
+                        showResetOverridesConfirm = true
                     } label: {
                         Label("Reset Overrides (\(controller.modelOverrides.count))", systemImage: "arrow.uturn.backward")
                     }
@@ -171,8 +214,23 @@ struct ModelRulesView: View {
                 }
             }
         }
+        .alert("Reset All Model Overrides?", isPresented: $showResetOverridesConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Reset All (\(controller.modelOverrides.count))", role: .destructive) {
+                Task {
+                    for key in Array(controller.modelOverrides.keys) {
+                        await controller.setOverride(imageName: nil, forModelID: key)
+                    }
+                }
+            }
+        } message: {
+            Text("This will clear all \(controller.modelOverrides.count) custom Intel Mac model-to-image override(s) and revert every model to automatic latest-OS matching.")
+        }
         .onAppear {
             rebuildFamilyCaches()
+            if !activeFamilies.contains(controller.modelRulesDraft.selectedFamily) {
+                controller.modelRulesDraft.selectedFamily = "All"
+            }
         }
         .onChange(of: controller.intelModels.count) { _, _ in rebuildFamilyCaches() }
         .onChange(of: controller.intelT2DFU.models.count) { _, _ in rebuildFamilyCaches() }
@@ -207,8 +265,8 @@ struct ModelRulesView: View {
             Text("No \(selectedPlatform.rawValue) match your current search or family filter.")
         } actions: {
             Button("Clear Filters") {
-                searchText = ""
-                selectedFamily = "All"
+                controller.modelRulesDraft.searchText = ""
+                controller.modelRulesDraft.selectedFamily = "All"
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -301,6 +359,7 @@ struct ModelRulesView: View {
                     }
                     .menuStyle(.borderlessButton)
                     .frame(width: 72)
+                    .accessibilityLabel("Image override rule for \(model.modelIdentifier)")
                 }
                 .padding(.vertical, 4)
             }

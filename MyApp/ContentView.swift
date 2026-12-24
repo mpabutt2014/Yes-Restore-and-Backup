@@ -10,8 +10,9 @@ import SwiftUI
 
 struct ContentView: View {
     @Bindable var controller: AppController
-    @State private var showLogoutConfirmWithActiveOps: Bool = false
     @State private var showChangeOwnPasswordSheet: Bool = false
+
+    private static let lowFreeSpaceThresholdBytes: Int64 = 25_000_000_000 // 25 GB
 
     var body: some View {
         Group {
@@ -103,7 +104,10 @@ struct ContentView: View {
                             RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
                                 .fill(Color.orange.opacity(0.12))
                         )
+                        .accessibilityLabel("\(max(1, controller.totalRunningOperationsCount)) active operations running")
                     }
+
+                    sidebarBenchHealthStrip
 
                     if let user = controller.auth.currentUser {
                         VStack(alignment: .leading, spacing: 6) {
@@ -142,11 +146,7 @@ struct ContentView: View {
                                 .accessibilityLabel("Change my password")
 
                                 Button {
-                                    if controller.hasAnyActiveOperation {
-                                        showLogoutConfirmWithActiveOps = true
-                                    } else {
-                                        controller.logoutCurrentUser()
-                                    }
+                                    controller.requestSignOut()
                                 } label: {
                                     Label("Log Out", systemImage: "rectangle.portrait.and.arrow.right")
                                         .font(.caption2.weight(.semibold))
@@ -155,7 +155,7 @@ struct ContentView: View {
                                 .buttonStyle(.bordered)
                                 .tint(.secondary)
                                 .controlSize(.small)
-                                .help("Log out / Switch user")
+                                .help("Log out / Switch user (⌘⇧L)")
                                 .accessibilityLabel("Log out")
                             }
                         }
@@ -294,13 +294,168 @@ struct ContentView: View {
         .sheet(isPresented: $controller.isBarcodeScannerPresented) {
             BarcodeSerialScannerSheet(controller: controller)
         }
-        .alert("Log Out While Operations Are Running?", isPresented: $showLogoutConfirmWithActiveOps) {
+        .alert("Log Out While Operations Are Running?", isPresented: $controller.showLogoutConfirmWithActiveOps) {
             Button("Stay Signed In", role: .cancel) {}
             Button("Log Out (Keep Running)") {
                 controller.logoutCurrentUser()
             }
         } message: {
             Text("\(max(1, controller.totalRunningOperationsCount)) active operation(s) will continue running safely in the background while the app returns to the sign-in screen.")
+        }
+    }
+
+    // MARK: - Sidebar Footer Bench Health Strip
+
+    private var sidebarBenchHealthStrip: some View {
+        let driveBytes: Int64? = {
+            if let b = controller.storageBreakdown, b.isMounted {
+                return b.availableBytes
+            }
+            if controller.activeWorkspaceMode == .hostMac, let h = controller.hostWorkspaceStatus {
+                return h.availableBytes
+            }
+            return nil
+        }()
+        let driveLabel: String = {
+            guard let bytes = driveBytes else { return "Drive Off" }
+            return ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+        }()
+        let driveHealthy = (driveBytes ?? 0) >= Self.lowFreeSpaceThresholdBytes
+        let driveTooltip: String = {
+            guard let bytes = driveBytes else {
+                return "Active workspace drive is not mounted (\(controller.activeDrivePath))."
+            }
+            let formatted = ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+            return driveHealthy
+                ? "Active workspace free space: \(formatted)"
+                : "Low workspace free space: \(formatted) (< 25 GB recommended)"
+        }()
+
+        let zpActive = controller.isZeroPromptAccessActive
+        let zpTooltip = zpActive
+            ? "Zero-Prompt Root active — restores & backups run without password prompts."
+            : "Zero-Prompt Root not active — password prompt required for privileged operations."
+
+        let fdaItem = controller.managedPermissions.first(where: { $0.id == .fullDiskAccess })
+        let fdaGranted = fdaItem?.state == .granted
+        let signerUpdateProof = controller.benchSigningStatus?.isFDAUpdateProof ?? false
+        let fdaChecked = fdaItem != nil
+        let fdaColor: Color = !fdaChecked ? .secondary : ((fdaGranted && signerUpdateProof) ? .green : .orange)
+        let fdaLabel: String = !fdaChecked ? "FDA …" : (fdaGranted ? (signerUpdateProof ? "FDA+Sign" : "FDA AdHoc") : "FDA Need")
+        let fdaTooltip: String = {
+            if !fdaChecked { return "Checking Full Disk Access & Bench Signer…" }
+            if fdaGranted && signerUpdateProof { return "Full Disk Access granted & Persistent Bench Signer active." }
+            if fdaGranted { return "Full Disk Access granted, but app uses an ad-hoc signature (Bench Signer recommended)." }
+            return "Full Disk Access action required for complete disk & OOBE operations."
+        }()
+
+        let cacheStatus = controller.appleSilicon.contentCacheStatus
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                Text("BENCH HEALTH")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 2)
+                if controller.auth.isAdmin {
+                    Button {
+                        Task { await controller.refreshAll() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(controller.isRefreshingDisks)
+                    .help("Refresh bench health status")
+                    .accessibilityLabel("Refresh bench health status")
+                }
+            }
+
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 5), GridItem(.flexible(), spacing: 5)], spacing: 5) {
+                healthChip(
+                    label: driveLabel,
+                    dotColor: driveHealthy ? .green : .orange,
+                    tooltip: driveTooltip,
+                    destination: .dashboard
+                )
+                healthChip(
+                    label: zpActive ? "Root: Auto" : "Root: Ask",
+                    dotColor: zpActive ? .green : .orange,
+                    tooltip: zpTooltip,
+                    destination: .permissions
+                )
+                healthChip(
+                    label: fdaLabel,
+                    dotColor: fdaColor,
+                    tooltip: fdaTooltip,
+                    destination: .permissions
+                )
+                if let cache = cacheStatus {
+                    let cacheHasError = (cache.activated && !cache.active) || (cache.registrationError != nil && !cache.registrationError!.isEmpty)
+                    let cacheColor: Color = cache.active ? .green : (cacheHasError ? .orange : .secondary)
+                    let cacheLabel = cache.active ? "Cache: ON" : (cacheHasError ? "Cache: Fix" : "Cache: Off")
+                    let cacheTip = cache.active
+                        ? "Apple Content Cache active (\(cache.formattedCacheUsed) cached)."
+                        : (cacheHasError ? "Apple Content Cache enabled with registration warning." : "Apple Content Cache is currently off.")
+                    healthChip(
+                        label: cacheLabel,
+                        dotColor: cacheColor,
+                        tooltip: cacheTip,
+                        destination: .appleSilicon
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                .fill(Color.primary.opacity(0.04))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                .stroke(Color.primary.opacity(0.07), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func healthChip(
+        label: String,
+        dotColor: Color,
+        tooltip: String,
+        destination: AppSection
+    ) -> some View {
+        let canOpen = controller.auth.isAdmin && controller.auth.canAccess(destination)
+        let chipBody = HStack(spacing: 4) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6, height: 6)
+            Text(label)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .background(dotColor.opacity(0.10))
+        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+
+        if canOpen {
+            Button {
+                controller.selectedSection = destination
+            } label: {
+                chipBody
+            }
+            .buttonStyle(.plain)
+            .help(tooltip)
+            .accessibilityLabel("\(label). \(tooltip)")
+        } else {
+            chipBody
+                .help(tooltip)
+                .accessibilityLabel("\(label). \(tooltip)")
         }
     }
 
@@ -383,7 +538,7 @@ struct ContentView: View {
 }
 
 /// Fast USB barcode / QR serial scanner sheet (⌘B) that normalizes Apple box barcode prefixes
-/// (e.g. `SC02...` -> `C02...`) and routes the serial into Target Disk Restore or Audit History.
+/// (e.g. `SC02...` -> `C02...`) and routes the serial cleanly via `pendingBarcodeDispatch`.
 private struct BarcodeSerialScannerSheet: View {
     @Bindable var controller: AppController
     @Environment(\.dismiss) private var dismiss
@@ -397,6 +552,17 @@ private struct BarcodeSerialScannerSheet: View {
 
     private var isPlausible: Bool {
         SerialBarcodeNormalizer.isPlausibleAppleSerial(rawInput)
+    }
+
+    private var defaultTargetSection: AppSection {
+        switch controller.selectedSection {
+        case .auditHistory where controller.auth.isAdmin:
+            return .auditHistory
+        case .tdmRestore, .appleSilicon, .intelT2DFU:
+            return controller.selectedSection
+        default:
+            return .tdmRestore
+        }
     }
 
     var body: some View {
@@ -418,6 +584,7 @@ private struct BarcodeSerialScannerSheet: View {
                 .textFieldStyle(.roundedBorder)
                 .font(.system(.title3, design: .monospaced))
                 .focused($isInputFocused)
+                .accessibilityLabel("Mac serial barcode input")
                 .onSubmit {
                     submitScan()
                 }
@@ -442,9 +609,8 @@ private struct BarcodeSerialScannerSheet: View {
             HStack {
                 if controller.auth.isAdmin {
                     Button {
-                        let sn = controller.applyScannedSerial(rawInput)
+                        let sn = controller.applyScannedSerial(rawInput, targetSection: .auditHistory)
                         if !sn.isEmpty {
-                            controller.selectedSection = .auditHistory
                             dismiss()
                         }
                     } label: {
@@ -456,6 +622,8 @@ private struct BarcodeSerialScannerSheet: View {
                 Spacer()
 
                 Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+
                 Button("Apply Serial") {
                     submitScan()
                 }
@@ -472,11 +640,8 @@ private struct BarcodeSerialScannerSheet: View {
     }
 
     private func submitScan() {
-        let sn = controller.applyScannedSerial(rawInput)
+        let sn = controller.applyScannedSerial(rawInput, targetSection: defaultTargetSection)
         guard !sn.isEmpty else { return }
-        if controller.selectedSection != .auditHistory && controller.selectedSection != .tdmRestore {
-            controller.selectedSection = .tdmRestore
-        }
         dismiss()
     }
 }

@@ -52,25 +52,55 @@ private enum BackupAlert: Identifiable {
 struct BackupAndImagesView: View {
     @Bindable var controller: AppController
 
-    // Multi-volume parallel backup capture state
-    @State private var selectedSourceVolumeIDs: Set<String> = []
-    @State private var backupFileName: String = "Intel_macOS_Backup.dmg"
-    @State private var cleanOOBEInImage: Bool = true
+    // Transient UI-only state (persistent draft state lives in controller.backupDraft)
     @State private var isDropTargeted: Bool = false
-
-    // Master Downloader state ("Hello"-Screen Golden Master DMGs)
-    @State private var selectedMasterFeedIDs: Set<String> = []
-    @State private var directMasterURL: String = ""
-    @State private var directMasterFileName: String = ""
-    @State private var directMasterSHA: String = ""
-
-    // Local Installers & USB Builder state
     @State private var isInstallerDropTargeted: Bool = false
     @State private var showMasterWorkflowGuide: Bool = false
-    @State private var librarySearchText: String = ""
     @State private var showBackupPipelineSteps: Bool = false
     @State private var showDirectMasterURL: Bool = false
     @State private var consoleExpandTick: Int = 0
+
+    private var backupFileNameBinding: Binding<String> {
+        Binding(
+            get: { controller.backupDraft.backupFileName },
+            set: { controller.backupDraft.backupFileName = $0 }
+        )
+    }
+
+    private var cleanOOBEInImageBinding: Binding<Bool> {
+        Binding(
+            get: { controller.backupDraft.cleanOOBEInImage },
+            set: { controller.backupDraft.cleanOOBEInImage = $0 }
+        )
+    }
+
+    private var directMasterURLBinding: Binding<String> {
+        Binding(
+            get: { controller.backupDraft.directMasterURL },
+            set: { controller.backupDraft.directMasterURL = $0 }
+        )
+    }
+
+    private var directMasterFileNameBinding: Binding<String> {
+        Binding(
+            get: { controller.backupDraft.directMasterFileName },
+            set: { controller.backupDraft.directMasterFileName = $0 }
+        )
+    }
+
+    private var directMasterSHA256Binding: Binding<String> {
+        Binding(
+            get: { controller.backupDraft.directMasterSHA256 },
+            set: { controller.backupDraft.directMasterSHA256 = $0 }
+        )
+    }
+
+    private var librarySearchTextBinding: Binding<String> {
+        Binding(
+            get: { controller.backupDraft.librarySearchText },
+            set: { controller.backupDraft.librarySearchText = $0 }
+        )
+    }
 
     // Consolidated modal & alert state
     @State private var activeSheet: BackupSheet?
@@ -84,7 +114,7 @@ struct BackupAndImagesView: View {
 
     private var selectedSourceVolumes: [MountedVolumeInfo] {
         controller.mountedIntelSourceVolumes.filter {
-            selectedSourceVolumeIDs.contains($0.id)
+            controller.backupDraft.selectedSourceVolumeIDs.contains($0.id)
             && $0.isIntelSystemVolume
             && !controller.runningBackupVolumeIDs.contains($0.id)
         }
@@ -92,7 +122,7 @@ struct BackupAndImagesView: View {
 
     private var selectedMasterFeedItems: [MasterImageFeedItem] {
         controller.masterFeedItems.filter {
-            selectedMasterFeedIDs.contains($0.id)
+            controller.backupDraft.selectedMasterFeedIDs.contains($0.id)
             && !controller.runningMasterDownloadIDs.contains($0.id)
         }
     }
@@ -118,14 +148,14 @@ struct BackupAndImagesView: View {
     }
 
     private var isCustomBackupFilenameValid: Bool {
-        let trimmed = backupFileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = controller.backupDraft.backupFileName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         return !trimmed.contains("/") && !trimmed.contains(":") && !trimmed.contains("..") && !trimmed.hasPrefix(".")
     }
 
     private var directMasterDerivedID: String {
-        let cleanedName = directMasterFileName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedURL = directMasterURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedName = controller.backupDraft.directMasterFileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedURL = controller.backupDraft.directMasterURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawDerived: String
         if !cleanedName.isEmpty {
             rawDerived = cleanedName
@@ -140,7 +170,7 @@ struct BackupAndImagesView: View {
     }
 
     private var filteredImages: [OSImageItem] {
-        let q = librarySearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = controller.backupDraft.librarySearchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return controller.images }
         return controller.images.filter {
             $0.fileName.localizedCaseInsensitiveContains(q)
@@ -167,12 +197,12 @@ struct BackupAndImagesView: View {
     }
 
     private func autoSelectSingleIntelVolumeIfNeeded() {
-        guard selectedSourceVolumeIDs.isEmpty, eligibleIdleIntelVolumes.count == 1,
+        guard controller.backupDraft.selectedSourceVolumeIDs.isEmpty, eligibleIdleIntelVolumes.count == 1,
               let only = eligibleIdleIntelVolumes.first else { return }
-        selectedSourceVolumeIDs = [only.id]
+        controller.backupDraft.selectedSourceVolumeIDs = [only.id]
         if let ver = only.detectedOSVersion {
             let major = ver.split(separator: ".").first.map(String.init) ?? "macOS"
-            backupFileName = "Intel_macOS_\(major)_\(ver).dmg"
+            controller.backupDraft.backupFileName = "Intel_macOS_\(major)_\(ver).dmg"
         }
     }
 
@@ -264,17 +294,25 @@ struct BackupAndImagesView: View {
                     await controller.refreshMasterFeed()
                 }
             } else if controller.selectedBackupTab == .capture {
+                if controller.backupDraft.backupFileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    controller.backupDraft.backupFileName = "Intel_macOS_Backup.dmg"
+                }
                 autoSelectSingleIntelVolumeIfNeeded()
             }
         }
+        .onAppear {
+            if controller.backupDraft.backupFileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                controller.backupDraft.backupFileName = "Intel_macOS_Backup.dmg"
+            }
+        }
         .onChange(of: controller.mountedIntelSourceVolumes.map(\.id)) { _, validIDs in
-            selectedSourceVolumeIDs.formIntersection(Set(validIDs))
+            controller.backupDraft.selectedSourceVolumeIDs.formIntersection(Set(validIDs))
             if controller.selectedBackupTab == .capture {
                 autoSelectSingleIntelVolumeIfNeeded()
             }
         }
         .onChange(of: controller.masterFeedItems.map(\.id)) { _, validIDs in
-            selectedMasterFeedIDs.formIntersection(Set(validIDs))
+            controller.backupDraft.selectedMasterFeedIDs.formIntersection(Set(validIDs))
         }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -319,9 +357,9 @@ struct BackupAndImagesView: View {
                 Button("Cancel", role: .cancel) { activeAlert = nil }
                 Button("Overwrite & Capture", role: .destructive) {
                     let fmt = controller.defaultFormat
-                    let cleanOOBE = cleanOOBEInImage
+                    let cleanOOBE = controller.backupDraft.cleanOOBEInImage
                     activeAlert = nil
-                    selectedSourceVolumeIDs.removeAll()
+                    controller.backupDraft.selectedSourceVolumeIDs.removeAll()
                     Task {
                         await controller.runParallelBackupCaptures(
                             volumes: targets,
@@ -446,16 +484,17 @@ struct BackupAndImagesView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
-                    TextField("Filter \(controller.images.count) .dmg images by filename, macOS version, or format…", text: $librarySearchText)
+                    TextField("Filter \(controller.images.count) .dmg images by filename, macOS version, or format…", text: librarySearchTextBinding)
                         .textFieldStyle(.plain)
-                    if !librarySearchText.isEmpty {
+                    if !controller.backupDraft.librarySearchText.isEmpty {
                         Button {
-                            librarySearchText = ""
+                            controller.backupDraft.librarySearchText = ""
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Clear image library search")
                     }
                 }
                 .padding(.horizontal, 10)
@@ -476,9 +515,9 @@ struct BackupAndImagesView: View {
                     ContentUnavailableView {
                         Label("No Matching .dmg Images", systemImage: "magnifyingglass")
                     } description: {
-                        Text("No images match '\(librarySearchText)'.")
+                        Text("No images match '\(controller.backupDraft.librarySearchText)'.")
                     } actions: {
-                        Button("Clear Search") { librarySearchText = "" }
+                        Button("Clear Search") { controller.backupDraft.librarySearchText = "" }
                     }
                     .frame(minHeight: 120)
                 } else {
@@ -572,6 +611,7 @@ struct BackupAndImagesView: View {
                             .menuStyle(.borderlessButton)
                             .frame(width: 24)
                             .help(isUsedByActiveRestore ? "In use by active TDM restore — Rename, Re-compress, and Delete are locked until restore finishes." : "Image actions")
+                            .accessibilityLabel("Actions for \(img.fileName)")
                         }
                         .padding(10)
                         .background(.quaternary.opacity(0.35))
@@ -630,13 +670,13 @@ struct BackupAndImagesView: View {
                         Spacer()
                         if eligibleIdleIntelVolumes.count > 1 {
                             Button("Select All Intel (\(eligibleIdleIntelVolumes.count))") {
-                                selectedSourceVolumeIDs = Set(eligibleIdleIntelVolumes.map(\.id))
+                                controller.backupDraft.selectedSourceVolumeIDs = Set(eligibleIdleIntelVolumes.map(\.id))
                             }
                             .controlSize(.small)
                         }
-                        if !selectedSourceVolumeIDs.isEmpty {
+                        if !controller.backupDraft.selectedSourceVolumeIDs.isEmpty {
                             Button("Clear") {
-                                selectedSourceVolumeIDs.removeAll()
+                                controller.backupDraft.selectedSourceVolumeIDs.removeAll()
                             }
                             .controlSize(.small)
                         }
@@ -651,19 +691,19 @@ struct BackupAndImagesView: View {
                     } else {
                         ForEach(controller.mountedIntelSourceVolumes) { vol in
                             let isBusy = controller.runningBackupVolumeIDs.contains(vol.id)
-                            let isSelected = selectedSourceVolumeIDs.contains(vol.id)
+                            let isSelected = controller.backupDraft.selectedSourceVolumeIDs.contains(vol.id)
                             let canSelect = vol.isIntelSystemVolume && !isBusy
 
                             HStack(spacing: 10) {
                                 Button {
                                     guard canSelect else { return }
                                     if isSelected {
-                                        selectedSourceVolumeIDs.remove(vol.id)
+                                        controller.backupDraft.selectedSourceVolumeIDs.remove(vol.id)
                                     } else {
-                                        selectedSourceVolumeIDs.insert(vol.id)
-                                        if selectedSourceVolumeIDs.count == 1, let ver = vol.detectedOSVersion {
+                                        controller.backupDraft.selectedSourceVolumeIDs.insert(vol.id)
+                                        if controller.backupDraft.selectedSourceVolumeIDs.count == 1, let ver = vol.detectedOSVersion {
                                             let major = ver.split(separator: ".").first.map(String.init) ?? "macOS"
-                                            backupFileName = "Intel_macOS_\(major)_\(ver).dmg"
+                                            controller.backupDraft.backupFileName = "Intel_macOS_\(major)_\(ver).dmg"
                                         }
                                     }
                                 } label: {
@@ -730,10 +770,10 @@ struct BackupAndImagesView: View {
                         HStack {
                             Text("Filename:")
                                 .frame(width: 90, alignment: .trailing)
-                            TextField("e.g. Sequoia_15.3.dmg", text: $backupFileName)
+                            TextField("e.g. Sequoia_15.3.dmg", text: backupFileNameBinding)
                                 .textFieldStyle(.roundedBorder)
                         }
-                        if !backupFileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isCustomBackupFilenameValid {
+                        if !controller.backupDraft.backupFileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isCustomBackupFilenameValid {
                             Text("Filename cannot contain '/', ':', '..', or start with a dot.")
                                 .font(.caption)
                                 .foregroundStyle(.red)
@@ -758,13 +798,14 @@ struct BackupAndImagesView: View {
                             }
                         }
                         .labelsHidden()
+                        .accessibilityLabel("DMG compression format")
                     }
                     HStack {
                         Text("Destination:")
                             .frame(width: 90, alignment: .trailing)
                         Text(selectedSourceVolumes.count > 1
                              ? "\(controller.activeDrivePath)/imgs/ (\(selectedSourceVolumes.count) images)"
-                             : "\(controller.activeDrivePath)/imgs/\(backupFileName)")
+                             : "\(controller.activeDrivePath)/imgs/\(controller.backupDraft.backupFileName)")
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -772,7 +813,7 @@ struct BackupAndImagesView: View {
 
                     Divider()
 
-                    Toggle(isOn: $cleanOOBEInImage) {
+                    Toggle(isOn: cleanOOBEInImageBinding) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Ensure Clean 'Hello' Screen (OOBE) Inside Captured Image Only")
                                 .font(.subheadline.weight(.medium))
@@ -823,7 +864,7 @@ struct BackupAndImagesView: View {
     private func triggerBackupWithOverwriteCheck() {
         let targets = selectedSourceVolumes
         guard !targets.isEmpty else { return }
-        let customName = targets.count == 1 ? backupFileName.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        let customName = targets.count == 1 ? controller.backupDraft.backupFileName.trimmingCharacters(in: .whitespacesAndNewlines) : nil
 
         var plannedNames: [String] = []
         var usedLower: Set<String> = []
@@ -858,8 +899,8 @@ struct BackupAndImagesView: View {
         }
 
         let fmt = controller.defaultFormat
-        let cleanOOBE = cleanOOBEInImage
-        selectedSourceVolumeIDs.removeAll()
+        let cleanOOBE = controller.backupDraft.cleanOOBEInImage
+        controller.backupDraft.selectedSourceVolumeIDs.removeAll()
         Task {
             await controller.runParallelBackupCaptures(
                 volumes: targets,
@@ -961,11 +1002,11 @@ struct BackupAndImagesView: View {
                             Text("\(selectedMasterFeedItems.count) Master .dmg image(s) selected for parallel resumable download")
                                 .font(.subheadline.bold())
                             Spacer()
-                            Button("Clear") { selectedMasterFeedIDs.removeAll() }
+                            Button("Clear") { controller.backupDraft.selectedMasterFeedIDs.removeAll() }
                                 .controlSize(.small)
                             Button {
                                 let batch = selectedMasterFeedItems
-                                selectedMasterFeedIDs.removeAll()
+                                controller.backupDraft.selectedMasterFeedIDs.removeAll()
                                 Task { await controller.downloadMasterImages(batch) }
                             } label: {
                                 Label(
@@ -1001,7 +1042,7 @@ struct BackupAndImagesView: View {
                         VStack(spacing: 8) {
                             ForEach(controller.masterFeedItems) { item in
                                 let isBusy = controller.runningMasterDownloadIDs.contains(item.id)
-                                let isSelected = selectedMasterFeedIDs.contains(item.id)
+                                let isSelected = controller.backupDraft.selectedMasterFeedIDs.contains(item.id)
                                 let isOnDrive = existingNamesLower.contains(item.fileName.lowercased())
                                 let modelCount = controller.intelModels.filter { $0.latestOSMajor == item.osMajor }.count
 
@@ -1009,9 +1050,9 @@ struct BackupAndImagesView: View {
                                     Button {
                                         guard !isBusy else { return }
                                         if isSelected {
-                                            selectedMasterFeedIDs.remove(item.id)
+                                            controller.backupDraft.selectedMasterFeedIDs.remove(item.id)
                                         } else {
-                                            selectedMasterFeedIDs.insert(item.id)
+                                            controller.backupDraft.selectedMasterFeedIDs.insert(item.id)
                                         }
                                     } label: {
                                         Image(systemName: isBusy
@@ -1021,6 +1062,7 @@ struct BackupAndImagesView: View {
                                     }
                                     .buttonStyle(.plain)
                                     .disabled(isBusy)
+                                    .accessibilityLabel(isSelected ? "Deselect \(item.displayLabel)" : "Select \(item.displayLabel)")
 
                                     Image(systemName: isOnDrive ? "checkmark.seal.fill" : "externaldrive.badge.icloud")
                                         .font(.title3)
@@ -1082,28 +1124,28 @@ struct BackupAndImagesView: View {
                         HStack {
                             Text("Master URL:")
                                 .frame(width: 90, alignment: .trailing)
-                            TextField("https://.../Sequoia_15_Intel_Hello.dmg  or  /Volumes/Share/Master.dmg", text: $directMasterURL)
+                            TextField("https://.../Sequoia_15_Intel_Hello.dmg  or  /Volumes/Share/Master.dmg", text: directMasterURLBinding)
                                 .textFieldStyle(.roundedBorder)
                         }
                         HStack {
                             Text("Filename:")
                                 .frame(width: 90, alignment: .trailing)
-                            TextField("Optional custom filename (auto-detected from URL)", text: $directMasterFileName)
+                            TextField("Optional custom filename (auto-detected from URL)", text: directMasterFileNameBinding)
                                 .textFieldStyle(.roundedBorder)
                         }
                         HStack {
                             Text("SHA-256:")
                                 .frame(width: 90, alignment: .trailing)
-                            TextField("Optional SHA-256 hex checksum for strict verification", text: $directMasterSHA)
+                            TextField("Optional SHA-256 hex checksum for strict verification", text: directMasterSHA256Binding)
                                 .textFieldStyle(.roundedBorder)
                         }
                         HStack {
                             Spacer()
                             let isDirectBusy = controller.runningMasterDownloadIDs.contains(directMasterDerivedID)
                             Button {
-                                let url = directMasterURL
-                                let name = directMasterFileName
-                                let sha = directMasterSHA
+                                let url = controller.backupDraft.directMasterURL
+                                let name = controller.backupDraft.directMasterFileName
+                                let sha = controller.backupDraft.directMasterSHA256
                                 Task {
                                     await controller.downloadDirectMasterURL(
                                         urlString: url,
@@ -1122,7 +1164,7 @@ struct BackupAndImagesView: View {
                             .buttonStyle(.borderedProminent)
                             .disabled(
                                 isDirectBusy
-                                || directMasterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || controller.backupDraft.directMasterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                 || (!controller.dryRunMode && !controller.downloadSpaceReport(count: 1).hasEnoughSpace)
                             )
                         }
@@ -1139,18 +1181,9 @@ struct BackupAndImagesView: View {
 
     // MARK: - Tab 4: Local & Apple Installers & Bootable USB Builder
 
-    private var applicationsFreeBytes: Int64 {
-        let url = URL(fileURLWithPath: "/Applications", isDirectory: true)
-        if let vals = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
-            if let imp = vals.volumeAvailableCapacityForImportantUsage, imp > 0 { return imp }
-            if let cap = vals.volumeAvailableCapacity, cap > 0 { return Int64(cap) }
-        }
-        return Int64.max
-    }
-
     private var installerBuilderSection: some View {
-        let appsFree = applicationsFreeBytes
-        let lowAppsSpace = appsFree < 20_000_000_000
+        let appsFree = controller.applicationsFreeBytes
+        let lowAppsSpace = appsFree > 0 && appsFree < 20_000_000_000
         return VStack(alignment: .leading, spacing: 14) {
             // Collapsible 3-Step Golden Master Quick Guide
             GroupBox {
@@ -1316,6 +1349,7 @@ struct BackupAndImagesView: View {
                                     }
                                     .buttonStyle(.borderless)
                                     .help("Remove from list (does not delete file on disk).")
+                                    .accessibilityLabel("Remove \(item.title) from list")
                                 }
                             } else {
                                 Button {
@@ -1676,11 +1710,13 @@ private struct RenameImageSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
                 Button("Rename") {
                     onConfirm(normalizedName)
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(!canRename)
             }
         }
@@ -1774,6 +1810,7 @@ private struct BootableUSBSheet: View {
                 }
                 Spacer()
                 Button("Close") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
             }
 
             Divider()
@@ -2070,6 +2107,7 @@ private struct InstallOSToDiskSheet: View {
                 }
                 Spacer()
                 Button("Close") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
             }
 
             Divider()
@@ -2358,11 +2396,13 @@ private struct ExportMasterFeedSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
                 Button("Export images.json…") {
                     onExport(baseURL)
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(18)

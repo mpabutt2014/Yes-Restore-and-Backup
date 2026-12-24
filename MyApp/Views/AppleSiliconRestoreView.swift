@@ -16,27 +16,48 @@ struct AppleSiliconRestoreView: View {
         controller.appleSilicon
     }
 
-    @State private var selectedECIDs: Set<String> = []
+    private var draft: AppleSiliconDraftState {
+        controller.appleSiliconDraft
+    }
+
     @State private var isRescueGuideExpanded: Bool = false
     @State private var showHostReadinessDetails: Bool = false
     @State private var showIPSWLibrary: Bool = false
     @State private var showWorkflowA: Bool = false
     @State private var showWorkflowB: Bool = false
-    @State private var guideModelID: String = "MacBookAir10,1"
     @State private var guideSearchText: String = ""
     @State private var showingRestoreConfirm: Bool = false
     @State private var showingReviveConfirm: Bool = false
     @State private var pendingDeleteIPSW: IPSWImageInfo?
     @State private var isDropTargeted: Bool = false
     @State private var showingSavedLogsSheet: Bool = false
-    @State private var remoteSSHHost: String = ""
-    @State private var remoteSSHUser: String = ""
     @State private var liveHeroScrollTrigger: Int = 0
     @State private var pendingCancelJob: AppleSiliconJobState?
     @State private var showingCancelAllConfirm: Bool = false
+    @State private var showingClearConfiguratorCacheConfirm: Bool = false
+    @State private var showingFlushSharedCacheConfirm: Bool = false
+    @State private var focusedBarcodeECID: String? = nil
+    @State private var barcodePairBanner: String? = nil
+    @State private var dismissedSafeToUnplugJobIDs: Set<UUID> = []
 
     private var selectedDevices: [AppleSiliconDevice] {
-        mSeries.devices.filter { selectedECIDs.contains($0.ecid) && !mSeries.runningDeviceECIDs.contains($0.ecid) }
+        mSeries.devices.filter { draft.selectedECIDs.contains($0.ecid) && !mSeries.runningDeviceECIDs.contains($0.ecid) }
+    }
+
+    private var completedSafeToUnplugJobs: [AppleSiliconJobState] {
+        mSeries.jobs.filter { !$0.isRunning && !$0.didFail && !dismissedSafeToUnplugJobIDs.contains($0.id) }
+    }
+
+    private var activeBarcodeTargetECID: String? {
+        if let focused = focusedBarcodeECID, mSeries.devices.contains(where: { $0.ecid == focused }) {
+            return focused
+        }
+        if let firstEmptySelected = selectedDevices.first(where: {
+            (draft.perECIDSerialInputs[$0.ecid] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) {
+            return firstEmptySelected.ecid
+        }
+        return selectedDevices.first?.ecid ?? mSeries.devices.first?.ecid
     }
 
     private var selectedHasIBootRecovery: Bool {
@@ -63,8 +84,19 @@ struct AppleSiliconRestoreView: View {
         }
     }
 
+    private var effectiveGuideModelID: String {
+        let saved = draft.guideModelID
+        if !saved.isEmpty, mSeries.models.contains(where: { $0.id == saved }) {
+            return saved
+        }
+        if mSeries.models.contains(where: { $0.id == "MacBookAir10,1" }) {
+            return "MacBookAir10,1"
+        }
+        return mSeries.models.first?.id ?? "MacBookAir10,1"
+    }
+
     private var activeGuideModel: AppleSiliconMacModel? {
-        mSeries.models.first(where: { $0.id == guideModelID }) ?? mSeries.models.first
+        mSeries.models.first(where: { $0.id == effectiveGuideModelID }) ?? mSeries.models.first
     }
 
     var body: some View {
@@ -86,6 +118,24 @@ struct AppleSiliconRestoreView: View {
             } message: {
                 Text("Permanently delete \(pendingDeleteIPSW?.fileName ?? "this IPSW") from \(controller.activeDrivePath)/ipsw?")
             }
+            .alert("Clear Apple Configurator Firmware Cache?", isPresented: $showingClearConfiguratorCacheConfirm) {
+                Button("Cancel", role: .cancel) {}
+                Button("Clear Cache", role: .destructive) {
+                    Task { await mSeries.clearConfiguratorFirmwareCache(drivePath: controller.activeDrivePath) }
+                }
+            } message: {
+                let sizeLabel = mSeries.readiness?.configuratorCache.formattedTotalSize ?? "cached firmware"
+                Text("This permanently deletes \(sizeLabel) of downloaded firmware files from Apple Configurator's Host SSD cache (typically 15–40 GB). Future restores without a local IPSW will need to re-download from Apple.")
+            }
+            .alert("Flush Shared Apple Content Cache?", isPresented: $showingFlushSharedCacheConfirm) {
+                Button("Cancel", role: .cancel) {}
+                Button("Flush Shared Cache", role: .destructive) {
+                    Task { await mSeries.flushSharedContentCache() }
+                }
+            } message: {
+                let used = mSeries.contentCacheStatus?.formattedCacheUsed ?? "all cached OS packages"
+                Text("This permanently wipes \(used) from the Host Mac's shared Apple Content Cache. Target Macs reinstalling over Thunderbolt Bridge / LAN will need to download macOS fresh from Apple's servers.")
+            }
     }
 
     private var pinnedTabHeader: some View {
@@ -102,6 +152,7 @@ struct AppleSiliconRestoreView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            .accessibilityLabel("Apple Silicon Mode")
 
             if mSeries.hasAnyDeviceInIBootRecovery {
                 StatusPill(text: "! iBoot Recovery", icon: "exclamationmark.triangle.fill", tint: .orange)
@@ -192,6 +243,12 @@ struct AppleSiliconRestoreView: View {
 
     private var contentWithLifecycle: some View {
         baseWorkbenchView
+            .onAppear {
+                consumePendingBarcodeIfNeeded()
+            }
+            .onChange(of: controller.pendingBarcodeDispatch) { _, _ in
+                consumePendingBarcodeIfNeeded()
+            }
             .task {
                 if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                     await mSeries.refreshAll(drivePath: controller.activeDrivePath)
@@ -205,14 +262,37 @@ struct AppleSiliconRestoreView: View {
             }
             .onChange(of: mSeries.devices) { _, newDevices in
                 let validECIDs = Set(newDevices.map(\.ecid))
-                selectedECIDs = selectedECIDs.intersection(validECIDs)
-                if selectedECIDs.isEmpty, newDevices.count == 1, let only = newDevices.first {
-                    selectedECIDs.insert(only.ecid)
+                draft.selectedECIDs = draft.selectedECIDs.intersection(validECIDs)
+                if draft.selectedECIDs.isEmpty, newDevices.count == 1, let only = newDevices.first {
+                    draft.selectedECIDs.insert(only.ecid)
+                }
+                if let focused = focusedBarcodeECID, !validECIDs.contains(focused) {
+                    focusedBarcodeECID = nil
                 }
                 if newDevices.contains(where: \.isStuckInIBootRecovery) {
                     isRescueGuideExpanded = true
                 }
             }
+    }
+
+    private func consumePendingBarcodeIfNeeded() {
+        guard let raw = controller.consumePendingBarcode(for: .appleSilicon) else { return }
+        let normalized = SerialBarcodeNormalizer.normalize(raw)
+        guard !normalized.isEmpty else { return }
+        if let targetECID = activeBarcodeTargetECID {
+            draft.perECIDSerialInputs[targetECID] = normalized
+            let devName = mSeries.devices.first(where: { $0.ecid == targetECID })?.displayName ?? "ECID \(targetECID)"
+            barcodePairBanner = "Paired Serial \(normalized) → \(devName)"
+            if let nextUnpaired = selectedDevices.first(where: {
+                $0.ecid != targetECID && (draft.perECIDSerialInputs[$0.ecid] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }) {
+                focusedBarcodeECID = nextUnpaired.ecid
+            } else {
+                focusedBarcodeECID = targetECID
+            }
+        } else {
+            barcodePairBanner = "Scanned Serial \(normalized) — connect a DFU/Recovery Mac to assign to a slot."
+        }
     }
 
     private var restoreConfirmMessage: String {
@@ -226,7 +306,10 @@ struct AppleSiliconRestoreView: View {
             : ""
         let lowSpaceWarning: String = {
             guard let r = mSeries.readiness, !r.hasRecommendedHostFreeSpace else { return "" }
-            return "\n\n⚠️ LOW HOST SSD SPACE: Only \(r.formattedHostFreeSpace) free on this Host Mac (< 60 GB recommended). Free space or click 'Move Mac IPSW to Drive' first to avoid slowdowns or stalls."
+            let actionHint = controller.auth.isAdmin
+                ? "Free space or click 'Move Mac IPSW to Drive' first to avoid slowdowns or stalls."
+                : "Free space on the Host Mac, select an available IPSW in Restore Images, or ask an Administrator to import/move IPSWs to the bench drive."
+            return "\n\n⚠️ LOW HOST SSD SPACE: Only \(r.formattedHostFreeSpace) free on this Host Mac (< 60 GB recommended). \(actionHint)"
         }()
         return "This will COMPLETELY ERASE all data and reflash firmware + clean macOS ('Hello' screen) on:\n\n\(names)\n\nImage: \(ipswDesc)\n\(etaNote)\(recoveryWarning)\(lowSpaceWarning)\n\nDo NOT unplug the USB-C cable during restore."
     }
@@ -318,6 +401,11 @@ struct AppleSiliconRestoreView: View {
         return VStack(alignment: .leading, spacing: 14) {
             hostReadinessCard
                 .id("mSeriesLiveHeroAnchor")
+            if !completedSafeToUnplugJobs.isEmpty {
+                ForEach(completedSafeToUnplugJobs.prefix(2)) { job in
+                    mSeriesSafeToUnplugBanner(for: job)
+                }
+            }
             if !mSeries.jobs.isEmpty || mSeries.isDownloadingIPSW || mSeries.ipswDownloadResult != nil {
                 mSeriesLiveProgressHero(scrollProxy: scrollProxy)
             }
@@ -334,6 +422,109 @@ struct AppleSiliconRestoreView: View {
                 ipswLibraryAndDownloaderCard
             }
         }
+    }
+
+    private func mSeriesSafeToUnplugBanner(for job: AppleSiliconJobState) -> some View {
+        let pairedSerial = SerialBarcodeNormalizer.normalize(draft.perECIDSerialInputs[job.ecid] ?? "")
+        let elapsed = OperationStageMapper.formatElapsed(startedAt: job.startedAt, completedAt: job.completedAt, now: Date()) ?? "done"
+        let title = job.operation == .dfuRestore
+            ? "SAFE TO UNPLUG — M-Series DFU Restore Complete"
+            : "SAFE TO UNPLUG — M-Series DFU Revive Complete"
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 12) {
+                mSeriesSafeToUnplugInfo(job: job, title: title, pairedSerial: pairedSerial, elapsed: elapsed)
+                Spacer(minLength: 8)
+                mSeriesSafeToUnplugActions(job: job, pairedSerial: pairedSerial)
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                mSeriesSafeToUnplugInfo(job: job, title: title, pairedSerial: pairedSerial, elapsed: elapsed)
+                HStack(spacing: 8) {
+                    mSeriesSafeToUnplugActions(job: job, pairedSerial: pairedSerial)
+                    Spacer()
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.green.opacity(0.14))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous)
+                .stroke(Color.green.opacity(0.65), lineWidth: 1.5)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous))
+    }
+
+    private func mSeriesSafeToUnplugInfo(job: AppleSiliconJobState, title: String, pairedSerial: String, elapsed: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "checkmark.seal.fill")
+                .font(.system(size: 30, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .background(Color.green)
+                .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(title)
+                        .font(.headline.bold())
+                        .foregroundStyle(.green)
+                    if job.isDryRun {
+                        StatusPill(text: "DRY-RUN", tint: .orange)
+                    }
+                    if !pairedSerial.isEmpty {
+                        StatusPill(text: "SN: \(pairedSerial)", icon: "barcode", tint: .teal)
+                    }
+                }
+                Text("\(job.deviceLabel) • ECID \(job.ecid) • \(job.ipswName) • Elapsed \(elapsed)")
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func mSeriesSafeToUnplugActions(job: AppleSiliconJobState, pairedSerial: String) -> some View {
+        Button {
+            printMSeriesQCLabel(for: job, serial: pairedSerial)
+        } label: {
+            Label("Print QC QR Sticker", systemImage: "qrcode")
+        }
+        .buttonStyle(BenchSecondaryButtonStyle(tint: .green, compact: true))
+
+        Button {
+            dismissedSafeToUnplugJobIDs.insert(job.id)
+        } label: {
+            Image(systemName: "xmark.circle.fill")
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Dismiss Safe to Unplug banner for \(job.deviceLabel)")
+        .help("Dismiss banner")
+    }
+
+    private func printMSeriesQCLabel(for job: AppleSiliconJobState, serial: String) {
+        let durationSec = max(1, Int((job.completedAt ?? Date()).timeIntervalSince(job.startedAt)))
+        let opUser = controller.auth.currentUsername.isEmpty ? "tech" : controller.auth.currentUsername
+        let entry = AuditLogEntry(
+            id: job.id,
+            timestamp: ISO8601DateFormatter().string(from: job.completedAt ?? Date()),
+            mode: job.operation.rawValue,
+            serial: serial.isEmpty ? "ECID-\(job.ecid)" : serial,
+            modelID: "AppleSilicon",
+            modelName: job.deviceLabel,
+            cpu: "Apple Silicon",
+            ramGB: "",
+            ssd: "Internal SSD",
+            smart: "Verified",
+            batteryCycles: "",
+            image: job.ipswName,
+            osLabel: job.operation == .dfuRestore ? "macOS DFU Restore" : "macOS DFU Revive",
+            durationSeconds: durationSec,
+            status: "SUCCESS",
+            notes: "ECID=\(job.ecid) | Operator=\(opUser)"
+        )
+        _ = QCLabelGenerator.printThermalLabel(for: entry)
     }
 
     private func mSeriesLiveProgressHero(scrollProxy: ScrollViewProxy) -> some View {
@@ -598,6 +789,11 @@ struct AppleSiliconRestoreView: View {
                                     if !r.hasRecommendedHostFreeSpace {
                                         Text("Low Host SSD Space: \(r.formattedHostFreeSpace) free (< 60 GB recommended for IPSW extraction).")
                                             .font(.caption.bold())
+                                        if !controller.auth.isAdmin {
+                                            Text("Select an available IPSW from Restore Images or ask an Administrator to free Host cache space / import IPSWs to the bench drive.")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
                                     }
                                     if controller.auth.isAdmin && r.configuratorCache.hasCachedFiles {
                                         Text("Apple Configurator cache holds \(r.configuratorCache.formattedTotalSize) on Host SSD (\(r.configuratorCache.macIPSWCount) Mac IPSW). Moving to \(controller.activeDrivePath)/ipsw speeds restores and frees space.")
@@ -622,7 +818,7 @@ struct AppleSiliconRestoreView: View {
                                     }
                                     if r.configuratorCache.hasCachedFiles {
                                         Button {
-                                            Task { await mSeries.clearConfiguratorFirmwareCache(drivePath: controller.activeDrivePath) }
+                                            showingClearConfiguratorCacheConfirm = true
                                         } label: {
                                             Label("Clear Cache (\(r.configuratorCache.formattedTotalSize))", systemImage: "trash")
                                         }
@@ -772,6 +968,14 @@ struct AppleSiliconRestoreView: View {
                     .foregroundStyle(.secondary)
                 }
 
+                if let pairMsg = barcodePairBanner {
+                    InlineNoticeBar(icon: "barcode.viewfinder", message: pairMsg, tint: .green) {
+                        Button("Dismiss") { barcodePairBanner = nil }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                    }
+                }
+
                 if mSeries.devices.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
@@ -811,9 +1015,16 @@ struct AppleSiliconRestoreView: View {
                 Label("Connected Apple Silicon Macs (\(mSeries.devices.count))", systemImage: "laptopcomputer")
                     .font(.headline)
                 Spacer()
+                Button {
+                    controller.isBarcodeScannerPresented = true
+                } label: {
+                    Label("Scan Serial (⌘B)", systemImage: "barcode.viewfinder")
+                }
+                .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo, compact: true))
+                .help("Pair a scanned Mac Serial barcode (auto-strips Apple 'S' prefix) to the targeted DFU device slot.")
                 if mSeries.devices.count > 1 {
                     Button("Select All") {
-                        selectedECIDs = Set(mSeries.devices.map(\.ecid))
+                        draft.selectedECIDs = Set(mSeries.devices.map(\.ecid))
                     }
                     .buttonStyle(BenchSecondaryButtonStyle(tint: .blue, compact: true))
                 }
@@ -830,67 +1041,107 @@ struct AppleSiliconRestoreView: View {
 
     private func deviceRow(_ device: AppleSiliconDevice) -> some View {
         let isRunning = mSeries.runningDeviceECIDs.contains(device.ecid)
-        let isSelected = selectedECIDs.contains(device.ecid)
+        let isSelected = draft.selectedECIDs.contains(device.ecid)
+        let isBarcodeTarget = (activeBarcodeTargetECID == device.ecid)
         let compat = selectedLocalIPSW?.supports(deviceType: device.deviceType)
 
-        return HStack(alignment: .center, spacing: 12) {
-            Toggle("", isOn: Binding(
-                get: { isSelected },
-                set: { checked in
-                    if checked { selectedECIDs.insert(device.ecid) }
-                    else { selectedECIDs.remove(device.ecid) }
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 12) {
+                Toggle("", isOn: Binding(
+                    get: { isSelected },
+                    set: { checked in
+                        if checked { draft.selectedECIDs.insert(device.ecid) }
+                        else { draft.selectedECIDs.remove(device.ecid) }
+                    }
+                ))
+                .labelsHidden()
+                .accessibilityLabel("Select \(device.displayName)")
+                .disabled(isRunning)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(device.displayName)
+                            .font(.subheadline.bold())
+
+                        if device.bootState == .dfu {
+                            pill("TRUE DFU READY", color: .green)
+                        } else if device.isStuckInIBootRecovery {
+                            pill("! iBoot Recovery (Not True DFU)", color: .orange)
+                        } else {
+                            pill(device.bootState.rawValue.uppercased(), color: .blue)
+                        }
+
+                        if let compat {
+                            pill(compat ? "IPSW Compatible" : "IPSW Model Mismatch", color: compat ? .green : .red)
+                        }
+                        if isRunning {
+                            pill("RUNNING", color: .indigo)
+                        }
+                    }
+
+                    Text(device.displaySubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if device.isStuckInIBootRecovery {
+                        Text("⚠️ Stuck at '!' (support.apple.com/mac/restore). Click 'Put Mac into DFU (1-Click)' or use the Rescue Assistant below to enter True DFU.")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
                 }
-            ))
-            .labelsHidden()
-            .disabled(isRunning)
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(device.displayName)
-                        .font(.subheadline.bold())
-
-                    if device.bootState == .dfu {
-                        pill("TRUE DFU READY", color: .green)
-                    } else if device.isStuckInIBootRecovery {
-                        pill("! iBoot Recovery (Not True DFU)", color: .orange)
-                    } else {
-                        pill(device.bootState.rawValue.uppercased(), color: .blue)
-                    }
-
-                    if let compat {
-                        pill(compat ? "IPSW Compatible" : "IPSW Model Mismatch", color: compat ? .green : .red)
-                    }
-                    if isRunning {
-                        pill("RUNNING", color: .indigo)
-                    }
-                }
-
-                Text(device.displaySubtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Spacer()
 
                 if device.isStuckInIBootRecovery {
-                    Text("⚠️ Stuck at '!' (support.apple.com/mac/restore). Click 'Put Mac into DFU (1-Click)' or use the Rescue Assistant below to enter True DFU.")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                }
-            }
-
-            Spacer()
-
-            if device.isStuckInIBootRecovery {
-                Button {
-                    isRescueGuideExpanded = true
-                    if let matched = device.matchedModel {
-                        guideModelID = matched.id
+                    Button {
+                        isRescueGuideExpanded = true
+                        if let matched = device.matchedModel {
+                            draft.guideModelID = matched.id
+                        }
+                    } label: {
+                        Label("Fix ! Recovery", systemImage: "wrench.and.screwdriver.fill")
                     }
-                } label: {
-                    Label("Fix ! Recovery", systemImage: "wrench.and.screwdriver.fill")
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.orange)
-                .controlSize(.small)
             }
+
+            HStack(spacing: 8) {
+                Text("Serial (QC):")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.secondary)
+                TextField("Scan or type Serial (strips SC02… prefix)…", text: Binding(
+                    get: { draft.perECIDSerialInputs[device.ecid] ?? "" },
+                    set: { newVal in
+                        let normalized = SerialBarcodeNormalizer.normalize(newVal)
+                        let rawUpper = newVal.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                        if rawUpper != normalized, SerialBarcodeNormalizer.isPlausibleAppleSerial(normalized) {
+                            draft.perECIDSerialInputs[device.ecid] = normalized
+                        } else {
+                            draft.perECIDSerialInputs[device.ecid] = newVal
+                        }
+                    }
+                ))
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+                .font(.caption.monospaced())
+                .frame(maxWidth: 230)
+
+                Button {
+                    focusedBarcodeECID = device.ecid
+                } label: {
+                    Label(
+                        isBarcodeTarget ? "⌘B Scan Target" : "Target for ⌘B",
+                        systemImage: isBarcodeTarget ? "barcode.viewfinder" : "scope"
+                    )
+                }
+                .buttonStyle(BenchSecondaryButtonStyle(tint: isBarcodeTarget ? .indigo : .secondary, compact: true))
+                .help("Route the next ⌘B barcode scan to this Apple Silicon Mac slot.")
+
+                Spacer()
+            }
+            .padding(.leading, 28)
         }
         .padding(.vertical, 4)
     }
@@ -955,7 +1206,10 @@ struct AppleSiliconRestoreView: View {
                             TextField("Search M1–M4 model (e.g. M4 Air, Mac16,1, M1 Pro, Mac mini)...", text: $guideSearchText)
                                 .textFieldStyle(.roundedBorder)
 
-                            Picker("Model", selection: $guideModelID) {
+                            Picker("Model", selection: Binding(
+                                get: { effectiveGuideModelID },
+                                set: { draft.guideModelID = $0 }
+                            )) {
                                 ForEach(filteredGuideModels) { model in
                                     Text("\(model.marketingName) (\(model.modelIdentifier))").tag(model.id)
                                 }
@@ -1129,6 +1383,7 @@ struct AppleSiliconRestoreView: View {
                         }
                     }
                     .labelsHidden()
+                    .accessibilityLabel("Apple Silicon IPSW Restore Image")
 
                     Text(selectedLocalIPSW != nil ? "~10–15 min • Local IPSW" : "~20–40 min • Apple Download")
                         .font(.caption2.bold())
@@ -1455,6 +1710,8 @@ struct AppleSiliconRestoreView: View {
                                 Image(systemName: "trash")
                             }
                             .buttonStyle(.borderless)
+                            .accessibilityLabel("Delete \(ipsw.fileName)")
+                            .help("Delete local IPSW")
                         }
                         .padding(.vertical, 3)
                     }
@@ -1734,29 +1991,37 @@ struct AppleSiliconRestoreView: View {
                     .foregroundStyle(.secondary)
 
                 HStack(spacing: 10) {
-                    TextField("Target Hostname or IP (e.g. Target-MacBook.local)", text: $remoteSSHHost)
+                    TextField("Target Hostname or IP (e.g. Target-MacBook.local)", text: Binding(
+                        get: { draft.remoteSSHHost },
+                        set: { draft.remoteSSHHost = $0 }
+                    ))
                         .textFieldStyle(.roundedBorder)
-                    TextField("Admin Username", text: $remoteSSHUser)
+                    TextField("Admin Username", text: Binding(
+                        get: { draft.remoteSSHUser },
+                        set: { draft.remoteSSHUser = $0 }
+                    ))
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 170)
                 }
 
-                if HostMachineProtection.isHostSelfTargetAddress(remoteSSHHost) {
+                if HostMachineProtection.isHostSelfTargetAddress(draft.remoteSSHHost) {
                     Label(
-                        "Blocked by Host MacBook Protection: '\(remoteSSHHost)' points to this Host MacBook. Enter an external target Mac's hostname or IP.",
+                        "Blocked by Host MacBook Protection: '\(draft.remoteSSHHost)' points to this Host MacBook. Enter an external target Mac's hostname or IP.",
                         systemImage: "hand.raised.fill"
                     )
                     .font(.caption.bold())
                     .foregroundStyle(.red)
                 }
 
-                let isSelfTarget = HostMachineProtection.isHostSelfTargetAddress(remoteSSHHost)
-                let sshDisabled = remoteSSHHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSelfTarget
+                let isSelfTarget = HostMachineProtection.isHostSelfTargetAddress(draft.remoteSSHHost)
+                let sshDisabled = draft.remoteSSHHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSelfTarget
 
                 HStack(spacing: 10) {
                     Button {
+                        let host = draft.remoteSSHHost
+                        let user = draft.remoteSSHUser
                         Task {
-                            await mSeries.runRemoteSSHInspect(host: remoteSSHHost, adminUser: remoteSSHUser)
+                            await mSeries.runRemoteSSHInspect(host: host, adminUser: user)
                         }
                     } label: {
                         Label("Inspect Target via SSH", systemImage: "network")
@@ -1765,10 +2030,12 @@ struct AppleSiliconRestoreView: View {
                     .disabled(sshDisabled || mSeries.isRunningOOBE)
 
                     Button {
+                        let host = draft.remoteSSHHost
+                        let user = draft.remoteSSHUser
                         Task {
                             await mSeries.runRemoteSSHLaunchEraseAssistant(
-                                host: remoteSSHHost,
-                                adminUser: remoteSSHUser,
+                                host: host,
+                                adminUser: user,
                                 drivePath: controller.activeDrivePath
                             )
                             await controller.refreshSavedJobLogs()
@@ -1782,8 +2049,8 @@ struct AppleSiliconRestoreView: View {
                     if controller.auth.isAdmin {
                         Button {
                             AppleSiliconOOBEService.openInteractiveSSHTerminal(
-                                host: remoteSSHHost,
-                                adminUser: remoteSSHUser,
+                                host: draft.remoteSSHHost,
+                                adminUser: draft.remoteSSHUser,
                                 launchEraseAssistant: true
                             )
                         } label: {
@@ -2021,7 +2288,7 @@ struct AppleSiliconRestoreView: View {
                         .disabled(mSeries.isUpdatingContentCache)
 
                         Button(role: .destructive) {
-                            Task { await mSeries.flushSharedContentCache() }
+                            showingFlushSharedCacheConfirm = true
                         } label: {
                             Label("Flush Shared Cache", systemImage: "trash")
                         }
@@ -2046,6 +2313,7 @@ struct AppleSiliconRestoreView: View {
                     }
                     .controlSize(.small)
                     .disabled(mSeries.isUpdatingContentCache)
+                    .accessibilityLabel("Refresh Content Caching status")
                     .help("Refresh Content Caching status")
                 }
             }

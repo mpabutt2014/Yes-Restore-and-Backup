@@ -916,4 +916,160 @@ struct BenchProductivityAndTelemetryTests {
     }
 }
 
+@Suite("v3.0.0 Hardening, Controllers, Telemetry & Bench Features")
+struct V3HardeningAndBenchTests {
+
+    @Test
+    func intelModelMinimumOSFloorsAreAccurate() {
+        let catalog = ModelCatalogService().loadCatalog(from: Bundle(for: AppController.self))
+        let byID = Dictionary(uniqueKeysWithValues: catalog.map { ($0.modelIdentifier, $0) })
+
+        if let mbp164 = byID["MacBookPro16,4"] {
+            #expect(mbp164.minSupportedOSMinorVersion.major == 10)
+            #expect(mbp164.minSupportedOSMinorVersion.minor == 15)
+        }
+        if let air81 = byID["MacBookAir8,1"] {
+            #expect(air81.minSupportedOSMinorVersion.major == 10)
+            #expect(air81.minSupportedOSMinorVersion.minor == 14)
+        }
+        if let mini81 = byID["Macmini8,1"] {
+            #expect(mini81.minSupportedOSMinorVersion.major == 10)
+            #expect(mini81.minSupportedOSMinorVersion.minor == 14)
+        }
+        if let imacPro = byID["iMacPro1,1"] {
+            #expect(imacPro.minSupportedOSMinorVersion.major == 10)
+            #expect(imacPro.minSupportedOSMinorVersion.minor == 13)
+        }
+    }
+
+    @Test
+    func precomputedConsoleLineSeverityClassifiesCorrectly() {
+        let err = ConsoleLine(id: 1, text: "[ERROR] AMRestoreErrorDomain code 10")
+        let warn = ConsoleLine(id: 2, text: "[WARN] USB 2.0 slow link detected")
+        let ok = ConsoleLine(id: 3, text: "[DONE] Restore completed successfully")
+        let step = ConsoleLine(id: 4, text: "[STEP 2/5] Flashing APFS container")
+        let info = ConsoleLine(id: 5, text: "Reading volume metadata...")
+
+        #expect(err.severity == .error)
+        #expect(warn.severity == .warning)
+        #expect(ok.severity == .success)
+        #expect(step.severity == .milestone)
+        #expect(info.severity == .info)
+    }
+
+    @Test
+    @MainActor
+    func crossTabBarcodeDispatchTokenDeliversAndConsumesOnce() {
+        let controller = AppController()
+        let normalized = controller.applyScannedSerial("SC02ZK123MD6R\n", targetSection: .tdmRestore)
+        #expect(normalized == "C02ZK123MD6R")
+        #expect(controller.pendingBarcodeDispatch?.serial == "C02ZK123MD6R")
+        #expect(controller.pendingBarcodeDispatch?.targetSection == .tdmRestore)
+
+        // Mismatched section must NOT consume the token
+        #expect(controller.consumePendingBarcode(for: .auditHistory) == nil)
+        #expect(controller.pendingBarcodeDispatch != nil)
+
+        // Matching section consumes once and clears token
+        #expect(controller.consumePendingBarcode(for: .tdmRestore) == "C02ZK123MD6R")
+        #expect(controller.consumePendingBarcode(for: .tdmRestore) == nil)
+    }
+
+    @Test
+    func hardwareQCSnapshotAndCompletionWebhookValidation() {
+        let qc = HardwareQCSnapshot(
+            smartStatus: "Verified",
+            ssdMediaName: "APPLE SSD AP0512Q",
+            ssdCapacityBytes: 500_000_000_000,
+            batteryCycleCount: 42,
+            batteryMaxCapacityPercent: 96,
+            activationLockSummary: "Unlocked",
+            capturedAt: Date()
+        )
+        #expect(qc.compactSummary.contains("SMART: Verified"))
+        #expect(qc.compactSummary.contains("Battery: 96% (42 cyc)"))
+        #expect(qc.compactSummary.contains("Lock: Unlocked"))
+
+        var cfg = CompletionWebhookConfig.default
+        cfg.endpointURL = "http://evil.example.com/hook"
+        #expect(cfg.hasValidHTTPSURL == false)
+        cfg.endpointURL = "http://localhost:8080/hook"
+        #expect(cfg.hasValidHTTPSURL == true)
+        cfg.endpointURL = "https://erp.example.com/api/restore-events"
+        #expect(cfg.hasValidHTTPSURL == true)
+
+        let entry = AuditLogEntry(
+            id: UUID(),
+            timestamp: "2026-12-24 19:00:00",
+            mode: "Intel TDM Restore",
+            serial: "C02ZK123MD6R",
+            modelID: "MacBookPro16,1",
+            modelName: "MacBook Pro 16",
+            cpu: "Intel Core i9",
+            ramGB: "16",
+            ssd: "APPLE SSD AP0512Q",
+            smart: "Verified",
+            batteryCycles: "42",
+            image: "Sequoia_15.4.dmg",
+            osLabel: "macOS 15 Sequoia",
+            durationSeconds: 312,
+            status: "SUCCESS",
+            notes: "SMART: Verified | Operator=tech1"
+        )
+        let payload = CompletionWebhookService.buildPayload(from: entry, hostMac: "Bench-Mac-1", hardwareQC: qc)
+        #expect(payload.serial == "C02ZK123MD6R")
+        #expect(payload.hardwareQC?.smartStatus == "Verified")
+        #expect(payload.operatorUsername == "tech1")
+    }
+
+    @Test
+    func deviceServiceLiveMonitorTracksOver4GiBWithout32BitWrap() {
+        var parser = DeviceServiceUnifiedLogParser(
+            targetKind: .appleSiliconMac,
+            isRevive: false,
+            expectedPayloadBytes: 15_000_000_000
+        )
+        _ = parser.consumeLogLine("12:00:00.000 D DeviceService: connected on %anri19")
+        #expect(parser.discoveredInterface == "anri19")
+        #expect(parser.isInRestoreOS == true)
+
+        // Feed monotonically increasing 64-bit byte counters crossing the 4 GiB boundary
+        _ = parser.consumeInterfaceSample(interfaceName: "anri19", txBytes: 1_000_000_000, sampleTime: 100.0)
+        _ = parser.consumeInterfaceSample(interfaceName: "anri19", txBytes: 5_500_000_000, sampleTime: 110.0)
+        #expect(parser.lastBytesTransferred >= 4_500_000_000)
+        #expect(parser.lastSpeedMBps > 100.0)
+    }
+
+    @Test
+    @MainActor
+    func controllersInitializeCleanlyAndPersistDraftStates() {
+        let app = AppController()
+        app.tdmDraft.selectedDiskIDs.insert("disk9")
+        app.tdmDraft.knownAutoHandledDiskIDs.insert("disk9")
+        app.tdmDraft.perDiskSerialInputs["disk9"] = "C02ZK123MD6R"
+        #expect(app.tdmDraft.selectedDiskIDs.contains("disk9"))
+        #expect(app.tdmDraft.perDiskSerialInputs["disk9"] == "C02ZK123MD6R")
+
+        let t2 = IntelT2DFUController()
+        #expect(t2.jobs.isEmpty)
+        #expect(t2.jobs.filter(\.isRunning).isEmpty)
+
+        let mSeries = AppleSiliconController()
+        #expect(mSeries.jobs.isEmpty)
+        #expect(mSeries.jobs.filter(\.isRunning).isEmpty)
+
+        let rescue = InternetRecoveryRescueController()
+        #expect(rescue.isSheetPresented == false)
+    }
+
+    @Test
+    func authServicePBKDF2IterationBoundsEnforced() {
+        #expect(AppAuthCrypto.isValidPBKDF2Iterations(10_000) == false)
+        #expect(AppAuthCrypto.isValidPBKDF2Iterations(AppAuthCrypto.minPBKDF2Iterations) == true)
+        #expect(AppAuthCrypto.isValidPBKDF2Iterations(AppAuthCrypto.maxPBKDF2Iterations) == true)
+        #expect(AppAuthCrypto.isValidPBKDF2Iterations(AppAuthCrypto.maxPBKDF2Iterations + 1) == false)
+    }
+}
+
+
 

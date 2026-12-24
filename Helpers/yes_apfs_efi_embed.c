@@ -57,6 +57,9 @@
 #define MAX_ROLLBACK_BLOCKS           64u
 #define MAX_MODIFIED_META_BLOCKS      24u
 #define MAX_RESERVED_RANGES           16u
+#define MAX_SANE_CIB_COUNT            1048576u
+#define FSCK_INITIAL_CAPTURE_BYTES    (16u * 1024u)
+#define FSCK_MAX_CAPTURE_BYTES        (1024u * 1024u)
 
 typedef struct {
     uint64_t o_cksum;
@@ -210,7 +213,10 @@ static void stamp_block_checksum(uint8_t *block, size_t len) {
 
 static bool read_block(int fd, uint64_t base_offset, uint64_t paddr, uint8_t *buf) {
     off_t off = (off_t)(base_offset + paddr * (uint64_t)APFS_BLOCK_SIZE);
-    ssize_t n = pread(fd, buf, APFS_BLOCK_SIZE, off);
+    ssize_t n;
+    do {
+        n = pread(fd, buf, APFS_BLOCK_SIZE, off);
+    } while (n < 0 && errno == EINTR);
     if (n != (ssize_t)APFS_BLOCK_SIZE) {
         fprintf(stderr, "ERROR: pread failed at paddr %llu (offset %lld): %s\n",
                 (unsigned long long)paddr, (long long)off, strerror(errno));
@@ -221,7 +227,10 @@ static bool read_block(int fd, uint64_t base_offset, uint64_t paddr, uint8_t *bu
 
 static bool write_block(int fd, uint64_t base_offset, uint64_t paddr, const uint8_t *buf) {
     off_t off = (off_t)(base_offset + paddr * (uint64_t)APFS_BLOCK_SIZE);
-    ssize_t n = pwrite(fd, buf, APFS_BLOCK_SIZE, off);
+    ssize_t n;
+    do {
+        n = pwrite(fd, buf, APFS_BLOCK_SIZE, off);
+    } while (n < 0 && errno == EINTR);
     if (n != (ssize_t)APFS_BLOCK_SIZE) {
         fprintf(stderr, "ERROR: pwrite failed at paddr %llu (offset %lld): %s\n",
                 (unsigned long long)paddr, (long long)off, strerror(errno));
@@ -341,9 +350,19 @@ static bool find_spaceman_paddr(
     uint32_t xp_desc_len    = read_u32_le(nxsb + 140);
     uint64_t sm_oid         = read_u64_le(nxsb + 152);
 
+    if ((xp_desc_blocks & 0x80000000u) != 0 || xp_desc_blocks == 0 || xp_desc_blocks > 4096u) {
+        fprintf(stderr, "ERROR: Invalid checkpoint descriptor block count (xp_desc_blocks=0x%x).\n", xp_desc_blocks);
+        return false;
+    }
+    if (xp_desc_len == 0 || xp_desc_len > xp_desc_blocks) {
+        fprintf(stderr, "ERROR: Invalid checkpoint descriptor length (xp_desc_len=%u, xp_desc_blocks=%u).\n",
+                xp_desc_len, xp_desc_blocks);
+        return false;
+    }
+
     uint8_t cur[APFS_BLOCK_SIZE];
     for (uint32_t i = 0; i < xp_desc_len; i++) {
-        uint64_t p = xp_desc_base + ((xp_desc_index + i) % xp_desc_blocks);
+        uint64_t p = xp_desc_base + (((uint64_t)xp_desc_index + (uint64_t)i) % (uint64_t)xp_desc_blocks);
         if (!read_block(fd, base_offset, p, cur)) {
             return false;
         }
@@ -420,7 +439,7 @@ static bool try_find_free_in_cib(
         if (ci->ci_block_count == 0 || ci->ci_block_count > 32768u) {
             continue;
         }
-        if (ci->ci_addr + ci->ci_block_count > container_block_count) {
+        if (ci->ci_addr > container_block_count || ci->ci_block_count > container_block_count - ci->ci_addr) {
             continue;
         }
         if (!read_block(fd, base_offset, ci->ci_bitmap_addr, bmap)) {
@@ -519,8 +538,10 @@ static bool find_allocation_in_spaceman(
 
     if (sd_main.sm_cab_count == 0) {
         uint32_t count = sd_main.sm_cib_count;
-        if (sd_main.sm_addr_offset + (size_t)count * 8u > APFS_BLOCK_SIZE) {
-            fprintf(stderr, "ERROR: Invalid spaceman CIB address table offset.\n");
+        if (count == 0 ||
+            sd_main.sm_addr_offset > APFS_BLOCK_SIZE ||
+            (size_t)count > (APFS_BLOCK_SIZE - (size_t)sd_main.sm_addr_offset) / 8u) {
+            fprintf(stderr, "ERROR: Invalid spaceman CIB address table offset or count.\n");
             return false;
         }
         cib_addrs = (uint64_t *)calloc(count, sizeof(uint64_t));
@@ -531,11 +552,25 @@ static bool find_allocation_in_spaceman(
         cib_total = count;
     } else {
         uint32_t cab_count = sd_main.sm_cab_count;
-        if (sd_main.sm_addr_offset + (size_t)cab_count * 8u > APFS_BLOCK_SIZE) {
+        if (sd_main.sm_addr_offset > APFS_BLOCK_SIZE ||
+            (size_t)cab_count > (APFS_BLOCK_SIZE - (size_t)sd_main.sm_addr_offset) / 8u) {
             fprintf(stderr, "ERROR: Invalid spaceman CAB address table offset.\n");
             return false;
         }
+        if (sd_main.sm_cib_count == 0 || sd_main.sm_cib_count > MAX_SANE_CIB_COUNT) {
+            fprintf(stderr, "ERROR: Invalid spaceman CIB count (%u).\n", sd_main.sm_cib_count);
+            return false;
+        }
+        uint32_t max_cibs_per_cab = (APFS_BLOCK_SIZE - 40u) / 8u;
+        size_t max_from_cabs = (size_t)cab_count * (size_t)max_cibs_per_cab;
         size_t cap = (size_t)sd_main.sm_cib_count + 16u;
+        if (cap > max_from_cabs) {
+            cap = max_from_cabs;
+        }
+        if (cap == 0 || cap > MAX_SANE_CIB_COUNT) {
+            fprintf(stderr, "ERROR: Invalid bounded spaceman CIB capacity (%zu).\n", cap);
+            return false;
+        }
         cib_addrs = (uint64_t *)calloc(cap, sizeof(uint64_t));
         if (!cib_addrs) return false;
         uint8_t cab_buf[APFS_BLOCK_SIZE];
@@ -549,9 +584,8 @@ static bool find_allocation_in_spaceman(
                 continue;
             }
             const cib_addr_block_t *cab = (const cib_addr_block_t *)cab_buf;
-            uint32_t max_cibs = (APFS_BLOCK_SIZE - 40u) / 8u;
             uint32_t nc = cab->cib_addr_cib_count;
-            if (nc > max_cibs) nc = max_cibs;
+            if (nc > max_cibs_per_cab) nc = max_cibs_per_cab;
             for (uint32_t j = 0; j < nc && cib_total < cap; j++) {
                 cib_addrs[cib_total++] = cab->cib_addr_cib_addrs[j];
             }
@@ -590,18 +624,20 @@ static bool find_allocation_in_spaceman(
                 const chunk_info_t *ci = &cib->cib_chunk_info[idx];
                 if (ci->ci_bitmap_addr == 0 || ci->ci_free_count == 0 || ci->ci_block_count == 0) continue;
                 if (ci->ci_block_count > APFS_BLOCK_SIZE * 8u) continue;
-                if (ci->ci_addr + ci->ci_block_count > container_block_count) continue;
+                if (ci->ci_addr > container_block_count || ci->ci_block_count > container_block_count - ci->ci_addr) continue;
                 if (!read_block(fd, base_offset, ci->ci_bitmap_addr, bmap)) continue;
                 uint32_t min_bit = (ci->ci_addr == 0) ? 1024u : 0u;
                 uint32_t b = min_bit;
+                uint32_t chunk_free_budget = ci->ci_free_count;
                 bool used_this_chunk = false;
-                while (b < ci->ci_block_count && remaining > 0 && rc < max_runs) {
+                while (b < ci->ci_block_count && remaining > 0 && chunk_free_budget > 0 && rc < max_runs) {
                     uint64_t paddr = ci->ci_addr + b;
                     bool used = (((bmap[b >> 3] >> (b & 7u)) & 1u) != 0) || is_paddr_reserved(reserved, paddr);
                     if (used) { b++; continue; }
                     uint32_t start = b;
                     uint32_t len = 0;
-                    while (b < ci->ci_block_count && len < remaining) {
+                    uint32_t max_take = (remaining < chunk_free_budget) ? remaining : chunk_free_budget;
+                    while (b < ci->ci_block_count && len < max_take) {
                         uint64_t cur_p = ci->ci_addr + b;
                         if ((((bmap[b >> 3] >> (b & 7u)) & 1u) != 0) || is_paddr_reserved(reserved, cur_p)) break;
                         b++;
@@ -617,6 +653,7 @@ static bool find_allocation_in_spaceman(
                         runs[rc].bit_count = len;
                         rc++;
                         remaining -= len;
+                        chunk_free_budget -= len;
                         used_this_chunk = true;
                     }
                 }
@@ -637,8 +674,8 @@ static bool find_allocation_in_spaceman(
     return false;
 }
 
-static int run_fsck_apfs_capture(const char *dev_path, char *out_buf, size_t out_cap) {
-    if (out_buf && out_cap > 0) out_buf[0] = '\0';
+static int run_fsck_apfs_capture(const char *dev_path, char **out_buf) {
+    if (out_buf) *out_buf = NULL;
 
     /* Convert /dev/rdiskXsY -> /dev/diskXsY for fsck_apfs if needed */
     char clean_dev[256];
@@ -669,24 +706,62 @@ static int run_fsck_apfs_capture(const char *dev_path, char *out_buf, size_t out
     }
 
     close(pfd[1]);
+    size_t cap = FSCK_INITIAL_CAPTURE_BYTES;
     size_t used = 0;
-    char tmp[1024];
-    ssize_t r;
-    while ((r = read(pfd[0], tmp, sizeof(tmp))) > 0) {
-        if (out_buf && out_cap > 1 && used < out_cap - 1) {
-            size_t avail = (out_cap - 1) - used;
-            size_t copy_n = ((size_t)r < avail) ? (size_t)r : avail;
-            memcpy(out_buf + used, tmp, copy_n);
-            used += copy_n;
-            out_buf[used] = '\0';
+    char *buf = (char *)malloc(cap);
+    if (buf) buf[0] = '\0';
+
+    char tmp[4096];
+    for (;;) {
+        ssize_t r = read(pfd[0], tmp, sizeof(tmp));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        if (buf && used < FSCK_MAX_CAPTURE_BYTES - 1u) {
+            size_t want = (size_t)r;
+            size_t max_add = (FSCK_MAX_CAPTURE_BYTES - 1u) - used;
+            if (want > max_add) want = max_add;
+            if (used + want + 1u > cap) {
+                size_t new_cap = cap;
+                while (new_cap < used + want + 1u && new_cap < FSCK_MAX_CAPTURE_BYTES) {
+                    new_cap *= 2u;
+                }
+                if (new_cap > FSCK_MAX_CAPTURE_BYTES) new_cap = FSCK_MAX_CAPTURE_BYTES;
+                char *grown = (char *)realloc(buf, new_cap);
+                if (grown) {
+                    buf = grown;
+                    cap = new_cap;
+                } else {
+                    want = (cap > used + 1u) ? (cap - 1u - used) : 0u;
+                }
+            }
+            if (want > 0) {
+                memcpy(buf + used, tmp, want);
+                used += want;
+                buf[used] = '\0';
+            }
         }
     }
     close(pfd[0]);
 
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0) {
+    pid_t wp;
+    do {
+        wp = waitpid(pid, &status, 0);
+    } while (wp < 0 && errno == EINTR);
+    if (wp < 0) {
+        free(buf);
         return -1;
     }
+
+    if (out_buf) {
+        *out_buf = buf;
+    } else {
+        free(buf);
+    }
+
     if (WIFEXITED(status)) {
         return WEXITSTATUS(status);
     }
@@ -739,7 +814,10 @@ int main(int argc, char **argv) {
     bool skip_fsck = false;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            print_usage();
+            return 0;
+        } else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
             device_path = argv[++i];
         } else if (strcmp(argv[i], "--efi") == 0 && i + 1 < argc) {
             efi_path = argv[++i];
@@ -819,9 +897,15 @@ int main(int argc, char **argv) {
 
     /* Read apfs.efi binary */
     struct stat st;
-    if (stat(efi_path, &st) != 0 || st.st_size < 4096 || st.st_size > 16 * 1024 * 1024) {
+    if (stat(efi_path, &st) != 0) {
+        fprintf(stderr, "ERROR: Failed to stat apfs.efi file '%s': %s\n",
+                efi_path, strerror(errno));
+        close(fd);
+        return 1;
+    }
+    if (st.st_size < 4096 || st.st_size > 16 * 1024 * 1024) {
         fprintf(stderr, "ERROR: Invalid apfs.efi file '%s' (size=%lld).\n",
-                efi_path, (long long)(st.st_size));
+                efi_path, (long long)st.st_size);
         close(fd);
         return 1;
     }
@@ -842,7 +926,11 @@ int main(int argc, char **argv) {
     size_t got = 0;
     while (got < efi_len) {
         ssize_t r = read(efi_fd, efi_data + got, efi_len - got);
-        if (r <= 0) break;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
         got += (size_t)r;
     }
     close(efi_fd);
@@ -906,12 +994,13 @@ int main(int argc, char **argv) {
 
     /* Capture pre-embed fsck_apfs baseline so pre-existing cross-arch keybag warnings never cause false rollbacks */
     bool baseline_had_keybag_only = false;
-    char fsck_buf[16384];
     if (!skip_fsck) {
-        int base_rc = run_fsck_apfs_capture(device_path, fsck_buf, sizeof(fsck_buf));
-        if (base_rc != 0 && fsck_failure_is_preexisting_keybag_only(fsck_buf)) {
+        char *base_fsck_buf = NULL;
+        int base_rc = run_fsck_apfs_capture(device_path, &base_fsck_buf);
+        if (base_rc != 0 && fsck_failure_is_preexisting_keybag_only(base_fsck_buf)) {
             baseline_had_keybag_only = true;
         }
+        free(base_fsck_buf);
     }
 
     /* Find free blocks inside a single initialized chunk (supports contiguous or multi-extent) */
@@ -986,11 +1075,12 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Assign first allocated block to nx_efi_jumpstart_t, remaining blocks to apfs.efi extents */
+    /* Phase 1: Validate all runs and apply in-memory bitmap/CIB updates BEFORE writing any raw blocks */
     uint64_t js_paddr = runs[0].chunk_addr + runs[0].bit_start;
     prange_t extents[MAX_JUMPSTART_EXTENTS];
     uint32_t extent_count = 0;
-    uint32_t written_data_blocks = 0;
+    uint32_t planned_data_blocks = 0;
+    uint32_t max_cib_chunks = (APFS_BLOCK_SIZE - 40u) / (uint32_t)sizeof(chunk_info_t);
 
     for (size_t r = 0; r < run_count; r++) {
         uint32_t start_bit = runs[r].bit_start;
@@ -1004,19 +1094,37 @@ int main(int argc, char **argv) {
         for (size_t j = 0; j < mod_cib_count; j++) {
             if (mod_cibs[j].paddr == runs[r].cib_paddr) { run_cib = mod_cibs[j].data; break; }
         }
-        if (!run_bmap || !run_cib) {
-            apply_rollback(fd, base_offset, &rlog);
+        if (!run_bmap || !run_cib || count_bits == 0 ||
+            start_bit > APFS_BLOCK_SIZE * 8u ||
+            count_bits > (APFS_BLOCK_SIZE * 8u) - start_bit) {
+            fprintf(stderr, "ERROR: Internal allocation run validation failed (run=%zu).\n", r);
             free(efi_data);
             close(fd);
             return 1;
         }
+        chunk_info_block_t *cib_mut = (chunk_info_block_t *)run_cib;
+        if (runs[r].chunk_index >= max_cib_chunks ||
+            runs[r].chunk_index >= cib_mut->cib_chunk_info_count) {
+            fprintf(stderr, "ERROR: Invalid chunk index %u in CIB.\n", runs[r].chunk_index);
+            free(efi_data);
+            close(fd);
+            return 1;
+        }
+        chunk_info_t *ci_mut = &cib_mut->cib_chunk_info[runs[r].chunk_index];
+        if (count_bits > ci_mut->ci_free_count) {
+            fprintf(stderr, "ERROR: Allocation count (%u) exceeds chunk ci_free_count (%u) — aborting before disk write.\n",
+                    count_bits, ci_mut->ci_free_count);
+            free(efi_data);
+            close(fd);
+            return 1;
+        }
+
         /* Mark ALL bits in this run allocated in bitmap & decrement chunk free count */
         for (uint32_t k = 0; k < count_bits; k++) {
             uint32_t b = start_bit + k;
             run_bmap[b >> 3] |= (uint8_t)(1u << (b & 7u));
         }
-        chunk_info_block_t *cib_mut = (chunk_info_block_t *)run_cib;
-        cib_mut->cib_chunk_info[runs[r].chunk_index].ci_free_count -= count_bits;
+        ci_mut->ci_free_count -= count_bits;
 
         uint32_t data_start_bit = (r == 0) ? (start_bit + 1u) : start_bit;
         uint32_t data_count = (r == 0) ? (count_bits - 1u) : count_bits;
@@ -1026,10 +1134,33 @@ int main(int argc, char **argv) {
         extents[extent_count].start_paddr = ext_paddr;
         extents[extent_count].block_count = data_count;
         extent_count++;
+        planned_data_blocks += data_count;
+    }
 
-        for (uint32_t k = 0; k < data_count; k++) {
+    if (planned_data_blocks != data_blocks || extent_count == 0) {
+        fprintf(stderr, "ERROR: Internal extent allocation mismatch (%u != %u) — aborting before disk write.\n",
+                planned_data_blocks, data_blocks);
+        free(efi_data);
+        close(fd);
+        return 1;
+    }
+
+    spaceman_device_t sd_main;
+    memcpy(&sd_main, sm_blk + 48, sizeof(sd_main));
+    if (sd_main.sm_free_count < (uint64_t)total_blocks) {
+        fprintf(stderr, "ERROR: Spaceman free count (%llu) < total_blocks (%u) — aborting before disk write.\n",
+                (unsigned long long)sd_main.sm_free_count, total_blocks);
+        free(efi_data);
+        close(fd);
+        return 1;
+    }
+
+    /* Phase 2: Write apfs.efi payload blocks to validated extents */
+    uint32_t written_data_blocks = 0;
+    for (uint32_t e = 0; e < extent_count; e++) {
+        for (uint64_t k = 0; k < extents[e].block_count; k++) {
             const uint8_t *src = efi_data + (size_t)written_data_blocks * APFS_BLOCK_SIZE;
-            if (!write_block(fd, base_offset, ext_paddr + k, src)) {
+            if (!write_block(fd, base_offset, extents[e].start_paddr + k, src)) {
                 apply_rollback(fd, base_offset, &rlog);
                 free(efi_data);
                 close(fd);
@@ -1037,15 +1168,6 @@ int main(int argc, char **argv) {
             }
             written_data_blocks++;
         }
-    }
-
-    if (written_data_blocks != data_blocks || extent_count == 0) {
-        fprintf(stderr, "ERROR: Internal extent allocation mismatch (%u != %u).\n",
-                written_data_blocks, data_blocks);
-        apply_rollback(fd, base_offset, &rlog);
-        free(efi_data);
-        close(fd);
-        return 1;
     }
 
     /* Construct nx_efi_jumpstart_t block ("JSDR" v1) */
@@ -1071,8 +1193,6 @@ int main(int argc, char **argv) {
     }
 
     /* Update spaceman SD_MAIN free count & checksum */
-    spaceman_device_t sd_main;
-    memcpy(&sd_main, sm_blk + 48, sizeof(sd_main));
     sd_main.sm_free_count -= (uint64_t)total_blocks;
     memcpy(sm_blk + 48, &sd_main, sizeof(sd_main));
     stamp_block_checksum(sm_blk, APFS_BLOCK_SIZE);
@@ -1108,23 +1228,27 @@ int main(int argc, char **argv) {
 
     const char *fsck_note = "";
     if (!skip_fsck) {
-        int fsck_rc = run_fsck_apfs_capture(device_path, fsck_buf, sizeof(fsck_buf));
+        char *fsck_buf = NULL;
+        int fsck_rc = run_fsck_apfs_capture(device_path, &fsck_buf);
         if (fsck_rc == 0) {
             fsck_note = " (fsck_apfs -n PASSED)";
         } else if (baseline_had_keybag_only &&
+                   fsck_buf != NULL &&
                    strstr(fsck_buf, "Checking the EFI jumpstart record.") != NULL &&
                    fsck_failure_is_preexisting_keybag_only(fsck_buf)) {
             fsck_note = " (EFI Jumpstart, Superblock & Space Manager PASSED; pre-existing cross-arch keybag note ignored)";
         } else {
-            if (fsck_buf[0] != '\0') {
+            if (fsck_buf && fsck_buf[0] != '\0') {
                 fprintf(stderr, "%s", fsck_buf);
             }
+            free(fsck_buf);
             fprintf(stderr, "ERROR: fsck_apfs verification failed (rc=%d) after embedding apfs.efi — rolling back!\n", fsck_rc);
             apply_rollback(fd, base_offset, &rlog);
             free(efi_data);
             close(fd);
             return 1;
         }
+        free(fsck_buf);
     }
 
     printf("OK: Embedded apfs.efi (%zu bytes, %u extent(s)) at nx_efi_jumpstart=0x%llx on %s%s.\n",
