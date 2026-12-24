@@ -1098,38 +1098,42 @@ struct InternetRecoveryRescueSheet: View {
             .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
+    @ViewBuilder
     private func consolePreviewBox(lines: [String]) -> some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
-                        Text(line)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(ConsoleFormatting.lineColor(for: line, darkTheme: false))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .id(idx)
+        if controller.auth.isAdmin {
+            let scrollToken = "\(lines.count):\(lines.last ?? "")"
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
+                            Text(line)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(ConsoleFormatting.lineColor(for: line, darkTheme: false))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .id(idx)
+                        }
                     }
+                    .padding(10)
                 }
-                .padding(10)
-            }
-            .onChange(of: lines.count) { _, newCount in
-                guard newCount > 0 else { return }
-                proxy.scrollTo(newCount - 1, anchor: .bottom)
-            }
-            .onAppear {
-                if !lines.isEmpty {
+                .onChange(of: scrollToken) { _, _ in
+                    guard !lines.isEmpty else { return }
                     proxy.scrollTo(lines.count - 1, anchor: .bottom)
                 }
+                .onAppear {
+                    if !lines.isEmpty {
+                        proxy.scrollTo(lines.count - 1, anchor: .bottom)
+                    }
+                }
             }
+            .frame(height: 170)
+            .background(Color(nsColor: .textBackgroundColor))
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                    .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
         }
-        .frame(height: 170)
-        .background(Color(nsColor: .textBackgroundColor))
-        .overlay(
-            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
-                .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
     }
 
     // MARK: - Local UX Helpers

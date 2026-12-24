@@ -5,6 +5,7 @@
 //  Developed by Muhammad Muzammal Ashraf
 //
 
+import Darwin
 import Foundation
 import os
 import UserNotifications
@@ -133,11 +134,36 @@ nonisolated struct AuditAndSyncService: Sendable {
         return lines.joined(separator: "\n") + "\n"
     }
 
+    /// Stamps `Operator=<username>` into column 15 (`notes`) of an RFC-4180 CSV audit row.
+    nonisolated static func stampOperator(_ operatorUsername: String?, intoCSVRow csvRow: String) -> String {
+        let cleaned = (operatorUsername ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return csvRow }
+        var cols = parseCSVRow(csvRow)
+        guard cols.count >= 14 else { return csvRow }
+        if cols.count == 14 {
+            cols.append("Operator=\(cleaned)")
+        } else {
+            let existing = cols[14]
+            if !existing.contains("Operator=") {
+                cols[14] = existing.isEmpty ? "Operator=\(cleaned)" : "\(existing) | Operator=\(cleaned)"
+            }
+        }
+        return cols.map { field in
+            let escaped = field.replacingOccurrences(of: "\"", with: "\"\"")
+            return "\"\(escaped)\""
+        }.joined(separator: ",")
+    }
+
     /// Appends a single pre-formatted CSV row to `<drivePath>/logs/restore_history.csv`
     /// from the unprivileged Swift host app when a privileged `osascript` child lacked
     /// macOS TCC write permission to the external imaging volume.
-    nonisolated func appendRawAuditCSVRow(_ csvRow: String, toDrive drivePath: String) async -> Bool {
-        let trimmed = csvRow.trimmingCharacters(in: .whitespacesAndNewlines)
+    nonisolated func appendRawAuditCSVRow(
+        _ csvRow: String,
+        toDrive drivePath: String,
+        operatorUsername: String? = nil
+    ) async -> Bool {
+        let trimmed = Self.stampOperator(operatorUsername, intoCSVRow: csvRow)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         return await Task.detached(priority: .utility) {
             Self.csvAppendLock.withLock {
@@ -442,9 +468,14 @@ nonisolated struct AuditAndSyncService: Sendable {
                 ))
             }
 
-            let tccReadable = FileManager.default.isReadableFile(
-                atPath: "/Library/Application Support/com.apple.TCC/TCC.db"
-            )
+            let tccFD = Darwin.open("/Library/Application Support/com.apple.TCC/TCC.db", O_RDONLY)
+            let tccReadable: Bool
+            if tccFD >= 0 {
+                Darwin.close(tccFD)
+                tccReadable = true
+            } else {
+                tccReadable = false
+            }
             checks.append(PreflightCheckItem(
                 title: "Full Disk Access (FDA)",
                 detail: tccReadable
@@ -514,11 +545,29 @@ nonisolated struct AuditAndSyncService: Sendable {
                 }
             }
 
-            let resourcesURL = destAppURL.appendingPathComponent("Contents/Resources", isDirectory: true)
-            for scriptName in ["macdeploy.sh", "recovery_restore.sh", "sysprep.sh", "yes-vdm-helper", "yes-apfs-efi-embed"] {
-                let scriptURL = resourcesURL.appendingPathComponent(scriptName)
-                if fm.fileExists(atPath: scriptURL.path) {
-                    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+            // Preserve the copied .app bundle's macOS codesign seal; only set +x on resources
+            // if the copied bundle is unsigned.
+            let signCheck = Process()
+            signCheck.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            signCheck.arguments = ["-d", destAppURL.path]
+            signCheck.standardOutput = FileHandle.nullDevice
+            signCheck.standardError = FileHandle.nullDevice
+            let isSigned: Bool = {
+                do {
+                    try signCheck.run()
+                    signCheck.waitUntilExit()
+                    return signCheck.terminationStatus == 0
+                } catch {
+                    return false
+                }
+            }()
+            if !isSigned {
+                let resourcesURL = destAppURL.appendingPathComponent("Contents/Resources", isDirectory: true)
+                for scriptName in ["macdeploy.sh", "recovery_restore.sh", "sysprep.sh", "yes-vdm-helper", "yes-apfs-efi-embed"] {
+                    let scriptURL = resourcesURL.appendingPathComponent(scriptName)
+                    if fm.fileExists(atPath: scriptURL.path) {
+                        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+                    }
                 }
             }
 

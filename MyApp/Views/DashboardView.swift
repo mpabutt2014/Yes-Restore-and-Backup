@@ -46,15 +46,19 @@ struct DashboardView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                benchStatusStrip
-                kpiGrid
-                unifiedWorkspaceAndDriveCard
-                preflightSection
-                LiveConsoleView(
-                    controller: controller,
-                    collapsibleWhenIdle: true,
-                    externalExpandTrigger: consoleExpandTrigger
-                )
+                if controller.auth.isAdmin {
+                    benchStatusStrip
+                    kpiGrid
+                    unifiedWorkspaceAndDriveCard
+                    preflightSection
+                    LiveConsoleView(
+                        controller: controller,
+                        collapsibleWhenIdle: true,
+                        externalExpandTrigger: consoleExpandTrigger
+                    )
+                } else {
+                    standardUserDashboardContent
+                }
             }
             .padding(18)
         }
@@ -69,16 +73,18 @@ struct DashboardView: View {
                 .tint(.pink)
                 .help("Automated Internet Recovery Rescue Wizard (DFU → ECID Lock → TDM Restore)")
 
-                Button {
-                    controller.dryRunMode.toggle()
-                } label: {
-                    Label(
-                        controller.dryRunMode ? "Dry-Run: ON" : "Dry-Run: OFF",
-                        systemImage: controller.dryRunMode ? "shield.checkered" : "shield.lefthalf.filled"
-                    )
+                if controller.auth.isAdmin {
+                    Button {
+                        controller.dryRunMode.toggle()
+                    } label: {
+                        Label(
+                            controller.dryRunMode ? "Dry-Run: ON" : "Dry-Run: OFF",
+                            systemImage: controller.dryRunMode ? "shield.checkered" : "shield.lefthalf.filled"
+                        )
+                    }
+                    .tint(controller.dryRunMode ? .orange : .secondary)
+                    .help("Simulates restore, backup, and download commands without modifying disks.")
                 }
-                .tint(controller.dryRunMode ? .orange : .secondary)
-                .help("Simulates restore, backup, and download commands without modifying disks.")
 
                 Button {
                     Task { await controller.refreshAll() }
@@ -88,15 +94,17 @@ struct DashboardView: View {
             }
         }
         .sheet(item: activeSheetBinding) { sheet in
-            switch sheet {
-            case .externalPicker:
-                ExternalDestinationPickerSheet(controller: controller)
-            case .deploySync:
-                DeployAndTwoWaySyncSheet(controller: controller)
-            case .masterDriveBuilder:
-                MasterDriveBuilderSheet(controller: controller)
-            case .batchInstallers:
-                BatchExistingPartitionInstallersSheet(controller: controller)
+            if controller.auth.isAdmin {
+                switch sheet {
+                case .externalPicker:
+                    ExternalDestinationPickerSheet(controller: controller)
+                case .deploySync:
+                    DeployAndTwoWaySyncSheet(controller: controller)
+                case .masterDriveBuilder:
+                    MasterDriveBuilderSheet(controller: controller)
+                case .batchInstallers:
+                    BatchExistingPartitionInstallersSheet(controller: controller)
+                }
             }
         }
         .onChange(of: preflightIssueCount) { _, issues in
@@ -107,6 +115,197 @@ struct DashboardView: View {
         .onAppear {
             if preflightIssueCount > 0 {
                 showPreflightDetails = true
+            }
+        }
+    }
+
+    // MARK: - Simplified Standard User Dashboard (No Consoles / No Admin Tools)
+
+    private var standardUserLiveItems: [OperationHeroItem] {
+        var items: [OperationHeroItem] = []
+
+        for job in controller.jobs.filter({ $0.category == .tdmRestore && $0.isRunning }) {
+            let stages = OperationStageMapper.tdmStages(forTitle: job.title)
+            let stageIdx = OperationStageMapper.tdmStageIndex(
+                title: job.title,
+                step: job.currentStep,
+                progress: job.progress,
+                isRunning: job.isRunning,
+                didFail: job.didFail
+            )
+            items.append(OperationHeroItem(
+                id: "dash-tdm-\(job.id.uuidString)",
+                title: job.title,
+                subtitle: job.currentStep.isEmpty ? "Restoring macOS…" : job.currentStep,
+                progress: job.progress,
+                isRunning: job.isRunning,
+                isDryRun: false,
+                didFail: job.didFail,
+                startedAt: job.startedAt,
+                completedAt: job.completedAt,
+                accentColor: .blue,
+                stages: stages,
+                activeStageIndex: stageIdx,
+                onSelect: {
+                    controller.selectJob(job.id)
+                    controller.selectedSection = .tdmRestore
+                }
+            ))
+        }
+
+        for job in controller.intelT2DFU.runningJobs {
+            let stageIdx = OperationStageMapper.intelT2DFUStageIndex(
+                operation: job.operation,
+                step: job.currentStep,
+                progress: job.progress,
+                isRunning: job.isRunning,
+                didFail: job.didFail
+            )
+            items.append(OperationHeroItem(
+                id: "dash-t2-\(job.id.uuidString)",
+                title: "Intel T2 DFU: \(job.deviceDisplayName)",
+                subtitle: job.currentStep.isEmpty ? "Restoring BridgeOS…" : job.currentStep,
+                progress: job.progress,
+                isRunning: job.isRunning,
+                isDryRun: false,
+                didFail: job.didFail,
+                isLikelyPostFlashSuccess: job.isLikelyPostFlashSuccess,
+                startedAt: job.startedAt,
+                completedAt: job.completedAt,
+                accentColor: .orange,
+                stages: OperationStageMapper.intelT2DFUStages(operation: job.operation),
+                activeStageIndex: stageIdx,
+                onSelect: { controller.selectedSection = .intelT2DFU }
+            ))
+        }
+
+        for job in controller.appleSilicon.runningJobs {
+            let stageIdx = OperationStageMapper.mSeriesDFUStageIndex(
+                operation: job.operation,
+                step: job.currentStep,
+                progress: job.progress,
+                isRunning: job.isRunning,
+                didFail: job.didFail
+            )
+            items.append(OperationHeroItem(
+                id: "dash-m-\(job.id.uuidString)",
+                title: "Apple Silicon DFU: \(job.deviceLabel)",
+                subtitle: job.currentStep.isEmpty ? "Restoring macOS…" : job.currentStep,
+                progress: job.progress,
+                isRunning: job.isRunning,
+                isDryRun: false,
+                didFail: job.didFail,
+                startedAt: job.startedAt,
+                completedAt: job.completedAt,
+                accentColor: .indigo,
+                stages: OperationStageMapper.mSeriesDFUStages(operation: job.operation),
+                activeStageIndex: stageIdx,
+                enableMSeriesWaitCoach: job.operation == .dfuRestore,
+                onSelect: { controller.selectedSection = .appleSilicon }
+            ))
+        }
+
+        return items
+    }
+
+    private var standardUserDashboardContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Welcome, \(controller.auth.currentUser?.effectiveDisplayName ?? "Technician")")
+                        .font(.title2.bold())
+                    Text("Connect one or more Macs simultaneously — select a restore mode below to begin.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                StatusPill(text: "Host Protected", icon: "lock.shield.fill", tint: .green)
+            }
+
+            if !standardUserLiveItems.isEmpty {
+                LiveOperationProgressHeroSection(
+                    runningTitle: "Active Restores — Live Stage Progress",
+                    completedTitle: "Recent Restores",
+                    accentColor: .blue,
+                    items: standardUserLiveItems,
+                    onViewConsole: nil
+                )
+            }
+
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
+                DashboardStatCard(
+                    title: "Intel TDM Restore",
+                    value: "\(controller.tdmCandidateDisks.count)",
+                    subtitle: controller.isRefreshingDisks
+                        ? "Scanning connected Macs…"
+                        : "\(controller.thunderboltTDMDisks.count) Thunderbolt Target Disk(s) ready",
+                    icon: "bolt.horizontal.circle.fill",
+                    tint: controller.tdmCandidateDisks.isEmpty ? .secondary : .blue,
+                    isHighlighted: !controller.tdmCandidateDisks.isEmpty
+                ) {
+                    controller.selectedSection = .tdmRestore
+                }
+
+                DashboardStatCard(
+                    title: "Intel T2 DFU Restore",
+                    value: "\(controller.intelT2DFU.devices.count)",
+                    subtitle: controller.intelT2DFU.devices.isEmpty
+                        ? "Connect 2018–2020 Intel T2 Mac in DFU"
+                        : "\(controller.intelT2DFU.devices.count) T2 Mac(s) detected in DFU",
+                    icon: "cpu.fill",
+                    tint: controller.intelT2DFU.devices.isEmpty ? .orange.opacity(0.8) : .orange,
+                    isHighlighted: !controller.intelT2DFU.devices.isEmpty
+                ) {
+                    controller.selectedSection = .intelT2DFU
+                }
+
+                DashboardStatCard(
+                    title: "Apple Silicon (M-Series)",
+                    value: "\(controller.appleSilicon.devices.count)",
+                    subtitle: controller.appleSilicon.devices.isEmpty
+                        ? "Connect M1 / M2 / M3 / M4 Mac in DFU"
+                        : "\(controller.appleSilicon.devices.count) M-Series Mac(s) ready",
+                    icon: "cpu",
+                    tint: controller.appleSilicon.devices.isEmpty ? .indigo.opacity(0.8) : .indigo,
+                    isHighlighted: !controller.appleSilicon.devices.isEmpty
+                ) {
+                    controller.selectedSection = .appleSilicon
+                }
+            }
+
+            GroupBox {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Multi-Mac Simultaneous Restore", systemImage: "square.stack.3d.up.fill")
+                        .font(.headline)
+                    Text("You can restore multiple Intel TDM Macs, Intel T2 DFU Macs, and Apple Silicon M-Series Macs at the exact same time. Every Mac progresses independently through its own live stage progress bar.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Button {
+                            controller.selectedSection = .tdmRestore
+                        } label: {
+                            Label("Open Intel TDM Restore", systemImage: "bolt.horizontal.circle.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Button {
+                            controller.selectedSection = .intelT2DFU
+                        } label: {
+                            Label("Open Intel T2 DFU", systemImage: "cpu.fill")
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.orange)
+
+                        Button {
+                            controller.selectedSection = .appleSilicon
+                        } label: {
+                            Label("Open Apple Silicon DFU", systemImage: "cpu")
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.indigo)
+                    }
+                }
+                .padding(8)
             }
         }
     }
@@ -149,7 +348,7 @@ struct DashboardView: View {
                 Label("Self-Test", systemImage: "terminal")
             }
             .controlSize(.small)
-            .disabled(controller.hasAnyActiveOperation)
+            .disabled(controller.hasRunningLibraryWriterJob)
             .help("Run quick macdeploy CLI hardware & environment self-test")
         }
     }
@@ -283,7 +482,7 @@ struct DashboardView: View {
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .frame(width: 205)
-                    .disabled(controller.hasAnyActiveOperation)
+                    .disabled(controller.hasRunningJob || controller.isSyncingImages)
                     .help("Switch active library between your local Host Mac Workspace and External Imaging Drive.")
                 }
 
@@ -297,7 +496,7 @@ struct DashboardView: View {
                         )
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(controller.hasAnyActiveOperation || controller.isDeploying)
+                    .disabled(controller.hasRunningLibraryWriterJob || controller.isSyncingImages || controller.isDeploying)
                     .help("Two-way sync images, IPSWs, and bench tools between Host Mac and External Drive")
 
                     Button {
@@ -311,7 +510,6 @@ struct DashboardView: View {
                     }
                     .buttonStyle(.bordered)
                     .tint(.purple)
-                    .disabled(controller.hasAnyActiveOperation)
 
                     if needsHostSetup {
                         Button {
@@ -324,7 +522,7 @@ struct DashboardView: View {
                         }
                         .buttonStyle(.bordered)
                         .tint(.indigo)
-                        .disabled(controller.hasAnyActiveOperation || controller.isSettingUpHost)
+                        .disabled(controller.isSettingUpHost)
                     }
 
                     Spacer()
@@ -333,7 +531,7 @@ struct DashboardView: View {
                         controller.pickDriveFolder()
                     }
                     .controlSize(.small)
-                    .disabled(controller.hasAnyActiveOperation)
+                    .disabled(controller.hasRunningJob || controller.isSyncingImages)
 
                     Menu {
                         Button {
@@ -345,7 +543,6 @@ struct DashboardView: View {
                         } label: {
                             Label("Batch Flash Existing Partitions…", systemImage: "square.stack.3d.up")
                         }
-                        .disabled(controller.hasAnyActiveOperation)
 
                         Button {
                             Task { await controller.deployEngineToDrive() }
@@ -355,7 +552,7 @@ struct DashboardView: View {
                                 systemImage: "square.and.arrow.down.on.square"
                             )
                         }
-                        .disabled(controller.hasAnyActiveOperation || controller.isDeploying)
+                        .disabled(controller.hasRunningLibraryWriterJob || controller.isSyncingImages || controller.isDeploying)
 
                         Divider()
 
@@ -364,14 +561,14 @@ struct DashboardView: View {
                         } label: {
                             Label("Re-Run Host Mac Setup (/Applications)", systemImage: "macbook.and.arrow.down")
                         }
-                        .disabled(controller.hasAnyActiveOperation || controller.isSettingUpHost)
+                        .disabled(controller.isSettingUpHost)
 
                         Button {
                             controller.pickHostWorkspaceFolder()
                         } label: {
                             Label("Change Host Workspace Folder…", systemImage: "folder.badge.gearshape")
                         }
-                        .disabled(controller.hasAnyActiveOperation)
+                        .disabled(controller.hasRunningJob || controller.isSyncingImages)
 
                         Button {
                             controller.openHostWorkspaceInFinder()
@@ -461,7 +658,7 @@ struct DashboardView: View {
                     }
                     .controlSize(.small)
                     .tint(.orange)
-                    .disabled(controller.hasAnyActiveOperation || controller.isCleaningStaging)
+                    .disabled(controller.hasRunningLibraryWriterJob || controller.isCleaningStaging)
                 }
             }
         }

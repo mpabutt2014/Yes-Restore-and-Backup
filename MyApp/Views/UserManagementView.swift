@@ -1,0 +1,577 @@
+//
+//  UserManagementView.swift
+//  Yes Restore & Backup
+//
+//  Developed by Muhammad Muzammal Ashraf
+//
+
+import SwiftUI
+
+struct UserManagementView: View {
+    @Bindable var controller: AppController
+
+    @State private var searchText: String = ""
+    @State private var showCreateSheet: Bool = false
+    @State private var resetTargetUser: AppUserAccount? = nil
+    @State private var deleteTargetUser: AppUserAccount? = nil
+    @State private var showChangeOwnPasswordSheet: Bool = false
+    @State private var inlineError: String? = nil
+    @State private var inlineSuccess: String? = nil
+
+    private var filteredUsers: [AppUserAccount] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return controller.auth.users }
+        return controller.auth.users.filter { user in
+            user.username.lowercased().contains(q)
+                || user.displayName.lowercased().contains(q)
+                || user.role.displayName.lowercased().contains(q)
+        }
+    }
+
+    private var adminCount: Int {
+        controller.auth.users.filter { $0.role == .admin }.count
+    }
+
+    private var standardCount: Int {
+        controller.auth.users.filter { $0.role == .standard }.count
+    }
+
+    private var disabledCount: Int {
+        controller.auth.users.filter { !$0.isActive }.count
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                headerRow
+
+                if !controller.auth.isAdmin {
+                    InlineNoticeBar(
+                        icon: "lock.shield.fill",
+                        message: "Administrator privileges are required to manage user accounts.",
+                        tone: .error
+                    )
+                } else {
+                    if let inlineError {
+                        InlineNoticeBar(icon: "exclamationmark.triangle.fill", message: inlineError, tone: .error) {
+                            self.inlineError = nil
+                        }
+                    }
+                    if let inlineSuccess {
+                        InlineNoticeBar(icon: "checkmark.circle.fill", message: inlineSuccess, tone: .success) {
+                            self.inlineSuccess = nil
+                        }
+                    }
+
+                    kpiAndSecurityRow
+                    roleComparisonCard
+                    accountsListCard
+                }
+            }
+            .padding(20)
+        }
+        .sheet(isPresented: $showCreateSheet) {
+            CreateUserAccountSheet(controller: controller) { created in
+                inlineError = nil
+                inlineSuccess = "Created \(created.role.displayName) account '@\(created.username)'."
+            }
+        }
+        .sheet(item: $resetTargetUser) { user in
+            ResetUserPasswordSheet(controller: controller, user: user) {
+                inlineError = nil
+                inlineSuccess = "Password updated for '@\(user.username)'."
+            }
+        }
+        .sheet(isPresented: $showChangeOwnPasswordSheet) {
+            ChangeOwnPasswordSheet(controller: controller) {
+                inlineError = nil
+                inlineSuccess = "Your password has been updated."
+            }
+        }
+        .alert(
+            "Delete User Account?",
+            isPresented: Binding(
+                get: { deleteTargetUser != nil },
+                set: { if !$0 { deleteTargetUser = nil } }
+            ),
+            presenting: deleteTargetUser
+        ) { user in
+            Button("Cancel", role: .cancel) { deleteTargetUser = nil }
+            Button("Delete @\(user.username)", role: .destructive) {
+                performDelete(user)
+            }
+        } message: { user in
+            Text("Permanently remove '@\(user.username)' (\(user.role.displayName))? Historical audit logs will remain preserved.")
+        }
+    }
+
+    private var headerRow: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("User Management")
+                    .font(.largeTitle.bold())
+                Text("Create technician accounts, assign Administrator or Standard User roles, and control bench access.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if controller.auth.isAdmin {
+                HStack(spacing: 8) {
+                    Button {
+                        showChangeOwnPasswordSheet = true
+                    } label: {
+                        Label("My Password", systemImage: "key")
+                    }
+
+                    Button {
+                        showCreateSheet = true
+                    } label: {
+                        Label("New User", systemImage: "person.badge.plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+    }
+
+    private var kpiAndSecurityRow: some View {
+        HStack(spacing: 12) {
+            kpiCard(title: "Total Accounts", value: "\(controller.auth.users.count)", icon: "person.2.fill", tint: .blue)
+            kpiCard(title: "Administrators", value: "\(adminCount)", icon: "person.badge.shield.checkmark.fill", tint: .indigo)
+            kpiCard(title: "Standard Users", value: "\(standardCount)", icon: "person.fill", tint: .teal)
+            kpiCard(title: "Disabled", value: "\(disabledCount)", icon: "person.slash.fill", tint: disabledCount > 0 ? .orange : .secondary)
+
+            GroupBox {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Auto-Lock Idle Session", systemImage: "timer")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                    Picker(
+                        "Inactivity Auto-Lock",
+                        selection: Binding(
+                            get: { controller.auth.inactivityLockMinutes },
+                            set: { controller.auth.inactivityLockMinutes = $0 }
+                        )
+                    ) {
+                        Text("Off").tag(0)
+                        Text("5 minutes").tag(5)
+                        Text("15 minutes").tag(15)
+                        Text("30 minutes").tag(30)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(4)
+            }
+            .frame(minWidth: 180)
+        }
+    }
+
+    private func kpiCard(title: String, value: String, icon: String, tint: Color) -> some View {
+        GroupBox {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.title3)
+                    .foregroundStyle(tint)
+                    .frame(width: 26)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(value)
+                        .font(.title2.bold().monospacedDigit())
+                    Text(title)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(4)
+        }
+    }
+
+    private var roleComparisonCard: some View {
+        GroupBox {
+            HStack(alignment: .top, spacing: 18) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: AppUserRole.admin.systemImage)
+                            .foregroundStyle(.indigo)
+                        Text("Administrator")
+                            .font(.subheadline.bold())
+                        StatusPill(text: "Full Access", tint: .indigo)
+                    }
+                    Text("Access to all 11 sections including Backup & Images, Model Rules, Audit History, Permissions, Settings, Live Consoles, Dry-Run, and User Management.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: AppUserRole.standard.systemImage)
+                            .foregroundStyle(.teal)
+                        Text("Standard User")
+                            .font(.subheadline.bold())
+                        StatusPill(text: "Simplified Restore", tint: .teal)
+                    }
+                    Text("Simplified 4-screen Restore layout (Dashboard, Intel TDM, Intel T2 DFU, Apple Silicon M-Series) with built-in stage progress bars only — no Backup tools, no console output, no system settings.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(6)
+        }
+    }
+
+    private var accountsListCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    Text("User Accounts")
+                        .font(.headline)
+                    Spacer()
+                    TextField("Filter by username, name, or role…", text: $searchText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 260)
+                }
+
+                Divider()
+
+                if filteredUsers.isEmpty {
+                    Text("No matching user accounts.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 12)
+                } else {
+                    VStack(spacing: 8) {
+                        ForEach(filteredUsers) { user in
+                            userRow(user)
+                        }
+                    }
+                }
+            }
+            .padding(8)
+        }
+    }
+
+    private func userRow(_ user: AppUserAccount) -> some View {
+        let isSelf = controller.auth.currentUser?.id == user.id
+        let isLastActiveAdmin = user.role == .admin && user.isActive && controller.auth.activeAdminCount <= 1
+
+        return HStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill((user.role == .admin ? Color.indigo : Color.teal).opacity(user.isActive ? 0.16 : 0.08))
+                    .frame(width: 36, height: 36)
+                Image(systemName: user.role.systemImage)
+                    .foregroundStyle(user.isActive ? (user.role == .admin ? .indigo : .teal) : .secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(user.effectiveDisplayName)
+                        .font(.subheadline.bold())
+                        .foregroundStyle(user.isActive ? .primary : .secondary)
+                    Text("@\(user.username)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                    if isSelf {
+                        StatusPill(text: "You", tint: .blue)
+                    }
+                    StatusPill(
+                        text: user.role.shortBadge,
+                        tint: user.role == .admin ? .indigo : .teal
+                    )
+                    if !user.isActive {
+                        StatusPill(text: "Disabled", tint: .orange)
+                    }
+                    if user.mustChangePassword {
+                        StatusPill(text: "Password Change Required", tint: .orange)
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    Text("Created: \(user.createdAt.formatted(date: .abbreviated, time: .omitted))")
+                    if let lastLogin = user.lastLoginAt {
+                        Text("Last sign-in: \(lastLogin.formatted(date: .abbreviated, time: .shortened))")
+                    } else {
+                        Text("Last sign-in: Never")
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Menu {
+                ForEach(AppUserRole.allCases) { role in
+                    Button {
+                        performRoleChange(user: user, newRole: role)
+                    } label: {
+                        HStack {
+                            Text(role.displayName)
+                            if user.role == role {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                    .disabled(role == user.role || (isLastActiveAdmin && role != .admin))
+                }
+            } label: {
+                Text(user.role.displayName)
+                    .font(.caption)
+            }
+            .frame(width: 124)
+            .disabled(isLastActiveAdmin)
+            .help(isLastActiveAdmin ? "Cannot demote the last active Administrator" : "Change user role")
+
+            Button("Reset Password") {
+                resetTargetUser = user
+            }
+            .controlSize(.small)
+
+            Button(user.isActive ? "Disable" : "Enable") {
+                performToggleActive(user: user)
+            }
+            .controlSize(.small)
+            .disabled(isSelf || (user.isActive && isLastActiveAdmin))
+            .help(isSelf ? "You cannot disable your own account" : (isLastActiveAdmin ? "Cannot disable the last active Administrator" : ""))
+
+            Button(role: .destructive) {
+                deleteTargetUser = user
+            } label: {
+                Image(systemName: "trash")
+            }
+            .controlSize(.small)
+            .disabled(isSelf || isLastActiveAdmin)
+            .help(isSelf ? "You cannot delete your own account" : (isLastActiveAdmin ? "Cannot delete the last active Administrator" : "Delete user account"))
+            .accessibilityLabel("Delete \(user.username)")
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                .fill(Color.primary.opacity(0.03))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                .stroke(Color.primary.opacity(0.07), lineWidth: 1)
+        )
+    }
+
+    private func performRoleChange(user: AppUserAccount, newRole: AppUserRole) {
+        do {
+            try controller.auth.updateUserRole(userID: user.id, newRole: newRole)
+            controller.enforceRoleNavigation()
+            inlineError = nil
+            inlineSuccess = "Updated '@\(user.username)' to \(newRole.displayName)."
+        } catch {
+            inlineError = error.localizedDescription
+        }
+    }
+
+    private func performToggleActive(user: AppUserAccount) {
+        do {
+            try controller.auth.setUserActive(userID: user.id, isActive: !user.isActive)
+            inlineError = nil
+            inlineSuccess = "\(!user.isActive ? "Enabled" : "Disabled") account '@\(user.username)'."
+        } catch {
+            inlineError = error.localizedDescription
+        }
+    }
+
+    private func performDelete(_ user: AppUserAccount) {
+        do {
+            try controller.auth.deleteUser(userID: user.id)
+            deleteTargetUser = nil
+            inlineError = nil
+            inlineSuccess = "Deleted account '@\(user.username)'."
+        } catch {
+            deleteTargetUser = nil
+            inlineError = error.localizedDescription
+        }
+    }
+}
+
+private struct CreateUserAccountSheet: View {
+    @Bindable var controller: AppController
+    let onCreated: (AppUserAccount) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var username: String = ""
+    @State private var displayName: String = ""
+    @State private var role: AppUserRole = .standard
+    @State private var password: String = ""
+    @State private var confirmPassword: String = ""
+    @State private var forceChangeOnFirstLogin: Bool = true
+    @State private var errorText: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "person.badge.plus")
+                    .font(.title2)
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Create User Account")
+                        .font(.headline)
+                    Text("Add a new technician or administrator to Yes Restore & Backup.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let errorText {
+                InlineNoticeBar(icon: "exclamationmark.triangle.fill", message: errorText, tone: .error)
+            }
+
+            Form {
+                TextField("Username (e.g. tech01)", text: $username)
+                TextField("Display Name (optional)", text: $displayName)
+                Picker("Role", selection: $role) {
+                    Text("Standard User (Simplified Restore Only)").tag(AppUserRole.standard)
+                    Text("Administrator (Full Access)").tag(AppUserRole.admin)
+                }
+                SecureField("Temporary / Initial Password (min 6 chars)", text: $password)
+                SecureField("Confirm Password", text: $confirmPassword)
+                Toggle("Require user to set a new password on first login", isOn: $forceChangeOnFirstLogin)
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Create Account") {
+                    do {
+                        let created = try controller.auth.createUser(
+                            username: username,
+                            displayName: displayName,
+                            password: password,
+                            confirmPassword: confirmPassword,
+                            role: role,
+                            mustChangePassword: forceChangeOnFirstLogin
+                        )
+                        onCreated(created)
+                        dismiss()
+                    } catch {
+                        errorText = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty || confirmPassword.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 470)
+    }
+}
+
+private struct ResetUserPasswordSheet: View {
+    @Bindable var controller: AppController
+    let user: AppUserAccount
+    let onSaved: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var newPassword: String = ""
+    @State private var confirmPassword: String = ""
+    @State private var forceChangeOnNextLogin: Bool = true
+    @State private var errorText: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Reset Password for @\(user.username)")
+                .font(.headline)
+
+            if let errorText {
+                InlineNoticeBar(icon: "exclamationmark.triangle.fill", message: errorText, tone: .error)
+            }
+
+            Form {
+                SecureField("New Password (min 6 chars)", text: $newPassword)
+                SecureField("Confirm New Password", text: $confirmPassword)
+                Toggle("Require password change on next login", isOn: $forceChangeOnNextLogin)
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save Password") {
+                    do {
+                        try controller.auth.resetUserPassword(
+                            userID: user.id,
+                            newPassword: newPassword,
+                            confirmPassword: confirmPassword,
+                            forceChangeOnNextLogin: forceChangeOnNextLogin
+                        )
+                        onSaved()
+                        dismiss()
+                    } catch {
+                        errorText = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(newPassword.isEmpty || confirmPassword.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 430)
+    }
+}
+
+private struct ChangeOwnPasswordSheet: View {
+    @Bindable var controller: AppController
+    let onSaved: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var currentPassword: String = ""
+    @State private var newPassword: String = ""
+    @State private var confirmPassword: String = ""
+    @State private var errorText: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Change Your Password")
+                .font(.headline)
+
+            if let errorText {
+                InlineNoticeBar(icon: "exclamationmark.triangle.fill", message: errorText, tone: .error)
+            }
+
+            Form {
+                SecureField("Current Password", text: $currentPassword)
+                SecureField("New Password (min 6 chars)", text: $newPassword)
+                SecureField("Confirm New Password", text: $confirmPassword)
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Update Password") {
+                    do {
+                        try controller.auth.changeOwnPassword(
+                            currentPassword: currentPassword,
+                            newPassword: newPassword,
+                            confirmPassword: confirmPassword
+                        )
+                        onSaved()
+                        dismiss()
+                    } catch {
+                        errorText = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(currentPassword.isEmpty || newPassword.isEmpty || confirmPassword.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 430)
+    }
+}

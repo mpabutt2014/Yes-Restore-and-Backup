@@ -329,6 +329,7 @@ final class InternetRecoveryRescueController {
         stage = .restoringDFU
         statusDetail = "Running \(rescueMode.operationKind.displayTitle) on \(lockedIdentity.displayHeader) (ECID \(lockedIdentity.ecid))..."
 
+        let priorDFUJobIDs = Set(app.intelT2DFU.jobs.map(\.id))
         app.intelT2DFU.startT2Operation(
             for: dfuDevice,
             operation: rescueMode.operationKind,
@@ -340,8 +341,9 @@ final class InternetRecoveryRescueController {
         }
 
         let launchedJobID = app.intelT2DFU.jobs.first(where: {
-            IntelT2DFUService.normalizeECID($0.ecid) == IntelT2DFUService.normalizeECID(dfuDevice.ecid)
-        })?.id ?? app.intelT2DFU.jobs.first?.id
+            !priorDFUJobIDs.contains($0.id)
+                && IntelT2DFUService.normalizeECID($0.ecid) == IntelT2DFUService.normalizeECID(dfuDevice.ecid)
+        })?.id
         activeDFUJobID = launchedJobID
 
         guard let dfuJobID = launchedJobID else {
@@ -643,14 +645,13 @@ final class InternetRecoveryRescueController {
 
             if let jobID = self.activeTDMJobID, let finished = app.jobs.first(where: { $0.id == jobID }) {
                 if finished.didFail {
-                    self.fail(with: finished.lastResultMessage ?? "Target Disk Mode restore failed. Check the live console log.")
+                    self.fail(with: finished.lastResultMessage ?? "Target Disk Mode restore failed.")
                 } else {
                     self.stage = .completed
                     self.statusDetail = finished.lastResultMessage ?? "Rescue completed! Disconnect the cable and power on the Mac."
                 }
             } else {
-                self.stage = .completed
-                self.statusDetail = "Target Disk Mode restore completed! Disconnect the cable and power on the Mac."
+                self.fail(with: app.statusBanner ?? "Target Disk Mode restore did not start. Verify the target disk is available and compatible, then retry.")
             }
         }
     }

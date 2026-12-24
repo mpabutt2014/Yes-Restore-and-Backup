@@ -109,15 +109,17 @@ struct IntelT2DFURestoreView: View {
                 .tint(.pink)
                 .help("Automated T2 DFU → ECID Lock → TDM Rescue Wizard for Macs stuck on Internet Recovery globe / -2003F / -1008F.")
 
-                Button {
-                    controller.dryRunMode.toggle()
-                } label: {
-                    Label(
-                        controller.dryRunMode ? "Dry-Run: ON" : "Dry-Run: OFF",
-                        systemImage: controller.dryRunMode ? "shield.checkered" : "shield.lefthalf.filled"
-                    )
+                if controller.auth.isAdmin {
+                    Button {
+                        controller.dryRunMode.toggle()
+                    } label: {
+                        Label(
+                            controller.dryRunMode ? "Dry-Run: ON" : "Dry-Run: OFF",
+                            systemImage: controller.dryRunMode ? "shield.checkered" : "shield.lefthalf.filled"
+                        )
+                    }
+                    .tint(controller.dryRunMode ? .orange : .secondary)
                 }
-                .tint(controller.dryRunMode ? .orange : .secondary)
 
                 Button {
                     Task { await t2.refreshAll(drivePath: controller.activeDrivePath, checkRemoteFeed: false) }
@@ -218,7 +220,9 @@ struct IntelT2DFURestoreView: View {
                     }
                     connectedDevicesCard
                     dfuEntryToolsCard
-                    autoFirmwareEngineCard
+                    if controller.auth.isAdmin {
+                        autoFirmwareEngineCard
+                    }
                     if !t2.jobs.isEmpty {
                         liveJobsAndConsoleCard
                             .id("t2LiveConsoleAnchor")
@@ -327,7 +331,7 @@ struct IntelT2DFURestoreView: View {
             completedTitle: "Latest Intel T2 DFU Result",
             accentColor: .orange,
             items: items,
-            onViewConsole: !t2.jobs.isEmpty ? {
+            onViewConsole: (controller.auth.isAdmin && !t2.jobs.isEmpty) ? {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     scrollProxy.scrollTo("t2LiveConsoleAnchor", anchor: .top)
                 }
@@ -521,14 +525,14 @@ struct IntelT2DFURestoreView: View {
                     }
                     .buttonStyle(.bordered)
                     .tint(.indigo)
-                    .disabled(t2.isRunningVDMAction || t2.hasRunningJob || t2.readiness?.vdmHelperPath == nil)
+                    .disabled(t2.isRunningVDMAction || t2.readiness?.vdmHelperPath == nil)
 
                     Button {
                         Task { await t2.runVDMAction(.rebootTarget) }
                     } label: {
                         Label("Restart", systemImage: "restart.circle")
                     }
-                    .disabled(t2.isRunningVDMAction || t2.hasRunningJob || t2.readiness?.vdmHelperPath == nil)
+                    .disabled(t2.isRunningVDMAction || t2.readiness?.vdmHelperPath == nil)
 
                     if t2.dfuCountdownActive {
                         Text("HOLD 3s: \(t2.dfuCountdownSeconds)")
@@ -860,30 +864,32 @@ struct IntelT2DFURestoreView: View {
             }
 
             if let job = t2.selectedJob {
-                ConsoleTerminalView(
-                    title: "Intel T2 DFU Console — \(job.deviceDisplayName)",
-                    subtitle: "\(job.operation.displayTitle) • \(job.ipswLabel)",
-                    lines: job.consoleLines,
-                    emptyPlaceholder: "Waiting for Intel T2 BridgeOS output...",
-                    isRunning: job.isRunning,
-                    isDryRun: job.isDryRun,
-                    didFail: job.didFail,
-                    progress: job.progress,
-                    currentStep: job.currentStep,
-                    resultMessage: job.resultSummary,
-                    startedAt: job.startedAt,
-                    completedAt: job.completedAt,
-                    accentColor: .orange,
-                    showAwakeBadge: job.isRunning,
-                    showProgressHero: false,
-                    onCancel: job.isRunning ? {
-                        if job.isDryRun {
-                            t2.cancelJob(job)
-                        } else {
-                            pendingCancelJob = job
-                        }
-                    } : nil
-                )
+                if controller.auth.isAdmin {
+                    ConsoleTerminalView(
+                        title: "Intel T2 DFU Console — \(job.deviceDisplayName)",
+                        subtitle: "\(job.operation.displayTitle) • \(job.ipswLabel)",
+                        lines: job.consoleLines,
+                        emptyPlaceholder: "Waiting for Intel T2 BridgeOS output...",
+                        isRunning: job.isRunning,
+                        isDryRun: job.isDryRun,
+                        didFail: job.didFail,
+                        progress: job.progress,
+                        currentStep: job.currentStep,
+                        resultMessage: job.resultSummary,
+                        startedAt: job.startedAt,
+                        completedAt: job.completedAt,
+                        accentColor: .orange,
+                        showAwakeBadge: job.isRunning,
+                        showProgressHero: false,
+                        onCancel: job.isRunning ? {
+                            if job.isDryRun {
+                                t2.cancelJob(job)
+                            } else {
+                                pendingCancelJob = job
+                            }
+                        } : nil
+                    )
+                }
 
                 if let diag = job.diagnosis {
                     GroupBox {

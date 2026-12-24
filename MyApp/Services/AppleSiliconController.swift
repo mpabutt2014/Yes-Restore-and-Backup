@@ -12,6 +12,7 @@ import Observation
 @Observable
 @MainActor
 final class AppleSiliconController {
+    @ObservationIgnored var operatorUsernameProvider: (@MainActor () -> String)?
     var selectedTab: AppleSiliconTab = .dfuRestore
     var models: [AppleSiliconMacModel] = []
     var readiness: AppleSiliconReadinessStatus?
@@ -651,7 +652,7 @@ final class AppleSiliconController {
 
     func refreshLocalIPSWs(drivePath: String) async {
         isScanningIPSWs = true
-        self.localIPSWs = await service.scanLocalIPSWLibrary(drivePath: drivePath)
+        self.localIPSWs = await firmwareEngine.scanLocalIPSWLibrary(for: .appleSiliconMacOS, drivePath: drivePath)
         if let best = DFUFirmwareEngineService.selectBestLocalIPSW(from: self.localIPSWs) {
             self.autoSelectedIPSWID = best.id
         } else {
@@ -733,8 +734,9 @@ final class AppleSiliconController {
         ipswDownloadResult = nil
         updateSleepProtection()
 
-        let result = await service.downloadOfficialIPSW(
+        let result = await firmwareEngine.downloadFirmware(
             entry: entry,
+            track: .appleSiliconMacOS,
             toDrive: drivePath,
             jobID: jobID,
             onLine: { [weak self] line in
@@ -744,12 +746,14 @@ final class AppleSiliconController {
             },
             onProgress: { [weak self] pct, step in
                 Task { @MainActor [weak self] in
-                    self?.ipswDownloadProgress = pct
-                    self?.ipswDownloadStep = step
+                    guard let self, self.isDownloadingIPSW else { return }
+                    self.ipswDownloadProgress = pct
+                    self.ipswDownloadStep = step
                 }
             }
         )
 
+        await Task.yield()
         isDownloadingIPSW = false
         ipswDownloadCompletedAt = Date()
         ipswDownloadDidFail = !result.success
@@ -768,6 +772,7 @@ final class AppleSiliconController {
 
     func cancelIPSWDownload() {
         if let id = activeDownloadJobID {
+            firmwareEngine.cancelDownload(jobID: id)
             _ = service.processRegistry.cancel(id: id)
             ipswDownloadStep = "Cancelling download..."
         }
@@ -896,6 +901,7 @@ final class AppleSiliconController {
                         }
                     )
 
+                    await Task.yield()
                     let elapsed = max(1, Int(Date().timeIntervalSince(startedAt)))
                     await self.finishJob(
                         jobID: jobID,
@@ -987,7 +993,7 @@ final class AppleSiliconController {
     }
 
     private func updateJobProgress(jobID: UUID, progress: Double, step: String) {
-        guard let idx = jobs.firstIndex(where: { $0.id == jobID }) else { return }
+        guard let idx = jobs.firstIndex(where: { $0.id == jobID }), jobs[idx].isRunning else { return }
         if progress > 0 {
             jobs[idx].progress = progress
         }
@@ -1063,7 +1069,12 @@ final class AppleSiliconController {
             notes
         ]
         let csvRow = csvFields.map(Self.escapeCSV).joined(separator: ",")
-        _ = await auditService.appendRawAuditCSVRow(csvRow, toDrive: drivePath)
+        let operatorName = self.operatorUsernameProvider?()
+        _ = await auditService.appendRawAuditCSVRow(
+            csvRow,
+            toDrive: drivePath,
+            operatorUsername: operatorName
+        )
 
         // Archive full Apple Silicon DFU console log to <drivePath>/logs/jobs/
         if let job = jobs.first(where: { $0.id == jobID }) {

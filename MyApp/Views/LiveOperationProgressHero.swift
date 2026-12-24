@@ -141,6 +141,8 @@ struct OperationProgressHeroCard: View {
             ProgressView(value: clampedProgress)
                 .progressViewStyle(.linear)
                 .tint(accent)
+                .accessibilityLabel("\(item.title), \(statusLabel), \(pctInt) percent")
+                .accessibilityValue(item.subtitle)
 
             if !item.stages.isEmpty {
                 stagePipelineRow

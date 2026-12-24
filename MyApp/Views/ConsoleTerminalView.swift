@@ -57,6 +57,8 @@ nonisolated enum ConsoleFormatting {
         return max(minFontSize, min(maxFontSize, rounded))
     }
 
+    private static let milestoneRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\[[0-9]+/[0-9]+\]"#)
+
     static func severity(for text: String) -> ConsoleLineSeverity {
         let upper = text.uppercased()
         if text.contains("[ERROR]")
@@ -80,11 +82,43 @@ nonisolated enum ConsoleFormatting {
         }
         if text.hasPrefix("===")
             || text.contains("[STEP ")
-            || text.range(of: #"\[[0-9]+/[0-9]+\]"#, options: .regularExpression) != nil
-            || text.hasPrefix("[DRY-RUN]") {
+            || text.hasPrefix("[DRY-RUN]")
+            || (milestoneRegex?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil) {
             return .milestone
         }
         return .info
+    }
+
+    static func lineStyle(for text: String, darkTheme: Bool, accentColor: Color = .blue) -> (color: Color, weight: Font.Weight) {
+        let sev = severity(for: text)
+        let color: Color
+        if darkTheme {
+            switch sev {
+            case .error: color = Color(red: 1.0, green: 0.42, blue: 0.42)
+            case .warning: color = Color(red: 1.0, green: 0.74, blue: 0.30)
+            case .success: color = Color(red: 0.35, green: 0.90, blue: 0.52)
+            case .milestone: color = Color(red: 0.42, green: 0.76, blue: 1.0)
+            case .info: color = TerminalTheme.darkForeground
+            }
+        } else {
+            switch sev {
+            case .error: color = .red
+            case .warning: color = .orange
+            case .success: color = .green
+            case .milestone: color = accentColor
+            case .info: color = .primary
+            }
+        }
+        let weight: Font.Weight
+        switch sev {
+        case .error, .milestone, .success:
+            weight = .semibold
+        case .warning:
+            weight = .medium
+        case .info:
+            weight = .regular
+        }
+        return (color, weight)
     }
 
     static func matches(line text: String, filter: ConsoleLogFilter, searchText: String) -> Bool {
@@ -463,6 +497,7 @@ struct ConsoleTerminalView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Clear search filter")
+                    .accessibilityLabel("Clear search filter")
                 }
             }
 
@@ -504,6 +539,7 @@ struct ConsoleTerminalView: View {
                 }
                 .controlSize(.small)
                 .help("Jump to latest line")
+                .accessibilityLabel("Jump to latest console line")
             }
 
             Button {
@@ -513,6 +549,7 @@ struct ConsoleTerminalView: View {
             }
             .controlSize(.small)
             .help("Console display options (font size, theme\(isPoppedOut ? "" : ", height"))")
+            .accessibilityLabel("Console display options")
             .popover(isPresented: $showingDisplayPopover, arrowEdge: .bottom) {
                 displayOptionsPopover(isPoppedOut: isPoppedOut)
             }
@@ -544,6 +581,7 @@ struct ConsoleTerminalView: View {
                 }
                 .controlSize(.small)
                 .disabled(fontSize <= ConsoleFormatting.minFontSize)
+                .accessibilityLabel("Decrease console font size")
 
                 Text("\(Int(fontSize)) pt")
                     .font(.caption.monospacedDigit().weight(.semibold))
@@ -554,6 +592,7 @@ struct ConsoleTerminalView: View {
                 }
                 .controlSize(.small)
                 .disabled(fontSize >= ConsoleFormatting.maxFontSize)
+                .accessibilityLabel("Increase console font size")
             }
 
             Toggle("Dark High-Contrast Theme", isOn: $useDarkTerminal)
@@ -594,9 +633,14 @@ struct ConsoleTerminalView: View {
                             .padding(10)
                     } else {
                         ForEach(displayedLines) { line in
+                            let style = ConsoleFormatting.lineStyle(
+                                for: line.text,
+                                darkTheme: useDarkTerminal,
+                                accentColor: accentColor
+                            )
                             Text(line.text)
-                                .font(.system(size: fontSize, weight: ConsoleFormatting.lineWeight(for: line.text), design: .monospaced))
-                                .foregroundStyle(ConsoleFormatting.lineColor(for: line.text, darkTheme: useDarkTerminal, accentColor: accentColor))
+                                .font(.system(size: fontSize, weight: style.weight, design: .monospaced))
+                                .foregroundStyle(style.color)
                                 .lineSpacing(3)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)

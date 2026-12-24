@@ -177,15 +177,17 @@ nonisolated struct AppUpdateService: Sendable {
         return (updateJSON, shaSums)
     }
 
-    private nonisolated static func parseSHA256FromSums(_ text: String, matchingFileName fileName: String) -> String? {
+    nonisolated static func parseSHA256FromSums(_ text: String, matchingFileName fileName: String) -> String? {
         for rawLine in text.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { continue }
-            let parts = line.split(whereSeparator: { $0.isWhitespace })
-            guard parts.count >= 2 else { continue }
-            let hash = String(parts[0])
-            let target = String(parts.last ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "*"))
+            guard let firstSpace = line.firstIndex(where: { $0.isWhitespace }) else { continue }
+            let hash = String(line[..<firstSpace])
+            let target = String(line[firstSpace...])
+                .trimmingCharacters(in: .whitespaces)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "*"))
             if hash.count == 64,
+               hash.allSatisfy({ $0.isHexDigit }),
                target.caseInsensitiveCompare(fileName) == .orderedSame || target.hasSuffix("/" + fileName) {
                 return hash
             }
@@ -330,7 +332,12 @@ nonisolated struct AppUpdateService: Sendable {
                     }.value
                 }
             } else {
-                // Stream remote download with real progress
+                guard release.downloadURL.scheme?.lowercased() == "https" else {
+                    throw NSError(domain: "YesRestoreBackup.Updater", code: 1001, userInfo: [
+                        NSLocalizedDescriptionKey: "Refused insecure update download URL (HTTPS is required)."
+                    ])
+                }
+                // Download remote update package using URLSession.download
                 onStageChange(.downloading(progress: 0, version: release.version))
                 let downloadDest = stagingDir.appendingPathComponent(release.downloadURL.lastPathComponent)
                 try await Self.downloadFile(from: release.downloadURL, to: downloadDest, onProgress: onProgress)
@@ -351,6 +358,11 @@ nonisolated struct AppUpdateService: Sendable {
                     try Self.extractAppBundle(fromArchive: downloadDest, into: stagingDir)
                 }.value
             }
+
+            // Validate extracted bundle identity and code signature integrity before swapping
+            try await Task.detached(priority: .userInitiated) {
+                try Self.verifyExtractedBundle(at: extractedAppURL)
+            }.value
 
             // Launch detached atomic replacement & relaunch helper script
             try Self.scheduleAtomicReplaceAndRelaunch(newAppURL: extractedAppURL, stagingDir: stagingDir)
@@ -393,44 +405,75 @@ nonisolated struct AppUpdateService: Sendable {
         return (version, build)
     }
 
+    private nonisolated static func verifyExtractedBundle(at appURL: URL) throws {
+        let infoPlistURL = appURL.appendingPathComponent("Contents/Info.plist")
+        guard let data = try? Data(contentsOf: infoPlistURL),
+              let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let bundleID = dict["CFBundleIdentifier"] as? String else {
+            throw NSError(domain: "YesRestoreBackup.Updater", code: 1008, userInfo: [
+                NSLocalizedDescriptionKey: "Update package is missing a valid Info.plist."
+            ])
+        }
+        let expectedID = Bundle.main.bundleIdentifier ?? "com.muzammal.yes-restore-backup"
+        guard bundleID == expectedID else {
+            throw NSError(domain: "YesRestoreBackup.Updater", code: 1009, userInfo: [
+                NSLocalizedDescriptionKey: "Update bundle identifier mismatch (expected \(expectedID), got \(bundleID))."
+            ])
+        }
+        // Verify code signature integrity whenever the bundle carries a signature
+        let checkSigned = Process()
+        checkSigned.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        checkSigned.arguments = ["-d", appURL.path]
+        checkSigned.standardOutput = FileHandle.nullDevice
+        checkSigned.standardError = FileHandle.nullDevice
+        try? checkSigned.run()
+        checkSigned.waitUntilExit()
+        if checkSigned.terminationStatus == 0 {
+            let verify = Process()
+            verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            verify.arguments = ["--verify", "--deep", "--strict", appURL.path]
+            verify.standardOutput = FileHandle.nullDevice
+            verify.standardError = FileHandle.nullDevice
+            try verify.run()
+            verify.waitUntilExit()
+            guard verify.terminationStatus == 0 else {
+                throw NSError(domain: "YesRestoreBackup.Updater", code: 1010, userInfo: [
+                    NSLocalizedDescriptionKey: "Code signature verification failed for downloaded app bundle. Update aborted."
+                ])
+            }
+        }
+    }
+
     private nonisolated static func downloadFile(
         from url: URL,
         to destination: URL,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws {
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 300)
         request.setValue("YesRestoreBackup/\(Self.currentAppVersion)", forHTTPHeaderField: "User-Agent")
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        final class ProgressDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+            let onProgress: @Sendable (Double) -> Void
+            init(onProgress: @escaping @Sendable (Double) -> Void) { self.onProgress = onProgress }
+            func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+            func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+                if totalBytesExpectedToWrite > 0 {
+                    onProgress(min(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite), 1.0))
+                }
+            }
+        }
+        let delegate = ProgressDelegate(onProgress: onProgress)
+        let (tempURL, response) = try await URLSession.shared.download(for: request, delegate: delegate)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            try? FileManager.default.removeItem(at: tempURL)
             throw NSError(domain: "YesRestoreBackup.Updater", code: http.statusCode, userInfo: [
                 NSLocalizedDescriptionKey: "Download failed with HTTP \(http.statusCode)."
             ])
         }
-
-        let expectedLength = response.expectedContentLength
-        FileManager.default.createFile(atPath: destination.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: destination)
-        defer { try? handle.close() }
-
-        var buffer = Data()
-        buffer.reserveCapacity(256 * 1024)
-        var received: Int64 = 0
-
-        for try await byte in bytes {
-            buffer.append(byte)
-            if buffer.count >= 256 * 1024 {
-                try handle.write(contentsOf: buffer)
-                received += Int64(buffer.count)
-                buffer.removeAll(keepingCapacity: true)
-                if expectedLength > 0 {
-                    onProgress(min(Double(received) / Double(expectedLength), 1.0))
-                }
-            }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destination.path) {
+            try fm.removeItem(at: destination)
         }
-        if !buffer.isEmpty {
-            try handle.write(contentsOf: buffer)
-            received += Int64(buffer.count)
-        }
+        try fm.moveItem(at: tempURL, to: destination)
         onProgress(1.0)
     }
 
@@ -570,7 +613,9 @@ nonisolated struct AppUpdateService: Sendable {
         /bin/mv \(qCurrent) \(qBackup)
         if /usr/bin/ditto \(qNew) \(qCurrent); then
             /usr/bin/xattr -dr com.apple.quarantine \(qCurrent) 2>/dev/null || true
-            /bin/chmod +x \(qMacdeploy) \(qRecovery) \(qSysprep) \(qVdmHelper) \(qEfiHelper) 2>/dev/null || true
+            if ! /usr/bin/codesign -d \(qCurrent) >/dev/null 2>&1; then
+                /bin/chmod +x \(qMacdeploy) \(qRecovery) \(qSysprep) \(qVdmHelper) \(qEfiHelper) 2>/dev/null || true
+            fi
             /bin/rm -rf \(qBackup)
         else
             /bin/mv \(qBackup) \(qCurrent)
@@ -590,7 +635,9 @@ nonisolated struct AppUpdateService: Sendable {
             cleanup() { /bin/rm -rf \(qStaging) >/dev/null 2>&1 || true; }
             trap cleanup EXIT
             while /bin/kill -0 \(currentPID) 2>/dev/null; do /bin/sleep 0.25; done
-            /usr/bin/osascript -e \(qAppleScript) || true
+            if ! /usr/bin/osascript -e \(qAppleScript); then
+                /usr/bin/logger -t YesRestoreBackup "App update admin authorization failed or was cancelled."
+            fi
             /usr/bin/open \(qCurrent)
             """
         } else {
@@ -599,7 +646,9 @@ nonisolated struct AppUpdateService: Sendable {
             cleanup() { /bin/rm -rf \(qStaging) >/dev/null 2>&1 || true; }
             trap cleanup EXIT
             while /bin/kill -0 \(currentPID) 2>/dev/null; do /bin/sleep 0.25; done
-            \(qSwapScript) || true
+            if ! \(qSwapScript); then
+                /usr/bin/logger -t YesRestoreBackup "App update swap script failed; relaunching existing bundle."
+            fi
             /usr/bin/open \(qCurrent)
             """
         }

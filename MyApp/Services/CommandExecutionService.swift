@@ -95,15 +95,32 @@ enum AdminElevationPrompt {
         }
     }
 
+    @MainActor private static var isPromptActive = false
+    @MainActor private static var promptWaiters: [CheckedContinuation<Void, Never>] = []
+
     /// Prompts for the macOS administrator password with a native secure text field and validates it
     /// against `/usr/bin/sudo -k -S -p "" -v` before returning. When `offerEnableZeroPrompt` is true
     /// and One-Time Zero-Prompt Access is not yet enabled, offers an inline checkbox to install it
     /// immediately so future backups, restores, and DFU operations run with zero prompts.
+    /// Serialized on MainActor so simultaneous multi-function launches never collide on modal alerts.
     @MainActor
     static func requestValidatedAdminPassword(
         reason: String,
         offerEnableZeroPrompt: Bool = false
     ) async -> String? {
+        while isPromptActive {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                promptWaiters.append(continuation)
+            }
+        }
+        isPromptActive = true
+        defer {
+            isPromptActive = false
+            if !promptWaiters.isEmpty {
+                let next = promptWaiters.removeFirst()
+                next.resume()
+            }
+        }
         let shouldShowCheckbox = offerEnableZeroPrompt && !ZeroPromptAuthService.isActive()
         var lastError: String? = nil
 
@@ -386,6 +403,7 @@ actor CommandExecutionService {
         var jobExitURLs: [UUID: URL] = [:]
         var scriptLines: [String] = [
             "#!/bin/zsh -f",
+            ZeroPromptAuthService.whitelistedScriptHeader,
             "export PATH=\"/usr/sbin:/usr/bin:/sbin:/bin\"",
             "typeset -A CHILD_PIDS",
             "typeset -A CANCEL_FLAGS",
@@ -631,6 +649,7 @@ actor CommandExecutionService {
 
         try? await Task.sleep(for: .milliseconds(250))
         tailTask.cancel()
+        await tailTask.value
         drainBatchLogs()
 
         for spec in specs {
@@ -813,6 +832,7 @@ actor CommandExecutionService {
             let qCancel = Self.shellQuote(cancelURL.path)
             let runnerBody = """
             #!/bin/zsh -f
+            \(ZeroPromptAuthService.whitelistedScriptHeader)
             export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
             exec >> \(Self.shellQuote(logURL.path)) 2>&1
             kill_tree() {
@@ -928,6 +948,8 @@ actor CommandExecutionService {
 
         let exitCode: Int32 = await withCheckedContinuation { continuation in
             let resumed = OSAllocatedUnfairLock(initialState: false)
+            let errBox = OSAllocatedUnfairLock(initialState: Data())
+            let errReadDone = DispatchGroup()
             let resumeOnce: @Sendable (Int32) -> Void = { code in
                 let shouldResume = resumed.withLock { already -> Bool in
                     if already { return false }
@@ -940,8 +962,8 @@ actor CommandExecutionService {
             }
 
             process.terminationHandler = { [weak self] proc in
-                let errData = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
-                try? errPipe.fileHandleForReading.close()
+                errReadDone.wait()
+                let errData = errBox.withLock { $0 }
                 if proc.terminationStatus != 0,
                    let errStr = String(data: errData, encoding: .utf8) {
                     let fileSize = (try? FileManager.default.attributesOfItem(atPath: logURL.path)[.size] as? NSNumber)?.uint64Value ?? 0
@@ -962,6 +984,13 @@ actor CommandExecutionService {
                 }
                 try? inPipe?.fileHandleForWriting.close()
                 try? errPipe.fileHandleForWriting.close()
+                errReadDone.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    let data = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+                    try? errPipe.fileHandleForReading.close()
+                    errBox.withLock { $0 = data }
+                    errReadDone.leave()
+                }
             } catch {
                 try? inPipe?.fileHandleForWriting.close()
                 try? errPipe.fileHandleForWriting.close()
@@ -1006,6 +1035,8 @@ actor CommandExecutionService {
 
     nonisolated static func appleScriptStringLiteral(_ value: String) -> String {
         let escaped = value
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         return "\"\(escaped)\""

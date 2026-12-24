@@ -88,11 +88,20 @@ nonisolated struct LibrarySyncService: Sendable {
                     } else {
                         try fm.moveItem(at: staged, to: appsDest)
                     }
-                    let resDir = appsDest.appendingPathComponent("Contents/Resources", isDirectory: true)
-                    for bin in ["macdeploy.sh", "recovery_restore.sh", "sysprep.sh", "yes-vdm-helper", "yes-apfs-efi-embed"] {
-                        let u = resDir.appendingPathComponent(bin)
-                        if fm.fileExists(atPath: u.path) {
-                            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: u.path)
+                    // Preserve macOS codesign seal when the copied bundle is signed.
+                    let signCheck = Process()
+                    signCheck.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+                    signCheck.arguments = ["-d", appsDest.path]
+                    signCheck.standardOutput = FileHandle.nullDevice
+                    signCheck.standardError = FileHandle.nullDevice
+                    let isSigned = (try? { try signCheck.run(); signCheck.waitUntilExit(); return signCheck.terminationStatus == 0 }()) ?? false
+                    if !isSigned {
+                        let resDir = appsDest.appendingPathComponent("Contents/Resources", isDirectory: true)
+                        for bin in ["macdeploy.sh", "recovery_restore.sh", "sysprep.sh", "yes-vdm-helper", "yes-apfs-efi-embed"] {
+                            let u = resDir.appendingPathComponent(bin)
+                            if fm.fileExists(atPath: u.path) {
+                                try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: u.path)
+                            }
                         }
                     }
                     notes.append("Installed app to /Applications/Yes Restore & Backup.app")
@@ -1025,7 +1034,11 @@ nonisolated struct LibrarySyncService: Sendable {
             return hSHA == dSHA
         }
         // Fast 3-point 64 KB head + middle + tail fingerprint (< 2 ms per 15 GB file)
-        return fastThreePointFingerprint(url: host.url, size: host.sizeBytes) == fastThreePointFingerprint(url: drive.url, size: drive.sizeBytes)
+        guard let hFP = fastThreePointFingerprint(url: host.url, size: host.sizeBytes),
+              let dFP = fastThreePointFingerprint(url: drive.url, size: drive.sizeBytes) else {
+            return false
+        }
+        return hFP == dFP
     }
 
     nonisolated static func fastThreePointFingerprint(url: URL, size: Int64) -> Data? {

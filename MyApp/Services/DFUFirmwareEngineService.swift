@@ -553,6 +553,11 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
             onProgress(0.96, "Validating BuildManifest.plist & finalizing...")
             if let manifest = AppleSiliconService.inspectIPSWBuildManifest(at: partURL) {
                 onLine("[OK] Verified BuildManifest.plist: \(manifest.productVersion) (\(manifest.buildVersion)), \(manifest.supportedProductTypes.count) supported models.")
+            } else if entry.firmwareSHA1.isEmpty {
+                try? fm.removeItem(at: partURL)
+                let msg = "Downloaded firmware failed BuildManifest.plist integrity validation (corrupt or truncated). Removed partial file."
+                onLine("[ERROR] \(msg)")
+                return (false, nil, msg)
             }
 
             do {

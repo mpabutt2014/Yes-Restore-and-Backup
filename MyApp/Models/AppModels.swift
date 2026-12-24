@@ -10,7 +10,7 @@ import Foundation
 nonisolated enum AppMetadata {
     static let appName = "Yes Restore & Backup"
     static let author = "Muhammad Muzammal Ashraf"
-    static let baseVersion = "2.7.2"
+    static let baseVersion = "2.8.0"
     static var version: String {
         if let bundleVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !bundleVer.isEmpty,
@@ -31,6 +31,7 @@ nonisolated enum AppSection: String, CaseIterable, Identifiable, Sendable {
     case backupAndImages = "Backup & Images"
     case modelRules = "Model Rules"
     case auditHistory = "Audit History"
+    case userManagement = "User Management"
     case permissions = "Permissions"
     case updates = "App Updates"
     case settings = "Settings & CLI"
@@ -46,6 +47,7 @@ nonisolated enum AppSection: String, CaseIterable, Identifiable, Sendable {
         case .backupAndImages: return "externaldrive.badge.plus"
         case .modelRules: return "laptopcomputer"
         case .auditHistory: return "list.bullet.clipboard"
+        case .userManagement: return "person.2.badge.gearshape"
         case .permissions: return "lock.shield"
         case .updates: return "arrow.down.app"
         case .settings: return "terminal"

@@ -85,17 +85,38 @@ nonisolated enum ZeroPromptAuthService {
                 echo "ERROR: Only bundled $expected_name is allowed: $p" >&2
                 exit 126
             fi
-            case "$p" in
+            local parent_dir real_parent
+            parent_dir="$(/usr/bin/dirname "$p")"
+            real_parent="$(cd "$parent_dir" 2>/dev/null && /bin/pwd -P || echo "")"
+            if [[ -z "$real_parent" || -L "$parent_dir" ]]; then
+                echo "ERROR: Rejected non-canonical resource directory: $p" >&2
+                exit 126
+            fi
+            local canonical_p="${real_parent}/${expected_name}"
+            case "$canonical_p" in
                 *.app/Contents/Resources/"$expected_name")
                     ;;
                 *)
-                    echo "ERROR: Resource must reside inside an .app/Contents/Resources bundle: $p" >&2
+                    echo "ERROR: Resource must reside inside an .app/Contents/Resources bundle: $canonical_p" >&2
                     exit 126
                     ;;
             esac
+            local app_bundle="${canonical_p%/Contents/Resources/$expected_name}"
+            local bundle_id
+            bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_bundle/Contents/Info.plist" 2>/dev/null || echo "")"
+            if [[ "$bundle_id" != "com.muzammal.yes-restore-backup" ]]; then
+                echo "ERROR: Untrusted app bundle identifier ($bundle_id) for $canonical_p" >&2
+                exit 126
+            fi
+            if /usr/bin/codesign -d "$app_bundle" >/dev/null 2>&1; then
+                if ! /usr/bin/codesign --verify --strict "$app_bundle" >/dev/null 2>&1; then
+                    echo "ERROR: App bundle code signature verification failed: $app_bundle" >&2
+                    exit 126
+                fi
+            fi
             if [[ -n "${SUDO_UID:-}" ]]; then
                 local owner_uid
-                owner_uid="$(/usr/bin/stat -f '%u' "$p" 2>/dev/null || echo "")"
+                owner_uid="$(/usr/bin/stat -f '%u' "$canonical_p" 2>/dev/null || echo "")"
                 if [[ "$owner_uid" != "$SUDO_UID" && "$owner_uid" != "0" ]]; then
                     echo "ERROR: Bundled resource owner mismatch (expected $SUDO_UID or root, got $owner_uid)." >&2
                     exit 126
@@ -111,8 +132,14 @@ nonisolated enum ZeroPromptAuthService {
                 echo "ERROR: Runner script missing or symlink: $p" >&2
                 exit 126
             fi
+            local parent_dir
+            parent_dir="$(/usr/bin/dirname "$p")"
+            if [[ -L "$parent_dir" || ! -d "$parent_dir" ]]; then
+                echo "ERROR: Runner script parent directory invalid or symlink: $parent_dir" >&2
+                exit 126
+            fi
             local dir_name
-            dir_name="$(/usr/bin/basename "$(/usr/bin/dirname "$p")")"
+            dir_name="$(/usr/bin/basename "$parent_dir")"
             if [[ "$dir_name" != ${expected_prefix}* ]]; then
                 echo "ERROR: Runner script parent directory not whitelisted: $dir_name" >&2
                 exit 126
@@ -125,24 +152,41 @@ nonisolated enum ZeroPromptAuthService {
                     exit 126
                     ;;
             esac
+            local parent_mode
+            parent_mode="$(/usr/bin/stat -f '%OLp' "$parent_dir" 2>/dev/null || echo "777")"
+            if [[ "$parent_mode" != "700" ]]; then
+                echo "ERROR: Runner script parent directory must have 0700 permissions (got $parent_mode)." >&2
+                exit 126
+            fi
             if [[ -n "${SUDO_UID:-}" ]]; then
-                local owner_uid
+                local owner_uid parent_uid
                 owner_uid="$(/usr/bin/stat -f '%u' "$p" 2>/dev/null || echo "")"
-                if [[ "$owner_uid" != "$SUDO_UID" && "$owner_uid" != "0" ]]; then
-                    echo "ERROR: Runner script owner mismatch (expected $SUDO_UID, got $owner_uid)." >&2
+                parent_uid="$(/usr/bin/stat -f '%u' "$parent_dir" 2>/dev/null || echo "")"
+                if [[ "$owner_uid" != "$SUDO_UID" && "$owner_uid" != "0" ]] || [[ "$parent_uid" != "$SUDO_UID" && "$parent_uid" != "0" ]]; then
+                    echo "ERROR: Runner script owner mismatch (expected $SUDO_UID, got file=$owner_uid dir=$parent_uid)." >&2
                     exit 126
                 fi
             fi
             local mode_octal
             mode_octal="$(/usr/bin/stat -f '%OLp' "$p" 2>/dev/null || echo "777")"
             case "$mode_octal" in
-                600|700|640|740|644|755)
+                600|700)
                     ;;
                 *)
-                    echo "ERROR: Runner script has unsafe group/world-writable permissions ($mode_octal)." >&2
+                    echo "ERROR: Runner script must have 0600 or 0700 permissions (got $mode_octal)." >&2
                     exit 126
                     ;;
             esac
+            local second_line
+            second_line="$(/usr/bin/sed -n '2p' "$p" 2>/dev/null || echo "")"
+            if [[ "$second_line" != "# YES_RESTORE_WHITELISTED_SCRIPT_V2" ]]; then
+                echo "ERROR: Runner script missing required whitelist header." >&2
+                exit 126
+            fi
+            if ! /usr/bin/grep -q 'Contents/Resources/macdeploy\.sh' "$p" 2>/dev/null; then
+                echo "ERROR: Runner script does not invoke bundled macdeploy.sh engine." >&2
+                exit 126
+            fi
         }
 
         case "$MODE" in

@@ -38,151 +38,198 @@ struct MenuBarMonitorView: View {
 
             Divider()
 
-            VStack(spacing: 5) {
-                statusLine("Workspace", value: URL(fileURLWithPath: controller.activeDrivePath).lastPathComponent)
-                statusLine(
-                    "Connected (TDM / T2 / M)",
-                    value: "\(controller.tdmCandidateDisks.count) / \(controller.intelT2DFU.devices.count) / \(controller.appleSilicon.devices.count)",
-                    monospaced: true
-                )
-                statusLine(
-                    "Zero-Prompt Access",
-                    value: controller.isZeroPromptAccessActive ? "Active" : "Setup Needed",
-                    tint: controller.isZeroPromptAccessActive ? .green : .orange
-                )
-                statusLine(
-                    "Permissions",
-                    value: controller.managedPermissions.isEmpty
-                        ? "Checking…"
-                        : (controller.permissionsActionRequiredCount == 0 ? "All Ready" : "\(controller.permissionsActionRequiredCount) Attention"),
-                    tint: controller.managedPermissions.isEmpty
-                        ? .secondary
-                        : (controller.permissionsActionRequiredCount == 0 ? .green : .orange)
-                )
-            }
+            if !controller.auth.isAuthenticated {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.fill")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Sign In Required")
+                                .font(.callout.bold())
+                            Text(
+                                controller.hasAnyActiveOperation
+                                    ? "\(max(1, controller.totalRunningOperationsCount)) background operation(s) running safely."
+                                    : "Sign in to access Mac Restore & Bench controls."
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
 
-            if let release = controller.availableUpdateRelease {
-                Button {
-                    openMain(section: .updates)
-                } label: {
-                    Label("Update Available: v\(release.version)", systemImage: "arrow.down.circle.fill")
-                        .frame(maxWidth: .infinity)
+                    MenuBarActionRow(title: "Open Sign-In Window…", systemImage: "person.badge.key.fill", tint: .accentColor) {
+                        openMain(section: nil)
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-            }
+            } else {
+                VStack(spacing: 5) {
+                    if let user = controller.auth.currentUser {
+                        statusLine(
+                            "Signed In",
+                            value: "\(user.effectiveDisplayName) (\(user.role.shortBadge))",
+                            tint: user.role == .admin ? .indigo : .teal
+                        )
+                    }
+                    if controller.auth.isAdmin {
+                        statusLine("Workspace", value: URL(fileURLWithPath: controller.activeDrivePath).lastPathComponent)
+                    }
+                    statusLine(
+                        "Connected (TDM / T2 / M)",
+                        value: "\(controller.tdmCandidateDisks.count) / \(controller.intelT2DFU.devices.count) / \(controller.appleSilicon.devices.count)",
+                        monospaced: true
+                    )
+                    if controller.auth.isAdmin {
+                        statusLine(
+                            "Zero-Prompt Access",
+                            value: controller.isZeroPromptAccessActive ? "Active" : "Setup Needed",
+                            tint: controller.isZeroPromptAccessActive ? .green : .orange
+                        )
+                        statusLine(
+                            "Permissions",
+                            value: controller.managedPermissions.isEmpty
+                                ? "Checking…"
+                                : (controller.permissionsActionRequiredCount == 0 ? "All Ready" : "\(controller.permissionsActionRequiredCount) Attention"),
+                            tint: controller.managedPermissions.isEmpty
+                                ? .secondary
+                                : (controller.permissionsActionRequiredCount == 0 ? .green : .orange)
+                        )
+                    }
+                }
 
-            if controller.hasAnyActiveOperation {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 6) {
-                            if controller.internetRecoveryRescue.isActive {
-                                Button {
-                                    openMain(section: controller.selectedSection)
-                                    controller.internetRecoveryRescue.isSheetPresented = true
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        ProgressView().controlSize(.mini)
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text("Internet Recovery Rescue")
-                                                .font(.caption.bold())
-                                            Text(controller.internetRecoveryRescue.stage.title)
+                if controller.auth.isAdmin, let release = controller.availableUpdateRelease {
+                    Button {
+                        openMain(section: .updates)
+                    } label: {
+                        Label("Update Available: v\(release.version)", systemImage: "arrow.down.circle.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+
+                if controller.hasAnyActiveOperation {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 6) {
+                                if controller.internetRecoveryRescue.isActive {
+                                    Button {
+                                        openMain(section: controller.selectedSection)
+                                        controller.internetRecoveryRescue.isSheetPresented = true
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            ProgressView().controlSize(.mini)
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text("Internet Recovery Rescue")
+                                                    .font(.caption.bold())
+                                                Text(controller.internetRecoveryRescue.stage.title)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                            Image(systemName: "chevron.right")
                                                 .font(.caption2)
                                                 .foregroundStyle(.secondary)
                                         }
-                                        Spacer()
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
+                                        .padding(7)
+                                        .background(Color.pink.opacity(0.11))
+                                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
                                     }
-                                    .padding(7)
-                                    .background(Color.pink.opacity(0.11))
-                                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
-                            }
 
-                            ForEach(controller.runningJobs) { job in
-                                runningJobRow(job: job, now: context.date)
-                            }
-
-                            ForEach(controller.intelT2DFU.runningJobs) { job in
-                                clickableJobCard(
-                                    title: "T2 DFU: \(job.deviceDisplayName)",
-                                    step: job.currentStep,
-                                    progress: job.progress,
-                                    elapsed: OperationStageMapper.formatElapsed(startedAt: job.startedAt, completedAt: nil, now: context.date),
-                                    tint: .orange
-                                ) {
-                                    openMain(section: .intelT2DFU)
+                                ForEach(controller.runningJobs) { job in
+                                    runningJobRow(job: job, now: context.date)
                                 }
-                            }
 
-                            ForEach(controller.appleSilicon.runningJobs) { job in
-                                clickableJobCard(
-                                    title: "M-Series: \(job.deviceLabel)",
-                                    step: job.currentStep,
-                                    progress: job.progress,
-                                    elapsed: OperationStageMapper.formatElapsed(startedAt: job.startedAt, completedAt: nil, now: context.date),
-                                    tint: .indigo
-                                ) {
-                                    openMain(section: .appleSilicon)
+                                ForEach(controller.intelT2DFU.runningJobs) { job in
+                                    clickableJobCard(
+                                        title: "T2 DFU: \(job.deviceDisplayName)",
+                                        step: job.currentStep,
+                                        progress: job.progress,
+                                        elapsed: OperationStageMapper.formatElapsed(startedAt: job.startedAt, completedAt: nil, now: context.date),
+                                        tint: .orange
+                                    ) {
+                                        openMain(section: .intelT2DFU)
+                                    }
                                 }
-                            }
 
-                            if controller.isSyncingImages, let prog = controller.syncProgress {
-                                clickableJobCard(
-                                    title: "Library Sync (\(prog.completedFiles)/\(max(1, prog.totalFiles)))",
-                                    step: prog.currentFileName,
-                                    progress: prog.fraction,
-                                    elapsed: nil,
-                                    tint: .teal
-                                ) {
-                                    openMain(section: .dashboard)
+                                ForEach(controller.appleSilicon.runningJobs) { job in
+                                    clickableJobCard(
+                                        title: "M-Series: \(job.deviceLabel)",
+                                        step: job.currentStep,
+                                        progress: job.progress,
+                                        elapsed: OperationStageMapper.formatElapsed(startedAt: job.startedAt, completedAt: nil, now: context.date),
+                                        tint: .indigo
+                                    ) {
+                                        openMain(section: .appleSilicon)
+                                    }
+                                }
+
+                                if controller.auth.isAdmin, controller.isSyncingImages, let prog = controller.syncProgress {
+                                    clickableJobCard(
+                                        title: "Library Sync (\(prog.completedFiles)/\(max(1, prog.totalFiles)))",
+                                        step: prog.currentFileName,
+                                        progress: prog.fraction,
+                                        elapsed: nil,
+                                        tint: .teal
+                                    ) {
+                                        openMain(section: .dashboard)
+                                    }
                                 }
                             }
                         }
+                        .frame(maxHeight: 205)
                     }
-                    .frame(maxHeight: 205)
                 }
-            }
 
-            Divider()
+                Divider()
 
-            VStack(spacing: 2) {
-                MenuBarActionRow(title: "Open \(AppMetadata.appName)", systemImage: "macwindow") {
-                    openMain(section: nil)
-                }
-                MenuBarActionRow(
-                    title: "Internet Recovery Rescue…",
-                    systemImage: "wand.and.stars.inverse",
-                    tint: .pink
-                ) {
-                    openMain(section: nil)
-                    controller.internetRecoveryRescue.openWizard(origin: controller.selectedSection == .intelT2DFU ? .intelT2DFU : .tdmRestore, app: controller)
-                }
-                MenuBarActionRow(
-                    title: controller.isRefreshingDisks ? "Rescanning Disks & Devices…" : "Rescan Disks & Devices",
-                    systemImage: "arrow.clockwise",
-                    disabled: controller.isRefreshingDisks
-                ) {
-                    Task { await controller.refreshAll() }
-                }
-                MenuBarActionRow(
-                    title: "Permission Manager",
-                    systemImage: "lock.shield",
-                    tint: controller.permissionsActionRequiredCount > 0 ? .orange : nil,
-                    badge: controller.permissionsActionRequiredCount > 0 ? "\(controller.permissionsActionRequiredCount)" : nil
-                ) {
-                    openMain(section: .permissions)
-                }
-                MenuBarActionRow(
-                    title: "Check for Updates…",
-                    systemImage: "arrow.down.app",
-                    disabled: controller.isUpdating
-                ) {
-                    openMain(section: .updates)
-                    Task { await controller.checkForUpdates(userInitiated: true) }
+                VStack(spacing: 2) {
+                    MenuBarActionRow(title: "Open \(AppMetadata.appName)", systemImage: "macwindow") {
+                        openMain(section: nil)
+                    }
+                    MenuBarActionRow(
+                        title: "Internet Recovery Rescue…",
+                        systemImage: "wand.and.stars.inverse",
+                        tint: .pink
+                    ) {
+                        openMain(section: nil)
+                        controller.internetRecoveryRescue.openWizard(origin: controller.selectedSection == .intelT2DFU ? .intelT2DFU : .tdmRestore, app: controller)
+                    }
+                    MenuBarActionRow(
+                        title: controller.isRefreshingDisks ? "Rescanning Disks & Devices…" : "Rescan Disks & Devices",
+                        systemImage: "arrow.clockwise",
+                        disabled: controller.isRefreshingDisks
+                    ) {
+                        Task { await controller.refreshAll() }
+                    }
+                    if controller.auth.isAdmin {
+                        MenuBarActionRow(
+                            title: "Permission Manager",
+                            systemImage: "lock.shield",
+                            tint: controller.permissionsActionRequiredCount > 0 ? .orange : nil,
+                            badge: controller.permissionsActionRequiredCount > 0 ? "\(controller.permissionsActionRequiredCount)" : nil
+                        ) {
+                            openMain(section: .permissions)
+                        }
+                        MenuBarActionRow(
+                            title: "Check for Updates…",
+                            systemImage: "arrow.down.app",
+                            disabled: controller.isUpdating
+                        ) {
+                            openMain(section: .updates)
+                            Task { await controller.checkForUpdates(userInitiated: true) }
+                        }
+                    }
+                    MenuBarActionRow(
+                        title: "Log Out (\(controller.auth.currentUsername))",
+                        systemImage: "rectangle.portrait.and.arrow.right"
+                    ) {
+                        controller.logoutCurrentUser()
+                    }
                 }
             }
 
@@ -201,7 +248,7 @@ struct MenuBarMonitorView: View {
     }
 
     private func openMain(section: AppSection?) {
-        if let section {
+        if let section, controller.auth.canAccess(section) {
             controller.selectedSection = section
         }
         NSApp.activate(ignoringOtherApps: true)

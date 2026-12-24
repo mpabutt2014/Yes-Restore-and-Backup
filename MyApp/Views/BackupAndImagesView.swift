@@ -997,6 +997,7 @@ struct BackupAndImagesView: View {
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 4)
                     } else {
+                        let singleDownloadHasSpace = controller.dryRunMode || controller.downloadSpaceReport(count: 1).hasEnoughSpace
                         VStack(spacing: 8) {
                             ForEach(controller.masterFeedItems) { item in
                                 let isBusy = controller.runningMasterDownloadIDs.contains(item.id)
@@ -1062,7 +1063,7 @@ struct BackupAndImagesView: View {
                                     }
                                     .buttonStyle(.borderedProminent)
                                     .controlSize(.small)
-                                    .disabled(isBusy || (!controller.dryRunMode && !controller.downloadSpaceReport(count: 1).hasEnoughSpace))
+                                    .disabled(isBusy || !singleDownloadHasSpace)
                                 }
                                 .padding(8)
                                 .background(isSelected ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.06))
@@ -1076,10 +1077,7 @@ struct BackupAndImagesView: View {
 
             // 2. Direct Master .dmg URL (collapsible once feed is loaded)
             GroupBox {
-                DisclosureGroup(isExpanded: Binding(
-                    get: { showDirectMasterURL || controller.masterFeedItems.isEmpty },
-                    set: { showDirectMasterURL = $0 }
-                )) {
+                DisclosureGroup(isExpanded: $showDirectMasterURL) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Text("Master URL:")

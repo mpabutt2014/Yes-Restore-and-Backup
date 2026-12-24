@@ -256,15 +256,17 @@ struct TargetDiskRestoreView: View {
                         liveRestoreActivityHero(scrollProxy: scrollProxy)
                     }
                     diskSelectionSection
-                    restoreOptionsAndQCSection
-                    modelAndImageSection
-                    LiveConsoleView(
-                        controller: controller,
-                        collapsibleWhenIdle: true,
-                        showProgressHero: activeOrRecentTDMJobs.isEmpty,
-                        externalExpandTrigger: consoleExpandTrigger
-                    )
-                    .id("tdmLiveConsoleBottom")
+                    if controller.auth.isAdmin {
+                        restoreOptionsAndQCSection
+                        modelAndImageSection
+                        LiveConsoleView(
+                            controller: controller,
+                            collapsibleWhenIdle: true,
+                            showProgressHero: activeOrRecentTDMJobs.isEmpty,
+                            externalExpandTrigger: consoleExpandTrigger
+                        )
+                        .id("tdmLiveConsoleBottom")
+                    }
                 }
                 .padding(18)
             }
@@ -305,16 +307,18 @@ struct TargetDiskRestoreView: View {
                 tdmQuickGuidePopoverContent
             }
 
-            Button {
-                controller.dryRunMode.toggle()
-            } label: {
-                Label(
-                    controller.dryRunMode ? "Dry-Run: ON" : "Dry-Run: OFF",
-                    systemImage: controller.dryRunMode ? "shield.checkered" : "shield.lefthalf.filled"
-                )
+            if controller.auth.isAdmin {
+                Button {
+                    controller.dryRunMode.toggle()
+                } label: {
+                    Label(
+                        controller.dryRunMode ? "Dry-Run: ON" : "Dry-Run: OFF",
+                        systemImage: controller.dryRunMode ? "shield.checkered" : "shield.lefthalf.filled"
+                    )
+                }
+                .tint(controller.dryRunMode ? .orange : .secondary)
+                .help("Simulates restore commands without erasing target disks.")
             }
-            .tint(controller.dryRunMode ? .orange : .secondary)
-            .help("Simulates restore commands without erasing target disks.")
 
             Button {
                 Task { await controller.refreshDisks() }
@@ -602,7 +606,7 @@ struct TargetDiskRestoreView: View {
                 }
             }
 
-            if !fdaGranted {
+            if controller.auth.isAdmin && !fdaGranted {
                 InlineNoticeBar(
                     icon: "exclamationmark.triangle.fill",
                     message: "Full Disk Access recommended for direct DMG streaming & audit logs on \(controller.activeDrivePath).",
@@ -615,7 +619,7 @@ struct TargetDiskRestoreView: View {
                 }
             }
 
-            if !controller.isZeroPromptAccessActive {
+            if controller.auth.isAdmin && !controller.isZeroPromptAccessActive {
                 InlineNoticeBar(
                     icon: "key.fill",
                     message: "Zero-Prompt Access is OFF — enable once in Permissions so TDM restores never prompt for your password.",
@@ -868,21 +872,23 @@ struct TargetDiskRestoreView: View {
                                     .controlSize(.small)
                                     .frame(maxWidth: 320)
 
-                                    Text("Image:")
-                                        .font(.caption.bold())
-                                        .foregroundStyle(.secondary)
-                                    Picker("Disk Image", selection: Binding(
-                                        get: { perDiskOverrideImageIDs[disk.id] ?? "" },
-                                        set: { perDiskOverrideImageIDs[disk.id] = $0 }
-                                    )) {
-                                        Text("Auto (Latest Compatible OS)").tag("")
-                                        ForEach(controller.images) { img in
-                                            Text("\(img.fileName) (\(img.formattedSize))").tag(img.id)
+                                    if controller.auth.isAdmin {
+                                        Text("Image:")
+                                            .font(.caption.bold())
+                                            .foregroundStyle(.secondary)
+                                        Picker("Disk Image", selection: Binding(
+                                            get: { perDiskOverrideImageIDs[disk.id] ?? "" },
+                                            set: { perDiskOverrideImageIDs[disk.id] = $0 }
+                                        )) {
+                                            Text("Auto (Latest Compatible OS)").tag("")
+                                            ForEach(controller.images) { img in
+                                                Text("\(img.fileName) (\(img.formattedSize))").tag(img.id)
+                                            }
                                         }
+                                        .labelsHidden()
+                                        .controlSize(.small)
+                                        .frame(maxWidth: 230)
                                     }
-                                    .labelsHidden()
-                                    .controlSize(.small)
-                                    .frame(maxWidth: 230)
 
                                     Spacer()
 
@@ -1301,51 +1307,53 @@ struct TargetDiskRestoreView: View {
 
             Spacer(minLength: 6)
 
-            Button {
-                showingRepairBootConfirmation = true
-            } label: {
-                let count = selectedDisks.count
-                let repairLabel = controller.dryRunMode
-                    ? (count > 1 ? "Sim Boot Repair (\(count))" : "Sim Boot Repair")
-                    : (count > 1 ? "Repair Boot (\(count))" : "Repair Boot (5s)")
-                Label(repairLabel, systemImage: "wrench.and.screwdriver.fill")
-            }
-            .buttonStyle(.bordered)
-            .tint(.teal)
-            .disabled(selectedDisks.isEmpty)
-            .help("Fixes flashing '?' folder & missing Option (⌥) Boot Picker drive on 2013–2017 Intel Macs in ~5 seconds without erasing macOS.")
+            if controller.auth.isAdmin {
+                Button {
+                    showingRepairBootConfirmation = true
+                } label: {
+                    let count = selectedDisks.count
+                    let repairLabel = controller.dryRunMode
+                        ? (count > 1 ? "Sim Boot Repair (\(count))" : "Sim Boot Repair")
+                        : (count > 1 ? "Repair Boot (\(count))" : "Repair Boot (5s)")
+                    Label(repairLabel, systemImage: "wrench.and.screwdriver.fill")
+                }
+                .buttonStyle(.bordered)
+                .tint(.teal)
+                .disabled(selectedDisks.isEmpty)
+                .help("Fixes flashing '?' folder & missing Option (⌥) Boot Picker drive on 2013–2017 Intel Macs in ~5 seconds without erasing macOS.")
 
-            Button {
-                showingAddUserSheet = true
-            } label: {
-                let count = selectedDisks.count
-                let addUserLabel = controller.dryRunMode
-                    ? (count > 1 ? "Sim Add User (\(count))" : "Sim Add User")
-                    : (count > 1 ? "Add User (\(count))" : "Add User")
-                Label(addUserLabel, systemImage: "person.badge.plus")
-            }
-            .buttonStyle(.bordered)
-            .tint(.indigo)
-            .disabled(selectedDisks.isEmpty || hasLockedDiskSelected)
-            .help(hasLockedDiskSelected
-                  ? "Add User requires an unlocked macOS volume and never erases drives. Unlock the drive first or use Erase & Restore."
-                  : "Adds a local Administrator account (default: admin / hello) to the selected drive without erasing macOS or any files.")
+                Button {
+                    showingAddUserSheet = true
+                } label: {
+                    let count = selectedDisks.count
+                    let addUserLabel = controller.dryRunMode
+                        ? (count > 1 ? "Sim Add User (\(count))" : "Sim Add User")
+                        : (count > 1 ? "Add User (\(count))" : "Add User")
+                    Label(addUserLabel, systemImage: "person.badge.plus")
+                }
+                .buttonStyle(.bordered)
+                .tint(.indigo)
+                .disabled(selectedDisks.isEmpty || hasLockedDiskSelected)
+                .help(hasLockedDiskSelected
+                      ? "Add User requires an unlocked macOS volume and never erases drives. Unlock the drive first or use Erase & Restore."
+                      : "Adds a local Administrator account (default: admin / hello) to the selected drive without erasing macOS or any files.")
 
-            Button {
-                showingSysprepConfirmation = true
-            } label: {
-                let count = selectedDisks.count
-                let sysprepLabel = controller.dryRunMode
-                    ? (count > 1 ? "Sim Sysprep (\(count))" : "Sim Sysprep")
-                    : (count > 1 ? "Sysprep (\(count))" : "Sysprep Hello")
-                Label(sysprepLabel, systemImage: "sparkles")
+                Button {
+                    showingSysprepConfirmation = true
+                } label: {
+                    let count = selectedDisks.count
+                    let sysprepLabel = controller.dryRunMode
+                        ? (count > 1 ? "Sim Sysprep (\(count))" : "Sim Sysprep")
+                        : (count > 1 ? "Sysprep (\(count))" : "Sysprep Hello")
+                    Label(sysprepLabel, systemImage: "sparkles")
+                }
+                .buttonStyle(.bordered)
+                .tint(.purple)
+                .disabled(selectedDisks.isEmpty || hasLockedDiskSelected)
+                .help(hasLockedDiskSelected
+                      ? "Sysprep requires an unlocked macOS volume. For FileVault-locked SSDs, use Complete Security Erase & Restore."
+                      : "Deletes existing user accounts & home data and resets Setup Assistant to the 'Hello' screen without erasing macOS.")
             }
-            .buttonStyle(.bordered)
-            .tint(.purple)
-            .disabled(selectedDisks.isEmpty || hasLockedDiskSelected)
-            .help(hasLockedDiskSelected
-                  ? "Sysprep requires an unlocked macOS volume. For FileVault-locked SSDs, use Complete Security Erase & Restore."
-                  : "Deletes existing user accounts & home data and resets Setup Assistant to the 'Hello' screen without erasing macOS.")
 
             Button {
                 showingEraseConfirmation = true
@@ -1415,12 +1423,12 @@ struct TargetDiskRestoreView: View {
             completedTitle: "Latest Restore Result",
             accentColor: .blue,
             items: items,
-            onViewConsole: {
+            onViewConsole: controller.auth.isAdmin ? {
                 consoleExpandTrigger += 1
                 withAnimation(.easeInOut(duration: 0.25)) {
                     scrollProxy.scrollTo("tdmLiveConsoleBottom", anchor: .bottom)
                 }
-            }
+            } : nil
         )
     }
 

@@ -530,6 +530,10 @@ nonisolated struct AMRestoreLiveLogParser: Sendable {
             }
             return hexPart.trimmingCharacters(in: CharacterSet(charactersIn: "0")).uppercased()
         }
+        // Apple zero-padded 16-char hex ECIDs (e.g. "0012345678901234") are hex even if all digits
+        if trimmed.count >= 10 && trimmed.hasPrefix("0"), let hex = UInt64(trimmed, radix: 16) {
+            return String(format: "%llX", hex)
+        }
         if let dec = UInt64(trimmed, radix: 10) {
             return String(format: "%llX", dec)
         }
@@ -559,13 +563,14 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
     private let onAttachedPath: (@Sendable (String) -> Void)?
 
     private let stateLock = OSAllocatedUnfairLock(initialState: TailerState())
-    private var workerTask: Task<Void, Never>?
+    private let readLock = NSLock()
 
     private struct TailerState {
         var stopped: Bool = false
         var attachedPath: String?
         var fileOffset: UInt64 = 0
         var partialBuffer: String = ""
+        var workerTask: Task<Void, Never>?
     }
 
     init(
@@ -583,7 +588,7 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
     }
 
     func start() {
-        workerTask = Task.detached(priority: .utility) { [weak self] in
+        let task = Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
             while !self.isStopped() && !Task.isCancelled {
                 let currentPath = self.stateLock.withLock { $0.attachedPath }
@@ -601,15 +606,23 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
                 try? await Task.sleep(for: .milliseconds(500))
             }
         }
+        stateLock.withLock { state in
+            if state.stopped {
+                task.cancel()
+            } else {
+                state.workerTask = task
+            }
+        }
     }
 
     func stop() {
-        let attached = stateLock.withLock { state -> String? in
+        let (attached, task) = stateLock.withLock { state -> (String?, Task<Void, Never>?) in
             state.stopped = true
-            return state.attachedPath
+            let t = state.workerTask
+            state.workerTask = nil
+            return (state.attachedPath, t)
         }
-        workerTask?.cancel()
-        workerTask = nil
+        task?.cancel()
         if let attached {
             readAvailableChunk(from: attached)
         }
@@ -620,6 +633,8 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
     }
 
     private func readAvailableChunk(from path: String) {
+        readLock.lock()
+        defer { readLock.unlock() }
         guard let handle = FileHandle(forReadingAtPath: path) else { return }
         defer { try? handle.close() }
 
@@ -816,7 +831,7 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
         proc.arguments = arguments
         let outPipe = Pipe()
         proc.standardOutput = outPipe
-        proc.standardError = Pipe()
+        proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
             let data = outPipe.fileHandleForReading.readDataToEndOfFile()

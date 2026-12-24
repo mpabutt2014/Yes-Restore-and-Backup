@@ -13,7 +13,7 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="2.7.2"
+ENGINE_VERSION="2.8.0"
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
 
 detect_default_drive() {
@@ -522,12 +522,13 @@ verify_asr_efi_embed_only_failure() {
 run_asr_with_efi_guard() {
     local target_disk="$1"
     shift
-    local log_file="/tmp/yes_restore_rec_asr_$$.log"
+    local log_file
+    log_file="$(/usr/bin/mktemp /tmp/yes_restore_rec_asr_XXXXXX.log 2>/dev/null || echo "/tmp/yes_restore_rec_asr_$$.log")"
     : > "$log_file"
-    if /usr/sbin/asr "$@" 2>&1 | /usr/bin/tee "$log_file"; then
-        :
-    fi
+    set +e
+    /usr/sbin/asr "$@" 2>&1 | /usr/bin/tee "$log_file"
     local asr_rc="${PIPESTATUS[0]}"
+    set -e
     if [ "$asr_rc" -eq 0 ]; then
         /bin/rm -f "$log_file" >/dev/null 2>&1 || true
         return 0

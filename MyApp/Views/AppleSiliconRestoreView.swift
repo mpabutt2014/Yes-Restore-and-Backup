@@ -315,7 +315,10 @@ struct AppleSiliconRestoreView: View {
     // MARK: - TAB 1: WITH DFU MODE
 
     private func dfuRestoreSection(scrollProxy: ScrollViewProxy) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let shouldShowJobsCard = controller.auth.isAdmin
+            ? !mSeries.jobs.isEmpty
+            : mSeries.jobs.contains(where: { $0.diagnosis != nil })
+        return VStack(alignment: .leading, spacing: 14) {
             hostReadinessCard
                 .id("mSeriesLiveHeroAnchor")
             if !mSeries.jobs.isEmpty || mSeries.isDownloadingIPSW || mSeries.ipswDownloadResult != nil {
@@ -324,13 +327,15 @@ struct AppleSiliconRestoreView: View {
             connectedDevicesCard
             ipswSelectionAndActionCard
             vdmHardwareControlCard
-            if !mSeries.jobs.isEmpty {
+            if shouldShowJobsCard {
                 activeJobsAndConsoleCard
                     .id("mSeriesLiveConsoleAnchor")
             }
             iBootRecoveryAndDFURescueCard
-            autoFirmwareEngineCard
-            ipswLibraryAndDownloaderCard
+            if controller.auth.isAdmin {
+                autoFirmwareEngineCard
+                ipswLibraryAndDownloaderCard
+            }
         }
     }
 
@@ -421,7 +426,7 @@ struct AppleSiliconRestoreView: View {
             completedTitle: "Latest M-Series DFU Result",
             accentColor: .indigo,
             items: items,
-            onViewConsole: !mSeries.jobs.isEmpty ? {
+            onViewConsole: (controller.auth.isAdmin && !mSeries.jobs.isEmpty) ? {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     scrollProxy.scrollTo("mSeriesLiveConsoleAnchor", anchor: .top)
                 }
@@ -522,12 +527,8 @@ struct AppleSiliconRestoreView: View {
 
     private var hostReadinessCard: some View {
         let r = mSeries.readiness
-        let expandedBinding = Binding<Bool>(
-            get: { showHostReadinessDetails || hostReadinessHasIssues },
-            set: { showHostReadinessDetails = $0 }
-        )
         return GroupBox {
-            DisclosureGroup(isExpanded: expandedBinding) {
+            DisclosureGroup(isExpanded: $showHostReadinessDetails) {
                 VStack(alignment: .leading, spacing: 10) {
                     Divider().padding(.vertical, 2)
                     LazyVGrid(
@@ -704,7 +705,7 @@ struct AppleSiliconRestoreView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.indigo)
-                    .disabled(!canUseVDM || mSeries.isRunningVDMAction || mSeries.hasRunningJob)
+                    .disabled(!canUseVDM || mSeries.isRunningVDMAction)
 
                     Button {
                         Task { await mSeries.runVDMAction(.rebootTarget) }
@@ -713,7 +714,7 @@ struct AppleSiliconRestoreView: View {
                     }
                     .buttonStyle(.bordered)
                     .tint(.orange)
-                    .disabled(!canUseVDM || mSeries.isRunningVDMAction || mSeries.hasRunningJob)
+                    .disabled(!canUseVDM || mSeries.isRunningVDMAction)
                 }
 
                 if let banner = mSeries.vdmStatusBanner {
@@ -941,7 +942,7 @@ struct AppleSiliconRestoreView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.indigo)
-                        .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction || mSeries.hasRunningJob)
+                        .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction)
                     }
                     .padding(10)
                     .background(Color.indigo.opacity(0.06))
@@ -1203,87 +1204,91 @@ struct AppleSiliconRestoreView: View {
     private var activeJobsAndConsoleCard: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 10) {
-                ForEach(mSeries.jobs) { job in
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(job.deviceLabel)
-                                    .font(.subheadline.bold())
-                                pill(job.operation == .dfuRestore ? "RESTORE" : "REVIVE", color: job.operation == .dfuRestore ? .red : .indigo)
-                                if job.isDryRun { pill("DRY-RUN", color: .secondary) }
-                                if job.didFail {
-                                    if job.diagnosis?.isLikelyPostFlashSuccess == true {
-                                        pill("CHECK TARGET SCREEN", color: .orange)
-                                    } else {
-                                        pill("FAILED", color: .red)
+                if controller.auth.isAdmin {
+                    ForEach(mSeries.jobs) { job in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(job.deviceLabel)
+                                        .font(.subheadline.bold())
+                                    pill(job.operation == .dfuRestore ? "RESTORE" : "REVIVE", color: job.operation == .dfuRestore ? .red : .indigo)
+                                    if job.isDryRun { pill("DRY-RUN", color: .secondary) }
+                                    if job.didFail {
+                                        if job.diagnosis?.isLikelyPostFlashSuccess == true {
+                                            pill("CHECK TARGET SCREEN", color: .orange)
+                                        } else {
+                                            pill("FAILED", color: .red)
+                                        }
+                                    } else if !job.isRunning {
+                                        pill("SUCCESS", color: .green)
                                     }
-                                } else if !job.isRunning {
-                                    pill("SUCCESS", color: .green)
                                 }
+                                Text("\(job.currentStep) • \(job.ipswName)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                ProgressView(value: job.progress)
+                                    .tint(job.didFail ? .red : (job.isRunning ? .indigo : .green))
                             }
-                            Text("\(job.currentStep) • \(job.ipswName)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            ProgressView(value: job.progress)
-                                .tint(job.didFail ? .red : (job.isRunning ? .indigo : .green))
-                        }
 
-                        Button(mSeries.selectedJobID == job.id ? "Viewing Log" : "View Log") {
-                            mSeries.selectedJobID = job.id
-                        }
-                        .controlSize(.small)
-
-                        if job.isRunning {
-                            Button("Cancel", role: .destructive) {
-                                if job.isDryRun {
-                                    mSeries.cancelJob(id: job.id)
-                                } else {
-                                    pendingCancelJob = job
-                                }
+                            Button(mSeries.selectedJobID == job.id ? "Viewing Log" : "View Log") {
+                                mSeries.selectedJobID = job.id
                             }
                             .controlSize(.small)
+
+                            if job.isRunning {
+                                Button("Cancel", role: .destructive) {
+                                    if job.isDryRun {
+                                        mSeries.cancelJob(id: job.id)
+                                    } else {
+                                        pendingCancelJob = job
+                                    }
+                                }
+                                .controlSize(.small)
+                            }
                         }
+                        .padding(8)
+                        .background(mSeries.selectedJobID == job.id ? Color.indigo.opacity(0.08) : Color.secondary.opacity(0.04))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
-                    .padding(8)
-                    .background(mSeries.selectedJobID == job.id ? Color.indigo.opacity(0.08) : Color.secondary.opacity(0.04))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
 
-                if let activeJob = mSeries.selectedJob {
+                if let activeJob = mSeries.selectedJob ?? mSeries.jobs.first(where: { $0.diagnosis != nil }) {
                     VStack(alignment: .leading, spacing: 10) {
-                        ConsoleTerminalView(
-                            title: "Live DFU Console — \(activeJob.deviceLabel)",
-                            subtitle: "ECID \(activeJob.ecid)",
-                            lines: activeJob.consoleLines,
-                            rawLines: activeJob.rawConsoleLines.isEmpty ? nil : activeJob.rawConsoleLines,
-                            emptyPlaceholder: "Waiting for Apple cfgutil output...",
-                            isRunning: activeJob.isRunning,
-                            isDryRun: activeJob.isDryRun,
-                            didFail: activeJob.didFail,
-                            progress: activeJob.progress,
-                            currentStep: activeJob.currentStep,
-                            resultMessage: activeJob.lastResultMessage,
-                            startedAt: activeJob.startedAt,
-                            completedAt: activeJob.completedAt,
-                            accentColor: .indigo,
-                            showAwakeBadge: mSeries.hasRunningJob,
-                            showProgressHero: false,
-                            savedLogsCount: controller.savedJobLogs.count,
-                            onOpenSavedLogs: {
-                                Task { await controller.refreshSavedJobLogs() }
-                                showingSavedLogsSheet = true
-                            },
-                            onCancel: activeJob.isRunning ? {
-                                if activeJob.isDryRun {
-                                    mSeries.cancelJob(id: activeJob.id)
-                                } else {
-                                    pendingCancelJob = activeJob
-                                }
-                            } : nil,
-                            onClear: mSeries.runningJobs.isEmpty ? {
-                                mSeries.clearFinishedJobs()
-                            } : nil
-                        )
+                        if controller.auth.isAdmin {
+                            ConsoleTerminalView(
+                                title: "Live DFU Console — \(activeJob.deviceLabel)",
+                                subtitle: "ECID \(activeJob.ecid)",
+                                lines: activeJob.consoleLines,
+                                rawLines: activeJob.rawConsoleLines.isEmpty ? nil : activeJob.rawConsoleLines,
+                                emptyPlaceholder: "Waiting for Apple cfgutil output...",
+                                isRunning: activeJob.isRunning,
+                                isDryRun: activeJob.isDryRun,
+                                didFail: activeJob.didFail,
+                                progress: activeJob.progress,
+                                currentStep: activeJob.currentStep,
+                                resultMessage: activeJob.lastResultMessage,
+                                startedAt: activeJob.startedAt,
+                                completedAt: activeJob.completedAt,
+                                accentColor: .indigo,
+                                showAwakeBadge: mSeries.hasRunningJob,
+                                showProgressHero: false,
+                                savedLogsCount: controller.savedJobLogs.count,
+                                onOpenSavedLogs: {
+                                    Task { await controller.refreshSavedJobLogs() }
+                                    showingSavedLogsSheet = true
+                                },
+                                onCancel: activeJob.isRunning ? {
+                                    if activeJob.isDryRun {
+                                        mSeries.cancelJob(id: activeJob.id)
+                                    } else {
+                                        pendingCancelJob = activeJob
+                                    }
+                                } : nil,
+                                onClear: mSeries.runningJobs.isEmpty ? {
+                                    mSeries.clearFinishedJobs()
+                                } : nil
+                            )
+                        }
 
                         // Layer 3: Smart Error 21 / 4013 / 4042 / Post-Flash Timeout Diagnostic Card
                         if let diag = activeJob.diagnosis {
@@ -1324,7 +1329,7 @@ struct AppleSiliconRestoreView: View {
                                     .buttonStyle(.borderedProminent)
                                     .tint(.indigo)
                                     .controlSize(.small)
-                                    .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction || mSeries.hasRunningJob)
+                                    .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction)
 
                                     Button {
                                         Task { await mSeries.runVDMAction(.rebootTarget) }
@@ -1334,7 +1339,7 @@ struct AppleSiliconRestoreView: View {
                                     .buttonStyle(.bordered)
                                     .tint(.orange)
                                     .controlSize(.small)
-                                    .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction || mSeries.hasRunningJob)
+                                    .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction)
                                 }
                             }
                             .padding(10)
@@ -1346,20 +1351,19 @@ struct AppleSiliconRestoreView: View {
             }
             .padding(4)
         } label: {
-            Label("DFU Job Queue & Live Output", systemImage: "terminal")
-                .font(.headline)
+            Label(
+                controller.auth.isAdmin ? "DFU Job Queue & Live Output" : "DFU Recovery Guidance",
+                systemImage: controller.auth.isAdmin ? "terminal" : "stethoscope"
+            )
+            .font(.headline)
         }
     }
 
     // MARK: - Local IPSW Library & Official Apple IPSW Downloader
 
     private var ipswLibraryAndDownloaderCard: some View {
-        let expandedBinding = Binding<Bool>(
-            get: { showIPSWLibrary || mSeries.localIPSWs.isEmpty || mSeries.isDownloadingIPSW },
-            set: { showIPSWLibrary = $0 }
-        )
-        return GroupBox {
-            DisclosureGroup(isExpanded: expandedBinding) {
+        GroupBox {
+            DisclosureGroup(isExpanded: $showIPSWLibrary) {
                 VStack(alignment: .leading, spacing: 12) {
                     Divider().padding(.vertical, 2)
                 HStack {

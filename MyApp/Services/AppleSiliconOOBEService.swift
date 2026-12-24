@@ -140,23 +140,31 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
     /// Builds sanitized SSH arguments for connecting from Host Mac to a booted target M-Series Mac
     /// over Thunderbolt Bridge or LAN.
     static func buildRemoteSSHArguments(host: String, adminUser: String, remoteCommand: String) -> [String] {
-        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanUser = adminUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanHost = sanitizeSingleLine(host)
+        let cleanUser = sanitizeSingleLine(adminUser)
         let target = cleanUser.isEmpty ? cleanHost : "\(cleanUser)@\(cleanHost)"
         return [
             "-o", "ConnectTimeout=8",
             "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=accept-new",
+            "--",
             target,
             remoteCommand
         ]
     }
 
-    /// Validates that an SSH host string does NOT point to this running Host MacBook.
+    /// Validates that an SSH host string does NOT point to this running Host MacBook
+    /// and cannot be interpreted as an SSH option flag or shell/AppleScript injection.
     static func validateRemoteTargetHost(_ host: String) -> (allowed: Bool, reason: String?) {
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanHost.isEmpty else {
             return (false, "Enter the target M-Series Mac's hostname or IP address (e.g., Target-MacBook.local or Thunderbolt Bridge IP).")
+        }
+        if cleanHost.hasPrefix("-") {
+            return (false, "Invalid hostname: target host cannot begin with '-'.")
+        }
+        if cleanHost.rangeOfCharacter(from: .newlines) != nil || cleanHost.rangeOfCharacter(from: .whitespaces) != nil {
+            return (false, "Invalid hostname: target host cannot contain spaces or line breaks.")
         }
         if HostMachineProtection.isHostSelfTargetAddress(cleanHost) {
             return (
@@ -165,6 +173,13 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
             )
         }
         return (true, nil)
+    }
+
+    private static func sanitizeSingleLine(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func shellQuote(_ value: String) -> String {
@@ -437,16 +452,23 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
     static func openInteractiveSSHTerminal(host: String, adminUser: String, launchEraseAssistant: Bool) {
         let check = validateRemoteTargetHost(host)
         guard check.allowed else { return }
-        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanUser = adminUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanHost = sanitizeSingleLine(host)
+        let cleanUser = sanitizeSingleLine(adminUser)
+        if cleanUser.hasPrefix("-") || cleanUser.rangeOfCharacter(from: .whitespaces) != nil {
+            return
+        }
         let target = cleanUser.isEmpty ? cleanHost : "\(cleanUser)@\(cleanHost)"
         let sshCmd: String
         if launchEraseAssistant {
-            sshCmd = "ssh -t \(shellQuote(target)) 'open \"/System/Library/CoreServices/Erase Assistant.app\" && echo \"Erase Assistant opened on target screen!\"'"
+            sshCmd = "ssh -t -- \(shellQuote(target)) 'open \"/System/Library/CoreServices/Erase Assistant.app\" && echo \"Erase Assistant opened on target screen!\"'"
         } else {
-            sshCmd = "ssh \(shellQuote(target))"
+            sshCmd = "ssh -- \(shellQuote(target))"
         }
-        let escaped = sshCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let escaped = sshCmd
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
         let script = "tell application \"Terminal\"\nactivate\ndo script \"\(escaped)\"\nend tell"
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")

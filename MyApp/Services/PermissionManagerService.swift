@@ -8,6 +8,7 @@
 import AppKit
 import Darwin
 import Foundation
+import os
 import UserNotifications
 
 nonisolated struct PermissionManagerService: Sendable {
@@ -241,10 +242,14 @@ nonisolated struct PermissionManagerService: Sendable {
                 try? outPipe.fileHandleForWriting.close()
                 try? errPipe.fileHandleForWriting.close()
 
+                let errTask = Task.detached(priority: .utility) { () -> Data in
+                    let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    try? errPipe.fileHandleForReading.close()
+                    return data
+                }
                 let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
                 try? outPipe.fileHandleForReading.close()
-                try? errPipe.fileHandleForReading.close()
+                let errData = await errTask.value
                 process.waitUntilExit()
 
                 if process.terminationStatus == 0 {

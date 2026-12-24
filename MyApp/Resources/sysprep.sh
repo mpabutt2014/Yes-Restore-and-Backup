@@ -54,11 +54,27 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Strictly validate TEMP_USER to prevent path traversal or deleting system accounts
+# Strictly validate TEMP_USER (case-insensitive for APFS) to prevent path traversal or deleting system accounts
+TEMP_USER_LOWER="${TEMP_USER:l}"
 if [[ ! "$TEMP_USER" =~ ^[A-Za-z0-9._-]+$ ]] || \
-   [[ "$TEMP_USER" == "." || "$TEMP_USER" == ".." || "$TEMP_USER" == "root" || "$TEMP_USER" == "Shared" || "$TEMP_USER" == "Guest" || "$TEMP_USER" == _* ]]; then
+   [[ "$TEMP_USER_LOWER" == "." || "$TEMP_USER_LOWER" == ".." || "$TEMP_USER_LOWER" == "root" || "$TEMP_USER_LOWER" == "shared" || "$TEMP_USER_LOWER" == "guest" || "$TEMP_USER_LOWER" == "deleted users" || "$TEMP_USER" == _* ]]; then
     echo "ERROR: Refusing unsafe or system username '$TEMP_USER'." >&2
     exit 1
+fi
+
+CURRENT_CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
+if [[ "$DRY_RUN" -eq 0 && -n "$CURRENT_CONSOLE_USER" && "${CURRENT_CONSOLE_USER:l}" == "$TEMP_USER_LOWER" && "$TEMP_USER_LOWER" != "root" ]]; then
+    echo "ERROR: Refusing to delete currently logged-in console user '$TEMP_USER'." >&2
+    exit 1
+fi
+
+if [[ "$(/usr/bin/uname -m)" != "x86_64" ]]; then
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        echo "ERROR: sysprep.sh is for Intel (x86_64) Macs only. On Apple Silicon, use Erase All Content & Settings or m-oobe to preserve Secure Enclave Volume Ownership." >&2
+        exit 1
+    else
+        echo "WARN: [DRY-RUN] Detected non-x86_64 architecture ($(/usr/bin/uname -m)); real execution is blocked on Apple Silicon."
+    fi
 fi
 
 if id -u "$TEMP_USER" >/dev/null 2>&1; then

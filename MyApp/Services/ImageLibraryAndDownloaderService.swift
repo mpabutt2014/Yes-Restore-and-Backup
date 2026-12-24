@@ -845,7 +845,7 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
         // Inspect local .app metadata once so point releases (e.g. 15.1 vs 15.4) match accurately
         let inspectedLocals: [(name: String, path: String, version: String?, build: String?)] = localApps.map { app in
             if let info = Self.inspectLocalInstaller(at: URL(fileURLWithPath: app.path)) {
-                let realVer = (info.version != "Local" && !info.version.hasSuffix(".0")) ? info.version : info.version
+                let realVer: String? = (info.version != "Local" && !info.version.hasSuffix(".0")) ? info.version : nil
                 let realBuild = info.build == "Local .app" ? nil : info.build
                 return (app.name, app.path, realVer, realBuild)
             }

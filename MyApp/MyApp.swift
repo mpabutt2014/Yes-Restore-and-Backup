@@ -65,49 +65,75 @@ struct YesRestoreBackupApp: App {
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") {
+                    guard controller.auth.isAdmin else { return }
                     controller.selectedSection = .updates
                     openWindow(id: "main")
                     NSApp.activate(ignoringOtherApps: true)
                     Task { await controller.checkForUpdates(userInitiated: true) }
                 }
+                .disabled(!controller.auth.isAdmin)
+
                 Button("Permission Manager…") {
+                    guard controller.auth.isAdmin else { return }
                     controller.selectedSection = .permissions
                     openWindow(id: "main")
                     NSApp.activate(ignoringOtherApps: true)
                     Task { await controller.refreshPermissions() }
                 }
+                .disabled(!controller.auth.isAdmin)
+
+                Divider()
+
+                Button("Log Out\(controller.auth.currentUsername.isEmpty ? "" : " (\(controller.auth.currentUsername))")") {
+                    controller.logoutCurrentUser()
+                }
+                .keyboardShortcut("l", modifiers: [.command, .shift])
+                .disabled(!controller.auth.isAuthenticated)
             }
 
             CommandMenu("Bench") {
                 Button("Dashboard") { navigate(.dashboard) }
                     .keyboardShortcut("1", modifiers: .command)
+                    .disabled(!controller.auth.canAccess(.dashboard))
                 Button("Intel Target Disk Restore") { navigate(.tdmRestore) }
                     .keyboardShortcut("2", modifiers: .command)
+                    .disabled(!controller.auth.canAccess(.tdmRestore))
                 Button("Intel T2 DFU Restore") { navigate(.intelT2DFU) }
                     .keyboardShortcut("3", modifiers: .command)
+                    .disabled(!controller.auth.canAccess(.intelT2DFU))
                 Button("Apple Silicon (M-Series)") { navigate(.appleSilicon) }
                     .keyboardShortcut("4", modifiers: .command)
-                Button("Backup & Images") { navigate(.backupAndImages) }
-                    .keyboardShortcut("5", modifiers: .command)
-                Button("Model Rules") { navigate(.modelRules) }
-                    .keyboardShortcut("6", modifiers: .command)
-                Button("Audit History") { navigate(.auditHistory) }
-                    .keyboardShortcut("7", modifiers: .command)
+                    .disabled(!controller.auth.canAccess(.appleSilicon))
+
+                if controller.auth.isAdmin {
+                    Divider()
+                    Button("Backup & Images") { navigate(.backupAndImages) }
+                        .keyboardShortcut("5", modifiers: .command)
+                    Button("Model Rules") { navigate(.modelRules) }
+                        .keyboardShortcut("6", modifiers: .command)
+                    Button("Audit History") { navigate(.auditHistory) }
+                        .keyboardShortcut("7", modifiers: .command)
+                    Button("User Management") { navigate(.userManagement) }
+                        .keyboardShortcut("8", modifiers: .command)
+                }
 
                 Divider()
 
                 Button("Internet Recovery Rescue…") {
+                    guard controller.auth.isAuthenticated else { return }
                     openWindow(id: "main")
                     NSApp.activate(ignoringOtherApps: true)
                     controller.internetRecoveryRescue.openWizard(origin: controller.selectedSection == .intelT2DFU ? .intelT2DFU : .tdmRestore, app: controller)
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(!controller.auth.isAuthenticated)
 
                 Button("Refresh Disks & Devices") {
+                    guard controller.auth.isAuthenticated else { return }
                     Task { await controller.refreshAll() }
                 }
                 .keyboardShortcut("r", modifiers: .command)
-                .disabled(controller.isRefreshingDisks)
+                .disabled(!controller.auth.isAuthenticated || controller.isRefreshingDisks)
             }
         }
 
@@ -130,7 +156,9 @@ struct YesRestoreBackupApp: App {
                     return totalCount > 1 ? "\(totalCount)× \(avgPct)%" : "\(avgPct)%"
                 }()
                 Label(labelText, systemImage: "externaldrive.badge.timemachine")
-            } else if controller.availableUpdateRelease != nil {
+            } else if !controller.auth.isAuthenticated {
+                Label("Locked", systemImage: "lock.fill")
+            } else if controller.auth.isAdmin && controller.availableUpdateRelease != nil {
                 Label("Update", systemImage: "arrow.down.app.fill")
             } else {
                 Label(AppMetadata.appName, systemImage: "externaldrive.connected.to.line.below")
@@ -140,6 +168,7 @@ struct YesRestoreBackupApp: App {
     }
 
     private func navigate(_ section: AppSection) {
+        guard controller.auth.canAccess(section) else { return }
         controller.selectedSection = section
         openWindow(id: "main")
         NSApp.activate(ignoringOtherApps: true)

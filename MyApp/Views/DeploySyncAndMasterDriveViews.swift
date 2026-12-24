@@ -642,6 +642,8 @@ struct MasterDriveBuilderSheet: View {
     @State private var syncAppleSiliconIPSWs: Bool = true
     @State private var syncLocalInstallers: Bool = false
     @State private var eraseConfirmText: String = ""
+    @State private var cachedEstimatedSyncBytes: Int64 = 0
+    @State private var cachedIsRosettaInstalled: Bool = true
 
     private var eligibleExternalDisks: [ConnectedDiskInfo] {
         controller.connectedDisks.filter { !$0.isBootDisk && !$0.isInternal && !$0.isDiskImage }
@@ -652,23 +654,41 @@ struct MasterDriveBuilderSheet: View {
     }
 
     private var estimatedSyncBytes: Int64 {
-        let fm = FileManager.default
-        let root = URL(fileURLWithPath: controller.hostWorkspacePath, isDirectory: true)
-        func sumDir(_ sub: String, exts: Set<String>) -> Int64 {
-            let d = root.appendingPathComponent(sub, isDirectory: true)
-            guard let urls = try? fm.contentsOfDirectory(at: d, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else { return 0 }
-            var total: Int64 = 0
-            for u in urls where exts.contains(u.pathExtension.lowercased()) {
-                let sz = Int64((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-                total += sz
+        cachedEstimatedSyncBytes
+    }
+
+    private var syncEstimateKey: String {
+        "\(controller.hostWorkspacePath)|\(syncIntelDMGs)|\(syncAppleSiliconIPSWs)|\(syncLocalInstallers)"
+    }
+
+    private func recomputeEstimatedSyncBytesAsync() async {
+        let hostPath = controller.hostWorkspacePath
+        let includeDMGs = syncIntelDMGs
+        let includeIPSWs = syncAppleSiliconIPSWs
+        let includeInstallers = syncLocalInstallers
+        let bytes = await Task.detached(priority: .utility) { () -> Int64 in
+            let fm = FileManager.default
+            let root = URL(fileURLWithPath: hostPath, isDirectory: true)
+            func sumDir(_ sub: String, exts: Set<String>) -> Int64 {
+                let d = root.appendingPathComponent(sub, isDirectory: true)
+                guard let urls = try? fm.contentsOfDirectory(at: d, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else { return 0 }
+                var total: Int64 = 0
+                for u in urls where exts.contains(u.pathExtension.lowercased()) {
+                    let sz = Int64((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                    total += sz
+                }
+                return total
             }
+            var total: Int64 = 0
+            if includeDMGs { total += sumDir("imgs", exts: ["dmg"]) }
+            if includeIPSWs {
+                total += sumDir("ipsw", exts: ["ipsw"])
+                total += sumDir("ipsw/intel-t2", exts: ["ipsw"])
+            }
+            if includeInstallers { total += sumDir("installers", exts: ["app", "pkg", "dmg"]) }
             return total
-        }
-        var bytes: Int64 = 0
-        if syncIntelDMGs { bytes += sumDir("imgs", exts: ["dmg"]) }
-        if syncAppleSiliconIPSWs { bytes += sumDir("ipsw", exts: ["ipsw"]) }
-        if syncLocalInstallers { bytes += sumDir("installers", exts: ["app", "pkg", "dmg"]) }
-        return bytes
+        }.value
+        cachedEstimatedSyncBytes = bytes
     }
 
     private var parsedCustomBudgetGB: Int? {
@@ -717,17 +737,17 @@ struct MasterDriveBuilderSheet: View {
     private var needsRosettaWarning: Bool {
         #if arch(arm64)
         let hasX86Only = controller.masterInstallers.contains { $0.isSelected && $0.requiresRosettaOnArm64 }
-        return hasX86Only && !LibrarySyncService.isRosettaInstalled()
+        return hasX86Only && !cachedIsRosettaInstalled
         #else
         return false
         #endif
     }
 
     private var canLaunchBuild: Bool {
-        guard selectedDisk != nil else { return false }
+        guard let disk = selectedDisk else { return false }
         guard sourceCollisionError == nil else { return false }
         guard spaceSummary.isValid else { return false }
-        guard !controller.hasAnyActiveOperation && !controller.isScanningMasterSources else { return false }
+        guard !controller.runningTargetDiskIDs.contains(disk.id) && !controller.isScanningMasterSources else { return false }
         return controller.dryRunMode || eraseConfirmText.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "ERASE"
     }
 
@@ -1103,6 +1123,14 @@ struct MasterDriveBuilderSheet: View {
                 selectedDiskID = first.id
             }
         }
+        .task(id: syncEstimateKey) {
+            await recomputeEstimatedSyncBytesAsync()
+        }
+        .task {
+            cachedIsRosettaInstalled = await Task.detached(priority: .utility) {
+                LibrarySyncService.isRosettaInstalled()
+            }.value
+        }
         .onChange(of: controller.connectedDisks) { _, _ in
             if !eligibleExternalDisks.contains(where: { $0.id == selectedDiskID }) {
                 selectedDiskID = eligibleExternalDisks.first?.id ?? ""
@@ -1210,8 +1238,21 @@ struct BatchExistingPartitionInstallersSheet: View {
         candidateVolumes.contains { capacityIssue(for: $0)?.isBlocking == true }
     }
 
+    private var hasBusySelectedPartition: Bool {
+        let busyDisks = controller.runningTargetDiskIDs
+        let busyVols = controller.runningBackupVolumeIDs
+        return candidateVolumes.contains { vol in
+            guard let instPath = assignments[vol.mountPoint], !instPath.isEmpty else { return false }
+            if busyVols.contains(vol.id) { return true }
+            if let parentDisk = controller.connectedDisks.first(where: { $0.volumes.contains(where: { $0.id == vol.id }) }) {
+                return busyDisks.contains(parentDisk.id)
+            }
+            return false
+        }
+    }
+
     private var canFlashBatch: Bool {
-        guard !validPairs.isEmpty, !controller.hasAnyActiveOperation else { return false }
+        guard !validPairs.isEmpty, !hasBusySelectedPartition else { return false }
         if !controller.dryRunMode {
             guard !hasBlockingCapacityError else { return false }
             guard eraseConfirmText.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "ERASE" else { return false }
@@ -1250,10 +1291,10 @@ struct BatchExistingPartitionInstallersSheet: View {
 
             Divider()
 
-            if controller.hasAnyActiveOperation {
+            if hasBusySelectedPartition {
                 InlineNoticeBar(
                     icon: "hourglass",
-                    message: "Another bench operation is currently running — wait for it to finish before starting a batch flash.",
+                    message: "One or more selected partition disks already have an active operation running — wait for that disk to finish before flashing it.",
                     tone: .warning
                 )
             }

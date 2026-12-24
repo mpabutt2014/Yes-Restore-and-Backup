@@ -5,12 +5,53 @@
 //  Developed by Muhammad Muzammal Ashraf
 //
 
+import CoreGraphics
 import SwiftUI
 
 struct ContentView: View {
     @Bindable var controller: AppController
+    @State private var showLogoutConfirmWithActiveOps: Bool = false
 
     var body: some View {
+        Group {
+            if !controller.auth.isAuthenticated {
+                LoginGateView(controller: controller)
+            } else {
+                authenticatedWorkbench
+            }
+        }
+        .task {
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+                await controller.refreshAll()
+            }
+        }
+        .task(id: controller.auth.inactivityLockMinutes) {
+            guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+            let minutes = controller.auth.inactivityLockMinutes
+            guard minutes > 0 else { return }
+            let thresholdSeconds = Double(minutes * 60)
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15))
+                guard !Task.isCancelled else { break }
+                if controller.auth.isAuthenticated {
+                    let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .null)
+                    if idle >= thresholdSeconds {
+                        controller.logoutCurrentUser()
+                    }
+                }
+            }
+        }
+        .onChange(of: controller.auth.currentUser?.id) { _, _ in
+            controller.enforceRoleNavigation()
+        }
+        .onChange(of: controller.selectedSection) { _, newSection in
+            if controller.auth.isAuthenticated && !controller.auth.canAccess(newSection) {
+                controller.selectedSection = .dashboard
+            }
+        }
+    }
+
+    private var authenticatedWorkbench: some View {
         NavigationSplitView {
             List(selection: $controller.selectedSection) {
                 Section("Restore & Deploy") {
@@ -20,22 +61,25 @@ struct ContentView: View {
                     sidebarRow(.appleSilicon)
                 }
 
-                Section("Library & Bench Tools") {
-                    sidebarRow(.backupAndImages)
-                    sidebarRow(.modelRules)
-                    sidebarRow(.auditHistory)
-                }
+                if controller.auth.isAdmin {
+                    Section("Library & Bench Tools") {
+                        sidebarRow(.backupAndImages)
+                        sidebarRow(.modelRules)
+                        sidebarRow(.auditHistory)
+                    }
 
-                Section("System") {
-                    sidebarRow(.permissions)
-                    sidebarRow(.updates)
-                    sidebarRow(.settings)
+                    Section("System") {
+                        sidebarRow(.userManagement)
+                        sidebarRow(.permissions)
+                        sidebarRow(.updates)
+                        sidebarRow(.settings)
+                    }
                 }
             }
             .listStyle(.sidebar)
             .navigationSplitViewColumnWidth(min: 215, ideal: 238, max: 270)
             .safeAreaInset(edge: .bottom) {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     if controller.hasAnyActiveOperation {
                         HStack(spacing: 6) {
                             ProgressView()
@@ -52,7 +96,52 @@ struct ContentView: View {
                                 .fill(Color.orange.opacity(0.12))
                         )
                     }
+
+                    if let user = controller.auth.currentUser {
+                        HStack(spacing: 8) {
+                            Image(systemName: user.role.systemImage)
+                                .font(.callout)
+                                .foregroundStyle(user.role == .admin ? .indigo : .teal)
+                                .frame(width: 22)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(user.effectiveDisplayName)
+                                    .font(.caption.bold())
+                                    .lineLimit(1)
+                                HStack(spacing: 4) {
+                                    Text("@\(user.username)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Text("• \(user.role.shortBadge)")
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(user.role == .admin ? .indigo : .teal)
+                                }
+                            }
+                            Spacer(minLength: 2)
+                            Button {
+                                if controller.hasAnyActiveOperation {
+                                    showLogoutConfirmWithActiveOps = true
+                                } else {
+                                    controller.logoutCurrentUser()
+                                }
+                            } label: {
+                                Image(systemName: "rectangle.portrait.and.arrow.right")
+                                    .font(.callout)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Log out / Switch user")
+                            .accessibilityLabel("Log out")
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                                .fill(Color.primary.opacity(0.05))
+                        )
+                    }
+
                     Divider()
+
                     HStack(spacing: 8) {
                         Image("AppLogo")
                             .resizable()
@@ -85,44 +174,80 @@ struct ContentView: View {
                 case .appleSilicon:
                     AppleSiliconRestoreView(controller: controller)
                 case .backupAndImages:
-                    BackupAndImagesView(controller: controller)
+                    if controller.auth.isAdmin {
+                        BackupAndImagesView(controller: controller)
+                    } else {
+                        DashboardView(controller: controller)
+                    }
                 case .modelRules:
-                    ModelRulesView(controller: controller)
+                    if controller.auth.isAdmin {
+                        ModelRulesView(controller: controller)
+                    } else {
+                        DashboardView(controller: controller)
+                    }
                 case .auditHistory:
-                    AuditHistoryView(controller: controller)
+                    if controller.auth.isAdmin {
+                        AuditHistoryView(controller: controller)
+                    } else {
+                        DashboardView(controller: controller)
+                    }
+                case .userManagement:
+                    if controller.auth.isAdmin {
+                        UserManagementView(controller: controller)
+                    } else {
+                        DashboardView(controller: controller)
+                    }
                 case .permissions:
-                    PermissionsView(controller: controller)
+                    if controller.auth.isAdmin {
+                        PermissionsView(controller: controller)
+                    } else {
+                        DashboardView(controller: controller)
+                    }
                 case .updates:
-                    AppUpdaterView(controller: controller)
+                    if controller.auth.isAdmin {
+                        AppUpdaterView(controller: controller)
+                    } else {
+                        DashboardView(controller: controller)
+                    }
                 case .settings:
-                    SettingsAndCLIView(controller: controller)
+                    if controller.auth.isAdmin {
+                        SettingsAndCLIView(controller: controller)
+                    } else {
+                        DashboardView(controller: controller)
+                    }
                 }
             }
             .safeAreaInset(edge: .top, spacing: 0) {
-                if let banner = controller.statusBanner {
-                    let bannerTone = statusBannerTone(for: banner)
-                    HStack(spacing: 8) {
-                        Image(systemName: bannerTone.icon)
-                            .foregroundStyle(bannerTone.color)
-                        Text(banner)
-                            .font(.callout)
-                            .textSelection(.enabled)
-                            .lineLimit(2)
-                        Spacer()
-                        Button {
-                            controller.statusBanner = nil
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Dismiss notification")
+                VStack(spacing: 0) {
+                    if controller.hasAnyActiveOperation {
+                        ActiveOperationsStripView(controller: controller)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(.regularMaterial)
-                    .overlay(alignment: .bottom) {
-                        Divider()
+                    if let banner = controller.statusBanner {
+                        let bannerTone = statusBannerTone(for: banner)
+                        HStack(spacing: 8) {
+                            Image(systemName: bannerTone.icon)
+                                .foregroundStyle(bannerTone.color)
+                            Text(banner)
+                                .font(.callout)
+                                .textSelection(.enabled)
+                                .lineLimit(2)
+                            Spacer()
+                            Button {
+                                controller.statusBanner = nil
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Dismiss notification")
+                            .accessibilityLabel("Dismiss notification")
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.regularMaterial)
+                        .overlay(alignment: .bottom) {
+                            Divider()
+                        }
                     }
                 }
             }
@@ -132,10 +257,13 @@ struct ContentView: View {
             InternetRecoveryRescueSheet()
                 .environment(controller)
         }
-        .task {
-            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-                await controller.refreshAll()
+        .alert("Log Out While Operations Are Running?", isPresented: $showLogoutConfirmWithActiveOps) {
+            Button("Stay Signed In", role: .cancel) {}
+            Button("Log Out (Keep Running)") {
+                controller.logoutCurrentUser()
             }
+        } message: {
+            Text("\(max(1, controller.totalRunningOperationsCount)) active operation(s) will continue running safely in the background while the app returns to the sign-in screen.")
         }
     }
 
@@ -157,6 +285,8 @@ struct ContentView: View {
                     badge("\(controller.intelT2DFU.devices.count)", color: .orange)
                 } else if section == .appleSilicon && !controller.appleSilicon.devices.isEmpty {
                     badge("\(controller.appleSilicon.devices.count)", color: .indigo)
+                } else if section == .userManagement {
+                    badge("\(controller.auth.users.count)", color: .secondary)
                 } else if section == .permissions && controller.permissionsActionRequiredCount > 0 {
                     badge("\(controller.permissionsActionRequiredCount)", color: .orange)
                 } else if section == .updates && controller.availableUpdateRelease != nil {

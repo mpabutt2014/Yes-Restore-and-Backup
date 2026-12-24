@@ -128,7 +128,10 @@ final class AppController {
     @ObservationIgnored private var hotPlugTask: Task<Void, Never>?
     @ObservationIgnored private var nextConsoleLineID = 1
     @ObservationIgnored private var pendingAuditTasks: [Task<Void, Never>] = []
-    @ObservationIgnored private var pendingFinalizeTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var finalizingJobIDs: Set<UUID> = []
+
+    // Authentication & Role-Based Access Control (v2.8.0)
+    let auth: AppAuthController
 
     // Isolated Apple Silicon (M-Series) Workbench Controller
     let appleSilicon = AppleSiliconController()
@@ -156,6 +159,18 @@ final class AppController {
     private let sleepManager = SleepPreventionManager()
 
     init() {
+        let isRunningUnitTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        if isRunningUnitTests {
+            let tempStoreURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("yes-restore-auth-test-\(UUID().uuidString).json")
+            self.auth = AppAuthController(
+                storageURL: tempStoreURL,
+                hmacKeyProvider: { Data("YesRestoreBackupUnitTestHMACKey3".utf8) }
+            )
+        } else {
+            self.auth = AppAuthController()
+        }
+
         let savedHost = UserDefaults.standard.string(forKey: "YesRestoreBackup.HostWorkspacePath")
         let resolvedHost = (savedHost != nil && !(savedHost ?? "").isEmpty)
             ? savedHost!
@@ -201,11 +216,42 @@ final class AppController {
         self.lastUpdateCheckDate = updateService.loadLastCheckedDate()
         self.skippedUpdateVersion = updateService.loadSkippedVersion()
 
-        let isRunningUnitTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        self.appleSilicon.operatorUsernameProvider = { [weak self] in
+            self?.auth.currentUsername ?? ""
+        }
+        self.intelT2DFU.operatorUsernameProvider = { [weak self] in
+            self?.auth.currentUsername ?? ""
+        }
+
         if !isRunningUnitTests {
             auditSyncService.requestNotificationPermission()
             startHotPlugMonitoring()
         }
+    }
+
+    /// Ensures the active navigation section and mode match the currently signed-in user's role.
+    func enforceRoleNavigation() {
+        guard auth.isAuthenticated else { return }
+        if !auth.canAccess(selectedSection) {
+            selectedSection = .dashboard
+        }
+        if !auth.isAdmin {
+            dryRunMode = false
+            appleSilicon.selectedTab = .dfuRestore
+            showExternalPickerSheet = false
+            showDeploySyncSheet = false
+            showMasterDriveBuilderSheet = false
+            showBatchInstallersSheet = false
+        }
+    }
+
+    /// Signs out the current user and returns to the Login Gate without cancelling any running restores/backups.
+    func logoutCurrentUser() {
+        auth.logout()
+        showExternalPickerSheet = false
+        showDeploySyncSheet = false
+        showMasterDriveBuilderSheet = false
+        showBatchInstallersSheet = false
     }
 
     var permissionsActionRequiredCount: Int {
@@ -249,6 +295,11 @@ final class AppController {
 
     var hasRunningJob: Bool {
         !runningJobs.isEmpty
+    }
+
+    /// True when any job is actively writing/mutating the image library (`imgs/`), as opposed to read-only restores.
+    var hasRunningLibraryWriterJob: Bool {
+        runningJobs.contains { $0.category == .backup || $0.category == .download || $0.category == .maintenance }
     }
 
     var runningTargetDiskIDs: Set<String> {
@@ -689,8 +740,8 @@ final class AppController {
 
     func cleanStaleStagingFiles() async {
         guard !isCleaningStaging else { return }
-        guard !hasRunningJob else {
-            statusBanner = "Wait for active jobs to finish before cleaning staging files."
+        guard !hasRunningLibraryWriterJob else {
+            statusBanner = "Wait for active backup or download jobs to finish before cleaning staging files."
             return
         }
         isCleaningStaging = true
@@ -1210,6 +1261,14 @@ final class AppController {
 
         for assignment in eligible {
             let disk = assignment.disk
+            if let model = assignment.model,
+               let resolvedCheck = assignment.overrideImage ?? bestImage(for: model) {
+                let compat = ModelImageCompatibilityStatus.evaluate(image: resolvedCheck, model: model)
+                if compat.isIncompatible {
+                    statusBanner = compat.warningMessage ?? "Blocked incompatible OS image for \(model.modelIdentifier)."
+                    continue
+                }
+            }
             if let model = assignment.model {
                 rememberConfirmedTDMModel(
                     model.modelIdentifier,
@@ -1328,7 +1387,14 @@ final class AppController {
         singleCustomFileName: String? = nil,
         cleanOOBEInImage: Bool = false
     ) async {
-        let eligible = volumes.filter { $0.isIntelSystemVolume && !runningBackupVolumeIDs.contains($0.id) }
+        let eligible = volumes.filter { vol in
+            guard vol.isIntelSystemVolume && !runningBackupVolumeIDs.contains(vol.id) else { return false }
+            if let parentDisk = connectedDisks.first(where: { $0.volumes.contains(where: { $0.id == vol.id }) }),
+               runningTargetDiskIDs.contains(parentDisk.id) {
+                return false
+            }
+            return true
+        }
         guard !eligible.isEmpty else { return }
 
         var batchItems: [BatchJobRequest] = []
@@ -1378,13 +1444,14 @@ final class AppController {
                 args.append("--dry-run")
             }
 
+            let parentDiskID = connectedDisks.first(where: { $0.volumes.contains(where: { $0.id == vol.id }) })?.id
             batchItems.append(
                 BatchJobRequest(
                     title: "ASR Backup -> \(sanitized)",
                     arguments: args,
                     category: .backup,
                     resourceKey: vol.id,
-                    targetDiskID: nil
+                    targetDiskID: parentDiskID
                 )
             )
         }
@@ -1427,8 +1494,17 @@ final class AppController {
 
     func resetVolumeOOBE(volume: MountedVolumeInfo) async {
         let resolvedMount = URL(fileURLWithPath: volume.mountPoint).resolvingSymlinksInPath().standardizedFileURL.path
-        guard resolvedMount != "/", !resolvedMount.hasPrefix("/System") else {
-            statusBanner = "Refusing to reset OOBE on Host Mac root volume (/)."
+        let resolvedActiveDrive = URL(fileURLWithPath: activeDrivePath).resolvingSymlinksInPath().standardizedFileURL.path
+        guard resolvedMount != "/",
+              !resolvedMount.hasPrefix("/System"),
+              resolvedMount != resolvedActiveDrive,
+              !resolvedActiveDrive.hasPrefix(resolvedMount + "/") else {
+            statusBanner = "Refusing to reset OOBE on Host Mac root volume or active imaging drive."
+            return
+        }
+        if let parentDisk = connectedDisks.first(where: { $0.volumes.contains(where: { $0.id == volume.id }) }),
+           !parentDisk.isTDMTargetAllowed {
+            statusBanner = parentDisk.safetyBlockReason ?? "Refusing to reset OOBE on a protected internal or imaging disk."
             return
         }
         guard !runningMaintenanceKeys.contains(volume.id) else {
@@ -1698,7 +1774,9 @@ final class AppController {
                     self.verificationProgress = pct
                 }
             }
-            if let expected = image.manifest?.sha256, !expected.isEmpty {
+            if let expected = image.manifest?.sha256,
+               !expected.isEmpty,
+               expected.caseInsensitiveCompare("not-computed") != .orderedSame {
                 let matches = expected.caseInsensitiveCompare(hash) == .orderedSame
                 verificationResultText = matches
                     ? "Verified OK: \(image.fileName) matches manifest SHA-256."
@@ -1741,7 +1819,9 @@ final class AppController {
                         self.verificationProgress = pct
                     }
                 }
-                if let expected = img.manifest?.sha256, !expected.isEmpty {
+                if let expected = img.manifest?.sha256,
+                   !expected.isEmpty,
+                   expected.caseInsensitiveCompare("not-computed") != .orderedSame {
                     if expected.caseInsensitiveCompare(hash) == .orderedSame {
                         passed += 1
                     } else {
@@ -1780,9 +1860,9 @@ final class AppController {
     }
 
     func deployEngineToDrive() async {
-        guard !isDeploying else { return }
-        guard !hasRunningJob else {
-            statusBanner = "Wait for active jobs to finish before deploying to \(activeDrivePath)."
+        guard !isDeploying && !isSyncingImages else { return }
+        guard !hasRunningLibraryWriterJob else {
+            statusBanner = "Wait for active backup or download jobs to finish before deploying to \(activeDrivePath)."
             return
         }
         isDeploying = true
@@ -2134,6 +2214,10 @@ final class AppController {
     }
 
     private func finalizeJob(jobID: UUID, exitCode: Int32) async {
+        // Atomic single-entry guard before any suspension point prevents double-finalize races
+        guard finalizingJobIDs.insert(jobID).inserted else { return }
+        defer { finalizingJobIDs.remove(jobID) }
+
         await Task.yield()
         await drainPendingAuditTasks()
 
@@ -2210,8 +2294,13 @@ final class AppController {
             appendConsoleLine("[DONE] \(msg)", toJobIndex: idx)
         case .auditCSVRow(let csvRow):
             let drive = activeDrivePath
+            let operatorName = auth.currentUsername
             let auditTask = Task { @MainActor in
-                let saved = await self.auditSyncService.appendRawAuditCSVRow(csvRow, toDrive: drive)
+                let saved = await self.auditSyncService.appendRawAuditCSVRow(
+                    csvRow,
+                    toDrive: drive,
+                    operatorUsername: operatorName
+                )
                 if saved {
                     await self.refreshAuditLogs()
                 }
@@ -2393,8 +2482,8 @@ final class AppController {
     ///   prompts the user to pick a mounted external volume, specific folder, or Whole-Disk Master Builder.
     /// - Otherwise builds the live Two-Way Sync Plan and opens the Deploy & Sync Preview Sheet.
     func beginDeployAndSyncFlow() async {
-        guard !hasRunningJob && !isSyncingImages else {
-            statusBanner = "Wait for active jobs to finish before deploying or syncing."
+        guard !hasRunningLibraryWriterJob && !isSyncingImages else {
+            statusBanner = "Wait for active backup, download, or sync jobs to finish before deploying or syncing."
             return
         }
         if !(hostWorkspaceStatus?.isInitialized ?? false) {
@@ -2441,7 +2530,7 @@ final class AppController {
     }
 
     func runDeployAndSync(deployAppAndCLI: Bool, runImageSync: Bool) async {
-        guard !isSyncingImages && !isDeploying && !hasRunningJob else { return }
+        guard !isSyncingImages && !isDeploying && !hasRunningLibraryWriterJob else { return }
         isSyncingImages = true
         syncStartedAt = Date()
         syncCompletedAt = nil
@@ -2570,6 +2659,14 @@ final class AppController {
         syncAppleSiliconIPSWs: Bool,
         syncLocalInstallers: Bool
     ) async {
+        guard targetDisk.isTDMTargetAllowed else {
+            statusBanner = targetDisk.safetyBlockReason ?? "Refusing to erase protected disk \(targetDisk.deviceIdentifier)."
+            return
+        }
+        guard !runningTargetDiskIDs.contains(targetDisk.id) else {
+            statusBanner = "Disk \(targetDisk.deviceIdentifier) already has an active operation running."
+            return
+        }
         // Gather sync file pairs from Host Workspace
         var syncPairs: [(relativePath: String, sourcePath: String)] = []
         let fm = FileManager.default
@@ -2595,7 +2692,10 @@ final class AppController {
         }
 
         if syncIntelDMGs { collect("imgs", exts: ["dmg"], includeJSON: true) }
-        if syncAppleSiliconIPSWs { collect("ipsw", exts: ["ipsw"], includeJSON: false) }
+        if syncAppleSiliconIPSWs {
+            collect("ipsw", exts: ["ipsw"], includeJSON: false)
+            collect("ipsw/intel-t2", exts: ["ipsw"], includeJSON: false)
+        }
         if syncLocalInstallers { collect("installers", exts: ["app", "pkg", "dmg"], includeJSON: false) }
 
         do {
@@ -2617,7 +2717,7 @@ final class AppController {
                 category: .maintenance,
                 resourceKey: "disk:\(targetDisk.id)",
                 targetDiskID: targetDisk.id,
-                allowConcurrent: false
+                allowConcurrent: true
             )
             try? fm.removeItem(at: planURL)
         } catch {
@@ -2627,8 +2727,27 @@ final class AppController {
 
     func runBatchExistingPartitionInstallers(pairs: [(installerPath: String, volumePath: String, label: String)]) async {
         guard !pairs.isEmpty else { return }
+        let resolvedActiveDrive = URL(fileURLWithPath: activeDrivePath).resolvingSymlinksInPath().standardizedFileURL.path
+        let safePairs = pairs.filter { pair in
+            let resolvedVol = URL(fileURLWithPath: pair.volumePath).resolvingSymlinksInPath().standardizedFileURL.path
+            guard resolvedVol != "/",
+                  !resolvedVol.hasPrefix("/System"),
+                  resolvedVol != resolvedActiveDrive,
+                  !resolvedActiveDrive.hasPrefix(resolvedVol + "/") else {
+                return false
+            }
+            if let parentDisk = connectedDisks.first(where: { $0.volumes.contains(where: { $0.mountPoint == pair.volumePath }) }) {
+                return parentDisk.isTDMTargetAllowed && !runningTargetDiskIDs.contains(parentDisk.id)
+            }
+            return true
+        }
+        guard !safePairs.isEmpty else {
+            statusBanner = "Blocked: selected installer target volume(s) are protected or busy."
+            return
+        }
         showBatchInstallersSheet = false
-        for pair in pairs {
+        for pair in safePairs {
+            let diskID = connectedDisks.first(where: { $0.volumes.contains(where: { $0.mountPoint == pair.volumePath }) })?.id
             await executeEngineJob(
                 title: "Installer -> \(pair.label)",
                 arguments: [
@@ -2641,8 +2760,8 @@ final class AppController {
                 requiresAdmin: !dryRunMode,
                 category: .maintenance,
                 resourceKey: "vol:\(pair.volumePath)",
-                targetDiskID: nil,
-                allowConcurrent: false
+                targetDiskID: diskID,
+                allowConcurrent: true
             )
         }
     }
@@ -2650,6 +2769,14 @@ final class AppController {
     /// 5-second standalone Intel APFS EFI Jumpstart (apfs.efi) embed + Preboot bless repair
     /// Fixes 2013-2017 Non-T2 Intel Macs (e.g. MacBookPro14,2) showing '?' folder / empty Option boot menu.
     func repairIntelBoot(disk: ConnectedDiskInfo, label: String = "Macintosh HD", autoEject: Bool = true) async {
+        guard disk.isTDMTargetAllowed else {
+            statusBanner = disk.safetyBlockReason ?? "Refusing to repair boot on protected disk \(disk.deviceIdentifier)."
+            return
+        }
+        guard !runningTargetDiskIDs.contains(disk.id) else {
+            statusBanner = "Disk \(disk.deviceIdentifier) already has an active operation running."
+            return
+        }
         var args = ["repair-intel-boot", "--disk", disk.deviceNode, "--yes"]
         if !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             args.append(contentsOf: ["--label", label])

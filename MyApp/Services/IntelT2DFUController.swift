@@ -12,6 +12,7 @@ import Observation
 @Observable
 @MainActor
 final class IntelT2DFUController {
+    @ObservationIgnored var operatorUsernameProvider: (@MainActor () -> String)?
     var models: [IntelT2MacModel] = []
     var readiness: AppleSiliconReadinessStatus?
     var devices: [IntelT2Device] = []
@@ -506,16 +507,24 @@ final class IntelT2DFUController {
                 },
                 onProgress: { pct, step in
                     Task { @MainActor in
-                        job.progress = pct
+                        guard job.isRunning else { return }
+                        job.progress = max(job.progress, pct)
                         job.currentStep = step
                     }
                 }
             )
 
+            await Task.yield()
             self.sleepManager.endActivity()
             job.isRunning = false
             job.completedAt = Date()
             job.didFail = (result.exitCode != 0)
+            let likelyPostFlash = result.diagnosis?.isLikelyPostFlashSuccess == true
+            job.isLikelyPostFlashSuccess = likelyPostFlash
+            if result.exitCode == 0 || likelyPostFlash {
+                job.progress = 1.0
+                job.currentStep = "Completed"
+            }
             job.resultSummary = result.summary
             job.diagnosis = result.diagnosis
             self.statusMessage = result.summary
@@ -564,7 +573,12 @@ final class IntelT2DFUController {
                     let escaped = field.replacingOccurrences(of: "\"", with: "\"\"")
                     return "\"\(escaped)\""
                 }.joined(separator: ",")
-                _ = await self.auditService.appendRawAuditCSVRow(csvRow, toDrive: drivePath)
+                let operatorName = self.operatorUsernameProvider?()
+                _ = await self.auditService.appendRawAuditCSVRow(
+                    csvRow,
+                    toDrive: drivePath,
+                    operatorUsername: operatorName
+                )
                 await onAuditRecorded()
             }
             await self.refreshDevicesAndReadiness()
