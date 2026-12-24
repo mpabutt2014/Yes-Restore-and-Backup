@@ -121,13 +121,14 @@ struct AuthAndRBACTests {
 
         #expect(auth.isAdmin == false)
         #expect(auth.isStandardUser == true)
-        #expect(auth.visibleSections == [.dashboard, .tdmRestore, .intelT2DFU, .appleSilicon])
+        #expect(auth.visibleSections == [.dashboard, .tdmRestore, .intelT2DFU, .appleSilicon, .restoreImages])
 
-        // Allowed restore sections
+        // Allowed restore & read-only image sections
         #expect(auth.canAccess(.dashboard) == true)
         #expect(auth.canAccess(.tdmRestore) == true)
         #expect(auth.canAccess(.intelT2DFU) == true)
         #expect(auth.canAccess(.appleSilicon) == true)
+        #expect(auth.canAccess(.restoreImages) == true)
 
         // Blocked admin-only sections (including Backup & Images and User Management)
         #expect(auth.canAccess(.backupAndImages) == false)
@@ -143,9 +144,16 @@ struct AuthAndRBACTests {
         #expect(AppUserRole.standard.canRunBackup == false)
         #expect(AppUserRole.standard.canManageUsers == false)
         #expect(AppUserRole.standard.canUseAdvancedControls == false)
+        #expect(AppUserRole.standard.canSelectRestoreImages == true)
+        #expect(AppUserRole.standard.canRunClearData == true)
+        #expect(AppUserRole.standard.canUseInternetRecoveryRescue == true)
+        #expect(AppUserRole.standard.canModifyImageLibrary == false)
+        #expect(AppUserRole.standard.canUseHostContentCache == false)
         #expect(AppUserRole.admin.canViewConsole == true)
         #expect(AppUserRole.admin.canRunBackup == true)
         #expect(AppUserRole.admin.canManageUsers == true)
+        #expect(AppUserRole.admin.canModifyImageLibrary == true)
+        #expect(AppUserRole.admin.canUseHostContentCache == true)
 
         // Standard User must be blocked from all Admin CRUD methods
         #expect(throws: AppAuthError.unauthorized) {
@@ -370,10 +378,12 @@ struct ConcurrencyAndSecurityRegressionTests {
         // Logout must lock UI without cancelling running background operations
         controller.selectedSection = .backupAndImages
         controller.dryRunMode = true
-        controller.appleSilicon.selectedTab = .oobeDataClear
+        controller.preferredTDMOverrideImageID = "Sequoia.dmg"
+        controller.appleSilicon.selectedTab = .noDFUHostCache
         controller.logoutCurrentUser()
 
         #expect(controller.auth.isAuthenticated == false)
+        #expect(controller.preferredTDMOverrideImageID == nil)
         #expect(controller.runningJobsCount == 2)
         #expect(controller.hasAnyActiveOperation == true)
 
@@ -384,6 +394,45 @@ struct ConcurrencyAndSecurityRegressionTests {
         #expect(controller.dryRunMode == false)
         #expect(controller.appleSilicon.selectedTab == .dfuRestore)
         #expect(controller.runningJobsCount == 2)
+
+        // Standard Users retain access to Restore Images and Apple Silicon Clean User Data (OOBE)
+        controller.selectedSection = .restoreImages
+        controller.appleSilicon.selectedTab = .oobeDataClear
+        controller.enforceRoleNavigation()
+        #expect(controller.selectedSection == .restoreImages)
+        #expect(controller.appleSilicon.selectedTab == .oobeDataClear)
+    }
+
+    @Test @MainActor
+    func appleSiliconSharedIPSWSelectionAndSyncFallback() {
+        let controller = AppController()
+        let mSeries = controller.appleSilicon
+
+        #expect(mSeries.selectedIPSWID == AppleSiliconController.appleLatestIPSWToken)
+        #expect(mSeries.selectedLocalIPSW == nil)
+
+        let fakeURL = URL(fileURLWithPath: "/tmp/UniversalMac_15.5_24F74_Restore.ipsw")
+        let fakeIPSW = IPSWImageInfo(
+            id: fakeURL.path,
+            fileURL: fakeURL,
+            fileName: fakeURL.lastPathComponent,
+            sizeBytes: 15_000_000_000,
+            modifiedDate: Date(),
+            productVersion: "15.5",
+            buildVersion: "24F74",
+            supportedProductTypes: ["Mac15,12", "Mac16,1"],
+            isValidManifest: true
+        )
+        mSeries.localIPSWs = [fakeIPSW]
+        mSeries.syncSelectedIPSWAfterScan()
+        #expect(mSeries.selectedIPSWID == fakeIPSW.id)
+        #expect(mSeries.selectedLocalIPSW?.id == fakeIPSW.id)
+
+        // Removing the selected IPSW falls back cleanly to Apple Online Latest
+        mSeries.localIPSWs = []
+        mSeries.syncSelectedIPSWAfterScan()
+        #expect(mSeries.selectedIPSWID == AppleSiliconController.appleLatestIPSWToken)
+        #expect(mSeries.selectedLocalIPSW == nil)
     }
 
     @Test
@@ -462,3 +511,409 @@ struct ConcurrencyAndSecurityRegressionTests {
         }
     }
 }
+// MARK: - Permanent Full Disk Access (Local Bench Signer) Tests
+
+@Suite("Permanent Full Disk Access & Bench Signer Tests")
+struct PermanentFDABenchSignerTests {
+
+    private func assertValidZshSyntax(_ script: String, label: String) throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yesrb-zsh-check-\(UUID().uuidString).sh")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try script.write(to: tmp, atomically: true, encoding: .utf8)
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        proc.arguments = ["-n", tmp.path]
+        let errPipe = Pipe()
+        proc.standardOutput = Pipe()
+        proc.standardError = errPipe
+        try proc.run()
+        proc.waitUntilExit()
+        let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        #expect(proc.terminationStatus == 0, "\(label) failed zsh syntax check: \(errText)")
+    }
+
+    @Test
+    func codesignDetailsParserDistinguishesAdHocBenchSignerDeveloperIDAndUnsigned() {
+        let adHocOut = """
+        Executable=/Applications/Yes Restore & Backup.app/Contents/MacOS/Yes Restore & Backup
+        Identifier=com.muzammal.yes-restore-backup
+        Signature=adhoc
+        """
+        let adHoc = BenchCodeSigningService.parseCodesignDetails(adHocOut, exitCode: 0)
+        #expect(adHoc.kind == .adHoc)
+        #expect(adHoc.authority == nil)
+
+        let benchOut = """
+        Identifier=com.muzammal.yes-restore-backup
+        Authority=Yes Restore & Backup Bench Signer
+        """
+        let bench = BenchCodeSigningService.parseCodesignDetails(benchOut, exitCode: 0)
+        #expect(bench.kind == .persistentBenchSigner)
+        #expect(bench.authority == BenchCodeSigningService.certificateCommonName)
+
+        let devIDOut = """
+        Identifier=com.muzammal.yes-restore-backup
+        Authority=Developer ID Application: Example Corp (TEAM123456)
+        Authority=Developer ID Certification Authority
+        """
+        let devID = BenchCodeSigningService.parseCodesignDetails(devIDOut, exitCode: 0)
+        #expect(devID.kind == .developerIDOrTrustedCert)
+        #expect(devID.authority == "Developer ID Application: Example Corp (TEAM123456)")
+
+        let unsigned = BenchCodeSigningService.parseCodesignDetails(
+            "/tmp/App.app: code object is not signed at all",
+            exitCode: 1
+        )
+        #expect(unsigned.kind == .unsigned)
+        #expect(unsigned.authority == nil)
+    }
+
+    @Test
+    func identityAndRequirementParsersValidateSHA1AndRejectUntrusted() {
+        let validSHA = "0123456789ABCDEF0123456789ABCDEF01234567"
+        let untrustedSHA = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let securityOutput = """
+          1) \(untrustedSHA) "Yes Restore & Backup Bench Signer" (CSSMERR_TP_NOT_TRUSTED)
+          2) FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF "Some Other Cert"
+          3) \(validSHA.lowercased()) "Yes Restore & Backup Bench Signer"
+             2 valid identities found
+        """
+        #expect(BenchCodeSigningService.parseCodeSigningIdentitySHA1(securityOutput) == validSHA)
+        #expect(BenchCodeSigningService.isValidCertSHA1(validSHA) == true)
+        #expect(BenchCodeSigningService.isValidCertSHA1("short") == false)
+        #expect(BenchCodeSigningService.isValidCertSHA1(String(repeating: "Z", count: 40)) == false)
+
+        let reqOut = """
+        Executable=/Applications/Yes Restore & Backup.app/Contents/MacOS/Yes Restore & Backup
+        designated => identifier "com.muzammal.yes-restore-backup" and certificate leaf = H"\(validSHA)"
+        """
+        let parsedReq = BenchCodeSigningService.parseDesignatedRequirement(reqOut)
+        #expect(parsedReq == BenchCodeSigningService.designatedRequirement(forCertSHA1: validSHA))
+        #expect(parsedReq?.contains("cdhash") == false)
+
+        let findCertOut = """
+        SHA-256 hash: 123456
+        SHA-1 hash: \(validSHA.lowercased())
+        """
+        #expect(BenchCodeSigningService.parseCertificateSHA1(findCertOut) == validSHA)
+
+        #expect(BenchCodeSigningService.parseSIPStatus("System Integrity Protection status: enabled.") == true)
+        #expect(BenchCodeSigningService.parseSIPStatus("System Integrity Protection status: disabled.") == false)
+        #expect(BenchCodeSigningService.parseSIPStatus("") == true)
+    }
+
+    @Test
+    func openSSLConfigAndAllGeneratedShellScriptsPassZshSyntaxValidation() throws {
+        let cfg = BenchCodeSigningService.generateOpenSSLConfig()
+        #expect(cfg.contains("CN = Yes Restore & Backup Bench Signer"))
+        #expect(cfg.contains("extendedKeyUsage       = critical, codeSigning"))
+        #expect(cfg.contains("keyUsage               = critical, digitalSignature"))
+
+        let setupScript = BenchCodeSigningService.generateSetupScriptBody(
+            appBundlePath: "/Applications/Yes Restore & Backup.app",
+            tempDirPath: "/tmp/YesRestoreBenchSign-Test",
+            openSSLConfigPath: "/tmp/YesRestoreBenchSign-Test/openssl.cnf",
+            p12Password: "deadbeef01234567",
+            upgradeRunnerSourcePath: "/tmp/YesRestoreBenchSign-Test/runner_upgrade.sh"
+        )
+        try assertValidZshSyntax(setupScript, label: "BenchCodeSigningService setup script")
+        #expect(setupScript.contains("tccutil reset SystemPolicyAllFiles"))
+        #expect(setupScript.contains("codesign --verify --deep --strict"))
+        #expect(setupScript.contains("YES_PERMANENT_FDA_SETUP_OK"))
+
+        let runnerScript = ZeroPromptAuthService.runnerScriptContent()
+        try assertValidZshSyntax(runnerScript, label: "ZeroPromptAuthService runner script")
+        #expect(runnerScript.contains("--supports-resign"))
+        #expect(runnerScript.contains("--resign-app"))
+        #expect(runnerScript.contains("YES_RESIGN_OK"))
+
+        let validSHA = "0123456789ABCDEF0123456789ABCDEF01234567"
+        let swapWithResign = AppUpdateService.buildSwapScriptBody(
+            currentAppPath: "/Applications/Yes Restore & Backup.app",
+            newAppPath: "/tmp/staging/Yes Restore & Backup.app",
+            benchResignCertSHA1: validSHA
+        )
+        try assertValidZshSyntax(swapWithResign, label: "AppUpdateService bench-resign swap script")
+        #expect(swapWithResign.contains(validSHA))
+        #expect(swapWithResign.contains("--requirements"))
+        #expect(swapWithResign.contains("codesign --verify --deep --strict"))
+        #expect(swapWithResign.contains("rollback"))
+
+        let swapStandard = AppUpdateService.buildSwapScriptBody(
+            currentAppPath: "/Applications/Yes Restore & Backup.app",
+            newAppPath: "/tmp/staging/Yes Restore & Backup.app",
+            benchResignCertSHA1: nil
+        )
+        try assertValidZshSyntax(swapStandard, label: "AppUpdateService standard swap script")
+        #expect(swapStandard.contains("com.apple.quarantine"))
+    }
+
+    @Test
+    func generatedMDMPPPCMobileConfigIsValidPlistXML() throws {
+        let validSHA = "0123456789ABCDEF0123456789ABCDEF01234567"
+        let req = BenchCodeSigningService.designatedRequirement(forCertSHA1: validSHA)
+        let xml = BenchCodeSigningService.generatePPPCMobileConfig(
+            designatedRequirement: req,
+            organizationName: "Yes & Co <Workshop>",
+            topLevelUUID: "11111111-2222-3333-4444-555555555555",
+            pppcPayloadUUID: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+        )
+        #expect(xml.contains("com.apple.TCC.configuration-profile-policy"))
+        #expect(xml.contains("SystemPolicyAllFiles"))
+        #expect(xml.contains("SystemPolicyRemovableVolumes"))
+        #expect(xml.contains("com.muzammal.yes-restore-backup"))
+        #expect(xml.contains("Yes &amp; Co &lt;Workshop&gt;"))
+
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yesrb-pppc-\(UUID().uuidString).mobileconfig")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try xml.write(to: tmp, atomically: true, encoding: .utf8)
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/plutil")
+        proc.arguments = ["-lint", tmp.path]
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = outPipe
+        try proc.run()
+        proc.waitUntilExit()
+        let lintOut = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        #expect(proc.terminationStatus == 0, "plutil -lint failed on generated .mobileconfig: \(lintOut)")
+    }
+}
+
+// MARK: - Phase B, C1, C2, C3 Productivity, Analytics, Encrypted Roster & Telemetry Tests
+
+@Suite("Bench Productivity, Analytics, Encrypted Roster & Hardware Telemetry Tests")
+struct BenchProductivityAndTelemetryTests {
+
+    private func makeSampleEntry(
+        timestamp: String = "2026-12-24T10:15:00Z",
+        mode: String = "TDM",
+        serial: String = "C02ZK123MD6R",
+        status: String = "SUCCESS",
+        notes: String = "Verified | Operator=alex_tech"
+    ) -> AuditLogEntry {
+        AuditLogEntry(
+            id: UUID(),
+            timestamp: timestamp,
+            mode: mode,
+            serial: serial,
+            modelID: "MacBookPro16,1",
+            modelName: "MacBook Pro 16-inch (2019)",
+            cpu: "Intel Core i9",
+            ramGB: "16",
+            ssd: "APPLE SSD AP0512N",
+            smart: "Verified",
+            batteryCycles: "112",
+            image: "Sequoia_Master.dmg",
+            osLabel: "macOS 15 Sequoia",
+            durationSeconds: 310,
+            status: status,
+            notes: notes
+        )
+    }
+
+    @Test
+    func operatorAttributionAnalyticsAndFiltering() {
+        let fixedNow = ISO8601DateFormatter().date(from: "2026-12-24T14:00:00Z") ?? Date()
+        let e1 = makeSampleEntry(timestamp: "2026-12-24T10:00:00Z", status: "SUCCESS", notes: "Clean OOBE | Operator=alex_tech")
+        let e2 = makeSampleEntry(timestamp: "2026-12-24T11:30:00Z", status: "FAILED", notes: "Cable unplugged | Operator=alex_tech")
+        let e3 = makeSampleEntry(timestamp: "2026-12-20T09:00:00Z", status: "SUCCESS", notes: "Operator=sara_bench")
+        let e4 = makeSampleEntry(timestamp: "2026-12-20T09:15:00Z", status: "SUCCESS", notes: "Legacy run without operator")
+
+        #expect(e1.parsedOperator == "alex_tech")
+        #expect(e1.notesWithoutOperator == "Clean OOBE")
+        #expect(e3.parsedOperator == "sara_bench")
+        #expect(e3.notesWithoutOperator.isEmpty)
+        #expect(e4.parsedOperator == nil)
+        #expect(e4.notesWithoutOperator == "Legacy run without operator")
+
+        let operators = AuditAndSyncService.distinctOperators(entries: [e1, e2, e3, e4])
+        #expect(operators == ["alex_tech", "sara_bench"])
+
+        let stats = AuditAndSyncService.computeOperatorStats(entries: [e1, e2, e3, e4], now: fixedNow)
+        #expect(stats.count == 2)
+        #expect(stats[0].operatorName == "alex_tech")
+        #expect(stats[0].totalCount == 2)
+        #expect(stats[0].todayCount == 2)
+        #expect(stats[0].successCount == 1)
+        #expect(stats[0].passRatePercent == 50.0)
+        #expect(stats[1].operatorName == "sara_bench")
+        #expect(stats[1].totalCount == 1)
+        #expect(stats[1].todayCount == 0)
+        #expect(stats[1].passRatePercent == 100.0)
+
+        let onlySara = AuditAndSyncService.filterEntries(
+            [e1, e2, e3, e4],
+            searchText: "",
+            statusFilter: .all,
+            dateFilter: .allTime,
+            operatorFilter: "sara_bench",
+            now: fixedNow
+        )
+        #expect(onlySara.count == 1)
+        #expect(onlySara.first?.parsedOperator == "sara_bench")
+    }
+
+    @Test
+    @MainActor
+    func encryptedUserRosterRoundTripMergeAndWrongPassphraseRejection() throws {
+        let dirA = FileManager.default.temporaryDirectory.appendingPathComponent("yesrb-roster-a-\(UUID().uuidString)", isDirectory: true)
+        let dirB = FileManager.default.temporaryDirectory.appendingPathComponent("yesrb-roster-b-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+        }
+
+        let secretA = Data("BenchA-UnitTest-HMAC-Secret-0001".utf8)
+        let secretB = Data("BenchB-UnitTest-HMAC-Secret-0002".utf8)
+        let benchA = AppAuthController(
+            storageURL: dirA.appendingPathComponent("users.json"),
+            hmacKeyProvider: { secretA }
+        )
+        _ = try benchA.login(
+            username: AppAuthController.defaultSeedAdminUsername,
+            password: AppAuthController.defaultSeedAdminPassword
+        )
+        try benchA.completeForcedPasswordChange(
+            newPassword: "StrongPassword!1",
+            confirmPassword: "StrongPassword!1"
+        )
+        try benchA.createUser(
+            username: "tech_one",
+            displayName: "Tech One",
+            password: "TechPassword!1",
+            confirmPassword: "TechPassword!1",
+            role: .standard,
+            mustChangePassword: false
+        )
+
+        let exportedData = try benchA.exportEncryptedRoster(passphrase: "BenchTransfer!2026")
+        #expect(!exportedData.isEmpty)
+
+        // Wrong passphrase must fail cleanly
+        #expect(throws: AppAuthError.self) {
+            _ = try AppAuthCrypto.decryptUserRoster(data: exportedData, passphrase: "WrongPassword!999")
+        }
+
+        // Import onto a second independent bench with its own HMAC secret
+        let benchB = AppAuthController(
+            storageURL: dirB.appendingPathComponent("users.json"),
+            hmacKeyProvider: { secretB }
+        )
+        _ = try benchB.login(
+            username: AppAuthController.defaultSeedAdminUsername,
+            password: AppAuthController.defaultSeedAdminPassword
+        )
+        try benchB.completeForcedPasswordChange(
+            newPassword: "LocalPassword!2",
+            confirmPassword: "LocalPassword!2"
+        )
+        let summary = try benchB.importEncryptedRoster(from: exportedData, passphrase: "BenchTransfer!2026", replaceExisting: false)
+        #expect(summary.importedCount == 1)
+        #expect(summary.totalUsersAfterImport == 2)
+
+        // Imported user can log in immediately on Bench B using their original password
+        benchB.logout()
+        let outcome = try benchB.login(username: "tech_one", password: "TechPassword!1")
+        if case .authenticated(let loggedIn) = outcome {
+            #expect(loggedIn.username == "tech_one")
+            #expect(loggedIn.role == .standard)
+        } else {
+            Issue.record("Expected imported standard user to authenticate directly on Bench B")
+        }
+    }
+
+    @Test
+    func serialBarcodeNormalizerStripsAppleBoxPrefixAndValidates() {
+        #expect(SerialBarcodeNormalizer.normalize("SC02ZK123MD6R\n") == "C02ZK123MD6R")
+        #expect(SerialBarcodeNormalizer.normalize("  sFVFZ9123L414  ") == "FVFZ9123L414")
+        #expect(SerialBarcodeNormalizer.normalize("c02-zk123-md6r") == "C02ZK123MD6R")
+        #expect(SerialBarcodeNormalizer.normalize("SM4ABCD1234") == "M4ABCD1234")
+        #expect(SerialBarcodeNormalizer.isPlausibleAppleSerial("SC02ZK123MD6R") == true)
+        #expect(SerialBarcodeNormalizer.isPlausibleAppleSerial("ABC") == false)
+        #expect(SerialBarcodeNormalizer.isPlausibleAppleSerial("123456789012") == false)
+    }
+
+    @Test
+    @MainActor
+    func qcLabelAndCertificateGenerateValidPDFData() throws {
+        let entry = makeSampleEntry()
+        let payload = QCLabelGenerator.qrPayload(for: entry)
+        #expect(payload.contains("YESRB|"))
+        #expect(payload.contains("SN=C02ZK123MD6R"))
+        #expect(payload.contains("TECH=alex_tech"))
+
+        let qrImage = QCLabelGenerator.generateQRImage(from: payload)
+        #expect(qrImage != nil)
+
+        let labelPDF = try #require(QCLabelGenerator.generateThermalLabelPDFData(for: entry))
+        let labelHeader = String(data: labelPDF.prefix(5), encoding: .ascii)
+        #expect(labelHeader == "%PDF-")
+        #expect(labelPDF.count > 1000)
+
+        let certPDF = try #require(QCPDFReportGenerator.generatePDFData(for: entry))
+        let certHeader = String(data: certPDF.prefix(5), encoding: .ascii)
+        #expect(certHeader == "%PDF-")
+        #expect(certPDF.count > 2000)
+    }
+
+    @Test
+    func usbLinkSpeedDetectionFlagsSlowUSB2AndAcceptsFastLinks() {
+        #expect(TDMHardwareFingerprintEngine.usbSpeedMbps(fromIOKitSpeedValue: 0) == 2)
+        #expect(TDMHardwareFingerprintEngine.usbSpeedMbps(fromIOKitSpeedValue: 1) == 12)
+        #expect(TDMHardwareFingerprintEngine.usbSpeedMbps(fromIOKitSpeedValue: 2) == 480)
+        #expect(TDMHardwareFingerprintEngine.usbSpeedMbps(fromIOKitSpeedValue: 3) == 5_000)
+        #expect(TDMHardwareFingerprintEngine.usbSpeedMbps(fromIOKitSpeedValue: 4) == 10_000)
+        #expect(TDMHardwareFingerprintEngine.usbSpeedMbps(fromIOKitSpeedValue: 5) == 20_000)
+        #expect(TDMHardwareFingerprintEngine.usbSpeedMbps(fromIOKitSpeedValue: 6) == 40_000)
+
+        let usb2 = USBLinkSpeedInfo.fromMbps(480)
+        #expect(usb2.isSlowUSB2 == true)
+        #expect(usb2.label.contains("USB 2.0"))
+
+        let usb3 = USBLinkSpeedInfo.fromMbps(10_000)
+        #expect(usb3.isSlowUSB2 == false)
+        #expect(usb3.label.contains("10 Gb/s"))
+
+        let tb4 = USBLinkSpeedInfo.fromMbps(40_000)
+        #expect(tb4.isSlowUSB2 == false)
+        #expect(tb4.label.contains("40 Gb/s"))
+
+        var active = ActiveJobState()
+        active.throughputMBps = 1280.0
+        #expect(active.formattedThroughput == "1.28 GB/s")
+        active.throughputMBps = 420.4
+        #expect(active.formattedThroughput == "420 MB/s")
+    }
+
+    @Test
+    @MainActor
+    func readyToUnplugBannerAndBarcodeSerialFlow() {
+        let controller = AppController()
+        controller.clearAllCompletedDevices()
+
+        controller.recordCompletedDevice(
+            deviceLabel: "MacBook Pro 16 (disk4)",
+            modeLabel: "Intel TDM",
+            detail: "macOS 15 Sequoia restored",
+            succeeded: true
+        )
+        #expect(controller.completedReadyToUnplug.count == 1)
+        #expect(controller.completedReadyToUnplug.first?.succeeded == true)
+
+        if let firstID = controller.completedReadyToUnplug.first?.id {
+            controller.dismissCompletedDevice(id: firstID)
+        }
+        #expect(controller.completedReadyToUnplug.isEmpty)
+
+        let scanned = controller.applyScannedSerial("SC02ZK123MD6R\n")
+        #expect(scanned == "C02ZK123MD6R")
+        #expect(controller.lastScannedBarcodeSerial == "C02ZK123MD6R")
+    }
+}
+
+

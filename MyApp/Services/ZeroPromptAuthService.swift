@@ -300,6 +300,71 @@ nonisolated enum ZeroPromptAuthService {
                 esac
                 ;;
 
+            --supports-resign)
+                echo "YES_ROOT_RUNNER_RESIGN_OK"
+                exit 0
+                ;;
+
+            --resign-app)
+                APP_PATH="${1:-}"
+                CERT_SHA1="${2:-}"
+                reject_path_traversal "$APP_PATH"
+                if [[ ! -d "$APP_PATH" || -L "$APP_PATH" ]]; then
+                    echo "ERROR: App bundle path missing or symlink: $APP_PATH" >&2
+                    exit 126
+                fi
+                REAL_APP="$(cd "$APP_PATH" 2>/dev/null && /bin/pwd -P || echo "")"
+                case "$REAL_APP" in
+                    /Applications/*.app|/var/folders/*.app|/private/var/folders/*.app|/tmp/*.app|/private/tmp/*.app)
+                        ;;
+                    *)
+                        echo "ERROR: App bundle outside allowed re-sign directories: $REAL_APP" >&2
+                        exit 126
+                        ;;
+                esac
+                BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$REAL_APP/Contents/Info.plist" 2>/dev/null || echo "")"
+                if [[ "$BUNDLE_ID" != "com.muzammal.yes-restore-backup" ]]; then
+                    echo "ERROR: Refusing to re-sign untrusted bundle identifier: $BUNDLE_ID" >&2
+                    exit 126
+                fi
+                if [[ -z "$CERT_SHA1" || ! "$CERT_SHA1" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+                    echo "ERROR: Invalid Bench Signer certificate SHA-1: $CERT_SHA1" >&2
+                    exit 126
+                fi
+                CERT_SHA1="$(printf '%s' "$CERT_SHA1" | /usr/bin/tr '[:lower:]' '[:upper:]')"
+                SYS_KC="/Library/Keychains/System.keychain"
+                CERT_CN="Yes Restore & Backup Bench Signer"
+                if ! /usr/bin/security find-identity -v -p codesigning "$SYS_KC" 2>/dev/null | /usr/bin/grep -i "$CERT_SHA1" | /usr/bin/grep -Fq "\"$CERT_CN\""; then
+                    echo "ERROR: Certificate $CERT_SHA1 is not a valid '$CERT_CN' identity in System.keychain." >&2
+                    exit 126
+                fi
+                /usr/bin/xattr -cr "$REAL_APP" 2>/dev/null || true
+                for script_file in \
+                    "$REAL_APP/Contents/Resources/macdeploy.sh" \
+                    "$REAL_APP/Contents/Resources/recovery_restore.sh" \
+                    "$REAL_APP/Contents/Resources/sysprep.sh" \
+                    "$REAL_APP/Contents/Resources/yes-vdm-helper" \
+                    "$REAL_APP/Contents/Resources/yes-apfs-efi-embed"; do
+                    if [[ -f "$script_file" ]]; then
+                        /bin/chmod 755 "$script_file" 2>/dev/null || true
+                    fi
+                done
+                for helper in \
+                    "$REAL_APP/Contents/Resources/yes-vdm-helper" \
+                    "$REAL_APP/Contents/Resources/yes-apfs-efi-embed"; do
+                    if [[ -x "$helper" ]]; then
+                        /usr/bin/codesign --force --sign "$CERT_SHA1" --keychain "$SYS_KC" "$helper"
+                    fi
+                done
+                DESIGNATED_REQ="identifier \"$BUNDLE_ID\" and certificate leaf = H\"$CERT_SHA1\""
+                /usr/bin/codesign --force --sign "$CERT_SHA1" --keychain "$SYS_KC" \
+                    --requirements "=designated => $DESIGNATED_REQ" \
+                    "$REAL_APP"
+                /usr/bin/codesign --verify --deep --strict "$REAL_APP"
+                echo "YES_RESIGN_OK"
+                exit 0
+                ;;
+
             --self-uninstall)
                 /bin/rm -f "/etc/sudoers.d/yes-restore-backup"
                 /bin/rm -f "/Library/PrivilegedHelperTools/com.muzammal.yes-restore-backup.runner"
@@ -343,6 +408,20 @@ nonisolated enum ZeroPromptAuthService {
 
     static func isActive() -> Bool {
         evaluateStatus().isActive
+    }
+
+    /// Returns true if the installed root runner supports passwordless `--resign-app` for permanent FDA updates.
+    static func supportsBenchResign() -> Bool {
+        guard isActive() else { return false }
+        let res = runWhitelisted(mode: "--supports-resign", arguments: [])
+        return res.exitCode == 0 && res.output.contains("YES_ROOT_RUNNER_RESIGN_OK")
+    }
+
+    /// Re-signs a staged or installed `Yes Restore & Backup.app` bundle using the local Bench Signer
+    /// without prompting for a password (requires active Zero-Prompt runner with `--resign-app`).
+    static func resignAppBundle(appPath: String, certSHA1: String) -> (success: Bool, output: String) {
+        let res = runWhitelisted(mode: "--resign-app", arguments: [appPath, certSHA1])
+        return (res.exitCode == 0 && res.output.contains("YES_RESIGN_OK"), res.output)
     }
 
     /// Builds the `/usr/bin/sudo -n` argument vector for executing the whitelisted runner.

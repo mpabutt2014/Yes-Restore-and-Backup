@@ -106,6 +106,7 @@ struct IntelT2DFURestoreView: View {
                         systemImage: "wand.and.stars.inverse"
                     )
                 }
+                .buttonStyle(.borderedProminent)
                 .tint(.pink)
                 .help("Automated T2 DFU → ECID Lock → TDM Rescue Wizard for Macs stuck on Internet Recovery globe / -2003F / -1008F.")
 
@@ -222,6 +223,8 @@ struct IntelT2DFURestoreView: View {
                     dfuEntryToolsCard
                     if controller.auth.isAdmin {
                         autoFirmwareEngineCard
+                    } else {
+                        standardUserBridgeOSImageCard
                     }
                     if !t2.jobs.isEmpty {
                         liveJobsAndConsoleCard
@@ -499,6 +502,95 @@ struct IntelT2DFURestoreView: View {
         }
     }
 
+    // MARK: - Standard User Read-Only BridgeOS Restore Image Card
+
+    private var standardUserBridgeOSImageCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text("BridgeOS Restore Image (.ipsw)")
+                                .font(.headline)
+                            if let sel = t2.selectedIPSW {
+                                StatusPill(text: "\(sel.displayLabel) • \(sel.formattedSize)", icon: "checkmark.seal.fill", tint: .green)
+                            } else {
+                                StatusPill(text: "No Local BridgeOS IPSW", icon: "arrow.down.circle", tint: .orange)
+                            }
+                        }
+
+                        if let sel = t2.selectedIPSW {
+                            Text("Active firmware for Intel T2 DFU Revive & Erase/Restore: \(sel.fileName)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("No cached BridgeOS IPSW found on the bench drive. Download the latest signed official Apple BridgeOS IPSW (~740 MB) or rescan.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Spacer()
+
+                    HStack(spacing: 8) {
+                        Button {
+                            Task { await t2.refreshAll(drivePath: controller.activeDrivePath, checkRemoteFeed: false) }
+                        } label: {
+                            Label("Rescan", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
+                        .disabled(t2.isDownloadingFirmware)
+
+                        if t2.localIPSWs.isEmpty {
+                            Button {
+                                Task { await t2.downloadLatestAndAutoSelect(drivePath: controller.activeDrivePath) }
+                            } label: {
+                                Label(
+                                    t2.isDownloadingFirmware ? "Downloading…" : "Download Official BridgeOS IPSW",
+                                    systemImage: "arrow.down.circle.fill"
+                                )
+                            }
+                            .buttonStyle(BenchPrimaryButtonStyle(tint: .orange, compact: true))
+                            .disabled(t2.isDownloadingFirmware || t2.isCheckingFirmware)
+                        }
+
+                        Button {
+                            controller.selectedSection = .restoreImages
+                        } label: {
+                            Label("All Restore Images", systemImage: "opticaldiscdrive.fill")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .teal, compact: true))
+                    }
+                }
+
+                if t2.localIPSWs.count > 1 {
+                    HStack(spacing: 8) {
+                        Text("Active BridgeOS IPSW:")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        Picker("Active BridgeOS IPSW", selection: Binding(
+                            get: { t2.selectedIPSW?.id ?? "" },
+                            set: { newID in
+                                if !newID.isEmpty {
+                                    t2.selectedIPSWID = newID
+                                }
+                            }
+                        )) {
+                            ForEach(t2.localIPSWs) { ipsw in
+                                Text("\(ipsw.displayLabel) — \(ipsw.fileName) (\(ipsw.formattedSize))")
+                                    .tag(ipsw.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .frame(maxWidth: 460)
+                    }
+                }
+            }
+            .padding(6)
+        }
+    }
+
     // MARK: - 1-Click VDM + T2 DFU Entry Tools
 
     private var dfuEntryToolsCard: some View {
@@ -523,8 +615,7 @@ struct IntelT2DFURestoreView: View {
                             systemImage: "bolt.circle.fill"
                         )
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.indigo)
+                    .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
                     .disabled(t2.isRunningVDMAction || t2.readiness?.vdmHelperPath == nil)
 
                     Button {
@@ -532,6 +623,7 @@ struct IntelT2DFURestoreView: View {
                     } label: {
                         Label("Restart", systemImage: "restart.circle")
                     }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
                     .disabled(t2.isRunningVDMAction || t2.readiness?.vdmHelperPath == nil)
 
                     if t2.dfuCountdownActive {
@@ -539,7 +631,7 @@ struct IntelT2DFURestoreView: View {
                             .font(.subheadline.monospacedDigit().bold())
                             .foregroundStyle(.orange)
                         Button("Stop") { t2.stopT2Countdown() }
-                            .controlSize(.small)
+                            .buttonStyle(BenchSecondaryButtonStyle(tint: .red, compact: true))
                     } else if t2.dfuCountdownDetected {
                         StatusPill(text: "T2 DFU Detected!", icon: "checkmark.circle.fill", tint: .green)
                     } else {
@@ -548,18 +640,29 @@ struct IntelT2DFURestoreView: View {
                         } label: {
                             Label("3s Timer", systemImage: "timer")
                         }
-                        .controlSize(.small)
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
                         .help("Start 3-second T2 keyboard combo countdown timer")
                     }
 
                     Spacer()
 
                     Button {
+                        controller.internetRecoveryRescue.openWizard(origin: .intelT2DFU, app: controller)
+                    } label: {
+                        Label(
+                            controller.internetRecoveryRescue.isActive ? "Active Rescue…" : "Rescue Stuck Mac",
+                            systemImage: "wand.and.stars.inverse"
+                        )
+                    }
+                    .buttonStyle(BenchPrimaryButtonStyle(tint: .pink, compact: true))
+                    .help("Automated Internet Recovery Rescue Wizard (DFU → ECID Lock → TDM Restore)")
+
+                    Button {
                         withAnimation(.easeInOut(duration: 0.16)) { showDFUKeyGuide.toggle() }
                     } label: {
                         Label(showDFUKeyGuide ? "Hide Guide" : "Key & Port Guide", systemImage: "cable.connector.horizontal")
                     }
-                    .controlSize(.small)
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
                 }
 
                 if let banner = t2.vdmStatusBanner {
@@ -681,11 +784,9 @@ struct IntelT2DFURestoreView: View {
                             Button {
                                 confirmBatchRestore = true
                             } label: {
-                                Label("Batch Restore All T2 Macs", systemImage: "square.stack.3d.up.fill")
+                                Label("Batch Erase & Restore All T2 Macs", systemImage: "square.stack.3d.up.fill")
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.orange)
-                            .controlSize(.small)
+                            .buttonStyle(BenchPrimaryButtonStyle(tint: .red, compact: true))
                         }
                     }
 
@@ -743,8 +844,9 @@ struct IntelT2DFURestoreView: View {
                                 Button {
                                     confirmReviveDevice = device
                                 } label: {
-                                    Label("Revive BridgeOS", systemImage: "wrench.and.screwdriver.fill")
+                                    Label("Revive BridgeOS (Keep Data)", systemImage: "wrench.and.screwdriver.fill")
                                 }
+                                .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
                                 .disabled(!canExecuteDFU)
 
                                 let disableHint: String = {
@@ -752,15 +854,14 @@ struct IntelT2DFURestoreView: View {
                                     if t2.readiness?.appleConfiguratorAppRunning == true { return "Quit Apple Configurator GUI above before flashing." }
                                     if t2.readiness?.tssReachable == false { return "Apple TSS signing server is unreachable (internet required)." }
                                     if device.detectedViaNativeUSBOnly { return "Waiting for cfgutil USB enumeration — click Refresh T2 or reconnect cable." }
-                                    return "Flash fresh Apple BridgeOS firmware & wipe internal SSD."
+                                    return "Flash fresh Apple BridgeOS firmware & cryptographically erase internal SSD data."
                                 }()
                                 Button {
                                     confirmRestoreDevice = device
                                 } label: {
-                                    Label("Restore BridgeOS", systemImage: "arrow.counterclockwise.circle.fill")
+                                    Label("Erase Data & Restore BridgeOS", systemImage: "arrow.counterclockwise.circle.fill")
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.orange)
+                                .buttonStyle(BenchPrimaryButtonStyle(tint: .red, compact: true))
                                 .disabled(!canExecuteDFU)
                                 .help(disableHint)
                             }

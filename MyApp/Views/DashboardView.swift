@@ -65,11 +65,22 @@ struct DashboardView: View {
         .navigationTitle("Dashboard")
         .toolbar {
             ToolbarItemGroup {
+                if !controller.auth.isAdmin {
+                    Button {
+                        controller.isBarcodeScannerPresented = true
+                    } label: {
+                        Label("Scan Serial (⌘B)", systemImage: "barcode.viewfinder")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("Scan Mac serial barcode (⌘B)")
+                }
+
                 Button {
                     controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
                 } label: {
                     Label("Rescue Stuck Mac", systemImage: "wand.and.stars.inverse")
                 }
+                .buttonStyle(.borderedProminent)
                 .tint(.pink)
                 .help("Automated Internet Recovery Rescue Wizard (DFU → ECID Lock → TDM Restore)")
 
@@ -209,12 +220,15 @@ struct DashboardView: View {
     }
 
     private var standardUserDashboardContent: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let totalIPSWCount = controller.intelT2DFU.localIPSWs.count + controller.appleSilicon.localIPSWs.count
+        let totalImagesCount = controller.images.count + totalIPSWCount
+
+        return VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Welcome, \(controller.auth.currentUser?.effectiveDisplayName ?? "Technician")")
                         .font(.title2.bold())
-                    Text("Connect one or more Macs simultaneously — select a restore mode below to begin.")
+                    Text("Connect one or more Macs simultaneously — select a restore, clear-data, or rescue workflow below.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -233,76 +247,148 @@ struct DashboardView: View {
             }
 
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
-                DashboardStatCard(
-                    title: "Intel TDM Restore",
+                BenchActionTileCard(
+                    title: "Intel TDM Restore & Clear Data",
                     value: "\(controller.tdmCandidateDisks.count)",
                     subtitle: controller.isRefreshingDisks
                         ? "Scanning connected Macs…"
-                        : "\(controller.thunderboltTDMDisks.count) Thunderbolt Target Disk(s) ready",
+                        : "\(controller.thunderboltTDMDisks.count) Thunderbolt Target Disk(s) • Sysprep & DMG Restore",
+                    ctaLabel: "Open Intel TDM",
                     icon: "bolt.horizontal.circle.fill",
-                    tint: controller.tdmCandidateDisks.isEmpty ? .secondary : .blue,
+                    tint: .blue,
                     isHighlighted: !controller.tdmCandidateDisks.isEmpty
                 ) {
                     controller.selectedSection = .tdmRestore
                 }
 
-                DashboardStatCard(
+                BenchActionTileCard(
                     title: "Intel T2 DFU Restore",
                     value: "\(controller.intelT2DFU.devices.count)",
                     subtitle: controller.intelT2DFU.devices.isEmpty
-                        ? "Connect 2018–2020 Intel T2 Mac in DFU"
+                        ? "2018–2020 Intel T2 BridgeOS Revive / Erase & Restore"
                         : "\(controller.intelT2DFU.devices.count) T2 Mac(s) detected in DFU",
+                    ctaLabel: "Open Intel T2 DFU",
                     icon: "cpu.fill",
-                    tint: controller.intelT2DFU.devices.isEmpty ? .orange.opacity(0.8) : .orange,
+                    tint: .orange,
                     isHighlighted: !controller.intelT2DFU.devices.isEmpty
                 ) {
                     controller.selectedSection = .intelT2DFU
                 }
 
-                DashboardStatCard(
+                BenchActionTileCard(
                     title: "Apple Silicon (M-Series)",
                     value: "\(controller.appleSilicon.devices.count)",
                     subtitle: controller.appleSilicon.devices.isEmpty
-                        ? "Connect M1 / M2 / M3 / M4 Mac in DFU"
+                        ? "M1–M4 DFU Restore & Clean User Data (OOBE → Hello)"
                         : "\(controller.appleSilicon.devices.count) M-Series Mac(s) ready",
+                    ctaLabel: "Open Apple Silicon",
                     icon: "cpu",
-                    tint: controller.appleSilicon.devices.isEmpty ? .indigo.opacity(0.8) : .indigo,
+                    tint: .indigo,
                     isHighlighted: !controller.appleSilicon.devices.isEmpty
                 ) {
                     controller.selectedSection = .appleSilicon
                 }
+
+                BenchActionTileCard(
+                    title: "Restore Images",
+                    value: "\(totalImagesCount)",
+                    subtitle: "\(controller.images.count) macOS DMGs • \(totalIPSWCount) DFU IPSWs (T2 + M-Series)",
+                    ctaLabel: "Browse Images",
+                    icon: "opticaldiscdrive.fill",
+                    tint: .teal,
+                    isHighlighted: totalImagesCount > 0
+                ) {
+                    controller.selectedSection = .restoreImages
+                }
             }
 
-            GroupBox {
-                VStack(alignment: .leading, spacing: 10) {
-                    Label("Multi-Mac Simultaneous Restore", systemImage: "square.stack.3d.up.fill")
-                        .font(.headline)
-                    Text("You can restore multiple Intel TDM Macs, Intel T2 DFU Macs, and Apple Silicon M-Series Macs at the exact same time. Every Mac progresses independently through its own live stage progress bar.")
+            // Prominent Internet Recovery Stuck Devices Rescue Hero Card
+            HStack(alignment: .center, spacing: 14) {
+                Image(systemName: "wand.and.stars.inverse")
+                    .font(.title.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 48, height: 48)
+                    .background(
+                        LinearGradient(
+                            colors: [Color.pink, Color.orange],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("Mac Stuck on Internet Recovery Globe (-2003F / -1008F)?")
+                            .font(.headline)
+                        if controller.internetRecoveryRescue.isActive {
+                            StatusPill(text: "RESCUE ACTIVE", icon: "bolt.fill", tint: .pink)
+                        }
+                    }
+                    Text("Guided automated rescue: flashes BridgeOS in T2 DFU, locks the exact Mac model from ECID, guides Hold-T Target Disk Mode, and restores the matched macOS DMG.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 10)
+
+                Button {
+                    controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
+                } label: {
+                    Label(
+                        controller.internetRecoveryRescue.isActive
+                            ? "Resume Active Rescue — \(controller.internetRecoveryRescue.stage.title)"
+                            : "Rescue Stuck Mac (Internet Recovery)",
+                        systemImage: "wand.and.stars.inverse"
+                    )
+                }
+                .buttonStyle(BenchPrimaryButtonStyle(tint: .pink))
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.pink.opacity(0.09))
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous)
+                    .stroke(Color.pink.opacity(0.38), lineWidth: 1.5)
+            )
+
+            // Prominent Clear Data & Quick Bench Actions Card
+            GroupBox {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Label("Clear User Data & Restore Quick Launch", systemImage: "sparkles")
+                            .font(.headline)
+                        Spacer()
+                        StatusPill(text: "Multi-Mac Simultaneous Ready", icon: "square.stack.3d.up.fill", tint: .purple)
+                    }
+                    Text("Quickly wipe customer accounts back to the Apple 'Hello' Setup Assistant, or inspect ready macOS DMGs and DFU IPSW firmware images.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+
                     HStack(spacing: 10) {
                         Button {
                             controller.selectedSection = .tdmRestore
                         } label: {
-                            Label("Open Intel TDM Restore", systemImage: "bolt.horizontal.circle.fill")
+                            Label("Clear Data — Intel Mac (Sysprep → Hello)", systemImage: "sparkles")
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(BenchPrimaryButtonStyle(tint: .purple))
 
                         Button {
-                            controller.selectedSection = .intelT2DFU
-                        } label: {
-                            Label("Open Intel T2 DFU", systemImage: "cpu.fill")
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(.orange)
-
-                        Button {
+                            controller.appleSilicon.selectedTab = .oobeDataClear
                             controller.selectedSection = .appleSilicon
                         } label: {
-                            Label("Open Apple Silicon DFU", systemImage: "cpu")
+                            Label("Clear Data — Apple Silicon (OOBE → Hello)", systemImage: "sparkles.rectangle.stack.fill")
                         }
-                        .buttonStyle(.bordered)
-                        .tint(.indigo)
+                        .buttonStyle(BenchPrimaryButtonStyle(tint: .purple))
+
+                        Button {
+                            controller.selectedSection = .restoreImages
+                        } label: {
+                            Label("Browse Restore Images", systemImage: "opticaldiscdrive.fill")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .teal))
                     }
                 }
                 .padding(8)

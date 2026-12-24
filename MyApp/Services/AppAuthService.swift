@@ -101,6 +101,94 @@ nonisolated enum AppAuthCrypto {
         let mac = HMAC<SHA256>.authenticationCode(for: payload, using: key)
         return mac.map { String(format: "%02x", $0) }.joined()
     }
+
+    static let rosterEnvelopeFormat = "yes-restore-users-v1"
+
+    /// Derives a 256-bit AES-GCM key from a transfer passphrase via PBKDF2-HMAC-SHA512.
+    static func deriveAES256Key(
+        passphrase: String,
+        salt: Data,
+        iterations: Int = defaultIterations
+    ) -> SymmetricKey? {
+        guard let derived64 = derivePasswordHash(password: passphrase, salt: salt, iterations: iterations),
+              derived64.count >= 32 else {
+            return nil
+        }
+        return SymmetricKey(data: derived64.prefix(32))
+    }
+
+    static func encryptUserRoster(
+        users: [AppUserAccount],
+        passphrase: String,
+        exportedByUsername: String
+    ) throws -> Data {
+        try validatePassword(passphrase)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let plaintext = try encoder.encode(users)
+
+        let salt = randomBytes(count: saltBytes)
+        guard let key = deriveAES256Key(passphrase: passphrase, salt: salt, iterations: defaultIterations) else {
+            throw AppAuthError.rosterTransferFailed("Failed to derive encryption key for user roster export.")
+        }
+
+        let sealed = try AES.GCM.seal(plaintext, using: key)
+        guard let combined = sealed.combined else {
+            throw AppAuthError.rosterTransferFailed("Failed to seal encrypted user roster payload.")
+        }
+
+        let envelope = EncryptedUserRosterEnvelope(
+            format: rosterEnvelopeFormat,
+            schemaVersion: 1,
+            saltBase64: salt.base64EncodedString(),
+            iterations: defaultIterations,
+            combinedCiphertextBase64: combined.base64EncodedString(),
+            exportedAt: Date(),
+            exportedByUsername: exportedByUsername,
+            userCount: users.count
+        )
+        let prettyEncoder = JSONEncoder()
+        prettyEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        prettyEncoder.dateEncodingStrategy = .iso8601
+        return try prettyEncoder.encode(envelope)
+    }
+
+    static func decryptUserRoster(data: Data, passphrase: String) throws -> [AppUserAccount] {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let envelope: EncryptedUserRosterEnvelope
+        do {
+            envelope = try decoder.decode(EncryptedUserRosterEnvelope.self, from: data)
+        } catch {
+            throw AppAuthError.rosterTransferFailed("Invalid or corrupted .yesusers roster file.")
+        }
+
+        guard envelope.format == rosterEnvelopeFormat,
+              let salt = Data(base64Encoded: envelope.saltBase64),
+              let combined = Data(base64Encoded: envelope.combinedCiphertextBase64),
+              let key = deriveAES256Key(
+                passphrase: passphrase,
+                salt: salt,
+                iterations: max(10_000, envelope.iterations)
+              ) else {
+            throw AppAuthError.rosterTransferFailed("Unsupported or corrupted .yesusers roster format.")
+        }
+
+        do {
+            let sealedBox = try AES.GCM.SealedBox(combined: combined)
+            let plaintext = try AES.GCM.open(sealedBox, using: key)
+            let decodedUsers = try decoder.decode([AppUserAccount].self, from: plaintext)
+            guard !decodedUsers.isEmpty else {
+                throw AppAuthError.rosterTransferFailed("Roster file contains no user accounts.")
+            }
+            return decodedUsers
+        } catch let authErr as AppAuthError {
+            throw authErr
+        } catch {
+            throw AppAuthError.rosterTransferFailed("Decryption failed — verify the transfer passphrase and try again.")
+        }
+    }
 }
 
 nonisolated final class AppAuthKeychainStore: Sendable {
@@ -455,6 +543,87 @@ final class AppAuthController {
         }
         users.remove(at: idx)
         try saveUsers()
+    }
+
+    // MARK: - Encrypted Multi-Bench User Roster Export / Import (.yesusers)
+
+    func exportEncryptedRoster(passphrase: String) throws -> Data {
+        guard isAdmin else { throw AppAuthError.unauthorized }
+        return try AppAuthCrypto.encryptUserRoster(
+            users: users,
+            passphrase: passphrase,
+            exportedByUsername: currentUsername.isEmpty ? "admin" : currentUsername
+        )
+    }
+
+    @discardableResult
+    func importEncryptedRoster(
+        from data: Data,
+        passphrase: String,
+        replaceExisting: Bool = false
+    ) throws -> RosterImportSummary {
+        guard isAdmin else { throw AppAuthError.unauthorized }
+        let incoming = try AppAuthCrypto.decryptUserRoster(data: data, passphrase: passphrase)
+
+        // Ensure incoming roster has at least one active admin when replacing
+        let incomingHasActiveAdmin = incoming.contains { $0.role == .admin && $0.isActive }
+        if replaceExisting && !incomingHasActiveAdmin {
+            throw AppAuthError.rosterTransferFailed("Imported roster has no active Administrator account; cannot replace existing users.")
+        }
+
+        var importedCount = 0
+        var updatedCount = 0
+        var skippedCount = 0
+
+        if replaceExisting {
+            var nextUsers: [AppUserAccount] = []
+            var seen = Set<String>()
+            for acct in incoming {
+                let key = acct.normalizedUsername
+                guard !key.isEmpty, !seen.contains(key) else {
+                    skippedCount += 1
+                    continue
+                }
+                seen.insert(key)
+                nextUsers.append(acct)
+                importedCount += 1
+            }
+            if let cur = currentUser, !seen.contains(cur.normalizedUsername) {
+                nextUsers.append(cur)
+            }
+            users = nextUsers
+        } else {
+            for acct in incoming {
+                let key = acct.normalizedUsername
+                guard !key.isEmpty else {
+                    skippedCount += 1
+                    continue
+                }
+                if let existingIdx = users.firstIndex(where: { $0.normalizedUsername == key }) {
+                    if users[existingIdx].id == currentUser?.id {
+                        skippedCount += 1
+                        continue
+                    }
+                    users[existingIdx] = acct
+                    updatedCount += 1
+                } else {
+                    users.append(acct)
+                    importedCount += 1
+                }
+            }
+        }
+
+        try saveUsers()
+        if let cur = currentUser, let refreshed = users.first(where: { $0.normalizedUsername == cur.normalizedUsername }) {
+            currentUser = refreshed
+        }
+
+        return RosterImportSummary(
+            importedCount: importedCount,
+            updatedCount: updatedCount,
+            skippedCount: skippedCount,
+            totalUsersAfterImport: users.count
+        )
     }
 
     // MARK: - macOS System Admin Recovery

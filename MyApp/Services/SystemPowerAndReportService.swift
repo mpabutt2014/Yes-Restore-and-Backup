@@ -6,9 +6,12 @@
 //
 
 import AppKit
+import AVFoundation
 import CoreGraphics
+import CoreImage
 import Foundation
 import IOKit.pwr_mgt
+import PDFKit
 
 /// Reference-counted native macOS sleep prevention via IOKit (`IOPMAssertionCreateWithName`).
 /// Keeps the host Mac awake during long ASR restores, backups, downloads, or USB flashes.
@@ -200,6 +203,8 @@ enum QCPDFReportGenerator {
         y += 22
 
         // Restore Operation Summary Card
+        let operatorDisplay = entry.parsedOperator.map { "@\($0)" } ?? "Unattributed"
+        let cleanNotes = entry.notesWithoutOperator
         y = drawSection(
             title: "2. macOS Deployment & Restore Verification",
             rows: [
@@ -207,16 +212,17 @@ enum QCPDFReportGenerator {
                 ("Restored OS Tier", entry.osLabel),
                 ("Source Disk Image", entry.image),
                 ("Restore Status", entry.status),
+                ("Technician (Operator)", operatorDisplay),
                 ("Elapsed Duration", entry.formattedDuration),
                 ("Timestamp (UTC)", entry.timestamp),
-                ("Technician Notes", entry.notes.isEmpty ? "None" : entry.notes)
+                ("Technician Notes", cleanNotes.isEmpty ? "None" : cleanNotes)
             ],
             startY: y,
             pageWidth: pageWidth
         )
 
         // Sign-off footer box
-        let signY: CGFloat = max(y + 30, 650)
+        let signY: CGFloat = max(y + 24, 654)
         let boxRect = CGRect(x: 42, y: signY, width: pageWidth - 84, height: 76)
         let boxPath = NSBezierPath(roundedRect: boxRect, xRadius: 8, yRadius: 8)
         NSColor(calibratedWhite: 0.96, alpha: 1).setFill()
@@ -231,8 +237,14 @@ enum QCPDFReportGenerator {
             font: .systemFont(ofSize: 10, weight: .semibold),
             color: NSColor(calibratedWhite: 0.25, alpha: 1)
         )
+        let verifiedByLine: String
+        if let op = entry.parsedOperator {
+            verifiedByLine = "Verified By: @\(op)  (________________________)      Date: ___________________"
+        } else {
+            verifiedByLine = "Verified By: _______________________________      Date: ___________________"
+        }
         drawText(
-            "Verified By: _______________________________      Date: ___________________",
+            verifiedByLine,
             in: CGRect(x: 56, y: signY + 42, width: pageWidth - 112, height: 20),
             font: .systemFont(ofSize: 10, weight: .regular),
             color: NSColor(calibratedWhite: 0.35, alpha: 1)
@@ -327,5 +339,269 @@ enum QCPDFReportGenerator {
             height: size.height
         )
         (text as NSString).draw(in: centeredRect, withAttributes: attrs)
+    }
+}
+
+// MARK: - Multi-Mac Completion Audio & Voice Alerts (Phase C1)
+
+@MainActor
+final class BenchCompletionAlertService {
+    static let shared = BenchCompletionAlertService()
+    static let chimeEnabledKey = "yesrb.completionChimeEnabled"
+    static let voiceEnabledKey = "yesrb.completionVoiceEnabled"
+
+    private lazy var synthesizer = AVSpeechSynthesizer()
+
+    var isChimeEnabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: Self.chimeEnabledKey) == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: Self.chimeEnabledKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: Self.chimeEnabledKey) }
+    }
+
+    var isVoiceEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.voiceEnabledKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.voiceEnabledKey) }
+    }
+
+    func announceCompletion(deviceLabel: String, modeLabel: String, succeeded: Bool) {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+
+        if isChimeEnabled {
+            let soundName = NSSound.Name(succeeded ? "Glass" : "Basso")
+            NSSound(named: soundName)?.play()
+        }
+
+        if isVoiceEnabled {
+            let cleanLabel = deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let subject = cleanLabel.isEmpty ? modeLabel : cleanLabel
+            let spokenText = succeeded
+                ? "\(subject) complete. Ready to unplug."
+                : "\(subject) failed. Check status."
+            let utterance = AVSpeechUtterance(string: spokenText)
+            utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+            synthesizer.speak(utterance)
+        }
+    }
+}
+
+// MARK: - Barcode / Serial Scanner Normalizer (Phase C3)
+
+nonisolated enum SerialBarcodeNormalizer {
+    /// Normalizes raw USB barcode scanner input (e.g. Apple box labels prefixed with `"S"`,
+    /// trailing CR/LF, or spaces) into a clean uppercase Apple serial string.
+    static func normalize(_ raw: String) -> String {
+        let stripped = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+            .filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+
+        // Apple retail/box 1D/2D serial barcodes typically prepend "S" before a 10–12 char serial
+        // (e.g. "SC02X1234ABCD" -> "C02X1234ABCD", "SFVF..." -> "FVF...").
+        if stripped.hasPrefix("S"), (11...13).contains(stripped.count) {
+            let candidate = String(stripped.dropFirst())
+            if (10...12).contains(candidate.count) {
+                return candidate
+            }
+        }
+        return stripped
+    }
+
+    static func isPlausibleAppleSerial(_ serial: String) -> Bool {
+        let cleaned = normalize(serial)
+        guard (10...12).contains(cleaned.count) else { return false }
+        let hasLetter = cleaned.contains(where: \.isLetter)
+        let hasDigit = cleaned.contains(where: \.isNumber)
+        return hasLetter && hasDigit
+    }
+}
+
+// MARK: - Thermal QC Sticker & QR Label Generator (Phase C3)
+
+/// Generates a compact 2.25" × 1.25" (162 × 90 pt) thermal QC sticker PDF with a scannable QR code
+/// for Dymo / Zebra / Brother bench label printers, plus 1-click native macOS print support.
+@MainActor
+enum QCLabelGenerator {
+    static let labelWidthPt: CGFloat = 162   // 2.25 in @ 72 dpi
+    static let labelHeightPt: CGFloat = 90   // 1.25 in @ 72 dpi
+
+    nonisolated static func qrPayload(for entry: AuditLogEntry) -> String {
+        let op = entry.parsedOperator ?? "unattributed"
+        let shortDate = String(entry.timestamp.prefix(10))
+        return "YESRB|SN=\(entry.serial)|MODEL=\(entry.modelID)|OS=\(entry.osLabel)|STATUS=\(entry.status.uppercased())|TECH=\(op)|DATE=\(shortDate)"
+    }
+
+    nonisolated static func generateQRImage(from payload: String, scale: CGFloat = 6) -> CGImage? {
+        guard let data = payload.data(using: .utf8),
+              let filter = CIFilter(name: "CIQRCodeGenerator") else {
+            return nil
+        }
+        filter.setValue(data, forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let outputImage = filter.outputImage else { return nil }
+        let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let context = CIContext(options: [.useSoftwareRenderer: false])
+        return context.createCGImage(scaled, from: scaled.extent)
+    }
+
+    static func generateThermalLabelPDFData(for entry: AuditLogEntry) -> Data? {
+        var mediaBox = CGRect(x: 0, y: 0, width: labelWidthPt, height: labelHeightPt)
+        let pdfData = NSMutableData()
+        guard let consumer = CGDataConsumer(data: pdfData as CFMutableData),
+              let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+            return nil
+        }
+
+        ctx.beginPDFPage(nil)
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: true)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+
+        ctx.translateBy(x: 0, y: labelHeightPt)
+        ctx.scaleBy(x: 1, y: -1)
+
+        // Outer crisp border
+        let borderRect = CGRect(x: 3, y: 3, width: labelWidthPt - 6, height: labelHeightPt - 6)
+        let borderPath = NSBezierPath(roundedRect: borderRect, xRadius: 4, yRadius: 4)
+        NSColor.white.setFill()
+        borderPath.fill()
+        NSColor(calibratedWhite: 0.78, alpha: 1).setStroke()
+        borderPath.lineWidth = 0.75
+        borderPath.stroke()
+
+        // Left-side QR Code
+        let qrSize: CGFloat = 58
+        let qrRect = CGRect(x: 7, y: 16, width: qrSize, height: qrSize)
+        if let qrImage = generateQRImage(from: qrPayload(for: entry), scale: 6) {
+            ctx.saveGState()
+            ctx.interpolationQuality = .none
+            ctx.translateBy(x: 0, y: qrRect.origin.y + qrRect.height + qrRect.origin.y)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.draw(qrImage, in: qrRect)
+            ctx.restoreGState()
+        }
+
+        // Right-side metadata column
+        let textX: CGFloat = 70
+        let textW: CGFloat = labelWidthPt - textX - 6
+
+        // Status pill
+        let pillRect = CGRect(x: textX, y: 7, width: 42, height: 12)
+        let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: 3, yRadius: 3)
+        let pillColor = entry.isSuccess
+            ? NSColor(calibratedRed: 0.09, green: 0.65, blue: 0.38, alpha: 1)
+            : NSColor(calibratedRed: 0.80, green: 0.18, blue: 0.18, alpha: 1)
+        pillColor.setFill()
+        pillPath.fill()
+
+        drawLabelText(
+            entry.isSuccess ? "QC PASS" : "QC FAIL",
+            in: CGRect(x: textX + 2, y: 8.5, width: 38, height: 10),
+            font: .systemFont(ofSize: 7, weight: .bold),
+            color: .white,
+            alignment: .center
+        )
+
+        let shortDate = String(entry.timestamp.prefix(10))
+        drawLabelText(
+            shortDate,
+            in: CGRect(x: textX + 44, y: 8.5, width: textW - 44, height: 10),
+            font: .monospacedSystemFont(ofSize: 6.5, weight: .regular),
+            color: NSColor(calibratedWhite: 0.35, alpha: 1),
+            alignment: .right
+        )
+
+        // Serial Number (bold monospace)
+        drawLabelText(
+            entry.serial.isEmpty ? "UNKNOWN SERIAL" : entry.serial,
+            in: CGRect(x: textX, y: 22, width: textW, height: 13),
+            font: .monospacedSystemFont(ofSize: 8.5, weight: .bold),
+            color: .black
+        )
+
+        // Model
+        let modelLine = entry.modelName.isEmpty ? entry.modelID : "\(entry.modelID) • \(entry.modelName)"
+        drawLabelText(
+            modelLine,
+            in: CGRect(x: textX, y: 36, width: textW, height: 12),
+            font: .systemFont(ofSize: 7, weight: .semibold),
+            color: NSColor(calibratedWhite: 0.18, alpha: 1)
+        )
+
+        // macOS tier
+        drawLabelText(
+            entry.osLabel.isEmpty ? entry.image : entry.osLabel,
+            in: CGRect(x: textX, y: 49, width: textW, height: 11),
+            font: .systemFont(ofSize: 6.8, weight: .regular),
+            color: NSColor(calibratedWhite: 0.28, alpha: 1)
+        )
+
+        // Technician + Mode
+        let techLine = "Tech: \(entry.parsedOperator.map { "@\($0)" } ?? "—") • \(entry.mode)"
+        drawLabelText(
+            techLine,
+            in: CGRect(x: textX, y: 62, width: textW, height: 11),
+            font: .systemFont(ofSize: 6.5, weight: .medium),
+            color: NSColor(calibratedWhite: 0.35, alpha: 1)
+        )
+
+        // Micro footer
+        drawLabelText(
+            "Yes Restore & Backup",
+            in: CGRect(x: 7, y: 76, width: labelWidthPt - 14, height: 9),
+            font: .systemFont(ofSize: 5.8, weight: .semibold),
+            color: NSColor(calibratedWhite: 0.48, alpha: 1),
+            alignment: .left
+        )
+
+        NSGraphicsContext.restoreGraphicsState()
+        ctx.endPDFPage()
+        ctx.closePDF()
+        return pdfData as Data
+    }
+
+    @discardableResult
+    static func printThermalLabel(for entry: AuditLogEntry) -> Bool {
+        guard let pdfData = generateThermalLabelPDFData(for: entry),
+              let pdfDoc = PDFDocument(data: pdfData) else {
+            return false
+        }
+        let printInfo = NSPrintInfo.shared.copy() as? NSPrintInfo ?? NSPrintInfo()
+        printInfo.paperSize = NSSize(width: labelWidthPt, height: labelHeightPt)
+        printInfo.topMargin = 0
+        printInfo.bottomMargin = 0
+        printInfo.leftMargin = 0
+        printInfo.rightMargin = 0
+        printInfo.isHorizontallyCentered = true
+        printInfo.isVerticallyCentered = true
+
+        guard let op = pdfDoc.printOperation(for: printInfo, scalingMode: .pageScaleToFit, autoRotate: true) else {
+            return false
+        }
+        op.showsPrintPanel = true
+        op.showsProgressPanel = true
+        op.run()
+        return true
+    }
+
+    private static func drawLabelText(
+        _ text: String,
+        in rect: CGRect,
+        font: NSFont,
+        color: NSColor,
+        alignment: NSTextAlignment = .left
+    ) {
+        let style = NSMutableParagraphStyle()
+        style.alignment = alignment
+        style.lineBreakMode = .byTruncatingTail
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color,
+            .paragraphStyle: style
+        ]
+        (text as NSString).draw(in: rect, withAttributes: attrs)
     }
 }

@@ -57,20 +57,73 @@ nonisolated struct AuditAndSyncService: Sendable {
         )
     }
 
+    nonisolated static func distinctOperators(entries: [AuditLogEntry]) -> [String] {
+        var seen: Set<String> = []
+        for entry in entries {
+            if let op = entry.parsedOperator, !op.isEmpty {
+                seen.insert(op)
+            }
+        }
+        return seen.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    nonisolated static func computeOperatorStats(
+        entries: [AuditLogEntry],
+        now: Date = Date()
+    ) -> [AuditOperatorStats] {
+        let calendar = Calendar.current
+        var grouped: [String: [AuditLogEntry]] = [:]
+        for entry in entries {
+            guard let op = entry.parsedOperator, !op.isEmpty else { continue }
+            grouped[op, default: []].append(entry)
+        }
+        return grouped.map { op, opEntries in
+            let total = opEntries.count
+            let todayCount = opEntries.filter { e in
+                guard let d = e.parsedDate else { return false }
+                return calendar.isDate(d, inSameDayAs: now)
+            }.count
+            let successCount = opEntries.filter(\.isSuccess).count
+            let passRate = total > 0 ? (Double(successCount) / Double(total)) * 100.0 : 0
+            return AuditOperatorStats(
+                operatorName: op,
+                totalCount: total,
+                todayCount: todayCount,
+                successCount: successCount,
+                passRatePercent: passRate
+            )
+        }
+        .sorted { lhs, rhs in
+            if lhs.totalCount != rhs.totalCount {
+                return lhs.totalCount > rhs.totalCount
+            }
+            return lhs.operatorName.localizedCaseInsensitiveCompare(rhs.operatorName) == .orderedAscending
+        }
+    }
+
     nonisolated static func filterEntries(
         _ entries: [AuditLogEntry],
         searchText: String,
         statusFilter: AuditStatusFilter,
         modeFilter: AuditModeFilter = .all,
         dateFilter: AuditDateFilter,
+        operatorFilter: String = "",
         now: Date = Date()
     ) -> [AuditLogEntry] {
         let calendar = Calendar.current
+        let normalizedOperatorFilter = operatorFilter.trimmingCharacters(in: .whitespacesAndNewlines)
         return entries.filter { entry in
             switch statusFilter {
             case .all: break
             case .passed: if !entry.isSuccess { return false }
             case .failed: if entry.isSuccess { return false }
+            }
+
+            if !normalizedOperatorFilter.isEmpty {
+                guard let op = entry.parsedOperator,
+                      op.caseInsensitiveCompare(normalizedOperatorFilter) == .orderedSame else {
+                    return false
+                }
             }
 
             switch modeFilter {

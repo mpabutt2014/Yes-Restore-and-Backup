@@ -938,7 +938,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"2.8.0\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"2.9.0\""))
         #expect(scriptSource.contains("whole_disk_node()"))
         #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
@@ -1011,7 +1011,7 @@ struct YesRestoreBackupTests {
         let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         #expect(recoverySource.hasPrefix("#!/bin/bash"))
-        #expect(recoverySource.contains("ENGINE_VERSION=\"2.8.0\""))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"2.9.0\""))
         #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
         #expect(!recoverySource.contains("exec /bin/zsh"))
         #expect(!recoverySource.contains("${0:A"))
@@ -1314,7 +1314,7 @@ struct YesRestoreBackupTests {
         #expect(rc == 0)
         let lines = outLock.withLock { $0 }
         #expect(lines.contains(where: { $0.contains("47 models mapped") }))
-        #expect(lines.contains(where: { $0.contains("v2.8.0") }))
+        #expect(lines.contains(where: { $0.contains("v2.9.0") }))
     }
 
     @Test func imageLibrarySelfImportSafetyRenameTraversalAndSHA256() async throws {
@@ -1589,7 +1589,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.8.0\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.9.0\""))
         #expect(macdeploySrc.contains("block_clone_apfs_gpt_fallback()"))
         #expect(macdeploySrc.contains("find_apfs_system_volume_in_container()"))
         #expect(macdeploySrc.contains("find_apfs_data_volume_in_container()"))
@@ -1598,7 +1598,7 @@ struct YesRestoreBackupTests {
         #expect(macdeploySrc.contains("dmg_is_udrw"))
         #expect(!macdeploySrc.contains("${synth_dev:+/dev/$synth_dev}${synth_dev:-none}"))
 
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.8.0\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.9.0\""))
         #expect(recoverySrc.contains("/bin/dd if=\"/dev/r${phys_id}\" of=\"/dev/r${target_id}\" bs=4m"))
         #expect(recoverySrc.contains("diskutil apfs resizeContainer"))
         #expect(recoverySrc.contains("GUID_partition_scheme"))
@@ -1621,8 +1621,8 @@ struct YesRestoreBackupTests {
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         // 1. Both scripts are bumped to 2.2.9 and prefer non-destructive -shadow attach before -readonly
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.8.0\""))
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.8.0\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.9.0\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"2.9.0\""))
         let shadowIdx = try #require(macdeploySrc.range(of: "-shadow \"$shadow_file\" -nomount")?.lowerBound)
         let readonlyIdx = try #require(macdeploySrc.range(of: "-readonly -nomount", range: shadowIdx..<macdeploySrc.endIndex)?.lowerBound)
         #expect(shadowIdx < readonlyIdx)
@@ -1674,7 +1674,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
 
         // 1. Verify subcommand & version exist
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.8.0\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"2.9.0\""))
         #expect(macdeploySrc.contains("cmd_sysprep_target()"))
         #expect(macdeploySrc.contains("sysprep-target) cmd_sysprep_target"))
 
@@ -3138,7 +3138,7 @@ struct YesRestoreBackupTests {
     }
 
     @Test func v260T2DFUtoTDMBlankSSDHandoffStoreRoundTripsAndAppMetadataIs260() throws {
-        #expect(AppMetadata.baseVersion == "2.8.0")
+        #expect(AppMetadata.baseVersion == "2.9.0")
 
         RecentT2DFUHandoffStore.shared.clearAll()
         defer { RecentT2DFUHandoffStore.shared.clearAll() }

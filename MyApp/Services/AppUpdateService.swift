@@ -364,8 +364,34 @@ nonisolated struct AppUpdateService: Sendable {
                 try Self.verifyExtractedBundle(at: extractedAppURL)
             }.value
 
+            // Preserve Full Disk Access across updates when Local Bench Signer is installed on this Mac.
+            let pendingBenchResignSHA1: String? = await Task.detached(priority: .userInitiated) { () -> String? in
+                guard let certSHA1 = BenchCodeSigningService.installedBenchCertificateSHA1() else {
+                    return nil
+                }
+                let extractedSig = BenchCodeSigningService.evaluateStatus(bundleURL: extractedAppURL)
+                if extractedSig.signatureKind == .persistentBenchSigner {
+                    return nil
+                }
+                if ZeroPromptAuthService.supportsBenchResign() {
+                    let resign = ZeroPromptAuthService.resignAppBundle(
+                        appPath: extractedAppURL.path,
+                        certSHA1: certSHA1
+                    )
+                    if resign.success {
+                        return nil
+                    }
+                }
+                // Fallback: re-sign inside elevated swap_bundle.sh during atomic bundle replacement
+                return certSHA1
+            }.value
+
             // Launch detached atomic replacement & relaunch helper script
-            try Self.scheduleAtomicReplaceAndRelaunch(newAppURL: extractedAppURL, stagingDir: stagingDir)
+            try Self.scheduleAtomicReplaceAndRelaunch(
+                newAppURL: extractedAppURL,
+                stagingDir: stagingDir,
+                benchResignCertSHA1: pendingBenchResignSHA1
+            )
             onStageChange(.readyToRelaunch(version: release.version))
         } catch {
             try? FileManager.default.removeItem(at: stagingDir)
@@ -582,7 +608,75 @@ nonisolated struct AppUpdateService: Sendable {
         return nil
     }
 
-    private nonisolated static func scheduleAtomicReplaceAndRelaunch(newAppURL: URL, stagingDir: URL) throws {
+    /// Builds the atomic bundle replacement script, optionally re-signing with the local Bench Signer
+    /// certificate SHA-1 so Full Disk Access (TCC) survives every in-app update automatically.
+    nonisolated static func buildSwapScriptBody(
+        currentAppPath: String,
+        newAppPath: String,
+        benchResignCertSHA1: String?
+    ) -> String {
+        let qCurrent = CommandExecutionService.shellQuote(currentAppPath)
+        let qNew = CommandExecutionService.shellQuote(newAppPath)
+        let qBackup = CommandExecutionService.shellQuote(currentAppPath + ".bak")
+        let qMacdeploy = CommandExecutionService.shellQuote(currentAppPath + "/Contents/Resources/macdeploy.sh")
+        let qRecovery = CommandExecutionService.shellQuote(currentAppPath + "/Contents/Resources/recovery_restore.sh")
+        let qSysprep = CommandExecutionService.shellQuote(currentAppPath + "/Contents/Resources/sysprep.sh")
+        let qVdmHelper = CommandExecutionService.shellQuote(currentAppPath + "/Contents/Resources/yes-vdm-helper")
+        let qEfiHelper = CommandExecutionService.shellQuote(currentAppPath + "/Contents/Resources/yes-apfs-efi-embed")
+
+        let postCopyBlock: String
+        if let sha1 = benchResignCertSHA1, BenchCodeSigningService.isValidCertSHA1(sha1) {
+            let normalizedSHA = sha1.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let qSHA = CommandExecutionService.shellQuote(normalizedSHA)
+            let qKeychain = CommandExecutionService.shellQuote(BenchCodeSigningService.systemKeychainPath)
+            let qReqArg = CommandExecutionService.shellQuote("=designated => \(BenchCodeSigningService.designatedRequirement(forCertSHA1: normalizedSHA))")
+            postCopyBlock = """
+                /usr/bin/xattr -cr \(qCurrent) 2>/dev/null || true
+                /bin/chmod +x \(qMacdeploy) \(qRecovery) \(qSysprep) \(qVdmHelper) \(qEfiHelper) 2>/dev/null || true
+                if [[ -x \(qVdmHelper) ]]; then
+                    /usr/bin/codesign --force --sign \(qSHA) --keychain \(qKeychain) \(qVdmHelper)
+                fi
+                if [[ -x \(qEfiHelper) ]]; then
+                    /usr/bin/codesign --force --sign \(qSHA) --keychain \(qKeychain) \(qEfiHelper)
+                fi
+                /usr/bin/codesign --force --sign \(qSHA) --keychain \(qKeychain) --requirements \(qReqArg) \(qCurrent)
+                /usr/bin/codesign --verify --deep --strict \(qCurrent)
+            """
+        } else {
+            postCopyBlock = """
+                /usr/bin/xattr -dr com.apple.quarantine \(qCurrent) 2>/dev/null || true
+                if ! /usr/bin/codesign -d \(qCurrent) >/dev/null 2>&1; then
+                    /bin/chmod +x \(qMacdeploy) \(qRecovery) \(qSysprep) \(qVdmHelper) \(qEfiHelper) 2>/dev/null || true
+                fi
+            """
+        }
+
+        return """
+        #!/bin/zsh -f
+        set -e
+        /bin/rm -rf \(qBackup)
+        /bin/mv \(qCurrent) \(qBackup)
+        rollback() {
+            /bin/rm -rf \(qCurrent) 2>/dev/null || true
+            /bin/mv \(qBackup) \(qCurrent)
+            exit 1
+        }
+        if /usr/bin/ditto \(qNew) \(qCurrent); then
+            (
+        \(postCopyBlock)
+            ) || rollback
+            /bin/rm -rf \(qBackup)
+        else
+            rollback
+        fi
+        """
+    }
+
+    private nonisolated static func scheduleAtomicReplaceAndRelaunch(
+        newAppURL: URL,
+        stagingDir: URL,
+        benchResignCertSHA1: String? = nil
+    ) throws {
         let currentAppURL = Bundle.main.bundleURL.standardizedFileURL
         guard newAppURL.standardizedFileURL != currentAppURL else {
             throw NSError(domain: "YesRestoreBackup.Updater", code: 1007, userInfo: [
@@ -591,37 +685,20 @@ nonisolated struct AppUpdateService: Sendable {
         }
 
         let parentDir = currentAppURL.deletingLastPathComponent()
-        let needsAdmin = !FileManager.default.isWritableFile(atPath: parentDir.path)
+        let needsBenchResign = benchResignCertSHA1.map { BenchCodeSigningService.isValidCertSHA1($0) } ?? false
+        let needsAdmin = needsBenchResign || !FileManager.default.isWritableFile(atPath: parentDir.path)
         let currentPID = ProcessInfo.processInfo.processIdentifier
 
         let swapScriptURL = stagingDir.appendingPathComponent("swap_bundle.sh")
         let updaterScriptURL = stagingDir.appendingPathComponent("apply_update.sh")
         let qCurrent = CommandExecutionService.shellQuote(currentAppURL.path)
-        let qNew = CommandExecutionService.shellQuote(newAppURL.path)
-        let qBackup = CommandExecutionService.shellQuote(currentAppURL.path + ".bak")
         let qStaging = CommandExecutionService.shellQuote(stagingDir.path)
-        let qMacdeploy = CommandExecutionService.shellQuote(currentAppURL.path + "/Contents/Resources/macdeploy.sh")
-        let qRecovery = CommandExecutionService.shellQuote(currentAppURL.path + "/Contents/Resources/recovery_restore.sh")
-        let qSysprep = CommandExecutionService.shellQuote(currentAppURL.path + "/Contents/Resources/sysprep.sh")
-        let qVdmHelper = CommandExecutionService.shellQuote(currentAppURL.path + "/Contents/Resources/yes-vdm-helper")
-        let qEfiHelper = CommandExecutionService.shellQuote(currentAppURL.path + "/Contents/Resources/yes-apfs-efi-embed")
 
-        let swapScriptBody = """
-        #!/bin/zsh -f
-        set -e
-        /bin/rm -rf \(qBackup)
-        /bin/mv \(qCurrent) \(qBackup)
-        if /usr/bin/ditto \(qNew) \(qCurrent); then
-            /usr/bin/xattr -dr com.apple.quarantine \(qCurrent) 2>/dev/null || true
-            if ! /usr/bin/codesign -d \(qCurrent) >/dev/null 2>&1; then
-                /bin/chmod +x \(qMacdeploy) \(qRecovery) \(qSysprep) \(qVdmHelper) \(qEfiHelper) 2>/dev/null || true
-            fi
-            /bin/rm -rf \(qBackup)
-        else
-            /bin/mv \(qBackup) \(qCurrent)
-            exit 1
-        fi
-        """
+        let swapScriptBody = buildSwapScriptBody(
+            currentAppPath: currentAppURL.path,
+            newAppPath: newAppURL.path,
+            benchResignCertSHA1: benchResignCertSHA1
+        )
         try swapScriptBody.write(to: swapScriptURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: swapScriptURL.path)
 

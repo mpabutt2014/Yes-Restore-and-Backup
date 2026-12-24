@@ -19,20 +19,30 @@ nonisolated struct PermissionManagerService: Sendable {
         return await Task.detached(priority: .userInitiated) {
             var items: [ManagedPermissionItem] = []
 
-            // 1. Full Disk Access (FDA)
+            // 1. Full Disk Access (FDA) + Permanent Bench Signer Status
             let fdaGranted = Self.checkFullDiskAccess()
+            let signingStatus = BenchCodeSigningService.evaluateStatus()
+            let fdaDetail: String
+            if fdaGranted && signingStatus.isFDAUpdateProof {
+                let authLabel = signingStatus.authorityName ?? BenchCodeSigningService.certificateCommonName
+                fdaDetail = "Granted & Update-Proof — signed with '\(authLabel)' so Full Disk Access stays active automatically across future in-app updates."
+            } else if fdaGranted {
+                fdaDetail = "Granted (Temporary Ad-Hoc Signature) — macOS will reset Full Disk Access on the next update. Click 'Lock Across Updates' once to install our free Local Bench Signer."
+            } else if signingStatus.isFDAUpdateProof {
+                fdaDetail = "Not granted yet. App is signed with persistent Local Bench Signer — add 'Yes Restore & Backup.app' in Full Disk Access once and future updates will keep FDA automatically."
+            } else {
+                fdaDetail = "Not granted. Click 'Auto-Fix & Lock FDA' to install a free Local Bench Signer, clear old stale entries automatically, and make Full Disk Access permanent across updates."
+            }
             items.append(
                 ManagedPermissionItem(
                     id: .fullDiskAccess,
-                    title: "Full Disk Access (One-Time macOS Setting)",
+                    title: "Full Disk Access (Permanent Across Updates)",
                     subtitle: "Required once so macOS lets elevated asr, diskutil, and raw block-clone tools access /dev/disk* and external-drive DMGs without permission errors.",
-                    detail: fdaGranted
-                        ? "Granted — direct protected disk access is active and inherited automatically by Zero-Prompt restores."
-                        : "Not granted. In System Settings → Privacy & Security → Full Disk Access, click '–' to remove any older entry, click '+' to add 'Yes Restore & Backup.app', then quit & reopen.",
+                    detail: fdaDetail,
                     state: fdaGranted ? .granted : .actionRequired,
                     systemSettingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
                     canRequestDirectly: false,
-                    canAutoFix: false
+                    canAutoFix: signingStatus.isRunningFromAppBundle && (!fdaGranted || !signingStatus.isFDAUpdateProof)
                 )
             )
 
@@ -170,6 +180,26 @@ nonisolated struct PermissionManagerService: Sendable {
                 continuation.resume(returning: granted)
             }
         }
+    }
+
+    /// Prompts once for the Mac's administrator password, creates/reuses the free Local Bench Signer
+    /// certificate in `/Library/Keychains/System.keychain`, re-signs `Yes Restore & Backup.app` with
+    /// a CDHash-free Designated Requirement, and clears stale/broken FDA entries automatically.
+    nonisolated func configurePermanentFullDiskAccess() async -> BenchFDASetupResult {
+        guard let password = await AdminElevationPrompt.requestValidatedAdminPassword(
+            reason: "Install a free Local Bench Signer certificate, sign Yes Restore & Backup permanently across future updates, and clear stale Full Disk Access entries.",
+            offerEnableZeroPrompt: false
+        ) else {
+            return BenchFDASetupResult(
+                success: false,
+                message: "Permanent Full Disk Access setup cancelled by user.",
+                upgradedFromAdHoc: false,
+                directTCCGrantApplied: false,
+                certificateSHA1: nil,
+                requiresRelaunch: false
+            )
+        }
+        return await BenchCodeSigningService.setupPermanentFDA(adminPassword: password)
     }
 
     /// Prompts once for the administrator password and installs the root-owned Zero-Prompt runner

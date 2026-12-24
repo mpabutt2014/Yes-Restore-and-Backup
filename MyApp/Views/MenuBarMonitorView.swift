@@ -81,6 +81,15 @@ struct MenuBarMonitorView: View {
                         value: "\(controller.tdmCandidateDisks.count) / \(controller.intelT2DFU.devices.count) / \(controller.appleSilicon.devices.count)",
                         monospaced: true
                     )
+                    if !controller.auth.isAdmin {
+                        let ipswTotal = controller.intelT2DFU.localIPSWs.count + controller.appleSilicon.localIPSWs.count
+                        statusLine(
+                            "Restore Images",
+                            value: "\(controller.images.count) DMGs • \(ipswTotal) IPSWs",
+                            tint: .teal,
+                            monospaced: true
+                        )
+                    }
                     if controller.auth.isAdmin {
                         statusLine(
                             "Zero-Prompt Access",
@@ -198,6 +207,15 @@ struct MenuBarMonitorView: View {
                     ) {
                         openMain(section: nil)
                         controller.internetRecoveryRescue.openWizard(origin: controller.selectedSection == .intelT2DFU ? .intelT2DFU : .tdmRestore, app: controller)
+                    }
+                    if !controller.auth.isAdmin {
+                        MenuBarActionRow(
+                            title: "Restore Images…",
+                            systemImage: "opticaldiscdrive.fill",
+                            tint: .teal
+                        ) {
+                            openMain(section: .restoreImages)
+                        }
                     }
                     MenuBarActionRow(
                         title: controller.isRefreshingDisks ? "Rescanning Disks & Devices…" : "Rescan Disks & Devices",

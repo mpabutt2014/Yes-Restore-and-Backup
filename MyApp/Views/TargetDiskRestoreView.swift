@@ -244,6 +244,27 @@ struct TargetDiskRestoreView: View {
             .onChange(of: serialInput) { _, newSerial in
                 handleSerialInputChange(newSerial)
             }
+            .onChange(of: controller.lastScannedBarcodeSerial) { _, scanned in
+                guard let scanned, !scanned.isEmpty, selectedDisks.count <= 1 else { return }
+                if serialInput != scanned {
+                    serialInput = scanned
+                }
+            }
+            .onChange(of: controller.preferredTDMOverrideImageID) { _, newID in
+                syncPreferredTDMOverride(newID)
+            }
+            .onChange(of: useManualImageOverride) { _, enabled in
+                if !enabled {
+                    controller.preferredTDMOverrideImageID = nil
+                } else if let manualImageID {
+                    controller.preferredTDMOverrideImageID = manualImageID
+                }
+            }
+            .onChange(of: manualImageID) { _, newID in
+                if useManualImageOverride {
+                    controller.preferredTDMOverrideImageID = newID
+                }
+            }
     }
 
     private var mainScrollView: some View {
@@ -256,9 +277,9 @@ struct TargetDiskRestoreView: View {
                         liveRestoreActivityHero(scrollProxy: scrollProxy)
                     }
                     diskSelectionSection
+                    restoreOptionsAndQCSection
+                    modelAndImageSection
                     if controller.auth.isAdmin {
-                        restoreOptionsAndQCSection
-                        modelAndImageSection
                         LiveConsoleView(
                             controller: controller,
                             collapsibleWhenIdle: true,
@@ -294,6 +315,7 @@ struct TargetDiskRestoreView: View {
                     systemImage: "wand.and.stars.inverse"
                 )
             }
+            .buttonStyle(.borderedProminent)
             .tint(.pink)
             .help("Automated DFU → ECID Lock → Target Disk Mode rescue for Macs stuck on Internet Recovery globe / -2003F / -1008F.")
 
@@ -362,11 +384,30 @@ struct TargetDiskRestoreView: View {
     }
 
     private func handleViewAppear() {
+        syncPreferredTDMOverride(controller.preferredTDMOverrideImageID)
         if globalResolvedImage == nil || useManualImageOverride {
             showFallbackModelSection = true
         }
         applyAutomaticTDMDetection(for: controller.externalConnectedDisks)
         applyRescuePreselection(diskID: controller.rescuePreselectedDiskID, modelID: controller.rescuePreselectedModelID)
+    }
+
+    private func syncPreferredTDMOverride(_ preferredID: String?) {
+        guard let preferredID, !preferredID.isEmpty else {
+            if useManualImageOverride && manualImageID != nil && controller.preferredTDMOverrideImageID == nil {
+                useManualImageOverride = false
+                manualImageID = nil
+            }
+            return
+        }
+        guard controller.images.contains(where: { $0.id == preferredID }) else { return }
+        if manualImageID != preferredID {
+            manualImageID = preferredID
+        }
+        if !useManualImageOverride {
+            useManualImageOverride = true
+        }
+        showFallbackModelSection = true
     }
 
     private func applyRescuePreselection(diskID: String?, modelID: String?) {
@@ -700,6 +741,17 @@ struct TargetDiskRestoreView: View {
                         .font(.headline)
                     StatusPill(text: "Host Mac Protected", icon: "lock.shield.fill", tint: .green)
                     Spacer()
+                    Button {
+                        controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
+                    } label: {
+                        Label(
+                            controller.internetRecoveryRescue.isActive ? "Active Rescue…" : "Rescue Stuck Mac",
+                            systemImage: "wand.and.stars.inverse"
+                        )
+                    }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .pink, compact: true))
+                    .help("Guided Internet Recovery Rescue for Intel Macs stuck on Globe / -2003F / -1008F")
+
                     Toggle("Auto-Select Thunderbolt TDM", isOn: $autoSelectNewTDMDisks)
                         .toggleStyle(.checkbox)
                         .controlSize(.small)
@@ -710,13 +762,13 @@ struct TargetDiskRestoreView: View {
                                 selectDisk(disk)
                             }
                         }
-                        .controlSize(.small)
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .blue, compact: true))
                     }
                     if !selectedDiskIDs.isEmpty {
                         Button("Clear") {
                             selectedDiskIDs.removeAll()
                         }
-                        .controlSize(.small)
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
                     }
                 }
                 .padding(.bottom, 2)
@@ -730,6 +782,14 @@ struct TargetDiskRestoreView: View {
                         .controlSize(.small)
                         .frame(maxWidth: 210)
                         .disabled(selectedDisks.count > 1)
+                    Button {
+                        controller.isBarcodeScannerPresented = true
+                    } label: {
+                        Label("Scan", systemImage: "barcode.viewfinder")
+                    }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .blue, compact: true))
+                    .help("Fast Barcode Serial Entry (⌘B) — strips Apple box 'S' prefix automatically")
+                    .disabled(selectedDisks.count > 1)
                     Button {
                         Task {
                             if let hit = await controller.probeBlankT2ModelViaUSB() {
@@ -747,7 +807,7 @@ struct TargetDiskRestoreView: View {
                             systemImage: "wave.3.right.circle.fill"
                         )
                     }
-                    .controlSize(.small)
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
                     .disabled(controller.isProbingBlankT2Model)
                     .help("Read-only USB CPID:8012 / BDID hardware probe to identify a wiped Intel T2 Mac automatically.")
                 }
@@ -792,7 +852,18 @@ struct TargetDiskRestoreView: View {
                                             Text("\(disk.deviceNode) — \(disk.mediaName)")
                                                 .font(.subheadline.weight(.semibold))
                                             if disk.isThunderbolt {
-                                                badge("THUNDERBOLT", color: .blue)
+                                                if let spd = disk.usbLinkSpeed, spd.speedMbps >= 20_000 {
+                                                    badge("THUNDERBOLT \(spd.speedMbps / 1000) Gb/s", color: .blue)
+                                                } else {
+                                                    badge("THUNDERBOLT", color: .blue)
+                                                }
+                                            }
+                                            if let link = disk.usbLinkSpeed {
+                                                if link.isSlowUSB2 {
+                                                    badge("SLOW CABLE • \(link.label)", color: .orange)
+                                                } else if !disk.isThunderbolt {
+                                                    badge(link.label, color: .teal)
+                                                }
                                             }
                                             if isBusy {
                                                 badge("RESTORING", color: .orange)
@@ -827,6 +898,14 @@ struct TargetDiskRestoreView: View {
                                         }
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
+                                        if let link = disk.usbLinkSpeed, link.isSlowUSB2 {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "cable.connector.slash")
+                                                Text("Slow \(link.label) cable detected — swap to a USB-3 / Thunderbolt data cable for up to 10× faster restores.")
+                                            }
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.orange)
+                                        }
                                     }
                                     Spacer()
                                     if isBusy {
@@ -872,23 +951,27 @@ struct TargetDiskRestoreView: View {
                                     .controlSize(.small)
                                     .frame(maxWidth: 320)
 
-                                    if controller.auth.isAdmin {
-                                        Text("Image:")
-                                            .font(.caption.bold())
-                                            .foregroundStyle(.secondary)
-                                        Picker("Disk Image", selection: Binding(
-                                            get: { perDiskOverrideImageIDs[disk.id] ?? "" },
-                                            set: { perDiskOverrideImageIDs[disk.id] = $0 }
-                                        )) {
-                                            Text("Auto (Latest Compatible OS)").tag("")
-                                            ForEach(controller.images) { img in
-                                                Text("\(img.fileName) (\(img.formattedSize))").tag(img.id)
-                                            }
+                                    Text("Image:")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.secondary)
+                                    Picker("Disk Image", selection: Binding(
+                                        get: { perDiskOverrideImageIDs[disk.id] ?? "" },
+                                        set: { perDiskOverrideImageIDs[disk.id] = $0 }
+                                    )) {
+                                        Text("Auto (Latest Compatible OS)").tag("")
+                                        ForEach(controller.images) { img in
+                                            let compatTag: String = {
+                                                guard let model = assignedModel(for: disk) else { return "" }
+                                                return controller.compatibilityStatus(for: img, on: model).isIncompatible
+                                                    ? " [⊘ Incompatible]"
+                                                    : " [✓ Compatible]"
+                                            }()
+                                            Text("\(img.fileName) (\(img.formattedSize))\(compatTag)").tag(img.id)
                                         }
-                                        .labelsHidden()
-                                        .controlSize(.small)
-                                        .frame(maxWidth: 230)
                                     }
+                                    .labelsHidden()
+                                    .controlSize(.small)
+                                    .frame(maxWidth: 260)
 
                                     Spacer()
 
@@ -1208,14 +1291,34 @@ struct TargetDiskRestoreView: View {
                     HStack(spacing: 10) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
-                        Text("No compatible .dmg found in \(controller.activeDrivePath)/imgs for this Intel model. Download or capture one in Backup & Images.")
+                        Text(
+                            controller.auth.isAdmin
+                                ? "No compatible .dmg found in \(controller.activeDrivePath)/imgs for this Intel model. Download or capture one in Backup & Images."
+                                : "No compatible .dmg found on the bench drive for this Intel model. Rescan images or check Restore Images."
+                        )
                             .font(.caption)
                         Spacer()
-                        Button("Open Master Downloader") {
-                            controller.selectedBackupTab = .masterDownloader
-                            controller.selectedSection = .backupAndImages
+                        if controller.auth.isAdmin {
+                            Button("Open Master Downloader") {
+                                controller.selectedBackupTab = .masterDownloader
+                                controller.selectedSection = .backupAndImages
+                            }
+                            .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
+                        } else {
+                            Button {
+                                Task { await controller.refreshImages() }
+                            } label: {
+                                Label("Rescan Images", systemImage: "arrow.clockwise")
+                            }
+                            .buttonStyle(BenchSecondaryButtonStyle(tint: .teal, compact: true))
+
+                            Button {
+                                controller.selectedSection = .restoreImages
+                            } label: {
+                                Label("Open Restore Images", systemImage: "opticaldiscdrive.fill")
+                            }
+                            .buttonStyle(BenchPrimaryButtonStyle(tint: .teal, compact: true))
                         }
-                        .controlSize(.small)
                     }
                     .padding(8)
                     .background(Color.orange.opacity(0.1))
@@ -1224,7 +1327,7 @@ struct TargetDiskRestoreView: View {
                 }
             } label: {
                 HStack(spacing: 8) {
-                    Text("Default Fallback Model & Global DMG Override")
+                    Text("Backup / Restore DMG Image & Fallback Model")
                         .font(.subheadline.weight(.semibold))
                     if let img = globalResolvedImage {
                         StatusPill(text: useManualImageOverride ? "Override: \(img.fileName)" : "Auto: \(img.displayOS)", tint: useManualImageOverride ? .orange : .green)
@@ -1232,6 +1335,14 @@ struct TargetDiskRestoreView: View {
                         StatusPill(text: "No Compatible DMG", tint: .orange)
                     }
                     Spacer()
+                    if !controller.auth.isAdmin {
+                        Button {
+                            controller.selectedSection = .restoreImages
+                        } label: {
+                            Label("All Restore Images (\(controller.images.count))", systemImage: "opticaldiscdrive.fill")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .teal, compact: true))
+                    }
                 }
             }
             .padding(4)
@@ -1317,8 +1428,7 @@ struct TargetDiskRestoreView: View {
                         : (count > 1 ? "Repair Boot (\(count))" : "Repair Boot (5s)")
                     Label(repairLabel, systemImage: "wrench.and.screwdriver.fill")
                 }
-                .buttonStyle(.bordered)
-                .tint(.teal)
+                .buttonStyle(BenchSecondaryButtonStyle(tint: .teal))
                 .disabled(selectedDisks.isEmpty)
                 .help("Fixes flashing '?' folder & missing Option (⌥) Boot Picker drive on 2013–2017 Intel Macs in ~5 seconds without erasing macOS.")
 
@@ -1331,29 +1441,27 @@ struct TargetDiskRestoreView: View {
                         : (count > 1 ? "Add User (\(count))" : "Add User")
                     Label(addUserLabel, systemImage: "person.badge.plus")
                 }
-                .buttonStyle(.bordered)
-                .tint(.indigo)
+                .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo))
                 .disabled(selectedDisks.isEmpty || hasLockedDiskSelected)
                 .help(hasLockedDiskSelected
                       ? "Add User requires an unlocked macOS volume and never erases drives. Unlock the drive first or use Erase & Restore."
                       : "Adds a local Administrator account (default: admin / hello) to the selected drive without erasing macOS or any files.")
-
-                Button {
-                    showingSysprepConfirmation = true
-                } label: {
-                    let count = selectedDisks.count
-                    let sysprepLabel = controller.dryRunMode
-                        ? (count > 1 ? "Sim Sysprep (\(count))" : "Sim Sysprep")
-                        : (count > 1 ? "Sysprep (\(count))" : "Sysprep Hello")
-                    Label(sysprepLabel, systemImage: "sparkles")
-                }
-                .buttonStyle(.bordered)
-                .tint(.purple)
-                .disabled(selectedDisks.isEmpty || hasLockedDiskSelected)
-                .help(hasLockedDiskSelected
-                      ? "Sysprep requires an unlocked macOS volume. For FileVault-locked SSDs, use Complete Security Erase & Restore."
-                      : "Deletes existing user accounts & home data and resets Setup Assistant to the 'Hello' screen without erasing macOS.")
             }
+
+            Button {
+                showingSysprepConfirmation = true
+            } label: {
+                let count = selectedDisks.count
+                let sysprepLabel = controller.dryRunMode
+                    ? (count > 1 ? "Sim Clean Data (\(count))" : "Sim Clean Data")
+                    : (count > 1 ? "Clean User Data (\(count) → Hello)" : "Clean User Data (Sysprep → Hello)")
+                Label(sysprepLabel, systemImage: "sparkles")
+            }
+            .buttonStyle(BenchPrimaryButtonStyle(tint: .purple))
+            .disabled(selectedDisks.isEmpty || hasLockedDiskSelected)
+            .help(hasLockedDiskSelected
+                  ? "Clean User Data (Sysprep) requires an unlocked macOS volume. For FileVault-locked SSDs, use Complete Security Erase & Restore."
+                  : "Deletes existing user accounts & home data and resets Setup Assistant to the 'Hello' screen without erasing macOS.")
 
             Button {
                 showingEraseConfirmation = true
@@ -1370,8 +1478,7 @@ struct TargetDiskRestoreView: View {
                 }()
                 Label(labelText, systemImage: "bolt.fill")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(controller.dryRunMode ? .orange : .red)
+            .buttonStyle(BenchPrimaryButtonStyle(tint: controller.dryRunMode ? .orange : .red))
             .disabled(!allSelectedDisksReady)
         }
     }
@@ -1406,6 +1513,7 @@ struct TargetDiskRestoreView: View {
                 accentColor: .blue,
                 stages: stages,
                 activeStageIndex: stageIdx,
+                throughputText: job.asActiveJobState().formattedThroughput,
                 isCancelling: controller.cancellingJobIDs.contains(job.id),
                 onCancel: job.isRunning ? {
                     if job.isDryRun {

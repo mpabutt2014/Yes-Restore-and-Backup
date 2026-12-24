@@ -1488,6 +1488,7 @@ struct BackupAndImagesView: View {
             accentColor: accent,
             stages: stages,
             activeStageIndex: stageIdx,
+            throughputText: job.asActiveJobState().formattedThroughput,
             isCancelling: controller.cancellingJobIDs.contains(job.id),
             onCancel: job.isRunning ? { Task { await controller.cancelJob(id: job.id) } } : nil,
             onSelect: { controller.selectJob(job.id) }

@@ -42,6 +42,7 @@ struct OperationHeroItem: Identifiable {
     var targetScreenHint: String? = nil
     var waitCoach: OperationHeroGuidanceBanner? = nil
     var enableMSeriesWaitCoach: Bool = false
+    var throughputText: String? = nil
     var isCancelling: Bool = false
     var onCancel: (() -> Void)? = nil
     var onSelect: (() -> Void)? = nil
@@ -218,6 +219,11 @@ struct OperationProgressHeroCard: View {
                     ) {
                         Text("• \(eta)")
                             .foregroundStyle(item.accentColor)
+                    }
+                    if item.isRunning, let speed = item.throughputText, !speed.isEmpty {
+                        Text("• \(speed)")
+                            .foregroundStyle(.teal)
+                            .fontWeight(.semibold)
                     }
                 }
                 .font(.caption.monospacedDigit())

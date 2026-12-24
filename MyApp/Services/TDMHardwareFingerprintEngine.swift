@@ -51,6 +51,7 @@ nonisolated struct TDMHardwareFingerprint: Codable, Hashable, Sendable {
     let thunderboltSwitchUID: String?
     let thunderboltLinkSpeedGbps: Int?
     let directBusIdentifiers: [String]
+    var usbLinkSpeedMbps: Int? = nil
 
     var isAppleT2Storage: Bool {
         if let cls = storageControllerClass,
@@ -116,8 +117,9 @@ nonisolated struct TDMHardwareFingerprint: Codable, Hashable, Sendable {
         if pciVendorID != nil || pciDeviceID != nil {
             lines.append("PCI IDs: vendor=\(pciVendorID ?? "n/a") device=\(pciDeviceID ?? "n/a") subsys=\(pciSubsystemID ?? "n/a")")
         }
-        if usbVendorID != nil || usbProductName != nil {
-            lines.append("USB TDM: vid=\(usbVendorID ?? "n/a") pid=\(usbProductID ?? "n/a") product=\(usbProductName ?? "n/a") serial=\(usbSerialNumber ?? "n/a")")
+        if usbVendorID != nil || usbProductName != nil || usbLinkSpeedMbps != nil {
+            let usbSpd = usbLinkSpeedMbps.map { USBLinkSpeedInfo.fromMbps($0).label } ?? "n/a"
+            lines.append("USB TDM: vid=\(usbVendorID ?? "n/a") pid=\(usbProductID ?? "n/a") product=\(usbProductName ?? "n/a") serial=\(usbSerialNumber ?? "n/a") speed=\(usbSpd)")
         }
         if thunderboltDeviceName != nil || thunderboltSwitchUID != nil {
             let spd = thunderboltLinkSpeedGbps.map { "\($0) Gb/s" } ?? "n/a"
@@ -472,6 +474,7 @@ nonisolated enum TDMHardwareFingerprintEngine {
         var usbProductID: String?
         var usbProductName: String?
         var usbSerialNumber: String?
+        var usbLinkSpeedMbps: Int?
         var tbDeviceName: String?
         var tbVendorName: String?
         var tbSwitchUID: String?
@@ -555,7 +558,7 @@ nonisolated enum TDMHardwareFingerprintEngine {
                 pciSubsystemID = sub
             }
 
-            // 4. USB Target Disk Mode Device (e.g., Apple T2 VID 0x05AC / PID 0x1800)
+            // 4. USB Target Disk Mode Device (e.g., Apple T2 VID 0x05AC / PID 0x1800) & USB Link Speed
             if className.contains("USBHostDevice") || className.contains("USBDevice") || props["idVendor"] != nil {
                 if usbVendorID == nil, let vid = hexFromProperty(props["idVendor"]) {
                     usbVendorID = vid
@@ -571,6 +574,14 @@ nonisolated enum TDMHardwareFingerprintEngine {
                    let sn = cleanedString(props["USB Serial Number"] ?? props["kUSBSerialNumberString"]),
                    sn.uppercased() != hostSerial {
                     usbSerialNumber = sn
+                }
+                if usbLinkSpeedMbps == nil,
+                   let rawSpd = (props["Device Speed"] as? NSNumber)?.intValue
+                    ?? (props["USB Device Speed"] as? NSNumber)?.intValue
+                    ?? (props["UsbDeviceSpeed"] as? NSNumber)?.intValue
+                    ?? (props["USBSpeed"] as? NSNumber)?.intValue,
+                   let mbps = Self.usbSpeedMbps(fromIOKitSpeedValue: rawSpd) {
+                    usbLinkSpeedMbps = mbps
                 }
             }
 
@@ -652,8 +663,31 @@ nonisolated enum TDMHardwareFingerprintEngine {
             thunderboltVendorName: tbVendorName,
             thunderboltSwitchUID: tbSwitchUID,
             thunderboltLinkSpeedGbps: tbLinkSpeedGbps,
-            directBusIdentifiers: Array(directIDs).sorted()
+            directBusIdentifiers: Array(directIDs).sorted(),
+            usbLinkSpeedMbps: usbLinkSpeedMbps
         )
+    }
+
+    /// Maps an IOKit `IOUSBHostDevice` / `IOUSBDevice` `"Device Speed"` enum (0–6) or raw Mb/s integer into Mb/s.
+    /// - 0: Low Speed (1.5 Mb/s -> 2)
+    /// - 1: Full Speed (12 Mb/s)
+    /// - 2: High Speed USB 2.0 (480 Mb/s — slow cable!)
+    /// - 3: SuperSpeed USB 3.0 (5,000 Mb/s)
+    /// - 4: SuperSpeed+ USB 3.2 Gen 2 (10,000 Mb/s)
+    /// - 5: SuperSpeed+ 20 Gb/s (20,000 Mb/s)
+    /// - 6: USB4 40 Gb/s (40,000 Mb/s)
+    static func usbSpeedMbps(fromIOKitSpeedValue raw: Int) -> Int? {
+        switch raw {
+        case 0: return 2
+        case 1: return 12
+        case 2: return 480
+        case 3: return 5_000
+        case 4: return 10_000
+        case 5: return 20_000
+        case 6: return 40_000
+        case 12...120_000: return raw
+        default: return nil
+        }
     }
 
     static func emptyFingerprint(for wholeDiskID: String) -> TDMHardwareFingerprint {

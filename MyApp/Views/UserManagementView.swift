@@ -5,7 +5,9 @@
 //  Developed by Muhammad Muzammal Ashraf
 //
 
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct UserManagementView: View {
     @Bindable var controller: AppController
@@ -15,6 +17,8 @@ struct UserManagementView: View {
     @State private var resetTargetUser: AppUserAccount? = nil
     @State private var deleteTargetUser: AppUserAccount? = nil
     @State private var showChangeOwnPasswordSheet: Bool = false
+    @State private var showExportRosterSheet: Bool = false
+    @State private var showImportRosterSheet: Bool = false
     @State private var inlineError: String? = nil
     @State private var inlineSuccess: String? = nil
 
@@ -88,6 +92,18 @@ struct UserManagementView: View {
                 inlineSuccess = "Your password has been updated."
             }
         }
+        .sheet(isPresented: $showExportRosterSheet) {
+            EncryptedRosterTransferSheet(controller: controller, mode: .export) { msg in
+                inlineError = nil
+                inlineSuccess = msg
+            }
+        }
+        .sheet(isPresented: $showImportRosterSheet) {
+            EncryptedRosterTransferSheet(controller: controller, mode: .importRoster) { msg in
+                inlineError = nil
+                inlineSuccess = msg
+            }
+        }
         .alert(
             "Delete User Account?",
             isPresented: Binding(
@@ -117,6 +133,22 @@ struct UserManagementView: View {
             Spacer()
             if controller.auth.isAdmin {
                 HStack(spacing: 8) {
+                    Menu {
+                        Button {
+                            showExportRosterSheet = true
+                        } label: {
+                            Label("Export Encrypted Roster (.yesusers)…", systemImage: "square.and.arrow.up")
+                        }
+                        Button {
+                            showImportRosterSheet = true
+                        } label: {
+                            Label("Import Roster (.yesusers)…", systemImage: "square.and.arrow.down")
+                        }
+                    } label: {
+                        Label("Bench Sync", systemImage: "arrow.triangle.2.circlepath.circle")
+                    }
+                    .help("Clone or sync encrypted technician accounts across multiple bench Macs")
+
                     Button {
                         showChangeOwnPasswordSheet = true
                     } label: {
@@ -524,7 +556,7 @@ private struct ResetUserPasswordSheet: View {
     }
 }
 
-private struct ChangeOwnPasswordSheet: View {
+struct ChangeOwnPasswordSheet: View {
     @Bindable var controller: AppController
     let onSaved: () -> Void
 
@@ -573,5 +605,144 @@ private struct ChangeOwnPasswordSheet: View {
         }
         .padding(20)
         .frame(width: 430)
+    }
+}
+
+private struct EncryptedRosterTransferSheet: View {
+    enum Mode {
+        case export
+        case importRoster
+    }
+
+    @Bindable var controller: AppController
+    let mode: Mode
+    let onSuccess: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var passphrase: String = ""
+    @State private var confirmPassphrase: String = ""
+    @State private var replaceExisting: Bool = false
+    @State private var selectedImportURL: URL? = nil
+    @State private var errorText: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label(
+                mode == .export ? "Export Encrypted User Roster (.yesusers)" : "Import Encrypted User Roster (.yesusers)",
+                systemImage: mode == .export ? "lock.doc.fill" : "square.and.arrow.down.on.square.fill"
+            )
+            .font(.headline)
+
+            Text(
+                mode == .export
+                    ? "Encrypts all \(controller.auth.users.count) user accounts with AES-256-GCM so you can safely copy them onto other workshop bench Macs."
+                    : "Decrypts a .yesusers roster file and re-seals all imported accounts with this Mac's local Keychain HMAC key."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            if let errorText {
+                InlineNoticeBar(icon: "exclamationmark.triangle.fill", message: errorText, tone: .error)
+            }
+
+            Form {
+                if mode == .importRoster {
+                    HStack {
+                        Text(selectedImportURL?.lastPathComponent ?? "No file selected")
+                            .font(.callout)
+                            .foregroundStyle(selectedImportURL == nil ? .secondary : .primary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("Choose .yesusers…") {
+                            chooseImportFile()
+                        }
+                    }
+                }
+
+                SecureField("Transfer Passphrase (min 6 chars)", text: $passphrase)
+                if mode == .export {
+                    SecureField("Confirm Transfer Passphrase", text: $confirmPassphrase)
+                } else {
+                    Toggle("Replace existing non-current accounts (instead of merging)", isOn: $replaceExisting)
+                }
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button(mode == .export ? "Export .yesusers…" : "Import Roster") {
+                    performTransfer()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(
+                    passphrase.count < 6
+                        || (mode == .export && confirmPassphrase != passphrase)
+                        || (mode == .importRoster && selectedImportURL == nil)
+                )
+            }
+        }
+        .padding(20)
+        .frame(width: 470)
+    }
+
+    private func chooseImportFile() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Encrypted User Roster (.yesusers)"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if let ut = UTType(filenameExtension: "yesusers") {
+            panel.allowedContentTypes = [ut, .json]
+        }
+        if panel.runModal() == .OK {
+            selectedImportURL = panel.url
+            errorText = nil
+        }
+    }
+
+    private func performTransfer() {
+        errorText = nil
+        switch mode {
+        case .export:
+            guard passphrase == confirmPassphrase else {
+                errorText = "Passphrases do not match."
+                return
+            }
+            do {
+                let encryptedData = try controller.auth.exportEncryptedRoster(passphrase: passphrase)
+                let panel = NSSavePanel()
+                panel.title = "Save Encrypted User Roster"
+                panel.nameFieldStringValue = "YesRestoreBackup-Users.yesusers"
+                if let ut = UTType(filenameExtension: "yesusers") {
+                    panel.allowedContentTypes = [ut]
+                }
+                guard panel.runModal() == .OK, let destURL = panel.url else { return }
+                try encryptedData.write(to: destURL, options: .atomic)
+                onSuccess("Exported \(controller.auth.users.count) encrypted user account(s) to '\(destURL.lastPathComponent)'.")
+                dismiss()
+            } catch {
+                errorText = error.localizedDescription
+            }
+
+        case .importRoster:
+            guard let url = selectedImportURL else {
+                errorText = "Select a .yesusers roster file first."
+                return
+            }
+            do {
+                let data = try Data(contentsOf: url)
+                let summary = try controller.auth.importEncryptedRoster(
+                    from: data,
+                    passphrase: passphrase,
+                    replaceExisting: replaceExisting
+                )
+                onSuccess("Roster imported: \(summary.importedCount) added, \(summary.updatedCount) updated, \(summary.skippedCount) skipped (\(summary.totalUsersAfterImport) total accounts).")
+                dismiss()
+            } catch {
+                errorText = error.localizedDescription
+            }
+        }
     }
 }

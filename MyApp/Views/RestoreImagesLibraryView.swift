@@ -1,0 +1,730 @@
+//
+//  RestoreImagesLibraryView.swift
+//  Yes Restore & Backup
+//
+//  Developed by Muhammad Muzammal Ashraf
+//
+
+import AppKit
+import SwiftUI
+
+private enum RestoreImagesCategoryFilter: String, CaseIterable, Identifiable {
+    case all = "All Restore Images"
+    case tdm = "Intel TDM (.dmg)"
+    case intelT2 = "Intel T2 DFU (.ipsw)"
+    case appleSilicon = "Apple Silicon DFU (.ipsw)"
+
+    var id: String { rawValue }
+}
+
+/// Unified Read-Only Restore Images Library designed for Standard Users (and accessible to Admins).
+/// Displays all backup images used across Intel TDM (.dmg), Intel T2 DFU (BridgeOS .ipsw), and
+/// Apple Silicon M-Series DFU (macOS .ipsw) with 1-click selection, manifest inspection, and rescanning,
+/// while strictly excluding destructive Admin actions (Delete, Rename, Recompress, Backup Capture).
+struct RestoreImagesLibraryView: View {
+    @Bindable var controller: AppController
+
+    @State private var categoryFilter: RestoreImagesCategoryFilter = .all
+    @State private var searchText: String = ""
+    @State private var inspectingImage: OSImageItem?
+    @State private var isRescanningAll: Bool = false
+
+    private var t2: IntelT2DFUController { controller.intelT2DFU }
+    private var mSeries: AppleSiliconController { controller.appleSilicon }
+
+    private var filteredTDMImages: [OSImageItem] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return controller.images }
+        return controller.images.filter {
+            $0.fileName.localizedCaseInsensitiveContains(q)
+                || $0.displayOS.localizedCaseInsensitiveContains(q)
+                || ($0.manifest?.osBuild.localizedCaseInsensitiveContains(q) ?? false)
+        }
+    }
+
+    private var filteredT2IPSWs: [IPSWImageInfo] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return t2.localIPSWs }
+        return t2.localIPSWs.filter {
+            $0.fileName.localizedCaseInsensitiveContains(q)
+                || $0.displayLabel.localizedCaseInsensitiveContains(q)
+                || ($0.buildVersion?.localizedCaseInsensitiveContains(q) ?? false)
+        }
+    }
+
+    private var filteredMSeriesIPSWs: [IPSWImageInfo] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return mSeries.localIPSWs }
+        return mSeries.localIPSWs.filter {
+            $0.fileName.localizedCaseInsensitiveContains(q)
+                || $0.displayLabel.localizedCaseInsensitiveContains(q)
+                || ($0.buildVersion?.localizedCaseInsensitiveContains(q) ?? false)
+        }
+    }
+
+    private var totalReadyCount: Int {
+        controller.images.count + t2.localIPSWs.count + mSeries.localIPSWs.count
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                headerSummaryCard
+
+                // Category Filter + Search Row
+                HStack(spacing: 10) {
+                    Picker("Image Category", selection: $categoryFilter) {
+                        ForEach(RestoreImagesCategoryFilter.allCases) { cat in
+                            Text(cat.rawValue).tag(cat)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(.secondary)
+                        TextField("Filter images by name or macOS version…", text: $searchText)
+                            .textFieldStyle(.plain)
+                        if !searchText.isEmpty {
+                            Button {
+                                searchText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: 280)
+                    .background(Color(nsColor: .controlBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                            .stroke(Color.secondary.opacity(0.22), lineWidth: 1)
+                    )
+                }
+
+                if categoryFilter == .all || categoryFilter == .tdm {
+                    tdmBackupImagesSection
+                }
+
+                if categoryFilter == .all || categoryFilter == .intelT2 {
+                    intelT2BridgeOSImagesSection
+                }
+
+                if categoryFilter == .all || categoryFilter == .appleSilicon {
+                    appleSiliconIPSWImagesSection
+                }
+            }
+            .padding(18)
+        }
+        .navigationTitle("Restore Images (TDM & DFU)")
+        .toolbar {
+            ToolbarItemGroup {
+                Button {
+                    controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
+                } label: {
+                    Label(
+                        controller.internetRecoveryRescue.isActive ? "Active Rescue…" : "Rescue Stuck Mac",
+                        systemImage: "wand.and.stars.inverse"
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.pink)
+                .help("Automated Internet Recovery Rescue Wizard (DFU → ECID Lock → TDM Restore)")
+
+                Button {
+                    Task { await rescanAllImages() }
+                } label: {
+                    Label(isRescanningAll ? "Scanning…" : "Rescan All Images", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .disabled(isRescanningAll)
+            }
+        }
+        .sheet(item: $inspectingImage) { img in
+            ReadOnlyImageManifestSheet(image: img)
+        }
+    }
+
+    // MARK: - Top Summary Banner
+
+    private var headerSummaryCard: some View {
+        GroupBox {
+            HStack(spacing: 14) {
+                Image(systemName: "opticaldiscdrive.fill")
+                    .font(.title.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 46, height: 46)
+                    .background(Color.teal)
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text("Backup & Firmware Restore Images")
+                            .font(.title3.bold())
+                        StatusPill(text: "READ-ONLY LIBRARY", icon: "lock.shield.fill", tint: .teal)
+                        StatusPill(text: "\(totalReadyCount) Ready", icon: "checkmark.seal.fill", tint: totalReadyCount > 0 ? .green : .orange)
+                    }
+                    Text("Inspect and select verified macOS .dmg backup images for Intel TDM restores and signed Apple .ipsw firmware images for Intel T2 & Apple Silicon DFU restores.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 12) {
+                        Label("\(controller.images.count) Intel TDM (.dmg)", systemImage: "bolt.horizontal.circle.fill")
+                            .font(.caption.bold())
+                            .foregroundStyle(.blue)
+                        Label("\(t2.localIPSWs.count) T2 BridgeOS (.ipsw)", systemImage: "cpu.fill")
+                            .font(.caption.bold())
+                            .foregroundStyle(.orange)
+                        Label("\(mSeries.localIPSWs.count) M-Series macOS (.ipsw)", systemImage: "cpu")
+                            .font(.caption.bold())
+                            .foregroundStyle(.indigo)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                Button {
+                    Task { await rescanAllImages() }
+                } label: {
+                    Label(isRescanningAll ? "Rescanning…" : "Rescan Images", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(BenchSecondaryButtonStyle(tint: .teal))
+                .disabled(isRescanningAll)
+            }
+            .padding(6)
+        }
+    }
+
+    // MARK: - Section 1: Intel TDM Backup Images (.dmg)
+
+    private var tdmBackupImagesSection: some View {
+        let pinnedImage = controller.preferredTDMOverrideImageID.flatMap { id in
+            controller.images.first(where: { $0.id == id })
+        }
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Label("Intel TDM Backup Images (.dmg)", systemImage: "bolt.horizontal.circle.fill")
+                                .font(.headline)
+                                .foregroundStyle(.blue)
+                            StatusPill(text: "\(controller.images.count) Available", tint: controller.images.isEmpty ? .orange : .blue)
+                        }
+                        if let pinnedImage {
+                            Text("Pinned Default Override: \(pinnedImage.fileName) (\(pinnedImage.displayOS)) — Zero-Prohibitory compatibility protection stays enforced.")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        } else {
+                            Text("Active Mode: Auto-Select Latest Compatible macOS .dmg per Intel Mac model (recommended).")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Spacer()
+
+                    if pinnedImage != nil {
+                        Button {
+                            controller.preferredTDMOverrideImageID = nil
+                            controller.statusBanner = "Intel TDM image selection reset to Auto-Match Latest Compatible macOS."
+                        } label: {
+                            Label("Reset to Auto-Match", systemImage: "sparkles")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .green, compact: true))
+                    }
+
+                    Button {
+                        controller.selectedSection = .tdmRestore
+                    } label: {
+                        Label("Open Intel TDM →", systemImage: "arrow.right.circle.fill")
+                    }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .blue, compact: true))
+                }
+
+                Divider()
+
+                if controller.images.isEmpty {
+                    InlineNoticeBar(
+                        icon: "exclamationmark.triangle.fill",
+                        message: "No macOS .dmg backup images were found in \(controller.activeDrivePath)/imgs. Click Rescan Images or ask an Administrator to load macOS .dmg images onto the bench drive.",
+                        tone: .warning
+                    )
+                } else if filteredTDMImages.isEmpty {
+                    Text("No Intel TDM .dmg images match '\(searchText)'.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 8)
+                } else {
+                    ForEach(filteredTDMImages) { img in
+                        let isPinned = (controller.preferredTDMOverrideImageID == img.id)
+                        let isInUse = controller.activeRestoreImageFileNames.contains(img.fileName)
+
+                        HStack(spacing: 12) {
+                            Image(systemName: "externaldrive.fill")
+                                .font(.title3)
+                                .foregroundStyle(isPinned ? .green : .blue)
+                                .frame(width: 28)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(img.fileName)
+                                        .font(.subheadline.bold())
+                                    if isPinned {
+                                        StatusPill(text: "SELECTED FOR TDM", icon: "checkmark.circle.fill", tint: .green)
+                                    }
+                                    if img.manifest != nil {
+                                        StatusPill(text: "VERIFIED MANIFEST", tint: .teal)
+                                    }
+                                    if isInUse {
+                                        StatusPill(text: "IN USE", tint: .blue)
+                                    }
+                                }
+                                Text("\(img.displayOS) • \(img.formattedSize) • Format: \(img.manifest?.compressionFormat ?? "Standard DMG")")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Spacer()
+
+                            Button {
+                                inspectingImage = img
+                            } label: {
+                                Label("Inspect", systemImage: "doc.text.magnifyingglass")
+                            }
+                            .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
+
+                            Button {
+                                controller.preferredTDMOverrideImageID = img.id
+                                controller.selectedSection = .tdmRestore
+                            } label: {
+                                Label(isPinned ? "Open in TDM" : "Use in Intel TDM", systemImage: "bolt.horizontal.circle.fill")
+                            }
+                            .buttonStyle(BenchPrimaryButtonStyle(tint: isPinned ? .green : .blue, compact: true))
+                        }
+                        .padding(10)
+                        .background(isPinned ? Color.green.opacity(0.08) : Color.secondary.opacity(0.06))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                                .stroke(isPinned ? Color.green.opacity(0.35) : Color.clear, lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+                    }
+                }
+            }
+            .padding(6)
+        }
+    }
+
+    // MARK: - Section 2: Intel T2 DFU BridgeOS Firmware (.ipsw)
+
+    private var intelT2BridgeOSImagesSection: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Label("Intel T2 DFU BridgeOS Firmware (.ipsw)", systemImage: "cpu.fill")
+                                .font(.headline)
+                                .foregroundStyle(.orange)
+                            StatusPill(
+                                text: t2.localIPSWs.isEmpty ? "Download Available" : "\(t2.localIPSWs.count) Cached",
+                                tint: t2.localIPSWs.isEmpty ? .orange : .green
+                            )
+                        }
+                        Text("Used by Intel T2 DFU Restore, Revive, and the Internet Recovery Stuck Mac Rescue Wizard (2018–2020 T2 Macs).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    if t2.localIPSWs.isEmpty {
+                        Button {
+                            Task { await t2.downloadLatestAndAutoSelect(drivePath: controller.activeDrivePath) }
+                        } label: {
+                            Label(
+                                t2.isDownloadingFirmware ? "Downloading BridgeOS…" : "Download Official BridgeOS IPSW",
+                                systemImage: "arrow.down.circle.fill"
+                            )
+                        }
+                        .buttonStyle(BenchPrimaryButtonStyle(tint: .orange, compact: true))
+                        .disabled(t2.isDownloadingFirmware || t2.isCheckingFirmware)
+                    }
+
+                    Button {
+                        controller.selectedSection = .intelT2DFU
+                    } label: {
+                        Label("Open Intel T2 DFU →", systemImage: "arrow.right.circle.fill")
+                    }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
+                }
+
+                if t2.isDownloadingFirmware {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(t2.firmwareDownloadTitle.isEmpty ? "Downloading Official Apple BridgeOS IPSW…" : t2.firmwareDownloadTitle)
+                                .font(.caption.bold())
+                            Spacer()
+                            Text("\(Int(t2.firmwareDownloadProgress * 100))%")
+                                .font(.caption.bold().monospacedDigit())
+                                .foregroundStyle(.orange)
+                        }
+                        ProgressView(value: t2.firmwareDownloadProgress).tint(.orange)
+                        Text(t2.firmwareDownloadStep)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(10)
+                    .background(Color.orange.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                }
+
+                Divider()
+
+                if t2.localIPSWs.isEmpty {
+                    InlineNoticeBar(
+                        icon: "icloud.and.arrow.down",
+                        message: "No local BridgeOS .ipsw cached in \(controller.activeDrivePath)/ipsw/intel-t2/. Click 'Download Official BridgeOS IPSW' above (~740 MB) or launch Rescue Stuck Mac to download automatically.",
+                        tone: .info
+                    )
+                } else if filteredT2IPSWs.isEmpty {
+                    Text("No Intel T2 BridgeOS .ipsw images match '\(searchText)'.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 8)
+                } else {
+                    ForEach(filteredT2IPSWs) { ipsw in
+                        let isActive = (t2.selectedIPSW?.id == ipsw.id)
+                        HStack(spacing: 12) {
+                            Image(systemName: isActive ? "checkmark.seal.fill" : "doc.zipper")
+                                .font(.title3)
+                                .foregroundStyle(isActive ? .green : .orange)
+                                .frame(width: 28)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(ipsw.displayLabel)
+                                        .font(.subheadline.bold())
+                                    if isActive {
+                                        StatusPill(text: "ACTIVE FOR T2 DFU", icon: "checkmark.circle.fill", tint: .green)
+                                    }
+                                    StatusPill(text: ipsw.formattedSize, tint: .secondary)
+                                }
+                                Text(ipsw.fileName)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+
+                            Spacer()
+
+                            if isActive {
+                                Button {
+                                    controller.selectedSection = .intelT2DFU
+                                } label: {
+                                    Label("Use in T2 DFU", systemImage: "cpu.fill")
+                                }
+                                .buttonStyle(BenchPrimaryButtonStyle(tint: .green, compact: true))
+                            } else {
+                                Button {
+                                    t2.selectedIPSWID = ipsw.id
+                                    controller.statusBanner = "Active Intel T2 BridgeOS image set to \(ipsw.displayLabel)."
+                                } label: {
+                                    Label("Set Active", systemImage: "checkmark.circle")
+                                }
+                                .buttonStyle(BenchPrimaryButtonStyle(tint: .orange, compact: true))
+                            }
+                        }
+                        .padding(10)
+                        .background(isActive ? Color.green.opacity(0.08) : Color.secondary.opacity(0.06))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                                .stroke(isActive ? Color.green.opacity(0.35) : Color.clear, lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+                    }
+                }
+            }
+            .padding(6)
+        }
+    }
+
+    // MARK: - Section 3: Apple Silicon M-Series DFU Firmware (.ipsw)
+
+    private var appleSiliconIPSWImagesSection: some View {
+        let isUsingOnlineLatest = (mSeries.selectedIPSWID == AppleSiliconController.appleLatestIPSWToken)
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Label("Apple Silicon (M1–M4) DFU Firmware (.ipsw)", systemImage: "cpu")
+                                .font(.headline)
+                                .foregroundStyle(.indigo)
+                            StatusPill(
+                                text: mSeries.localIPSWs.isEmpty ? "Online Fallback Ready" : "\(mSeries.localIPSWs.count) Local IPSW\(mSeries.localIPSWs.count == 1 ? "" : "s")",
+                                tint: mSeries.localIPSWs.isEmpty ? .orange : .indigo
+                            )
+                        }
+                        Text("Used by Apple Silicon M-Series DFU Restore & Revive (~10–15 min with local cached UniversalMac .ipsw).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    if mSeries.localIPSWs.isEmpty {
+                        Button {
+                            Task { await mSeries.downloadLatestMacOSAndAutoSelect(drivePath: controller.activeDrivePath) }
+                        } label: {
+                            Label(
+                                mSeries.isDownloadingIPSW ? "Downloading macOS IPSW…" : "Download Official macOS IPSW",
+                                systemImage: "arrow.down.circle.fill"
+                            )
+                        }
+                        .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
+                        .disabled(mSeries.isDownloadingIPSW || mSeries.isCheckingFirmware)
+                    }
+
+                    Button {
+                        mSeries.selectedTab = .dfuRestore
+                        controller.selectedSection = .appleSilicon
+                    } label: {
+                        Label("Open Apple Silicon DFU →", systemImage: "arrow.right.circle.fill")
+                    }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo, compact: true))
+                }
+
+                if mSeries.isDownloadingIPSW {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(mSeries.ipswDownloadTitle.isEmpty ? "Downloading Official Apple macOS IPSW…" : mSeries.ipswDownloadTitle)
+                                .font(.caption.bold())
+                            Spacer()
+                            Text("\(Int(mSeries.ipswDownloadProgress * 100))%")
+                                .font(.caption.bold().monospacedDigit())
+                                .foregroundStyle(.indigo)
+                        }
+                        ProgressView(value: mSeries.ipswDownloadProgress).tint(.indigo)
+                        Text(mSeries.ipswDownloadStep)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(10)
+                    .background(Color.indigo.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                }
+
+                Divider()
+
+                // Online Apple Latest Signed Option
+                HStack(spacing: 12) {
+                    Image(systemName: "icloud.and.arrow.down.fill")
+                        .font(.title3)
+                        .foregroundStyle(isUsingOnlineLatest ? .green : .indigo)
+                        .frame(width: 28)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("Apple Latest Signed macOS (Online Auto-Download)")
+                                .font(.subheadline.bold())
+                            if isUsingOnlineLatest {
+                                StatusPill(text: "ACTIVE FOR M-SERIES DFU", icon: "checkmark.circle.fill", tint: .green)
+                            }
+                            StatusPill(text: "~20–40 min", tint: .secondary)
+                        }
+                        Text("Downloads the newest Apple-signed UniversalMac firmware live via cfgutil when no local IPSW is selected.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    if !isUsingOnlineLatest {
+                        Button {
+                            mSeries.selectedIPSWID = AppleSiliconController.appleLatestIPSWToken
+                            controller.statusBanner = "Apple Silicon DFU set to Online Latest Signed macOS."
+                        } label: {
+                            Label("Select Online", systemImage: "icloud.and.arrow.down")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo, compact: true))
+                    }
+                }
+                .padding(10)
+                .background(isUsingOnlineLatest ? Color.green.opacity(0.08) : Color.secondary.opacity(0.04))
+                .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+
+                if mSeries.localIPSWs.isEmpty {
+                    InlineNoticeBar(
+                        icon: "info.circle.fill",
+                        message: "No local UniversalMac_*.ipsw cached in \(controller.activeDrivePath)/ipsw/. Click 'Download Official macOS IPSW' above for fast offline restores, or use Online Auto-Download.",
+                        tone: .info
+                    )
+                } else if filteredMSeriesIPSWs.isEmpty {
+                    Text("No Apple Silicon .ipsw images match '\(searchText)'.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 8)
+                } else {
+                    ForEach(filteredMSeriesIPSWs) { ipsw in
+                        let isActive = (mSeries.selectedIPSWID == ipsw.id)
+                        HStack(spacing: 12) {
+                            Image(systemName: isActive ? "checkmark.seal.fill" : "doc.zipper")
+                                .font(.title3)
+                                .foregroundStyle(isActive ? .green : .indigo)
+                                .frame(width: 28)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(ipsw.displayLabel)
+                                        .font(.subheadline.bold())
+                                    if isActive {
+                                        StatusPill(text: "ACTIVE FOR M-SERIES DFU", icon: "checkmark.circle.fill", tint: .green)
+                                    }
+                                    StatusPill(text: ipsw.formattedSize, tint: .secondary)
+                                    StatusPill(
+                                        text: ipsw.isValidManifest ? "\(ipsw.supportedProductTypes.count) M-Series Models" : "Manifest Unverified",
+                                        tint: ipsw.isValidManifest ? .teal : .orange
+                                    )
+                                }
+                                Text(ipsw.fileName)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+
+                            Spacer()
+
+                            if isActive {
+                                Button {
+                                    mSeries.selectedTab = .dfuRestore
+                                    controller.selectedSection = .appleSilicon
+                                } label: {
+                                    Label("Use in M-Series DFU", systemImage: "cpu")
+                                }
+                                .buttonStyle(BenchPrimaryButtonStyle(tint: .green, compact: true))
+                            } else {
+                                Button {
+                                    mSeries.selectedIPSWID = ipsw.id
+                                    controller.statusBanner = "Active Apple Silicon DFU image set to \(ipsw.displayLabel)."
+                                } label: {
+                                    Label("Set Active", systemImage: "checkmark.circle")
+                                }
+                                .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
+                            }
+                        }
+                        .padding(10)
+                        .background(isActive ? Color.green.opacity(0.08) : Color.secondary.opacity(0.06))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                                .stroke(isActive ? Color.green.opacity(0.35) : Color.clear, lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+                    }
+                }
+            }
+            .padding(6)
+        }
+    }
+
+    private func rescanAllImages() async {
+        guard !isRescanningAll else { return }
+        isRescanningAll = true
+        defer { isRescanningAll = false }
+        async let tdmTask: Void = controller.refreshImages()
+        async let t2Task: Void = t2.refreshAll(drivePath: controller.activeDrivePath, checkRemoteFeed: false)
+        async let mTask: Void = mSeries.refreshLocalIPSWs(drivePath: controller.activeDrivePath)
+        _ = await (tdmTask, t2Task, mTask)
+        controller.statusBanner = "Rescanned Restore Images: \(controller.images.count) TDM .dmg • \(t2.localIPSWs.count) T2 .ipsw • \(mSeries.localIPSWs.count) M-Series .ipsw."
+    }
+}
+
+/// Read-only manifest inspection sheet for Standard Users (shows OS version, build, compression, and SHA-256).
+private struct ReadOnlyImageManifestSheet: View {
+    let image: OSImageItem
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(image.fileName)
+                        .font(.title3.bold())
+                    Text("\(image.displayOS) • \(image.formattedSize)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Done") { dismiss() }
+                    .buttonStyle(BenchPrimaryButtonStyle(tint: .blue, compact: true))
+                    .keyboardShortcut(.defaultAction)
+            }
+
+            Divider()
+
+            if let m = image.manifest {
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
+                    manifestRow("OS Version", "macOS \(m.osMajor) \(m.osName) (\(m.osVersion) • Build \(m.osBuild))")
+                    manifestRow("Architecture", m.architecture)
+                    manifestRow("Compression", m.compressionFormat)
+                    manifestRow("ASR Scanned", m.asrScanned ? "Yes (--nostream verified)" : "No")
+                    manifestRow("Size on Disk", image.formattedSize)
+                    manifestRow("Created At", m.createdAt)
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("SHA-256 Checksum")
+                            .font(.caption.bold())
+                        Spacer()
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(m.sha256, forType: .string)
+                        } label: {
+                            Label("Copy SHA-256", systemImage: "doc.on.doc")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .teal, compact: true))
+                    }
+                    Text(m.sha256)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(nsColor: .textBackgroundColor))
+                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                }
+            } else {
+                InlineNoticeBar(
+                    icon: "info.circle.fill",
+                    message: "This .dmg does not have a sidecar .json manifest yet. It can still be restored normally using Intel TDM Restore.",
+                    tone: .info
+                )
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+    }
+
+    private func manifestRow(_ key: String, _ value: String) -> some View {
+        GridRow {
+            Text(key)
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+                .frame(width: 115, alignment: .leading)
+            Text(value)
+                .font(.caption)
+                .textSelection(.enabled)
+        }
+    }
+}

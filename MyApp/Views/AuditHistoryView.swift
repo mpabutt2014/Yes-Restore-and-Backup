@@ -13,9 +13,18 @@ struct AuditHistoryView: View {
     @State private var statusFilter: AuditStatusFilter = .all
     @State private var modeFilter: AuditModeFilter = .all
     @State private var dateFilter: AuditDateFilter = .allTime
+    @State private var operatorFilter: String = ""
 
     private var stats: AuditSummaryStats {
         AuditAndSyncService.computeSummaryStats(entries: controller.auditEntries)
+    }
+
+    private var operatorStats: [AuditOperatorStats] {
+        AuditAndSyncService.computeOperatorStats(entries: controller.auditEntries)
+    }
+
+    private var availableOperators: [String] {
+        AuditAndSyncService.distinctOperators(entries: controller.auditEntries)
     }
 
     private var filteredEntries: [AuditLogEntry] {
@@ -24,7 +33,8 @@ struct AuditHistoryView: View {
             searchText: searchText,
             statusFilter: statusFilter,
             modeFilter: modeFilter,
-            dateFilter: dateFilter
+            dateFilter: dateFilter,
+            operatorFilter: operatorFilter
         )
     }
 
@@ -33,6 +43,7 @@ struct AuditHistoryView: View {
             || statusFilter != .all
             || modeFilter != .all
             || dateFilter != .allTime
+            || !operatorFilter.isEmpty
     }
 
     private func resetFilters() {
@@ -40,12 +51,18 @@ struct AuditHistoryView: View {
         statusFilter = .all
         modeFilter = .all
         dateFilter = .allTime
+        operatorFilter = ""
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             kpiStrip
                 .padding([.horizontal, .top], 20)
+
+            if !operatorStats.isEmpty {
+                technicianThroughputStrip
+                    .padding(.horizontal, 20)
+            }
 
             HStack(spacing: 8) {
                 TextField("Filter by serial, model, image, mode, or notes…", text: $searchText)
@@ -57,7 +74,19 @@ struct AuditHistoryView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 155)
+                .frame(width: 145)
+
+                Picker("Technician", selection: $operatorFilter) {
+                    Text("All Technicians").tag("")
+                    ForEach(availableOperators, id: \.self) { op in
+                        Text("@\(op)").tag(op)
+                    }
+                    if controller.auditEntries.contains(where: { $0.parsedOperator == nil }) {
+                        Text("Unattributed").tag("Unattributed")
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 138)
 
                 Picker("Status", selection: $statusFilter) {
                     ForEach(AuditStatusFilter.allCases) { f in
@@ -65,7 +94,7 @@ struct AuditHistoryView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 122)
+                .frame(width: 118)
 
                 Picker("Date", selection: $dateFilter) {
                     ForEach(AuditDateFilter.allCases) { f in
@@ -73,7 +102,7 @@ struct AuditHistoryView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 118)
+                .frame(width: 112)
 
                 if hasActiveFilters {
                     Button("Reset") {
@@ -111,10 +140,30 @@ struct AuditHistoryView: View {
                             Text("\(entry.modelID) — \(entry.modelName)")
                                 .font(.subheadline.bold())
                             StatusPill(text: entry.mode.uppercased(), color: modeTint(for: entry.mode))
+                            if let op = entry.parsedOperator {
+                                StatusPill(text: "@\(op)", color: .teal)
+                            }
                             Spacer()
                             Text(entry.timestamp)
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                            Menu {
+                                Button {
+                                    controller.printThermalQCLabel(for: entry)
+                                } label: {
+                                    Label("Print 2.25\" × 1.25\" QR Sticker…", systemImage: "printer")
+                                }
+                                Button {
+                                    controller.exportThermalQCLabelPDF(for: entry)
+                                } label: {
+                                    Label("Save QR Sticker PDF…", systemImage: "qrcode")
+                                }
+                            } label: {
+                                Label("QR Label", systemImage: "qrcode")
+                            }
+                            .controlSize(.small)
+                            .help("Print or save a thermal 2.25\" × 1.25\" QC sticker with scannable QR code")
+
                             Button {
                                 controller.exportQCPDF(for: entry)
                             } label: {
@@ -129,8 +178,9 @@ struct AuditHistoryView: View {
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
 
-                        if !entry.notes.isEmpty {
-                            Text("Notes: \(entry.notes)")
+                        let cleanNotes = entry.notesWithoutOperator
+                        if !cleanNotes.isEmpty {
+                            Text("Notes: \(cleanNotes)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
@@ -142,8 +192,20 @@ struct AuditHistoryView: View {
             }
         }
         .navigationTitle("Audit & QC History")
+        .onChange(of: controller.lastScannedBarcodeSerial) { _, scanned in
+            if let scanned, !scanned.isEmpty, controller.selectedSection == .auditHistory {
+                searchText = scanned
+            }
+        }
         .toolbar {
             ToolbarItemGroup {
+                Button {
+                    controller.isBarcodeScannerPresented = true
+                } label: {
+                    Label("Scan Serial", systemImage: "barcode.viewfinder")
+                }
+                .help("Scan a Mac serial barcode (⌘B) to jump straight to its QC record")
+
                 Button {
                     controller.exportAuditCSV(entries: filteredEntries)
                 } label: {
@@ -163,6 +225,46 @@ struct AuditHistoryView: View {
                     Task { await controller.refreshAuditLogs() }
                 } label: {
                     Label("Reload", systemImage: "arrow.clockwise")
+                }
+            }
+        }
+    }
+
+    private var technicianThroughputStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Label("Technicians:", systemImage: "person.2.fill")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+
+                ForEach(operatorStats) { stat in
+                    let isSelected = operatorFilter == stat.operatorName
+                    Button {
+                        operatorFilter = isSelected ? "" : stat.operatorName
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(stat.operatorName == "Unattributed" ? "Unattributed" : "@\(stat.operatorName)")
+                                .font(.caption.bold())
+                            Text("• \(stat.todayCount) today / \(stat.totalCount) total")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Text(String(format: "%.0f%%", stat.passRatePercent))
+                                .font(.caption2.bold().monospacedDigit())
+                                .foregroundStyle(stat.passRatePercent >= 90 ? .green : .orange)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule()
+                                .fill(isSelected ? Color.accentColor.opacity(0.20) : Color.primary.opacity(0.05))
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(isSelected ? Color.accentColor.opacity(0.6) : Color.clear, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Click to filter audit history by \(stat.operatorName)")
                 }
             }
         }

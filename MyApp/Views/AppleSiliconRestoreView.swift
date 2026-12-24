@@ -17,7 +17,6 @@ struct AppleSiliconRestoreView: View {
     }
 
     @State private var selectedECIDs: Set<String> = []
-    @State private var selectedIPSWID: String = "__APPLE_LATEST__"
     @State private var isRescueGuideExpanded: Bool = false
     @State private var showHostReadinessDetails: Bool = false
     @State private var showIPSWLibrary: Bool = false
@@ -45,8 +44,7 @@ struct AppleSiliconRestoreView: View {
     }
 
     private var selectedLocalIPSW: IPSWImageInfo? {
-        guard selectedIPSWID != "__APPLE_LATEST__" else { return nil }
-        return mSeries.localIPSWs.first(where: { $0.id == selectedIPSWID })
+        mSeries.selectedLocalIPSW
     }
 
     private var selectedHasIPSWMismatch: Bool {
@@ -78,8 +76,8 @@ struct AppleSiliconRestoreView: View {
                 Button("Cancel", role: .cancel) { pendingDeleteIPSW = nil }
                 Button("Delete", role: .destructive) {
                     if let ipsw = pendingDeleteIPSW {
-                        if selectedIPSWID == ipsw.id {
-                            selectedIPSWID = "__APPLE_LATEST__"
+                        if mSeries.selectedIPSWID == ipsw.id {
+                            mSeries.selectedIPSWID = AppleSiliconController.appleLatestIPSWToken
                         }
                         pendingDeleteIPSW = nil
                         Task { await mSeries.deleteIPSW(ipsw, drivePath: controller.activeDrivePath) }
@@ -98,7 +96,9 @@ struct AppleSiliconRestoreView: View {
             )) {
                 Text("DFU Restore & Rescue").tag(AppleSiliconTab.dfuRestore)
                 Text("Clean User Data (OOBE)").tag(AppleSiliconTab.oobeDataClear)
-                Text("No-DFU Host OS Cache").tag(AppleSiliconTab.noDFUHostCache)
+                if controller.auth.isAdmin {
+                    Text("No-DFU Host OS Cache").tag(AppleSiliconTab.noDFUHostCache)
+                }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -132,7 +132,11 @@ struct AppleSiliconRestoreView: View {
                     case .oobeDataClear:
                         oobeDataClearSection(scrollProxy: scrollProxy)
                     case .noDFUHostCache:
-                        noDFUHostCacheSection
+                        if controller.auth.isAdmin {
+                            noDFUHostCacheSection
+                        } else {
+                            dfuRestoreSection(scrollProxy: scrollProxy)
+                        }
                     }
                 }
                 .padding(18)
@@ -161,15 +165,17 @@ struct AppleSiliconRestoreView: View {
         .navigationTitle("Apple Silicon (M-Series)")
         .toolbar {
             ToolbarItemGroup {
-                Button {
-                    controller.dryRunMode.toggle()
-                } label: {
-                    Label(
-                        controller.dryRunMode ? "Dry-Run: ON" : "Dry-Run: OFF",
-                        systemImage: controller.dryRunMode ? "shield.checkered" : "shield.lefthalf.filled"
-                    )
+                if controller.auth.isAdmin {
+                    Button {
+                        controller.dryRunMode.toggle()
+                    } label: {
+                        Label(
+                            controller.dryRunMode ? "Dry-Run: ON" : "Dry-Run: OFF",
+                            systemImage: controller.dryRunMode ? "shield.checkered" : "shield.lefthalf.filled"
+                        )
+                    }
+                    .tint(controller.dryRunMode ? .orange : .secondary)
                 }
-                .tint(controller.dryRunMode ? .orange : .secondary)
 
                 Button {
                     Task { await mSeries.refreshAll(drivePath: controller.activeDrivePath) }
@@ -192,18 +198,9 @@ struct AppleSiliconRestoreView: View {
                     if mSeries.lastFirmwareCheck == nil {
                         await mSeries.checkForLatestMacOSFirmware(drivePath: controller.activeDrivePath)
                     }
-                    if let autoID = mSeries.autoSelectedIPSWID ?? mSeries.localIPSWs.first?.id,
-                       selectedIPSWID == "__APPLE_LATEST__" {
-                        selectedIPSWID = autoID
-                    }
                     if mSeries.hasAnyDeviceInIBootRecovery {
                         isRescueGuideExpanded = true
                     }
-                }
-            }
-            .onChange(of: mSeries.autoSelectedIPSWID) { _, newAutoID in
-                if let newAutoID, !newAutoID.isEmpty {
-                    selectedIPSWID = newAutoID
                 }
             }
             .onChange(of: mSeries.devices) { _, newDevices in
@@ -569,11 +566,13 @@ struct AppleSiliconRestoreView: View {
                             message: "Install Apple Configurator (free from Apple) to enable automated ECID-targeted DFU Restore & Revive.",
                             tint: .orange
                         ) {
-                            Button("Open Mac App Store") {
-                                mSeries.openAppleConfiguratorInAppStore()
+                            if controller.auth.isAdmin {
+                                Button("Open Mac App Store") {
+                                    mSeries.openAppleConfiguratorInAppStore()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
                         }
                     }
 
@@ -586,13 +585,11 @@ struct AppleSiliconRestoreView: View {
                             Button("Quit Apple Configurator") {
                                 Task { await mSeries.quitAppleConfiguratorGUIAndRefresh() }
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.orange)
-                            .controlSize(.small)
+                            .buttonStyle(BenchPrimaryButtonStyle(tint: .orange, compact: true))
                         }
                     }
 
-                    if let r, (!r.hasRecommendedHostFreeSpace || r.configuratorCache.hasCachedFiles) {
+                    if let r, (!r.hasRecommendedHostFreeSpace || (controller.auth.isAdmin && r.configuratorCache.hasCachedFiles)) {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(alignment: .top, spacing: 10) {
                                 Image(systemName: r.hasRecommendedHostFreeSpace ? "externaldrive.badge.timemachine" : "internaldrive.trianglebadge.exclamationmark")
@@ -602,7 +599,7 @@ struct AppleSiliconRestoreView: View {
                                         Text("Low Host SSD Space: \(r.formattedHostFreeSpace) free (< 60 GB recommended for IPSW extraction).")
                                             .font(.caption.bold())
                                     }
-                                    if r.configuratorCache.hasCachedFiles {
+                                    if controller.auth.isAdmin && r.configuratorCache.hasCachedFiles {
                                         Text("Apple Configurator cache holds \(r.configuratorCache.formattedTotalSize) on Host SSD (\(r.configuratorCache.macIPSWCount) Mac IPSW). Moving to \(controller.activeDrivePath)/ipsw speeds restores and frees space.")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
@@ -610,36 +607,38 @@ struct AppleSiliconRestoreView: View {
                                 }
                                 Spacer()
                             }
-                            HStack(spacing: 8) {
-                                if r.configuratorCache.hasMacIPSWs {
+                            if controller.auth.isAdmin {
+                                HStack(spacing: 8) {
+                                    if r.configuratorCache.hasMacIPSWs {
+                                        Button {
+                                            Task { await mSeries.moveConfiguratorMacIPSWsToDrive(drivePath: controller.activeDrivePath) }
+                                        } label: {
+                                            Label("Move Mac IPSW to Drive", systemImage: "arrow.right.doc.on.clipboard")
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .tint(.indigo)
+                                        .controlSize(.small)
+                                        .disabled(mSeries.isManagingConfiguratorCache || mSeries.hasRunningJob)
+                                    }
+                                    if r.configuratorCache.hasCachedFiles {
+                                        Button {
+                                            Task { await mSeries.clearConfiguratorFirmwareCache(drivePath: controller.activeDrivePath) }
+                                        } label: {
+                                            Label("Clear Cache (\(r.configuratorCache.formattedTotalSize))", systemImage: "trash")
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .tint(.orange)
+                                        .controlSize(.small)
+                                        .disabled(mSeries.isManagingConfiguratorCache || mSeries.hasRunningJob)
+                                    }
                                     Button {
-                                        Task { await mSeries.moveConfiguratorMacIPSWsToDrive(drivePath: controller.activeDrivePath) }
+                                        mSeries.openPrivacyAndSecuritySettings()
                                     } label: {
-                                        Label("Move Mac IPSW to Drive", systemImage: "arrow.right.doc.on.clipboard")
+                                        Label("Allow Accessories → Always", systemImage: "lock.shield")
                                     }
                                     .buttonStyle(.bordered)
-                                    .tint(.indigo)
                                     .controlSize(.small)
-                                    .disabled(mSeries.isManagingConfiguratorCache || mSeries.hasRunningJob)
                                 }
-                                if r.configuratorCache.hasCachedFiles {
-                                    Button {
-                                        Task { await mSeries.clearConfiguratorFirmwareCache(drivePath: controller.activeDrivePath) }
-                                    } label: {
-                                        Label("Clear Cache (\(r.configuratorCache.formattedTotalSize))", systemImage: "trash")
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .tint(.orange)
-                                    .controlSize(.small)
-                                    .disabled(mSeries.isManagingConfiguratorCache || mSeries.hasRunningJob)
-                                }
-                                Button {
-                                    mSeries.openPrivacyAndSecuritySettings()
-                                } label: {
-                                    Label("Allow Accessories → Always", systemImage: "lock.shield")
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
                             }
                         }
                         .padding(10)
@@ -703,8 +702,7 @@ struct AppleSiliconRestoreView: View {
                             Label("Put Mac into DFU (1-Click)", systemImage: "bolt.circle.fill")
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.indigo)
+                    .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo))
                     .disabled(!canUseVDM || mSeries.isRunningVDMAction)
 
                     Button {
@@ -712,8 +710,7 @@ struct AppleSiliconRestoreView: View {
                     } label: {
                         Label("Restart Target Mac", systemImage: "restart.circle.fill")
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.orange)
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .orange))
                     .disabled(!canUseVDM || mSeries.isRunningVDMAction)
                 }
 
@@ -818,15 +815,14 @@ struct AppleSiliconRestoreView: View {
                     Button("Select All") {
                         selectedECIDs = Set(mSeries.devices.map(\.ecid))
                     }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .blue, compact: true))
                 }
                 Button {
                     Task { await mSeries.refreshDevicesAndReadiness() }
                 } label: {
                     Label("Scan USB", systemImage: "magnifyingglass")
                 }
-                .controlSize(.small)
+                .buttonStyle(BenchSecondaryButtonStyle(tint: .blue, compact: true))
                 .disabled(mSeries.isScanningDevices)
             }
         }
@@ -1123,8 +1119,11 @@ struct AppleSiliconRestoreView: View {
                     Text("Restore Image (.ipsw):")
                         .font(.subheadline.bold())
 
-                    Picker("IPSW Source", selection: $selectedIPSWID) {
-                        Text("Apple Latest Signed macOS (Auto-Download via cfgutil)").tag("__APPLE_LATEST__")
+                    Picker("IPSW Source", selection: Binding(
+                        get: { mSeries.selectedIPSWID },
+                        set: { mSeries.selectedIPSWID = $0 }
+                    )) {
+                        Text("Apple Latest Signed macOS (Auto-Download via cfgutil)").tag(AppleSiliconController.appleLatestIPSWToken)
                         ForEach(mSeries.localIPSWs) { ipsw in
                             Text("\(ipsw.displayLabel) — \(ipsw.formattedSize) [\(ipsw.fileName)]").tag(ipsw.id)
                         }
@@ -1138,6 +1137,42 @@ struct AppleSiliconRestoreView: View {
                         .background(Color.indigo.opacity(0.14))
                         .foregroundStyle(.indigo)
                         .clipShape(Capsule())
+
+                    Button {
+                        Task { await mSeries.refreshLocalIPSWs(drivePath: controller.activeDrivePath) }
+                    } label: {
+                        Label("Rescan", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
+                    .disabled(mSeries.isScanningIPSWs || mSeries.isDownloadingIPSW)
+
+                    if !controller.auth.isAdmin {
+                        Button {
+                            controller.selectedSection = .restoreImages
+                        } label: {
+                            Label("All Restore Images", systemImage: "opticaldiscdrive.fill")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .teal, compact: true))
+                    }
+                }
+
+                if !controller.auth.isAdmin && mSeries.localIPSWs.isEmpty {
+                    InlineNoticeBar(
+                        icon: "arrow.down.circle.fill",
+                        message: "No local M-Series UniversalMac IPSW cached on the bench drive. You can restore via Apple Online Auto-Download above, or cache the latest official signed IPSW (~15 GB) once for ~10-minute restores.",
+                        tint: .indigo
+                    ) {
+                        Button {
+                            Task { await mSeries.downloadLatestMacOSAndAutoSelect(drivePath: controller.activeDrivePath) }
+                        } label: {
+                            Label(
+                                mSeries.isDownloadingIPSW ? "Downloading…" : "Download Official macOS IPSW",
+                                systemImage: "arrow.down.circle.fill"
+                            )
+                        }
+                        .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
+                        .disabled(mSeries.isDownloadingIPSW || mSeries.isCheckingFirmware)
+                    }
                 }
 
                 if selectedHasIPSWMismatch {
@@ -1158,24 +1193,22 @@ struct AppleSiliconRestoreView: View {
                         showingRestoreConfirm = true
                     } label: {
                         Label(
-                            controller.dryRunMode ? "Dry-Run DFU Restore" : "DFU Restore (Clean OS + Hello Screen)",
+                            controller.dryRunMode ? "Dry-Run DFU Restore" : "DFU Restore (Erase Data + Clean OS → 'Hello')",
                             systemImage: "arrow.triangle.2.circlepath.circle.fill"
                         )
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(controller.dryRunMode ? .orange : .red)
+                    .buttonStyle(BenchPrimaryButtonStyle(tint: controller.dryRunMode ? .orange : .red))
                     .disabled(selectedDevices.isEmpty || selectedHasIPSWMismatch || (!controller.dryRunMode && mSeries.readiness?.isCfgutilReady != true))
 
                     Button {
                         showingReviveConfirm = true
                     } label: {
                         Label(
-                            controller.dryRunMode ? "Dry-Run DFU Revive" : "DFU Revive (Repair Firmware Only)",
+                            controller.dryRunMode ? "Dry-Run DFU Revive" : "DFU Revive (Keep Data)",
                             systemImage: "wand.and.stars"
                         )
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.indigo)
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo))
                     .disabled(selectedDevices.isEmpty || selectedHasIPSWMismatch || (!controller.dryRunMode && mSeries.readiness?.isCfgutilReady != true))
 
                     Spacer()
@@ -1188,7 +1221,7 @@ struct AppleSiliconRestoreView: View {
                                 showingCancelAllConfirm = true
                             }
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .red, compact: true))
                     }
                 }
             }
@@ -1310,15 +1343,13 @@ struct AppleSiliconRestoreView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 HStack(spacing: 8) {
-                                    if diag.isLikelyPostFlashSuccess {
+                                    if controller.auth.isAdmin && diag.isLikelyPostFlashSuccess {
                                         Button {
                                             mSeries.openPrivacyAndSecuritySettings()
                                         } label: {
                                             Label("Allow Accessories → Always", systemImage: "lock.shield")
                                         }
-                                        .buttonStyle(.borderedProminent)
-                                        .tint(.orange)
-                                        .controlSize(.small)
+                                        .buttonStyle(BenchPrimaryButtonStyle(tint: .orange, compact: true))
                                     }
 
                                     Button {
@@ -1326,9 +1357,7 @@ struct AppleSiliconRestoreView: View {
                                     } label: {
                                         Label("Put Mac into DFU (1-Click)", systemImage: "bolt.circle.fill")
                                     }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(.indigo)
-                                    .controlSize(.small)
+                                    .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
                                     .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction)
 
                                     Button {
@@ -1336,9 +1365,7 @@ struct AppleSiliconRestoreView: View {
                                     } label: {
                                         Label("Restart Target Mac", systemImage: "restart.circle")
                                     }
-                                    .buttonStyle(.bordered)
-                                    .tint(.orange)
-                                    .controlSize(.small)
+                                    .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
                                     .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction)
                                 }
                             }
@@ -1416,11 +1443,11 @@ struct AppleSiliconRestoreView: View {
                             }
                             Spacer()
                             Button("Use") {
-                                selectedIPSWID = ipsw.id
+                                mSeries.selectedIPSWID = ipsw.id
                             }
                             .controlSize(.small)
                             .buttonStyle(.bordered)
-                            .disabled(selectedIPSWID == ipsw.id)
+                            .disabled(mSeries.selectedIPSWID == ipsw.id)
 
                             Button(role: .destructive) {
                                 pendingDeleteIPSW = ipsw
@@ -1544,31 +1571,33 @@ struct AppleSiliconRestoreView: View {
             oobeMode2DFUZeroPasswordCard
             oobeMode3RemoteSSHAndRecoveryCard
 
-            ConsoleTerminalView(
-                title: "Apple Silicon Clean User Data & OOBE Console",
-                lines: mSeries.oobeConsoleLines,
-                emptyPlaceholder: "Run Pre-Flight Check, Erase Assistant, Secondary User Cleanup, Drive Helper Deploy, or Remote SSH OOBE — live output streams here in clear large font.",
-                isRunning: mSeries.isRunningOOBE,
-                didFail: mSeries.oobeDidFail,
-                progress: mSeries.oobeProgress,
-                currentStep: mSeries.oobeCurrentStep,
-                resultMessage: mSeries.oobeLastResult,
-                startedAt: mSeries.oobeStartedAt,
-                completedAt: mSeries.oobeCompletedAt,
-                accentColor: .purple,
-                savedLogsCount: controller.savedJobLogs.count,
-                onOpenSavedLogs: {
-                    Task { await controller.refreshSavedJobLogs() }
-                    showingSavedLogsSheet = true
-                },
-                onClear: !mSeries.isRunningOOBE ? {
-                    mSeries.clearOOBEConsole()
-                } : nil
-            )
-            .padding(12)
-            .background(.quaternary.opacity(0.35))
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-            .id("mSeriesOOBEConsoleAnchor")
+            if controller.auth.isAdmin {
+                ConsoleTerminalView(
+                    title: "Apple Silicon Clean User Data & OOBE Console",
+                    lines: mSeries.oobeConsoleLines,
+                    emptyPlaceholder: "Run Pre-Flight Check, Erase Assistant, Secondary User Cleanup, Drive Helper Deploy, or Remote SSH OOBE — live output streams here in clear large font.",
+                    isRunning: mSeries.isRunningOOBE,
+                    didFail: mSeries.oobeDidFail,
+                    progress: mSeries.oobeProgress,
+                    currentStep: mSeries.oobeCurrentStep,
+                    resultMessage: mSeries.oobeLastResult,
+                    startedAt: mSeries.oobeStartedAt,
+                    completedAt: mSeries.oobeCompletedAt,
+                    accentColor: .purple,
+                    savedLogsCount: controller.savedJobLogs.count,
+                    onOpenSavedLogs: {
+                        Task { await controller.refreshSavedJobLogs() }
+                        showingSavedLogsSheet = true
+                    },
+                    onClear: !mSeries.isRunningOOBE ? {
+                        mSeries.clearOOBEConsole()
+                    } : nil
+                )
+                .padding(12)
+                .background(.quaternary.opacity(0.35))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .id("mSeriesOOBEConsoleAnchor")
+            }
         }
     }
 
@@ -1601,11 +1630,11 @@ struct AppleSiliconRestoreView: View {
             completedTitle: "Latest M-Series OOBE Result",
             accentColor: .purple,
             items: [item],
-            onViewConsole: {
+            onViewConsole: controller.auth.isAdmin ? {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     scrollProxy.scrollTo("mSeriesOOBEConsoleAnchor", anchor: .bottom)
                 }
-            }
+            } : nil
         )
     }
 
@@ -1644,8 +1673,7 @@ struct AppleSiliconRestoreView: View {
                     } label: {
                         Label("Deploy m-oobe Bench Helper to Drive", systemImage: "externaldrive.badge.plus")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.indigo)
+                    .buttonStyle(BenchPrimaryButtonStyle(tint: .purple))
                     .disabled(mSeries.isRunningOOBE)
 
                     Spacer()
@@ -1680,14 +1708,13 @@ struct AppleSiliconRestoreView: View {
                 Spacer()
                 Button {
                     if let firstIPSW = mSeries.localIPSWs.first {
-                        selectedIPSWID = firstIPSW.id
+                        mSeries.selectedIPSWID = firstIPSW.id
                     }
                     mSeries.selectedTab = .dfuRestore
                 } label: {
                     Label("Open Zero-Password DFU Restore", systemImage: "bolt.horizontal.circle.fill")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
+                .buttonStyle(BenchPrimaryButtonStyle(tint: .red))
             }
             .padding(4)
         } label: {
@@ -1734,8 +1761,7 @@ struct AppleSiliconRestoreView: View {
                     } label: {
                         Label("Inspect Target via SSH", systemImage: "network")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.indigo)
+                    .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo))
                     .disabled(sshDisabled || mSeries.isRunningOOBE)
 
                     Button {
@@ -1750,34 +1776,41 @@ struct AppleSiliconRestoreView: View {
                     } label: {
                         Label("Open Erase Assistant on Target", systemImage: "arrow.uturn.backward.circle.fill")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
+                    .buttonStyle(BenchPrimaryButtonStyle(tint: .orange))
                     .disabled(sshDisabled || mSeries.isRunningOOBE)
 
-                    Button {
-                        AppleSiliconOOBEService.openInteractiveSSHTerminal(
-                            host: remoteSSHHost,
-                            adminUser: remoteSSHUser,
-                            launchEraseAssistant: true
-                        )
-                    } label: {
-                        Label("Interactive SSH Terminal (Password)", systemImage: "terminal")
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(sshDisabled)
+                    if controller.auth.isAdmin {
+                        Button {
+                            AppleSiliconOOBEService.openInteractiveSSHTerminal(
+                                host: remoteSSHHost,
+                                adminUser: remoteSSHUser,
+                                launchEraseAssistant: true
+                            )
+                        } label: {
+                            Label("Interactive SSH Terminal (Password)", systemImage: "terminal")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary))
+                        .disabled(sshDisabled)
 
-                    Spacer()
+                        Spacer()
 
-                    Button {
-                        mSeries.selectedTab = .noDFUHostCache
-                    } label: {
-                        Label("Recovery + Host Cache Guide", systemImage: "bolt.shield")
+                        Button {
+                            mSeries.selectedTab = .noDFUHostCache
+                        } label: {
+                            Label("Recovery + Host Cache Guide", systemImage: "bolt.shield")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .green))
+                    } else {
+                        Spacer()
                     }
-                    .buttonStyle(.bordered)
                 }
 
                 Divider()
-                Text("Locked Mac Without DFU (Recovery Mode): Power off → Hold Power until 'Loading startup options' → Options → Menu bar: Recovery Assistant → Erase Mac… → Reinstall macOS via Tab 3 Host OS Cache Accelerator.")
+                Text(
+                    controller.auth.isAdmin
+                        ? "Locked Mac Without DFU (Recovery Mode): Power off → Hold Power until 'Loading startup options' → Options → Menu bar: Recovery Assistant → Erase Mac… → Reinstall macOS via Tab 3 Host OS Cache Accelerator."
+                        : "Locked Mac Without DFU (Recovery Mode): Power off → Hold Power until 'Loading startup options' → Options → Menu bar: Recovery Assistant → Erase Mac…, or use Mode 2 Zero-Password DFU Restore above."
+                )
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)

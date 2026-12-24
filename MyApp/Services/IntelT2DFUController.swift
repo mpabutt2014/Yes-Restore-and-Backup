@@ -13,6 +13,7 @@ import Observation
 @MainActor
 final class IntelT2DFUController {
     @ObservationIgnored var operatorUsernameProvider: (@MainActor () -> String)?
+    @ObservationIgnored var onDeviceCompleted: (@MainActor (_ deviceLabel: String, _ modeLabel: String, _ detail: String, _ succeeded: Bool) -> Void)?
     var models: [IntelT2MacModel] = []
     var readiness: AppleSiliconReadinessStatus?
     var devices: [IntelT2Device] = []
@@ -532,12 +533,25 @@ final class IntelT2DFUController {
             if result.exitCode == 0, operation == .dfuRestore, let m = device.matchedModel {
                 self.lastCompletedT2ModelForTDMHandoff = m
             }
-            if !dryRun && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-                NSSound(named: result.exitCode == 0 ? "Glass" : "Basso")?.play()
-                let notifTitle = (result.exitCode == 0)
-                    ? "Intel T2 \(operation.displayTitle) Complete"
-                    : "Intel T2 \(operation.displayTitle) Needs Attention"
-                self.auditService.postNotification(title: notifTitle, body: result.summary)
+            if !dryRun {
+                let succeeded = (result.exitCode == 0 || likelyPostFlash)
+                let deviceLabel = device.matchedModel.map { "\($0.marketingName) (\($0.aNumber))" } ?? device.displayName
+                let modeLabel = "Intel T2 \(operation.displayTitle)"
+                if let onDeviceCompleted = self.onDeviceCompleted {
+                    onDeviceCompleted(deviceLabel, modeLabel, result.summary, succeeded)
+                } else {
+                    BenchCompletionAlertService.shared.announceCompletion(
+                        deviceLabel: deviceLabel,
+                        modeLabel: modeLabel,
+                        succeeded: succeeded
+                    )
+                }
+                if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+                    let notifTitle = succeeded
+                        ? "Intel T2 \(operation.displayTitle) Complete"
+                        : "Intel T2 \(operation.displayTitle) Needs Attention"
+                    self.auditService.postNotification(title: notifTitle, body: result.summary)
+                }
             }
 
             // Persist saved log & audit CSV entry

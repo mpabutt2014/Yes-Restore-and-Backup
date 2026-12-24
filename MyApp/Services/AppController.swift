@@ -91,6 +91,10 @@ final class AppController {
     var isRepairingCLI = false
     var isZeroPromptAccessActive = false
     var isConfiguringZeroPrompt = false
+    var benchSigningStatus: BenchSigningStatus?
+    var isConfiguringPermanentFDA = false
+    var isWaitingForFDAGrant = false
+    var fdaNeedsRelaunchAfterSigning = false
 
     // Auto App Updater state
     var updateFeedURL: String = "" {
@@ -123,6 +127,17 @@ final class AppController {
     var isPreventingSleep: Bool = false
     var statusBanner: String?
 
+    // Multi-Mac Completion Ready-to-Unplug Banner, Audio/Voice Alerts & Barcode Scanner (Phases C1 & C3)
+    var completedReadyToUnplug: [CompletedDeviceBannerItem] = []
+    var completionChimeEnabled: Bool = BenchCompletionAlertService.shared.isChimeEnabled {
+        didSet { BenchCompletionAlertService.shared.isChimeEnabled = completionChimeEnabled }
+    }
+    var completionVoiceEnabled: Bool = BenchCompletionAlertService.shared.isVoiceEnabled {
+        didSet { BenchCompletionAlertService.shared.isVoiceEnabled = completionVoiceEnabled }
+    }
+    var isBarcodeScannerPresented: Bool = false
+    var lastScannedBarcodeSerial: String? = nil
+
     // Coalescing & internal sequencing state (non-UI)
     @ObservationIgnored private var pendingDiskRefresh = false
     @ObservationIgnored private var hotPlugTask: Task<Void, Never>?
@@ -144,6 +159,7 @@ final class AppController {
     let internetRecoveryRescue = InternetRecoveryRescueController()
     var rescuePreselectedDiskID: String?
     var rescuePreselectedModelID: String?
+    var preferredTDMOverrideImageID: String?
     var activeRestoreImageByJobID: [UUID: String] = [:]
 
     // Services
@@ -219,8 +235,24 @@ final class AppController {
         self.appleSilicon.operatorUsernameProvider = { [weak self] in
             self?.auth.currentUsername ?? ""
         }
+        self.appleSilicon.onDeviceCompleted = { [weak self] deviceLabel, modeLabel, detail, succeeded in
+            self?.recordCompletedDevice(
+                deviceLabel: deviceLabel,
+                modeLabel: modeLabel,
+                detail: detail,
+                succeeded: succeeded
+            )
+        }
         self.intelT2DFU.operatorUsernameProvider = { [weak self] in
             self?.auth.currentUsername ?? ""
+        }
+        self.intelT2DFU.onDeviceCompleted = { [weak self] deviceLabel, modeLabel, detail, succeeded in
+            self?.recordCompletedDevice(
+                deviceLabel: deviceLabel,
+                modeLabel: modeLabel,
+                detail: detail,
+                succeeded: succeeded
+            )
         }
 
         if !isRunningUnitTests {
@@ -237,7 +269,9 @@ final class AppController {
         }
         if !auth.isAdmin {
             dryRunMode = false
-            appleSilicon.selectedTab = .dfuRestore
+            if appleSilicon.selectedTab == .noDFUHostCache {
+                appleSilicon.selectedTab = .dfuRestore
+            }
             showExternalPickerSheet = false
             showDeploySyncSheet = false
             showMasterDriveBuilderSheet = false
@@ -248,6 +282,7 @@ final class AppController {
     /// Signs out the current user and returns to the Login Gate without cancelling any running restores/backups.
     func logoutCurrentUser() {
         auth.logout()
+        preferredTDMOverrideImageID = nil
         showExternalPickerSheet = false
         showDeploySyncSheet = false
         showMasterDriveBuilderSheet = false
@@ -486,9 +521,86 @@ final class AppController {
 
     func refreshPermissions() async {
         managedPermissions = await permissionService.evaluateAllPermissions(activeDrivePath: activeDrivePath)
-        isZeroPromptAccessActive = await Task.detached(priority: .utility) {
-            ZeroPromptAuthService.isActive()
+        let (zpActive, signingStatus) = await Task.detached(priority: .utility) {
+            (ZeroPromptAuthService.isActive(), BenchCodeSigningService.evaluateStatus())
         }.value
+        isZeroPromptAccessActive = zpActive
+        benchSigningStatus = signingStatus
+        if managedPermissions.first(where: { $0.id == .fullDiskAccess })?.state == .granted {
+            isWaitingForFDAGrant = false
+        }
+    }
+
+    func configurePermanentFullDiskAccess() async {
+        guard !isConfiguringPermanentFDA else { return }
+        guard !hasAnyActiveOperation else {
+            permissionStatusMessage = "Wait for active imaging, DFU, Rescue, or Sync operations to complete before re-signing the app."
+            return
+        }
+        isConfiguringPermanentFDA = true
+        defer { isConfiguringPermanentFDA = false }
+
+        let result = await permissionService.configurePermanentFullDiskAccess()
+        permissionStatusMessage = result.message
+        await refreshPermissions()
+
+        guard result.success else { return }
+
+        if result.requiresRelaunch {
+            fdaNeedsRelaunchAfterSigning = true
+        }
+
+        let currentlyGranted = managedPermissions.first(where: { $0.id == .fullDiskAccess })?.state == .granted
+        if !currentlyGranted && !result.directTCCGrantApplied {
+            isWaitingForFDAGrant = true
+            openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+            revealAppInFinder()
+        }
+    }
+
+    func relaunchApplication() {
+        guard !hasAnyActiveOperation else {
+            permissionStatusMessage = "Wait for active operations to complete before relaunching."
+            return
+        }
+        let bundlePath = Bundle.main.bundleURL.standardizedFileURL.path
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let qBundle = CommandExecutionService.shellQuote(bundlePath)
+        let relaunchCmd = "while /bin/kill -0 \(pid) 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \(qBundle)"
+        let launcher = Process()
+        launcher.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        launcher.arguments = ["-f", "-c", "/usr/bin/nohup /bin/zsh -f -c \(CommandExecutionService.shellQuote(relaunchCmd)) >/dev/null 2>&1 &"]
+        launcher.standardInput = FileHandle.nullDevice
+        launcher.standardOutput = FileHandle.nullDevice
+        launcher.standardError = FileHandle.nullDevice
+        do {
+            try launcher.run()
+            NSApplication.shared.terminate(nil)
+        } catch {
+            permissionStatusMessage = "Could not relaunch automatically: \(error.localizedDescription). Please quit (⌘Q) and reopen manually."
+        }
+    }
+
+    func exportFDAMobileConfig() {
+        let req = benchSigningStatus?.effectivePPPCRequirement ?? BenchCodeSigningService.fallbackCommonNameRequirement
+        let xml = BenchCodeSigningService.generatePPPCMobileConfig(designatedRequirement: req)
+
+        let panel = NSSavePanel()
+        panel.title = "Export MDM Full Disk Access Profile (.mobileconfig)"
+        panel.nameFieldStringValue = "Yes-Restore-and-Backup-FullDiskAccess.mobileconfig"
+        if let profileType = UTType(filenameExtension: "mobileconfig") {
+            panel.allowedContentTypes = [profileType]
+        }
+        panel.canCreateDirectories = true
+
+        guard panel.runModal() == .OK, let destURL = panel.url else { return }
+        do {
+            try xml.write(to: destURL, atomically: true, encoding: .utf8)
+            permissionStatusMessage = "Exported MDM PPPC profile to '\(destURL.lastPathComponent)'. Deploy via Jamf, Kandji, Mosyle, or Apple Business Manager for zero-touch fleet FDA."
+            NSWorkspace.shared.activateFileViewerSelecting([destURL])
+        } catch {
+            permissionStatusMessage = "Failed to export .mobileconfig profile: \(error.localizedDescription)"
+        }
     }
 
     func enableZeroPromptAccess() async {
@@ -732,6 +844,10 @@ final class AppController {
             catalog: intelModels,
             overrides: modelOverrides
         )
+        if let preferredID = preferredTDMOverrideImageID,
+           !images.contains(where: { $0.id == preferredID }) {
+            preferredTDMOverrideImageID = nil
+        }
         storageBreakdown = await libraryService.analyzeDriveStorage(
             inDrive: activeDrivePath,
             images: images
@@ -1320,7 +1436,8 @@ final class AppController {
                     category: .tdmRestore,
                     resourceKey: disk.id,
                     targetDiskID: disk.id,
-                    activeImageFileName: resolvedImg?.fileName
+                    activeImageFileName: resolvedImg?.fileName,
+                    estimatedTotalBytes: resolvedImg?.sizeBytes ?? 0
                 )
             )
         }
@@ -1451,7 +1568,8 @@ final class AppController {
                     arguments: args,
                     category: .backup,
                     resourceKey: vol.id,
-                    targetDiskID: parentDiskID
+                    targetDiskID: parentDiskID,
+                    estimatedTotalBytes: vol.usedBytes
                 )
             )
         }
@@ -2019,6 +2137,76 @@ final class AppController {
         NSWorkspace.shared.open(destDir)
     }
 
+    func printThermalQCLabel(for entry: AuditLogEntry) {
+        if QCLabelGenerator.printThermalLabel(for: entry) {
+            statusBanner = "Opened Print dialog for 2.25\" × 1.25\" thermal QC QR label (\(entry.serial))."
+        } else {
+            statusBanner = "Unable to prepare thermal QC label for printing."
+        }
+    }
+
+    func exportThermalQCLabelPDF(for entry: AuditLogEntry) {
+        guard let pdfData = QCLabelGenerator.generateThermalLabelPDFData(for: entry) else {
+            statusBanner = "Unable to generate thermal QC QR sticker PDF."
+            return
+        }
+        let safeSerial = Self.sanitizeFileName(entry.serial, fallback: "UNKNOWN")
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "QC_Label_\(safeSerial).pdf"
+        panel.allowedContentTypes = [.pdf]
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+
+        do {
+            try pdfData.write(to: dest, options: .atomic)
+            statusBanner = "Saved thermal QC QR sticker PDF to \(dest.lastPathComponent)."
+            NSWorkspace.shared.activateFileViewerSelecting([dest])
+        } catch {
+            statusBanner = "Failed to save thermal QC sticker PDF: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Multi-Mac Completion Ready-to-Unplug Banner & Barcode Scanner
+
+    func recordCompletedDevice(
+        deviceLabel: String,
+        modeLabel: String,
+        detail: String,
+        succeeded: Bool
+    ) {
+        let item = CompletedDeviceBannerItem(
+            deviceLabel: deviceLabel,
+            modeLabel: modeLabel,
+            detail: detail,
+            succeeded: succeeded
+        )
+        completedReadyToUnplug.insert(item, at: 0)
+        if completedReadyToUnplug.count > 12 {
+            completedReadyToUnplug = Array(completedReadyToUnplug.prefix(12))
+        }
+        BenchCompletionAlertService.shared.announceCompletion(
+            deviceLabel: deviceLabel,
+            modeLabel: modeLabel,
+            succeeded: succeeded
+        )
+    }
+
+    func dismissCompletedDevice(id: UUID) {
+        completedReadyToUnplug.removeAll { $0.id == id }
+    }
+
+    func clearAllCompletedDevices() {
+        completedReadyToUnplug.removeAll()
+    }
+
+    @discardableResult
+    func applyScannedSerial(_ raw: String) -> String {
+        let normalized = SerialBarcodeNormalizer.normalize(raw)
+        guard !normalized.isEmpty else { return "" }
+        lastScannedBarcodeSerial = normalized
+        statusBanner = "Scanned Serial: \(normalized) — applied to active view."
+        return normalized
+    }
+
     // MARK: - Internal Engine Execution (Single & Single-Prompt Parallel Batch)
 
     private struct BatchJobRequest {
@@ -2028,6 +2216,7 @@ final class AppController {
         let resourceKey: String?
         let targetDiskID: String?
         var activeImageFileName: String? = nil
+        var estimatedTotalBytes: Int64 = 0
     }
 
     private func effectiveEngineArguments(_ arguments: [String]) -> [String] {
@@ -2057,7 +2246,8 @@ final class AppController {
                 resourceKey: only.resourceKey,
                 targetDiskID: only.targetDiskID,
                 allowConcurrent: true,
-                activeImageFileName: only.activeImageFileName
+                activeImageFileName: only.activeImageFileName,
+                estimatedTotalBytes: only.estimatedTotalBytes
             )
             return
         }
@@ -2084,7 +2274,8 @@ final class AppController {
                 startedAt: now,
                 completedAt: nil,
                 consoleLines: [startHeader],
-                savedLogURL: nil
+                savedLogURL: nil,
+                estimatedTotalBytes: item.estimatedTotalBytes
             )
             jobs.append(job)
             if let imgName = item.activeImageFileName {
@@ -2148,7 +2339,8 @@ final class AppController {
         resourceKey: String?,
         targetDiskID: String?,
         allowConcurrent: Bool,
-        activeImageFileName: String? = nil
+        activeImageFileName: String? = nil,
+        estimatedTotalBytes: Int64 = 0
     ) async {
         if !allowConcurrent && hasRunningJob { return }
 
@@ -2171,7 +2363,8 @@ final class AppController {
             startedAt: Date(),
             completedAt: nil,
             consoleLines: [startHeader],
-            savedLogURL: nil
+            savedLogURL: nil,
+            estimatedTotalBytes: estimatedTotalBytes
         )
         jobs.append(job)
         if let activeImageFileName {
@@ -2223,12 +2416,15 @@ final class AppController {
 
         var finalLines: [String] = []
         var jobTitle = "Job"
+        var completionBannerPayload: (deviceLabel: String, modeLabel: String, detail: String, succeeded: Bool)?
         let wasCancelledByUser = cancellingJobIDs.remove(jobID) != nil
         activeRestoreImageByJobID.removeValue(forKey: jobID)
 
         if let idx = jobs.firstIndex(where: { $0.id == jobID }) {
             guard jobs[idx].isRunning else { return }
             jobTitle = jobs[idx].title
+            let category = jobs[idx].category
+            let isDryRun = jobs[idx].isDryRun
             jobs[idx].isRunning = false
             jobs[idx].completedAt = Date()
             if wasCancelledByUser {
@@ -2243,16 +2439,41 @@ final class AppController {
                     jobs[idx].lastResultMessage = "\(jobTitle) completed successfully."
                 }
                 auditSyncService.postNotification(title: AppMetadata.appName, body: "\(jobTitle) completed successfully.")
+                if !isDryRun && (category == .tdmRestore || category == .backup) {
+                    completionBannerPayload = (
+                        deviceLabel: jobTitle,
+                        modeLabel: category == .tdmRestore ? "Intel TDM" : "ASR Backup",
+                        detail: jobs[idx].lastResultMessage ?? "Completed successfully.",
+                        succeeded: true
+                    )
+                }
             } else {
                 jobs[idx].didFail = true
                 if jobs[idx].lastResultMessage == nil {
                     jobs[idx].lastResultMessage = "\(jobTitle) failed (exit code \(exitCode))."
                 }
                 auditSyncService.postNotification(title: AppMetadata.appName, body: "\(jobTitle) failed (exit code \(exitCode)).")
+                if !isDryRun && (category == .tdmRestore || category == .backup) {
+                    completionBannerPayload = (
+                        deviceLabel: jobTitle,
+                        modeLabel: category == .tdmRestore ? "Intel TDM" : "ASR Backup",
+                        detail: jobs[idx].lastResultMessage ?? "Failed (exit code \(exitCode)).",
+                        succeeded: false
+                    )
+                }
             }
             finalLines = jobs[idx].consoleLines.map(\.text)
         }
         syncSelectedJobMirror()
+
+        if let payload = completionBannerPayload {
+            recordCompletedDevice(
+                deviceLabel: payload.deviceLabel,
+                modeLabel: payload.modeLabel,
+                detail: payload.detail,
+                succeeded: payload.succeeded
+            )
+        }
 
         if !finalLines.isEmpty {
             let savedURL = await auditSyncService.saveJobLog(
@@ -2281,6 +2502,17 @@ final class AppController {
                 jobs[idx].progress = pct
             }
             if !msg.isEmpty { jobs[idx].currentStep = msg }
+            if jobs[idx].isRunning, jobs[idx].estimatedTotalBytes > 0 {
+                let effectivePct = min(max(jobs[idx].progress, 0.0), 1.0)
+                let elapsed = Date().timeIntervalSince(jobs[idx].startedAt)
+                if effectivePct >= 0.03, elapsed >= 2.0 {
+                    let transferredMB = (Double(jobs[idx].estimatedTotalBytes) * effectivePct) / 1_048_576.0
+                    let mbps = transferredMB / elapsed
+                    if mbps >= 0.2, mbps <= 8000.0 {
+                        jobs[idx].throughputMBps = mbps
+                    }
+                }
+            }
         case .info(let msg):
             appendConsoleLine("[INFO] \(msg)", toJobIndex: idx)
         case .warning(let msg):

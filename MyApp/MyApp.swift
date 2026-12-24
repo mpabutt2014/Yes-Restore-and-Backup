@@ -105,6 +105,12 @@ struct YesRestoreBackupApp: App {
                     .keyboardShortcut("4", modifiers: .command)
                     .disabled(!controller.auth.canAccess(.appleSilicon))
 
+                if !controller.auth.isAdmin {
+                    Button("Restore Images") { navigate(.restoreImages) }
+                        .keyboardShortcut("5", modifiers: .command)
+                        .disabled(!controller.auth.canAccess(.restoreImages))
+                }
+
                 if controller.auth.isAdmin {
                     Divider()
                     Button("Backup & Images") { navigate(.backupAndImages) }
@@ -116,6 +122,15 @@ struct YesRestoreBackupApp: App {
                     Button("User Management") { navigate(.userManagement) }
                         .keyboardShortcut("8", modifiers: .command)
                 }
+
+                Divider()
+
+                Button("Scan Serial Barcode…") {
+                    guard controller.auth.isAuthenticated else { return }
+                    controller.isBarcodeScannerPresented = true
+                }
+                .keyboardShortcut("b", modifiers: .command)
+                .disabled(!controller.auth.isAuthenticated)
 
                 Divider()
 

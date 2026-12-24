@@ -39,7 +39,7 @@ nonisolated enum AppUserRole: String, Codable, CaseIterable, Identifiable, Senda
         case .admin:
             return AppSection.allCases
         case .standard:
-            return [.dashboard, .tdmRestore, .intelT2DFU, .appleSilicon]
+            return [.dashboard, .tdmRestore, .intelT2DFU, .appleSilicon, .restoreImages]
         }
     }
 
@@ -47,6 +47,11 @@ nonisolated enum AppUserRole: String, Codable, CaseIterable, Identifiable, Senda
     var canManageUsers: Bool { self == .admin }
     var canRunBackup: Bool { self == .admin }
     var canUseAdvancedControls: Bool { self == .admin }
+    var canSelectRestoreImages: Bool { true }
+    var canRunClearData: Bool { true }
+    var canUseInternetRecoveryRescue: Bool { true }
+    var canModifyImageLibrary: Bool { self == .admin }
+    var canUseHostContentCache: Bool { self == .admin }
 }
 
 nonisolated struct AppUserAccount: Codable, Identifiable, Equatable, Sendable {
@@ -78,6 +83,26 @@ nonisolated struct SignedUserStoreEnvelope: Codable, Sendable {
     let hmacHex: String
 }
 
+/// Passphrase-encrypted AES-GCM user roster bundle (`.yesusers`) for cloning technician accounts
+/// securely across multiple workshop bench Macs without sharing per-Mac Keychain HMAC secrets.
+nonisolated struct EncryptedUserRosterEnvelope: Codable, Sendable {
+    let format: String
+    let schemaVersion: Int
+    let saltBase64: String
+    let iterations: Int
+    let combinedCiphertextBase64: String
+    let exportedAt: Date
+    let exportedByUsername: String
+    let userCount: Int
+}
+
+nonisolated struct RosterImportSummary: Equatable, Sendable {
+    let importedCount: Int
+    let updatedCount: Int
+    let skippedCount: Int
+    let totalUsersAfterImport: Int
+}
+
 nonisolated enum AuthLoginOutcome: Equatable, Sendable {
     case authenticated(AppUserAccount)
     case mustChangePassword(AppUserAccount)
@@ -99,6 +124,7 @@ nonisolated enum AppAuthError: LocalizedError, Equatable, Sendable {
     case storeTampered
     case persistenceFailed(String)
     case systemAuthFailed(String)
+    case rosterTransferFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -132,6 +158,8 @@ nonisolated enum AppAuthError: LocalizedError, Equatable, Sendable {
             return "Failed to save user accounts: \(msg)"
         case .systemAuthFailed(let msg):
             return "macOS Administrator verification failed: \(msg)"
+        case .rosterTransferFailed(let msg):
+            return msg
         }
     }
 }

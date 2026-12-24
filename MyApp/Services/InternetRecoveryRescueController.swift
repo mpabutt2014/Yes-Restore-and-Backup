@@ -360,7 +360,8 @@ final class InternetRecoveryRescueController {
             statusDetail = job.currentStep
             if !job.isRunning {
                 if job.didFail && !job.isLikelyPostFlashSuccess {
-                    fail(with: job.resultSummary ?? "Intel T2 DFU operation failed. Inspect the live console below.")
+                    let diagHint = job.diagnosis.map { "\($0.code): \($0.title) — \($0.cause)" }
+                    fail(with: job.resultSummary ?? diagHint ?? "Intel T2 DFU operation failed. Verify USB-C cable connection and retry.")
                     return
                 }
                 break

@@ -640,6 +640,16 @@ nonisolated struct DiskDiscoveryService: Sendable {
                 }
             }
 
+            let resolvedLinkSpeed: USBLinkSpeedInfo? = {
+                if let usbMbps = fingerprint?.usbLinkSpeedMbps {
+                    return USBLinkSpeedInfo.fromMbps(usbMbps)
+                }
+                if let tbGbps = fingerprint?.thunderboltLinkSpeedGbps, tbGbps > 0 {
+                    return USBLinkSpeedInfo.fromMbps(tbGbps * 1000)
+                }
+                return nil
+            }()
+
             results.append(
                 ConnectedDiskInfo(
                     id: wholeID,
@@ -661,7 +671,8 @@ nonisolated struct DiskDiscoveryService: Sendable {
                     hardwareDetectedModelSource: hwModelSource,
                     hardwareDetectedSerialHint: hwSerialHint,
                     hardwareFingerprint: fingerprint,
-                    hardwareCandidateResolution: candidateResolution
+                    hardwareCandidateResolution: candidateResolution,
+                    usbLinkSpeed: resolvedLinkSpeed
                 )
             )
         }

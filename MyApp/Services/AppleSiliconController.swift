@@ -13,6 +13,7 @@ import Observation
 @MainActor
 final class AppleSiliconController {
     @ObservationIgnored var operatorUsernameProvider: (@MainActor () -> String)?
+    @ObservationIgnored var onDeviceCompleted: (@MainActor (_ deviceLabel: String, _ modeLabel: String, _ detail: String, _ succeeded: Bool) -> Void)?
     var selectedTab: AppleSiliconTab = .dfuRestore
     var models: [AppleSiliconMacModel] = []
     var readiness: AppleSiliconReadinessStatus?
@@ -56,6 +57,8 @@ final class AppleSiliconController {
     var oobeDidFail: Bool = false
     var oobeLastResult: String?
 
+    static let appleLatestIPSWToken = "__APPLE_LATEST__"
+
     var localIPSWs: [IPSWImageInfo] = []
     var isScanningIPSWs: Bool = false
     var officialFeedEntries: [OfficialIPSWFeedEntry] = []
@@ -64,6 +67,22 @@ final class AppleSiliconController {
     var lastFirmwareCheck: FirmwareCheckResult?
     var isCheckingFirmware: Bool = false
     var autoSelectedIPSWID: String?
+    var selectedIPSWID: String = AppleSiliconController.appleLatestIPSWToken
+
+    var selectedLocalIPSW: IPSWImageInfo? {
+        guard selectedIPSWID != Self.appleLatestIPSWToken else { return nil }
+        return localIPSWs.first(where: { $0.id == selectedIPSWID })
+    }
+
+    func syncSelectedIPSWAfterScan() {
+        if selectedIPSWID != Self.appleLatestIPSWToken,
+           !localIPSWs.contains(where: { $0.id == selectedIPSWID }) {
+            selectedIPSWID = autoSelectedIPSWID ?? localIPSWs.first?.id ?? Self.appleLatestIPSWToken
+        } else if selectedIPSWID == Self.appleLatestIPSWToken,
+                  let best = autoSelectedIPSWID ?? localIPSWs.first?.id {
+            selectedIPSWID = best
+        }
+    }
 
     var isDownloadingIPSW: Bool = false
     var ipswDownloadTitle: String = ""
@@ -142,7 +161,10 @@ final class AppleSiliconController {
         self.localIPSWs = ipsws
         if let best = DFUFirmwareEngineService.selectBestLocalIPSW(from: ipsws) {
             self.autoSelectedIPSWID = best.id
+        } else {
+            self.autoSelectedIPSWID = nil
         }
+        syncSelectedIPSWAfterScan()
         self.hostPortInventory = portInv
         self.contentCacheStatus = cacheStatus
         self.contentCachePreflight = await Task.detached(priority: .utility) {
@@ -658,6 +680,7 @@ final class AppleSiliconController {
         } else {
             self.autoSelectedIPSWID = nil
         }
+        syncSelectedIPSWAfterScan()
         self.isScanningIPSWs = false
     }
 
@@ -674,6 +697,7 @@ final class AppleSiliconController {
         self.officialFeedEntries = result.remoteEntries
         self.officialFeedError = result.errorMessage
         self.autoSelectedIPSWID = result.autoSelectedLocalIPSW?.id
+        syncSelectedIPSWAfterScan()
         self.statusMessage = result.statusSummary
         self.isCheckingFirmware = false
     }
@@ -690,6 +714,7 @@ final class AppleSiliconController {
         await downloadOfficialIPSW(entry: latest, toDrive: drivePath)
         if let best = DFUFirmwareEngineService.selectBestLocalIPSW(from: localIPSWs) {
             self.autoSelectedIPSWID = best.id
+            self.selectedIPSWID = best.id
             self.lastFirmwareCheck = FirmwareCheckResult(
                 track: .appleSiliconMacOS,
                 localIPSWs: localIPSWs,
@@ -1031,9 +1056,20 @@ final class AppleSiliconController {
 
         guard !dryRun else { return }
 
+        let succeeded = (exitCode == 0 || diagnosis?.isLikelyPostFlashSuccess == true)
+        let completionLabel = device.displayName
+        let completionMode = "M-Series \(operation.rawValue)"
+        if let onDeviceCompleted = self.onDeviceCompleted {
+            onDeviceCompleted(completionLabel, completionMode, summary, succeeded)
+        } else {
+            BenchCompletionAlertService.shared.announceCompletion(
+                deviceLabel: completionLabel,
+                modeLabel: completionMode,
+                succeeded: succeeded
+            )
+        }
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-            NSSound(named: exitCode == 0 ? "Glass" : "Basso")?.play()
-            let notifTitle = (exitCode == 0)
+            let notifTitle = succeeded
                 ? "M-Series \(operation.rawValue) Complete"
                 : "M-Series \(operation.rawValue) Needs Attention"
             auditService.postNotification(title: notifTitle, body: summary)

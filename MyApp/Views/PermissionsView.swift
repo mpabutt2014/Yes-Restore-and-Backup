@@ -22,10 +22,15 @@ struct PermissionsView: View {
         controller.managedPermissions.first(where: { $0.id == .fullDiskAccess })?.state == .granted
     }
 
+    private var isFDAUpdateProof: Bool {
+        controller.benchSigningStatus?.isFDAUpdateProof ?? false
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 readinessHeaderCard
+                permanentFDACard
                 oneTimeZeroPromptCard
 
                 if let msg = controller.permissionStatusMessage {
@@ -90,6 +95,155 @@ struct PermissionsView: View {
         .task {
             await controller.refreshPermissions()
         }
+        .task(id: controller.isWaitingForFDAGrant) {
+            guard controller.isWaitingForFDAGrant else { return }
+            while !Task.isCancelled && controller.isWaitingForFDAGrant {
+                try? await Task.sleep(for: .seconds(2))
+                if Task.isCancelled { break }
+                await controller.refreshPermissions()
+            }
+        }
+    }
+
+    private var permanentFDACard: some View {
+        let status = controller.benchSigningStatus
+        let fullyLocked = fdaGranted && isFDAUpdateProof
+        let canAutoFix = (status?.isRunningFromAppBundle ?? true) && !(status?.isBundleOnReadOnlyVolume ?? false)
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    Image(systemName: fullyLocked ? "checkmark.shield.fill" : "lock.shield.fill")
+                        .font(.title)
+                        .foregroundStyle(fullyLocked ? .green : (isFDAUpdateProof ? .blue : .orange))
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text("Permanent Full Disk Access (Update-Proof)")
+                                .font(.headline)
+                            StatusPill(
+                                text: isFDAUpdateProof ? "BENCH SIGNER ACTIVE" : "AD-HOC (RESETS ON UPDATE)",
+                                color: isFDAUpdateProof ? .green : .orange
+                            )
+                        }
+                        Text(permanentFDASubtitle(status: status))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    HStack(spacing: 8) {
+                        if controller.fdaNeedsRelaunchAfterSigning {
+                            Button {
+                                controller.relaunchApplication()
+                            } label: {
+                                Label("Relaunch App Now", systemImage: "arrow.triangle.2.circlepath")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.green)
+                            .controlSize(.regular)
+                            .disabled(controller.hasAnyActiveOperation)
+                        }
+
+                        if !fullyLocked {
+                            Button {
+                                Task { await controller.configurePermanentFullDiskAccess() }
+                            } label: {
+                                if controller.isConfiguringPermanentFDA {
+                                    HStack(spacing: 6) {
+                                        ProgressView().controlSize(.small)
+                                        Text("Configuring…")
+                                    }
+                                } else {
+                                    Label(
+                                        isFDAUpdateProof ? "Reset Stale Entry & Open Settings" : "Auto-Fix & Lock Across Updates",
+                                        systemImage: "wand.and.stars"
+                                    )
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular)
+                            .disabled(controller.isConfiguringPermanentFDA || controller.hasAnyActiveOperation || !canAutoFix)
+                            .help(canAutoFix ? "Uses your Mac admin password once to install a free Local Bench Signer, clear old broken FDA entries, and preserve FDA across all future updates." : "Copy Yes Restore & Backup.app to /Applications first.")
+                        } else {
+                            Button {
+                                Task { await controller.configurePermanentFullDiskAccess() }
+                            } label: {
+                                Label(controller.isConfiguringPermanentFDA ? "Re-Signing…" : "Repair / Re-Sign", systemImage: "arrow.clockwise")
+                            }
+                            .controlSize(.small)
+                            .disabled(controller.isConfiguringPermanentFDA || controller.hasAnyActiveOperation || !canAutoFix)
+                        }
+                    }
+                }
+
+                if controller.isWaitingForFDAGrant {
+                    HStack(alignment: .center, spacing: 10) {
+                        ProgressView()
+                            .controlSize(.small)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Waiting for macOS Full Disk Access (checking live every 2s)…")
+                                .font(.caption.bold())
+                            Text("Step 1 done: Local Bench Signer active & old stale entry removed. Now drag 'Yes Restore & Backup.app' (revealed in Finder) into Full Disk Access, toggle ON, and click Quit & Reopen.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Open Settings") {
+                            controller.openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                        }
+                        .controlSize(.small)
+                        Button("Reveal App") {
+                            controller.revealAppInFinder()
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(10)
+                    .background(Color.blue.opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                }
+
+                Divider()
+
+                HStack(spacing: 12) {
+                    if let sha1 = status?.benchCertificateSHA1 {
+                        Label("Local Bench Cert Installed • SHA-1: \(sha1.prefix(12))… (Auto-Re-Signs Future Updates)", systemImage: "signature")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Label("Free Local Bench Signer (No Apple Developer ID required — stored in System.keychain)", systemImage: "signature")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        controller.exportFDAMobileConfig()
+                    } label: {
+                        Label("Export MDM (.mobileconfig)", systemImage: "square.and.arrow.up")
+                    }
+                    .controlSize(.small)
+                    .help("Export a Privacy Preferences Policy Control (.mobileconfig) profile for Jamf, Kandji, Mosyle, or Apple Business Manager.")
+                }
+            }
+            .padding(8)
+        }
+    }
+
+    private func permanentFDASubtitle(status: BenchSigningStatus?) -> String {
+        if let status, status.isBundleOnReadOnlyVolume {
+            return "App is running from a read-only DMG. Drag Yes Restore & Backup.app into /Applications first, then reopen it to lock Full Disk Access."
+        }
+        if fdaGranted && isFDAUpdateProof {
+            return "Full Disk Access is active and locked to your Local Bench Signer. Every future in-app update will auto-resign and preserve FDA with zero manual steps."
+        }
+        if fdaGranted && !isFDAUpdateProof {
+            return "Full Disk Access is currently granted to a temporary ad-hoc build and will break on the next update. Click 'Auto-Fix & Lock Across Updates' once to make it permanent."
+        }
+        if isFDAUpdateProof {
+            return "Local Bench Signer is active on this app. Enable Full Disk Access in System Settings one last time and every future update will keep it automatically."
+        }
+        return "Enter your Mac admin password once to create a free Local Bench Signer, wipe broken stale FDA entries automatically, and prevent future updates from breaking Full Disk Access."
     }
 
     private var readinessHeaderCard: some View {
@@ -180,11 +334,11 @@ struct PermissionsView: View {
                     setupStepBadge(
                         step: "1",
                         title: "Full Disk Access",
-                        done: fdaGranted,
-                        actionTitle: fdaGranted ? nil : "Open Settings",
-                        doneLabel: "Granted"
+                        done: fdaGranted && isFDAUpdateProof,
+                        actionTitle: (fdaGranted && isFDAUpdateProof) ? nil : (fdaGranted ? "Lock Updates" : "Auto-Fix & Lock"),
+                        doneLabel: "Granted (Permanent)"
                     ) {
-                        controller.openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                        Task { await controller.configurePermanentFullDiskAccess() }
                     }
 
                     setupStepBadge(
@@ -284,6 +438,15 @@ struct PermissionsView: View {
             Spacer()
 
             VStack(alignment: .trailing, spacing: 6) {
+                if item.id == .fullDiskAccess && item.canAutoFix {
+                    Button(controller.isConfiguringPermanentFDA ? "Configuring…" : (fdaGranted ? "Lock Updates" : "Auto-Fix & Lock")) {
+                        Task { await controller.configurePermanentFullDiskAccess() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(controller.isConfiguringPermanentFDA || controller.hasAnyActiveOperation)
+                }
+
                 if item.id == .notifications && item.canRequestDirectly {
                     Button(controller.isRequestingNotifications ? "Requesting…" : "Request") {
                         Task { await controller.requestNotificationPermission() }
@@ -345,8 +508,9 @@ struct PermissionsView: View {
         GroupBox {
             DisclosureGroup(isExpanded: $showBenchChecklist) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("• Full Disk Access: Click 'Open Settings', drag 'Yes Restore & Backup.app' into Full Disk Access, and toggle ON (one time only).")
-                    Text("• Zero-Prompt Root Runner: Installed at /Library/PrivilegedHelperTools/com.muzammal.yes-restore-backup.runner with a visudo-validated rule — revoke anytime in 1 click.")
+                    Text("• Permanent Full Disk Access (Local Bench Signer): Clicking 'Auto-Fix & Lock Across Updates' uses your Mac admin password once to create a free code-signing certificate in System.keychain, sign this app with a stable identity, and automatically wipe stale FDA entries. Every future in-app update auto-resigns with the same certificate so Full Disk Access never breaks again.")
+                    Text("• Zero-Prompt Root Runner: Installed at /Library/PrivilegedHelperTools/com.muzammal.yes-restore-backup.runner with a visudo-validated rule — runs restores, backups, and update re-signing silently with zero password prompts (revoke anytime in 1 click).")
+                    Text("• Fleet MDM Profile (.mobileconfig): Workshops using Jamf, Kandji, Mosyle, or Apple Business Manager can click 'Export MDM (.mobileconfig)' to deploy zero-touch Full Disk Access across supervised Macs.")
                     Text("• Apple Silicon Host USB Accessories: In Privacy & Security → 'Allow accessories to connect', choose 'Always' so plugging in target Macs never pauses on an approval prompt.")
                 }
                 .font(.caption)

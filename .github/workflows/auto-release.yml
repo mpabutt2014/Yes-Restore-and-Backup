@@ -7,9 +7,23 @@ on:
   workflow_dispatch:
     inputs:
       version_override:
-        description: "Optional explicit version (e.g. 2.3.0). Leave empty to auto-increment patch."
+        description: "Optional explicit version (e.g. 2.9.0). Leave empty to auto-increment patch."
         required: false
         default: ""
+      runner:
+        description: "macOS runner pool (switch to macos-15-intel if Apple Silicon hosted runners are congested)"
+        type: choice
+        required: false
+        default: "macos-15"
+        options:
+          - macos-15
+          - macos-15-intel
+          - macos-latest
+      run_tests:
+        description: "Run automated Xcode unit test suite before publishing release"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write
@@ -21,8 +35,8 @@ concurrency:
 jobs:
   build-and-release:
     name: Build Universal macOS App & Publish Latest Release
-    runs-on: macos-15
-    timeout-minutes: 25
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -55,6 +69,22 @@ jobs:
             exit 1
           fi
 
+      - name: Run automated unit test suite (CI Quality Gate)
+        if: ${{ inputs.run_tests != false }}
+        run: |
+          set -euo pipefail
+          if [[ -d "Yes Restore & Backup.xcodeproj" ]]; then
+            xcodebuild test \
+              -project "Yes Restore & Backup.xcodeproj" \
+              -scheme "Yes Restore & Backup" \
+              -destination "platform=macOS" \
+              CODE_SIGN_IDENTITY="-" \
+              CODE_SIGNING_REQUIRED=NO \
+              | tee xcodebuild_test.log
+          else
+            echo "No .xcodeproj detected at repo root; skipping xcodebuild test."
+          fi
+
       - name: Compute next semantic version
         id: version
         env:
@@ -63,7 +93,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Read base major.minor.patch from AppModels.swift (e.g., baseVersion = "2.3.0")
+          # Read base major.minor.patch from AppModels.swift (e.g., baseVersion = "2.9.0")
           BASE_FULL=$(grep -E 'static let baseVersion\s*=' MyApp/Models/AppModels.swift | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/' | head -n 1)
           BASE_FULL="${BASE_FULL:-2.3.0}"
           BASE_MAJOR=$(echo "$BASE_FULL" | cut -d. -f1)

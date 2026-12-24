@@ -215,6 +215,33 @@ struct SettingsAndCLIView: View {
 
                 Divider()
 
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("Completion Alerts:")
+                            .frame(width: 160, alignment: .trailing)
+                        Toggle("Audio chime when a Mac finishes (TDM / T2 / M-Series)", isOn: $controller.completionChimeEnabled)
+                        Spacer()
+                    }
+                    HStack(spacing: 8) {
+                        Text("")
+                            .frame(width: 160, alignment: .trailing)
+                        Toggle("Spoken voice alert (\"Ready to unplug\") for multi-Mac benches", isOn: $controller.completionVoiceEnabled)
+                        Spacer()
+                        Button {
+                            BenchCompletionAlertService.shared.announceCompletion(
+                                deviceLabel: "Sample MacBook Pro",
+                                modeLabel: "TDM Restore",
+                                succeeded: true
+                            )
+                        } label: {
+                            Label("Test Alert", systemImage: "speaker.wave.2")
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                Divider()
+
                 HStack(spacing: 10) {
                     Toggle("Dry-Run Safe Simulation Mode (simulates destructive commands without altering disks)", isOn: $controller.dryRunMode)
                     Spacer()

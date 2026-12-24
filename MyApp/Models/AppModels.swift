@@ -6,11 +6,12 @@
 //
 
 import Foundation
+import os
 
 nonisolated enum AppMetadata {
     static let appName = "Yes Restore & Backup"
     static let author = "Muhammad Muzammal Ashraf"
-    static let baseVersion = "2.8.0"
+    static let baseVersion = "2.9.0"
     static var version: String {
         if let bundleVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !bundleVer.isEmpty,
@@ -28,6 +29,7 @@ nonisolated enum AppSection: String, CaseIterable, Identifiable, Sendable {
     case tdmRestore = "Intel TDM Restore"
     case intelT2DFU = "Intel T2 DFU"
     case appleSilicon = "Apple Silicon (M-Series)"
+    case restoreImages = "Restore Images"
     case backupAndImages = "Backup & Images"
     case modelRules = "Model Rules"
     case auditHistory = "Audit History"
@@ -44,6 +46,7 @@ nonisolated enum AppSection: String, CaseIterable, Identifiable, Sendable {
         case .tdmRestore: return "bolt.horizontal.circle"
         case .intelT2DFU: return "cpu.fill"
         case .appleSilicon: return "cpu"
+        case .restoreImages: return "opticaldiscdrive.fill"
         case .backupAndImages: return "externaldrive.badge.plus"
         case .modelRules: return "laptopcomputer"
         case .auditHistory: return "list.bullet.clipboard"
@@ -358,6 +361,7 @@ nonisolated struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
     let hardwareDetectedSerialHint: String?
     let hardwareFingerprint: TDMHardwareFingerprint?
     let hardwareCandidateResolution: TDMHardwareCandidateResolution?
+    let usbLinkSpeed: USBLinkSpeedInfo?
 
     init(
         id: String,
@@ -379,7 +383,8 @@ nonisolated struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
         hardwareDetectedModelSource: String? = nil,
         hardwareDetectedSerialHint: String? = nil,
         hardwareFingerprint: TDMHardwareFingerprint? = nil,
-        hardwareCandidateResolution: TDMHardwareCandidateResolution? = nil
+        hardwareCandidateResolution: TDMHardwareCandidateResolution? = nil,
+        usbLinkSpeed: USBLinkSpeedInfo? = nil
     ) {
         self.id = id
         self.deviceIdentifier = deviceIdentifier
@@ -401,6 +406,7 @@ nonisolated struct ConnectedDiskInfo: Identifiable, Hashable, Sendable {
         self.hardwareDetectedSerialHint = hardwareDetectedSerialHint
         self.hardwareFingerprint = hardwareFingerprint
         self.hardwareCandidateResolution = hardwareCandidateResolution
+        self.usbLinkSpeed = usbLinkSpeed
     }
 
     var formattedSize: String {
@@ -745,6 +751,46 @@ nonisolated struct AuditSummaryStats: Sendable {
     }
 }
 
+nonisolated struct AuditOperatorStats: Identifiable, Hashable, Sendable {
+    var id: String { operatorName }
+    let operatorName: String
+    let totalCount: Int
+    let todayCount: Int
+    let successCount: Int
+    let passRatePercent: Double
+}
+
+private nonisolated enum AuditDateParser {
+    private final class Formatters: @unchecked Sendable {
+        let isoFrac: ISO8601DateFormatter
+        let iso: ISO8601DateFormatter
+        let posix: DateFormatter
+
+        init() {
+            isoFrac = ISO8601DateFormatter()
+            isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+            iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime]
+
+            posix = DateFormatter()
+            posix.locale = Locale(identifier: "en_US_POSIX")
+            posix.timeZone = TimeZone(secondsFromGMT: 0)
+            posix.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        }
+    }
+
+    private static let lock = OSAllocatedUnfairLock(initialState: Formatters())
+
+    static func parse(_ timestamp: String) -> Date? {
+        lock.withLock { fmt in
+            if let d = fmt.isoFrac.date(from: timestamp) { return d }
+            if let d = fmt.iso.date(from: timestamp) { return d }
+            return fmt.posix.date(from: timestamp)
+        }
+    }
+}
+
 nonisolated struct AuditLogEntry: Identifiable, Hashable, Sendable {
     let id: UUID
     let timestamp: String
@@ -774,19 +820,82 @@ nonisolated struct AuditLogEntry: Identifiable, Hashable, Sendable {
     }
 
     var parsedDate: Date? {
-        let isoFrac = ISO8601DateFormatter()
-        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = isoFrac.date(from: timestamp) { return d }
+        AuditDateParser.parse(timestamp)
+    }
 
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime]
-        if let d = iso.date(from: timestamp) { return d }
+    /// Extracts the technician username from `Operator=<username>` stamped in `notes`.
+    var parsedOperator: String? {
+        for segment in notes.components(separatedBy: "|") {
+            let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("Operator=") {
+                let name = String(trimmed.dropFirst("Operator=".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty {
+                    return name
+                }
+            }
+        }
+        return nil
+    }
 
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.timeZone = TimeZone(secondsFromGMT: 0)
-        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        return df.date(from: timestamp)
+    /// Returns `notes` with the `Operator=<username>` metadata segment stripped for clean display.
+    var notesWithoutOperator: String {
+        let kept = notes.components(separatedBy: "|").compactMap { raw -> String? in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("Operator=") else { return nil }
+            return trimmed
+        }
+        return kept.joined(separator: " | ")
+    }
+}
+
+// MARK: - Multi-Mac Completion Ready-to-Unplug Banner & USB Link Telemetry
+
+nonisolated struct CompletedDeviceBannerItem: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let deviceLabel: String
+    let modeLabel: String
+    let detail: String
+    let succeeded: Bool
+    let completedAt: Date
+
+    init(
+        id: UUID = UUID(),
+        deviceLabel: String,
+        modeLabel: String,
+        detail: String,
+        succeeded: Bool,
+        completedAt: Date = Date()
+    ) {
+        self.id = id
+        self.deviceLabel = deviceLabel
+        self.modeLabel = modeLabel
+        self.detail = detail
+        self.succeeded = succeeded
+        self.completedAt = completedAt
+    }
+}
+
+nonisolated struct USBLinkSpeedInfo: Equatable, Hashable, Sendable {
+    let speedMbps: Int
+    let label: String
+    let isSlowUSB2: Bool
+
+    static func fromMbps(_ mbps: Int) -> USBLinkSpeedInfo {
+        switch mbps {
+        case ..<15:
+            return USBLinkSpeedInfo(speedMbps: mbps, label: "USB 1.1 (\(mbps) Mb/s)", isSlowUSB2: true)
+        case 15...480:
+            return USBLinkSpeedInfo(speedMbps: mbps, label: "USB 2.0 (480 Mb/s)", isSlowUSB2: true)
+        case 481...5_000:
+            return USBLinkSpeedInfo(speedMbps: mbps, label: "USB 3.0 (5 Gb/s)", isSlowUSB2: false)
+        case 5_001...10_000:
+            return USBLinkSpeedInfo(speedMbps: mbps, label: "USB 3.2 (10 Gb/s)", isSlowUSB2: false)
+        case 10_001...20_000:
+            return USBLinkSpeedInfo(speedMbps: mbps, label: "USB 3.2x2 (20 Gb/s)", isSlowUSB2: false)
+        default:
+            return USBLinkSpeedInfo(speedMbps: mbps, label: "Thunderbolt / USB4 (\(mbps / 1000) Gb/s)", isSlowUSB2: false)
+        }
     }
 }
 
@@ -824,6 +933,15 @@ nonisolated struct ActiveJobState: Sendable {
     var startedAt: Date?
     var completedAt: Date?
     var savedLogURL: URL?
+    var throughputMBps: Double? = nil
+
+    var formattedThroughput: String? {
+        guard let mbps = throughputMBps, mbps >= 0.5 else { return nil }
+        if mbps >= 1000 {
+            return String(format: "%.2f GB/s", mbps / 1000.0)
+        }
+        return String(format: "%.0f MB/s", mbps)
+    }
 
     nonisolated func formattedElapsed(now: Date = Date()) -> String {
         guard let startedAt else { return "0s" }
@@ -876,6 +994,8 @@ nonisolated struct ParallelJobState: Identifiable, Sendable {
     var completedAt: Date?
     var consoleLines: [ConsoleLine]
     var savedLogURL: URL?
+    var estimatedTotalBytes: Int64 = 0
+    var throughputMBps: Double? = nil
 
     nonisolated func asActiveJobState() -> ActiveJobState {
         ActiveJobState(
@@ -889,7 +1009,8 @@ nonisolated struct ParallelJobState: Identifiable, Sendable {
             didFail: didFail,
             startedAt: startedAt,
             completedAt: completedAt,
-            savedLogURL: savedLogURL
+            savedLogURL: savedLogURL,
+            throughputMBps: throughputMBps
         )
     }
 }

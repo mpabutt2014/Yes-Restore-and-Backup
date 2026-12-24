@@ -345,8 +345,7 @@ struct InternetRecoveryRescueSheet: View {
                     } label: {
                         Label(rescue.isSendingVDM ? "Sending VDM…" : "Retry VDM", systemImage: "bolt.circle")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
                     .disabled(rescue.isSendingVDM)
                 }
 
@@ -355,16 +354,14 @@ struct InternetRecoveryRescueSheet: View {
                 } label: {
                     Label(dfuTimerPhase == nil ? "3s Key Timer" : "Restart Timer", systemImage: "timer")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
 
                 Button {
                     Task { await controller.intelT2DFU.refreshDevicesAndReadiness() }
                 } label: {
                     Label("Rescan USB", systemImage: "arrow.clockwise")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(BenchSecondaryButtonStyle(tint: .blue, compact: true))
 
                 Spacer()
 
@@ -373,8 +370,7 @@ struct InternetRecoveryRescueSheet: View {
                 } label: {
                     Label("2013–2017 Non-T2 — Skip DFU", systemImage: "forward.fill")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
             }
         }
     }
@@ -519,8 +515,7 @@ struct InternetRecoveryRescueSheet: View {
                         } label: {
                             Label(rescue.isSendingVDM ? "Sending Reboot..." : "Send USB-PD Reboot", systemImage: "arrow.clockwise.circle")
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
                         .disabled(rescue.isSendingVDM)
                     }
                     Button {
@@ -528,8 +523,7 @@ struct InternetRecoveryRescueSheet: View {
                     } label: {
                         Label("Refresh Disks Now", systemImage: "arrow.clockwise")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(BenchPrimaryButtonStyle(tint: .blue, compact: true))
                 }
             }
             .padding(14)
@@ -933,8 +927,32 @@ struct InternetRecoveryRescueSheet: View {
                 .tint(.blue)
             }
 
-            if let dfuJob = rescue.activeDFUJob(in: controller), !dfuJob.consoleLines.isEmpty {
-                consolePreviewBox(lines: dfuJob.consoleLines.suffix(60).map(\.text))
+            if let dfuJob = rescue.activeDFUJob(in: controller) {
+                if !controller.auth.isAdmin, let diag = dfuJob.diagnosis {
+                    GroupBox {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "stethoscope")
+                                    .foregroundStyle(.orange)
+                                Text("\(diag.code): \(diag.title)")
+                                    .font(.subheadline.bold())
+                            }
+                            Text(diag.cause)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            ForEach(Array(diag.recommendedSteps.enumerated()), id: \.offset) { idx, step in
+                                Text("\(idx + 1). \(step)")
+                                    .font(.caption)
+                            }
+                        }
+                        .padding(6)
+                    } label: {
+                        Label("DFU Diagnosis & Recovery Steps", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
+                } else if !dfuJob.consoleLines.isEmpty {
+                    consolePreviewBox(lines: dfuJob.consoleLines.suffix(60).map(\.text))
+                }
             } else if let tdmJob = rescue.activeTDMJob(in: controller), !tdmJob.consoleLines.isEmpty {
                 consolePreviewBox(lines: tdmJob.consoleLines.suffix(60).map(\.text))
             }

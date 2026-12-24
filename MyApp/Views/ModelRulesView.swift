@@ -20,25 +20,22 @@ struct ModelRulesView: View {
     @State private var selectedPlatform: ModelRulesPlatformTab = .intel
     @State private var searchText = ""
     @State private var selectedFamily = "All"
-
-    private var intelFamilies: [String] {
-        ["All"] + Array(Set(controller.intelModels.map(\.family))).sorted()
-    }
-
-    private var t2Families: [String] {
-        ["All"] + Array(Set(controller.intelT2DFU.models.map(\.family))).sorted()
-    }
-
-    private var mSeriesFamilies: [String] {
-        ["All"] + Array(Set(controller.appleSilicon.models.map(\.family))).sorted()
-    }
+    @State private var cachedIntelFamilies: [String] = ["All"]
+    @State private var cachedT2Families: [String] = ["All"]
+    @State private var cachedMSeriesFamilies: [String] = ["All"]
 
     private var activeFamilies: [String] {
         switch selectedPlatform {
-        case .intel: return intelFamilies
-        case .intelT2DFU: return t2Families
-        case .appleSilicon: return mSeriesFamilies
+        case .intel: return cachedIntelFamilies
+        case .intelT2DFU: return cachedT2Families
+        case .appleSilicon: return cachedMSeriesFamilies
         }
+    }
+
+    private func rebuildFamilyCaches() {
+        cachedIntelFamilies = ["All"] + Array(Set(controller.intelModels.map(\.family))).sorted()
+        cachedT2Families = ["All"] + Array(Set(controller.intelT2DFU.models.map(\.family))).sorted()
+        cachedMSeriesFamilies = ["All"] + Array(Set(controller.appleSilicon.models.map(\.family))).sorted()
     }
 
     private var filteredIntelModels: [IntelMacModel] {
@@ -174,6 +171,12 @@ struct ModelRulesView: View {
                 }
             }
         }
+        .onAppear {
+            rebuildFamilyCaches()
+        }
+        .onChange(of: controller.intelModels.count) { _, _ in rebuildFamilyCaches() }
+        .onChange(of: controller.intelT2DFU.models.count) { _, _ in rebuildFamilyCaches() }
+        .onChange(of: controller.appleSilicon.models.count) { _, _ in rebuildFamilyCaches() }
         .task {
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                 if controller.appleSilicon.localIPSWs.isEmpty {
