@@ -54,7 +54,7 @@ nonisolated struct PermissionManagerService: Sendable {
             switch zeroPromptStatus {
             case .active:
                 adminState = .granted
-                adminDetail = "One-Time Zero-Prompt Access ACTIVE — backups, TDM restores, EFI repairs, and DFU tools run with ZERO password prompts while preserving Full Disk Access."
+                adminDetail = "One-Time Zero-Prompt Access ACTIVE (v3 runner) — backups, TDM restores, EFI repairs, and DFU tools run with ZERO password prompts while preserving Full Disk Access."
             case .notInstalled:
                 adminState = sudoAvailable ? .notDetermined : .unavailable
                 adminDetail = sudoAvailable
@@ -62,7 +62,9 @@ nonisolated struct PermissionManagerService: Sendable {
                     : "/usr/bin/sudo is unavailable on this system."
             case .misconfigured(let reason):
                 adminState = .actionRequired
-                adminDetail = "\(reason) Click 'Enable One-Time Access' to repair cleanly."
+                adminDetail = ZeroPromptAuthService.isRunnerUpgradeAvailable()
+                    ? reason
+                    : "\(reason) Click 'Enable One-Time Access' to repair cleanly."
             }
             items.append(
                 ManagedPermissionItem(
@@ -213,6 +215,17 @@ nonisolated struct PermissionManagerService: Sendable {
             offerEnableZeroPrompt: false
         ) else {
             return (false, "One-Time Access setup cancelled by user.")
+        }
+        return await ZeroPromptAuthService.install(adminPassword: password)
+    }
+
+    /// Always reinstalls the latest `V3` root-owned Zero-Prompt runner (never early-returns on `isActive()`).
+    nonisolated func upgradeZeroPromptAccess() async -> (success: Bool, message: String) {
+        guard let password = await AdminElevationPrompt.requestValidatedAdminPassword(
+            reason: "Upgrade the Yes Restore & Backup One-Time Zero-Prompt root runner to the latest v3.1 release.",
+            offerEnableZeroPrompt: false
+        ) else {
+            return (false, "Zero-Prompt runner upgrade cancelled by user.")
         }
         return await ZeroPromptAuthService.install(adminPassword: password)
     }

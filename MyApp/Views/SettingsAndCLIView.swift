@@ -8,6 +8,134 @@
 import AppKit
 import SwiftUI
 
+private struct DetectedBenchPort: Identifiable, Equatable {
+    var id: String { locationID }
+    let locationID: String
+    let deviceHints: [String]
+}
+
+private struct BenchPortRowEditor: View {
+    let portKey: String
+    let currentLabel: String
+    let onSave: (String) -> Void
+    let onDelete: () -> Void
+
+    @State private var draftLabel: String = ""
+
+    private var hasUnsavedChange: Bool {
+        draftLabel.trimmingCharacters(in: .whitespacesAndNewlines) != currentLabel
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(portKey)
+                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                .foregroundStyle(.primary)
+                .frame(width: 140, alignment: .leading)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+
+            TextField("Port Label (e.g. Port 1 — Left USB-C)", text: $draftLabel)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    let trimmed = draftLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        onSave(trimmed)
+                    }
+                }
+
+            if hasUnsavedChange {
+                Button("Save") {
+                    onSave(draftLabel.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .disabled(draftLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            Button(role: .destructive) {
+                onDelete()
+            } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.borderless)
+            .help("Remove port label for \(portKey)")
+            .accessibilityLabel("Remove port label for \(portKey)")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color(nsColor: .textBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+        .onAppear {
+            draftLabel = currentLabel
+        }
+        .onChange(of: currentLabel) { _, updated in
+            draftLabel = updated
+        }
+    }
+}
+
+private struct DetectedBenchPortRow: View {
+    let port: DetectedBenchPort
+    let existingLabel: String
+    let onSave: (String) -> Void
+
+    @State private var draftLabel: String = ""
+
+    private var trimmedDraft: String {
+        draftLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(port.locationID)
+                        .font(.system(.caption, design: .monospaced).bold())
+                        .textSelection(.enabled)
+                    if !existingLabel.isEmpty {
+                        StatusPill(text: existingLabel, color: .green, icon: "tag.fill")
+                    }
+                }
+                if !port.deviceHints.isEmpty {
+                    Text("Connected: \(port.deviceHints.prefix(3).joined(separator: " • "))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            .frame(minWidth: 180, alignment: .leading)
+
+            TextField("e.g. Port 1 — Left USB-C", text: $draftLabel)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    if !trimmedDraft.isEmpty {
+                        onSave(trimmedDraft)
+                    }
+                }
+
+            Button(existingLabel.isEmpty ? "Assign" : "Update") {
+                onSave(trimmedDraft)
+            }
+            .controlSize(.small)
+            .buttonStyle(.bordered)
+            .disabled(trimmedDraft.isEmpty || trimmedDraft == existingLabel)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color.accentColor.opacity(0.06))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+        .onAppear {
+            draftLabel = existingLabel
+        }
+        .onChange(of: existingLabel) { _, updated in
+            draftLabel = updated
+        }
+    }
+}
+
 struct SettingsAndCLIView: View {
     @Bindable var controller: AppController
     @State private var cliSearchText: String = ""
@@ -15,12 +143,34 @@ struct SettingsAndCLIView: View {
     @State private var expandedGroups: Set<String> = ["Restore & Boot Repair"]
     @State private var webhookDraft: CompletionWebhookConfig = .default
     @State private var isTestingWebhook: Bool = false
+    @State private var availablePrinters: [String] = []
+    @State private var showOutboxPreview: Bool = false
+
+    // F3 Physical Bench Port Labels state
+    @State private var newPortKey: String = ""
+    @State private var newPortLabel: String = ""
+    @State private var isDetectingPorts: Bool = false
+    @State private var detectedPorts: [DetectedBenchPort] = []
+    @State private var portDetectionMessage: String? = nil
 
     private var hasUnsavedWebhookChanges: Bool {
         var normalizedDraft = webhookDraft
         normalizedDraft.endpointURL = webhookDraft.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
         normalizedDraft.authBearerToken = webhookDraft.authBearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalizedDraft.preferredThermalPrinterName = webhookDraft.preferredThermalPrinterName.trimmingCharacters(in: .whitespacesAndNewlines)
         return normalizedDraft != controller.completionWebhookConfig
+    }
+
+    private var preferredThermalPrinterBinding: Binding<String> {
+        Binding(
+            get: { webhookDraft.preferredThermalPrinterName },
+            set: { newPrinter in
+                webhookDraft.preferredThermalPrinterName = newPrinter
+                var persisted = controller.completionWebhookConfig
+                persisted.preferredThermalPrinterName = newPrinter
+                controller.saveCompletionWebhookConfig(persisted)
+            }
+        )
     }
 
     private var bundledCLIPath: String {
@@ -105,6 +255,7 @@ struct SettingsAndCLIView: View {
                 generalConfigCard
                 if controller.auth.isAdmin {
                     completionWebhookCard
+                    benchPortLabelsCard
                 }
                 cliReferenceCard
                 aboutCard
@@ -114,9 +265,14 @@ struct SettingsAndCLIView: View {
         .navigationTitle("Settings & CLI Reference")
         .onAppear {
             webhookDraft = controller.completionWebhookConfig
+            availablePrinters = QCLabelGenerator.availablePrinterNames()
         }
-        .onChange(of: controller.completionWebhookConfig) { _, updated in
-            webhookDraft = updated
+        .onChange(of: controller.completionWebhookConfig) { oldVal, updated in
+            if webhookDraft == oldVal {
+                webhookDraft = updated
+            } else {
+                webhookDraft.preferredThermalPrinterName = updated.preferredThermalPrinterName
+            }
         }
     }
 
@@ -280,6 +436,8 @@ struct SettingsAndCLIView: View {
         let trimmedURL = webhookDraft.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let isURLInvalid = !trimmedURL.isEmpty && !webhookDraft.hasValidHTTPSURL
         let isArmed = controller.completionWebhookConfig.isEnabled && controller.completionWebhookConfig.hasValidHTTPSURL
+        let selectedPrinter = webhookDraft.preferredThermalPrinterName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pendingCount = controller.pendingWebhookOutbox.count
 
         return GroupBox {
             VStack(alignment: .leading, spacing: 12) {
@@ -288,12 +446,19 @@ struct SettingsAndCLIView: View {
                         .foregroundStyle(isArmed ? .green : .blue)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 8) {
-                            Text("Completion Webhook / ERP / Google Sheets Sync")
+                            Text("Completion Webhook / ERP / Google Sheets Sync & Thermal Labels")
                                 .font(.headline)
                             StatusPill(
                                 text: isArmed ? "ARMED" : (controller.completionWebhookConfig.isEnabled ? "URL REQUIRED" : "DISABLED"),
                                 color: isArmed ? .green : (controller.completionWebhookConfig.isEnabled ? .orange : .secondary)
                             )
+                            if pendingCount > 0 {
+                                StatusPill(
+                                    text: "\(pendingCount) QUEUED",
+                                    color: .orange,
+                                    icon: "tray.full.fill"
+                                )
+                            }
                         }
                         Text("Automatically POST signed JSON completion events (serial, model, OS, duration, operator, and optional Hardware QC) to your ERP, Google Apps Script, Zapier, or workshop server.")
                             .font(.caption)
@@ -353,7 +518,7 @@ struct SettingsAndCLIView: View {
                         .textFieldStyle(.roundedBorder)
                 }
 
-                HStack(spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
                     Text("Payload & Printing:")
                         .frame(width: 160, alignment: .trailing)
                     VStack(alignment: .leading, spacing: 6) {
@@ -362,6 +527,155 @@ struct SettingsAndCLIView: View {
                     }
                     Spacer()
                 }
+
+                // F1: Silent Thermal Printer Picker
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text("Thermal Printer:")
+                            .frame(width: 160, alignment: .trailing)
+                        Picker("Thermal Printer", selection: preferredThermalPrinterBinding) {
+                            Text("None (Show Print Dialog)").tag("")
+                            ForEach(availablePrinters, id: \.self) { printerName in
+                                Text(printerName).tag(printerName)
+                            }
+                            if !selectedPrinter.isEmpty && !availablePrinters.contains(selectedPrinter) {
+                                Text("\(selectedPrinter) (Not Connected)").tag(selectedPrinter)
+                            }
+                        }
+                        .labelsHidden()
+                        .accessibilityLabel("Preferred Thermal Label Printer")
+                        .frame(maxWidth: 320)
+
+                        Button {
+                            availablePrinters = QCLabelGenerator.availablePrinterNames()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Refresh installed macOS printers")
+                        .accessibilityLabel("Refresh installed macOS printers")
+
+                        if !selectedPrinter.isEmpty {
+                            StatusPill(text: "Silent Auto-Print Ready", color: .green, icon: "printer.fill")
+                        }
+                        Spacer()
+                    }
+
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("")
+                            .frame(width: 160, alignment: .trailing)
+                        let needsPrinterWarning = webhookDraft.autoPrintQRStickerOnSuccess && selectedPrinter.isEmpty
+                        Image(systemName: needsPrinterWarning ? "exclamationmark.triangle.fill" : "info.circle")
+                            .font(.caption)
+                            .foregroundStyle(needsPrinterWarning ? .orange : .secondary)
+                        Text(
+                            needsPrinterWarning
+                                ? "Auto-Print QR prints silently ONLY when a thermal printer is selected above — with 'None' selected, auto-print is skipped to prevent modal print dialogs from interrupting the bench."
+                                : "Auto-Print QR prints silently ONLY when a thermal printer is selected here (preventing modal print dialogs from interrupting the bench)."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(needsPrinterWarning ? .orange : .secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                Divider()
+
+                // F4: Resilient Offline Webhook Retry Outbox
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("Offline Retry Outbox:")
+                            .frame(width: 160, alignment: .trailing)
+                        StatusPill(
+                            text: pendingCount == 0
+                                ? "0 Pending"
+                                : "\(pendingCount) Pending Failed Deliver\(pendingCount == 1 ? "y" : "ies")",
+                            color: pendingCount == 0 ? .green : .orange,
+                            icon: pendingCount == 0 ? "checkmark.circle.fill" : "tray.full.fill"
+                        )
+                        Spacer()
+
+                        Button {
+                            Task { await controller.retryPendingWebhooks() }
+                        } label: {
+                            if controller.isRetryingWebhooks {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text("Retrying…")
+                                }
+                            } else {
+                                Label("Retry Pending (\(pendingCount))", systemImage: "arrow.clockwise")
+                            }
+                        }
+                        .controlSize(.small)
+                        .disabled(controller.isRetryingWebhooks || pendingCount == 0)
+                        .help("Re-send all queued failed webhook deliveries from the offline outbox")
+
+                        Button(role: .destructive) {
+                            controller.clearWebhookOutbox()
+                        } label: {
+                            Label("Clear Outbox", systemImage: "trash")
+                        }
+                        .controlSize(.small)
+                        .disabled(controller.isRetryingWebhooks || pendingCount == 0)
+                        .help("Permanently discard all pending failed webhook items")
+                    }
+
+                    if !controller.pendingWebhookOutbox.isEmpty {
+                        HStack(alignment: .top, spacing: 8) {
+                            Text("")
+                                .frame(width: 160, alignment: .trailing)
+                            DisclosureGroup(isExpanded: $showOutboxPreview) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ForEach(Array(controller.pendingWebhookOutbox.suffix(10).reversed())) { item in
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                Text(item.payload.serial.isEmpty ? "Unknown Serial" : item.payload.serial)
+                                                    .font(.system(.caption, design: .monospaced).bold())
+                                                Text("• \(item.payload.modelID)")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                StatusPill(text: item.payload.action.uppercased(), color: .blue)
+                                                Spacer()
+                                                Text("Attempts: \(item.attemptCount)")
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            if !item.lastError.isEmpty {
+                                                Text(item.lastError)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.orange)
+                                                    .lineLimit(2)
+                                            }
+                                            Text(item.endpointURL)
+                                                .font(.system(.caption2, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                        }
+                                        .padding(7)
+                                        .background(Color(nsColor: .textBackgroundColor))
+                                        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                                    }
+                                    if controller.pendingWebhookOutbox.count > 10 {
+                                        Text("Showing 10 most recent of \(controller.pendingWebhookOutbox.count) queued deliveries.")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(.top, 6)
+                            } label: {
+                                Text("Preview Failed Webhook Deliveries (\(controller.pendingWebhookOutbox.count))")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .padding(8)
+                            .background(Color.orange.opacity(0.08))
+                            .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                        }
+                    }
+                }
+
+                Divider()
 
                 HStack(spacing: 8) {
                     Label("Bearer tokens are stored in macOS Keychain (never in UserDefaults or CSV logs). HTTPS (or localhost) is enforced.", systemImage: "lock.shield")
@@ -401,6 +715,179 @@ struct SettingsAndCLIView: View {
                 }
             }
             .padding(8)
+        }
+    }
+
+    // MARK: - F3 Physical Bench Port / Cable Naming
+
+    private var benchPortLabelsCard: some View {
+        let sortedKeys = controller.benchPortLabels.keys.sorted()
+        let trimmedNewKey = newPortKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedNewLabel = newPortLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: "cable.connector")
+                        .foregroundStyle(.blue)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Text("Physical Bench Port & Cable Naming")
+                                .font(.headline)
+                            StatusPill(
+                                text: "\(controller.benchPortLabels.count) Labeled",
+                                color: controller.benchPortLabels.isEmpty ? .secondary : .blue
+                            )
+                        }
+                        Text("Assign human-friendly bench cable names (e.g. \"Port 1 — Left USB-C\") to USB/Thunderbolt location IDs so technicians can instantly identify which physical cable is ready to unplug.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+
+                    Button {
+                        detectConnectedBenchPorts()
+                    } label: {
+                        if isDetectingPorts {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("Detecting…")
+                            }
+                        } else {
+                            Label("Detect Connected Ports", systemImage: "antenna.radiowaves.left.and.right")
+                        }
+                    }
+                    .disabled(isDetectingPorts)
+                    .help("Scan connected USB/Thunderbolt hubs and target Macs for physical port location IDs")
+                }
+
+                if let msg = portDetectionMessage, !msg.isEmpty {
+                    InlineNoticeBar(
+                        icon: detectedPorts.isEmpty ? "info.circle.fill" : "checkmark.circle.fill",
+                        message: msg,
+                        tone: detectedPorts.isEmpty ? .info : .success
+                    ) {
+                        Button {
+                            portDetectionMessage = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Dismiss port detection notice")
+                    }
+                }
+
+                if !detectedPorts.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Detected Connected USB / Thunderbolt Ports (\(detectedPorts.count))")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        ForEach(detectedPorts) { port in
+                            DetectedBenchPortRow(
+                                port: port,
+                                existingLabel: controller.benchPortLabels[port.locationID] ?? ""
+                            ) { label in
+                                controller.setBenchPortLabel(label, forPortKey: port.locationID)
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                // Manual Add Row
+                HStack(spacing: 8) {
+                    TextField("Location ID / Key (e.g. 0x01100000)", text: $newPortKey)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(.callout, design: .monospaced))
+                        .frame(maxWidth: 230)
+                    TextField("Human Label (e.g. Port 1 — Left USB-C)", text: $newPortLabel)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit {
+                            addManualBenchPortLabel()
+                        }
+                    Button {
+                        addManualBenchPortLabel()
+                    } label: {
+                        Label("Add Label", systemImage: "plus.circle")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(trimmedNewKey.isEmpty || trimmedNewLabel.isEmpty)
+                }
+
+                // Saved Mappings List
+                if sortedKeys.isEmpty {
+                    Text("No bench port labels saved yet. Click \"Detect Connected Ports\" with cables plugged in or enter a USB location ID above.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 2)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Saved Bench Port Mappings (\(sortedKeys.count))")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        ForEach(sortedKeys, id: \.self) { key in
+                            BenchPortRowEditor(
+                                portKey: key,
+                                currentLabel: controller.benchPortLabels[key] ?? "",
+                                onSave: { updated in
+                                    controller.setBenchPortLabel(updated, forPortKey: key)
+                                },
+                                onDelete: {
+                                    controller.setBenchPortLabel("", forPortKey: key)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+            .padding(8)
+        }
+    }
+
+    private func addManualBenchPortLabel() {
+        let key = newPortKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = newPortLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, !label.isEmpty else { return }
+        controller.setBenchPortLabel(label, forPortKey: key)
+        newPortKey = ""
+        newPortLabel = ""
+    }
+
+    private func detectConnectedBenchPorts() {
+        guard !isDetectingPorts else { return }
+        isDetectingPorts = true
+        Task {
+            let rawMap = await Task.detached(priority: .userInitiated) {
+                AuditAndSyncService.detectConnectedPortLocationIDs()
+            }.value
+            controller.detectedPortLocationByDeviceKey = rawMap
+
+            var grouped: [String: Set<String>] = [:]
+            for (deviceKey, locID) in rawMap {
+                let trimmedLoc = locID.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedLoc.isEmpty else { continue }
+                grouped[trimmedLoc, default: []].insert(deviceKey)
+            }
+            for t2 in controller.intelT2DFU.devices where !t2.locationID.isEmpty {
+                grouped[t2.locationID, default: []].insert("T2 ECID \(t2.ecid)")
+            }
+            for mDev in controller.appleSilicon.devices where !mDev.locationID.isEmpty {
+                grouped[mDev.locationID, default: []].insert("M-Series ECID \(mDev.ecid)")
+            }
+
+            let sorted = grouped.keys.sorted().map { loc in
+                DetectedBenchPort(
+                    locationID: loc,
+                    deviceHints: grouped[loc, default: []].sorted()
+                )
+            }
+            detectedPorts = sorted
+            portDetectionMessage = sorted.isEmpty
+                ? "No external USB/Thunderbolt ports with active devices detected. Plug in a Mac or USB-C hub and click Detect again."
+                : "Detected \(sorted.count) active USB/Thunderbolt port location(s). Name any cable below."
+            isDetectingPorts = false
         }
     }
 

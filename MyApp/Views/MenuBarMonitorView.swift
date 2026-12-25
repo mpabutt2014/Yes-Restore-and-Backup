@@ -34,12 +34,42 @@ struct MenuBarMonitorView: View {
         controller.internetRecoveryRescue.isActive && controller.auth.canAccess(.tdmRestore)
     }
 
+    private var showMSeriesOOBEInMenuBar: Bool {
+        controller.appleSilicon.isRunningOOBE && controller.auth.canAccess(.appleSilicon)
+    }
+
+    private var showMSeriesIPSWDownloadInMenuBar: Bool {
+        controller.appleSilicon.isDownloadingIPSW && controller.auth.canAccess(.appleSilicon)
+    }
+
+    private var showT2FirmwareDownloadInMenuBar: Bool {
+        controller.intelT2DFU.isDownloadingFirmware && controller.auth.canAccess(.intelT2DFU)
+    }
+
+    private var showContentCacheUpdateInMenuBar: Bool {
+        controller.auth.isAdmin && controller.appleSilicon.isUpdatingContentCache
+    }
+
     private var showSyncInMenuBar: Bool {
         controller.auth.isAdmin && controller.isSyncingImages && controller.syncProgress != nil
     }
 
+    private var visibleCompletedDevices: [CompletedDeviceBannerItem] {
+        if controller.auth.isAdmin {
+            return controller.completedReadyToUnplug
+        }
+        return controller.completedReadyToUnplug.filter { item in
+            let modeLower = item.modeLabel.lowercased()
+            return !modeLower.contains("backup") && !modeLower.contains("asr")
+        }
+    }
+
     private var hasVisibleActiveOperation: Bool {
         showRescueInMenuBar
+            || showMSeriesOOBEInMenuBar
+            || showMSeriesIPSWDownloadInMenuBar
+            || showT2FirmwareDownloadInMenuBar
+            || showContentCacheUpdateInMenuBar
             || !visibleRunningJobs.isEmpty
             || !visibleT2Jobs.isEmpty
             || !visibleMSeriesJobs.isEmpty
@@ -63,7 +93,7 @@ struct MenuBarMonitorView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if controller.isPreventingSleep {
+                if controller.auth.isAuthenticated && controller.isPreventingSleep {
                     StatusPill(text: "Awake", icon: "bolt.shield.fill", tint: .green)
                         .help("Host Mac sleep prevented while operations run")
                 }
@@ -79,13 +109,9 @@ struct MenuBarMonitorView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Sign In Required")
                                 .font(.callout.bold())
-                            Text(
-                                controller.hasAnyActiveOperation
-                                    ? "\(max(1, controller.totalRunningOperationsCount)) background operation(s) running safely."
-                                    : "Sign in to access Mac Restore & Bench controls."
-                            )
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            Text("Sign in to access Mac Restore & Bench controls.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                         }
                     }
                     .padding(8)
@@ -181,13 +207,93 @@ struct MenuBarMonitorView: View {
                                 .buttonStyle(.plain)
                             }
 
+                            if showMSeriesOOBEInMenuBar {
+                                clickableJobCard(
+                                    title: "Apple Silicon OOBE (SSH)",
+                                    step: controller.appleSilicon.oobeCurrentStep.isEmpty
+                                        ? "Cleaning user data over SSH…"
+                                        : controller.appleSilicon.oobeCurrentStep,
+                                    progress: controller.appleSilicon.oobeProgress,
+                                    startedAt: controller.appleSilicon.oobeStartedAt,
+                                    tint: .purple
+                                ) {
+                                    controller.appleSilicon.selectedTab = .oobeDataClear
+                                    openMain(section: .appleSilicon)
+                                }
+                            }
+
+                            if showMSeriesIPSWDownloadInMenuBar {
+                                clickableJobCard(
+                                    title: controller.appleSilicon.ipswDownloadTitle.isEmpty
+                                        ? "M-Series IPSW Download"
+                                        : controller.appleSilicon.ipswDownloadTitle,
+                                    step: controller.appleSilicon.ipswDownloadStep.isEmpty
+                                        ? "Downloading macOS IPSW…"
+                                        : controller.appleSilicon.ipswDownloadStep,
+                                    progress: controller.appleSilicon.ipswDownloadProgress,
+                                    startedAt: controller.appleSilicon.ipswDownloadStartedAt,
+                                    tint: .teal
+                                ) {
+                                    controller.appleSilicon.selectedTab = .dfuRestore
+                                    openMain(section: .appleSilicon)
+                                }
+                            }
+
+                            if showT2FirmwareDownloadInMenuBar {
+                                clickableJobCard(
+                                    title: controller.intelT2DFU.firmwareDownloadTitle.isEmpty
+                                        ? "BridgeOS IPSW Download"
+                                        : controller.intelT2DFU.firmwareDownloadTitle,
+                                    step: controller.intelT2DFU.firmwareDownloadStep.isEmpty
+                                        ? "Downloading BridgeOS firmware…"
+                                        : controller.intelT2DFU.firmwareDownloadStep,
+                                    progress: controller.intelT2DFU.firmwareDownloadProgress,
+                                    startedAt: controller.intelT2DFU.firmwareDownloadStartedAt,
+                                    tint: .orange
+                                ) {
+                                    openMain(section: .intelT2DFU)
+                                }
+                            }
+
+                            if showContentCacheUpdateInMenuBar {
+                                Button {
+                                    controller.appleSilicon.selectedTab = .noDFUHostCache
+                                    openMain(section: .appleSilicon)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        ProgressView().controlSize(.mini)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text("Content Cache Update")
+                                                .font(.caption.bold())
+                                            Text(
+                                                controller.appleSilicon.cacheCurrentStep.isEmpty
+                                                    ? "Updating Apple Content Cache…"
+                                                    : controller.appleSilicon.cacheCurrentStep
+                                            )
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .padding(7)
+                                    .background(Color.blue.opacity(0.10))
+                                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+
                             ForEach(visibleRunningJobs) { job in
                                 runningJobRow(job: job)
                             }
 
                             ForEach(visibleT2Jobs) { job in
+                                let portPrefix = job.portLabel.flatMap { $0.isEmpty ? nil : "\($0) • " } ?? ""
                                 clickableJobCard(
-                                    title: "T2 DFU: \(job.deviceDisplayName)",
+                                    title: "\(portPrefix)T2 DFU: \(job.deviceDisplayName)",
                                     step: job.currentStep,
                                     progress: job.progress,
                                     startedAt: job.startedAt,
@@ -198,8 +304,9 @@ struct MenuBarMonitorView: View {
                             }
 
                             ForEach(visibleMSeriesJobs) { job in
+                                let portPrefix = job.portLabel.flatMap { $0.isEmpty ? nil : "\($0) • " } ?? ""
                                 clickableJobCard(
-                                    title: "M-Series: \(job.deviceLabel)",
+                                    title: "\(portPrefix)M-Series: \(job.deviceLabel)",
                                     step: job.currentStep,
                                     progress: job.progress,
                                     startedAt: job.startedAt,
@@ -223,6 +330,70 @@ struct MenuBarMonitorView: View {
                         }
                     }
                     .frame(maxHeight: 205)
+                }
+
+                if !visibleCompletedDevices.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            Label("Ready to Unplug (\(visibleCompletedDevices.count))", systemImage: "cable.connector.slash")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.green)
+                            Spacer()
+                            Button("Clear") {
+                                for item in visibleCompletedDevices {
+                                    controller.dismissCompletedDevice(id: item.id)
+                                }
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+
+                        ForEach(visibleCompletedDevices.prefix(3)) { item in
+                            let parsed = splitPortAndDeviceLabel(item)
+                            let tint: Color = item.succeeded ? .green : .red
+                            HStack(spacing: 6) {
+                                Image(systemName: item.succeeded ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(tint)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    HStack(spacing: 4) {
+                                        if let port = parsed.portLabel {
+                                            Text(port)
+                                                .font(.system(size: 9, weight: .bold))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.indigo.opacity(0.16))
+                                                .foregroundStyle(.indigo)
+                                                .clipShape(Capsule())
+                                        }
+                                        Text(parsed.cleanDeviceLabel)
+                                            .font(.caption2.bold())
+                                            .lineLimit(1)
+                                    }
+                                    Text("\(item.modeLabel) • \(item.detail)")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                                Button {
+                                    controller.dismissCompletedDevice(id: item.id)
+                                } label: {
+                                    Image(systemName: "checkmark")
+                                        .font(.caption2.bold())
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(.green)
+                                .controlSize(.mini)
+                                .help("Mark unplugged and dismiss")
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 5)
+                            .background(tint.opacity(0.09))
+                            .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                        }
+                    }
                 }
 
                 Divider()
@@ -261,6 +432,13 @@ struct MenuBarMonitorView: View {
                         Task { await controller.refreshAll() }
                     }
                     if controller.auth.isAdmin {
+                        MenuBarActionRow(
+                            title: controller.completionVoiceEnabled ? "Voice Alerts: ON" : "Voice Alerts: Off",
+                            systemImage: controller.completionVoiceEnabled ? "waveform.circle.fill" : "waveform.circle",
+                            tint: controller.completionVoiceEnabled ? .blue : nil
+                        ) {
+                            controller.completionVoiceEnabled.toggle()
+                        }
                         if controller.auth.canAccess(.permissions) {
                             MenuBarActionRow(
                                 title: "Permission Manager",
@@ -297,15 +475,37 @@ struct MenuBarMonitorView: View {
             Divider()
 
             MenuBarActionRow(
-                title: controller.hasAnyActiveOperation ? "Quit (Operations Running)…" : "Quit \(AppMetadata.appName)",
+                title: (controller.auth.isAuthenticated && controller.hasAnyActiveOperation)
+                    ? "Quit (Operations Running)…"
+                    : "Quit \(AppMetadata.appName)",
                 systemImage: "power",
-                tint: controller.hasAnyActiveOperation ? .orange : nil
+                tint: (controller.auth.isAuthenticated && controller.hasAnyActiveOperation) ? .orange : nil
             ) {
                 NSApp.terminate(nil)
             }
         }
         .padding(12)
         .frame(width: 318)
+    }
+
+    private func splitPortAndDeviceLabel(_ item: CompletedDeviceBannerItem) -> (portLabel: String?, cleanDeviceLabel: String) {
+        if let range = item.deviceLabel.range(of: " — ") {
+            let prefix = String(item.deviceLabel[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rest = String(item.deviceLabel[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty && !rest.isEmpty {
+                return (prefix, rest)
+            }
+        }
+        for segment in item.detail.components(separatedBy: CharacterSet(charactersIn: "|;")) {
+            let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased().hasPrefix("port=") {
+                let value = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty {
+                    return (value, item.deviceLabel)
+                }
+            }
+        }
+        return (nil, item.deviceLabel)
     }
 
     private func openMain(section: AppSection?) {
@@ -371,6 +571,7 @@ struct MenuBarMonitorView: View {
         let targetSection: AppSection = job.category == .tdmRestore ? .tdmRestore : .backupAndImages
         let canJump = controller.auth.canAccess(targetSection)
         let canCancel = controller.auth.isAdmin || job.ownerRole == .standard
+        let portPrefix = job.portLabel.flatMap { $0.isEmpty ? nil : "\($0) • " } ?? ""
 
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
@@ -379,13 +580,13 @@ struct MenuBarMonitorView: View {
                         controller.selectJob(job.id)
                         openMain(section: targetSection)
                     } label: {
-                        Text(job.title)
+                        Text("\(portPrefix)\(job.title)")
                             .font(.caption.bold())
                             .lineLimit(1)
                     }
                     .buttonStyle(.plain)
                 } else {
-                    Text(job.title)
+                    Text("\(portPrefix)\(job.title)")
                         .font(.caption.bold())
                         .lineLimit(1)
                 }

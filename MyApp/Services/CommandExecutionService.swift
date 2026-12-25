@@ -371,15 +371,24 @@ actor CommandExecutionService {
             return
         }
 
-        var useZeroPrompt = await Task.detached(priority: .userInitiated) {
-            ZeroPromptAuthService.isActive()
+        let (zpActive, bundleIssue) = await Task.detached(priority: .userInitiated) {
+            let active = ZeroPromptAuthService.isActive()
+            let issue = ZeroPromptAuthService.currentBundleCompatibilityIssue()
+            return (active, issue)
         }.value
+
+        var useZeroPrompt = zpActive && (bundleIssue == nil)
+        if zpActive, let bundleIssue {
+            for spec in specs {
+                onEvent(spec.jobID, .info("Skipping Zero-Prompt runner (\(bundleIssue)) — using direct TCC-preserving administrator elevation."))
+            }
+        }
 
         var adminPassword: String? = nil
         if !useZeroPrompt {
             guard let pw = await AdminElevationPrompt.requestValidatedAdminPassword(
                 reason: "Authorize parallel macOS restore/imaging batch (\(specs.count) jobs).",
-                offerEnableZeroPrompt: true
+                offerEnableZeroPrompt: bundleIssue == nil
             ) else {
                 for spec in specs {
                     onEvent(spec.jobID, .warning("Administrator authorization cancelled by user."))
@@ -388,9 +397,11 @@ actor CommandExecutionService {
                 return
             }
             adminPassword = pw
-            useZeroPrompt = await Task.detached(priority: .userInitiated) {
-                ZeroPromptAuthService.isActive()
-            }.value
+            if bundleIssue == nil {
+                useZeroPrompt = await Task.detached(priority: .userInitiated) {
+                    ZeroPromptAuthService.isActive() && ZeroPromptAuthService.currentBundleCompatibilityIssue() == nil
+                }.value
+            }
         }
 
         // Single-prompt / Zero-Prompt privileged parallel batch coordinator via direct TCC-preserving sudo
@@ -563,99 +574,141 @@ actor CommandExecutionService {
             }
         }
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        let inPipe: Pipe?
-        if useZeroPrompt {
-            process.arguments = ZeroPromptAuthService.zeroPromptSudoArguments(
-                mode: "--runner-script",
-                arguments: [coordinatorURL.path]
-            )
-            process.standardInput = FileHandle.nullDevice
-            inPipe = nil
-        } else {
-            process.arguments = AdminElevationPrompt.sudoArguments(forScriptPath: coordinatorURL.path)
-            let p = Pipe()
-            process.standardInput = p
-            inPipe = p
-        }
-        let errPipe = Pipe()
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = errPipe
-        batchProcesses[batchID] = process
-        let errBox = OSAllocatedUnfairLock(initialState: Data())
-        let errReadDone = DispatchGroup()
-
         let batchCancelFlagPaths = specs.compactMap { batchCancelFlags[$0.jobID]?.path }
-        let batchExit: Int32 = await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                let resumed = OSAllocatedUnfairLock(initialState: false)
-                let resumeOnce: @Sendable (Int32) -> Void = { code in
-                    let shouldResume = resumed.withLock { already -> Bool in
-                        if already { return false }
-                        already = true
-                        return true
-                    }
-                    if shouldResume {
-                        continuation.resume(returning: code)
-                    }
-                }
 
-                process.terminationHandler = { [weak self] proc in
-                    _ = errReadDone.wait(timeout: .now() + 2.0)
-                    let errData = errBox.withLock { $0 }
-                    if proc.terminationStatus != 0,
-                       let errStr = String(data: errData, encoding: .utf8) {
-                        let hasFileBytes = logSnapshot.values.contains { url in
-                            let sz = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
-                            return sz > 0
-                        }
-                        let hadOutput = hasFileBytes || offsetsLock.withLock { dict in dict.values.contains(where: { $0 > 0 }) }
-                        if let event = Self.formatPrivilegedStderr(errStr, hadStreamOutput: hadOutput) {
-                            for spec in specs {
-                                onEvent(spec.jobID, event)
-                            }
-                        }
-                    }
-                    Task {
-                        await self?.clearBatchProcess(id: batchID)
-                    }
-                    resumeOnce(proc.terminationStatus)
-                }
+        func executeBatchAttempt(
+            useZeroPrompt attemptZeroPrompt: Bool,
+            password attemptPassword: String?
+        ) async -> (exitCode: Int32, stderr: String) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+            let inPipe: Pipe?
+            if attemptZeroPrompt {
+                process.arguments = ZeroPromptAuthService.zeroPromptSudoArguments(
+                    mode: "--runner-script",
+                    arguments: [coordinatorURL.path]
+                )
+                process.standardInput = FileHandle.nullDevice
+                inPipe = nil
+            } else {
+                process.arguments = AdminElevationPrompt.sudoArguments(forScriptPath: coordinatorURL.path)
+                let p = Pipe()
+                process.standardInput = p
+                inPipe = p
+            }
+            let errPipe = Pipe()
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = errPipe
+            batchProcesses[batchID] = process
+            let errBox = OSAllocatedUnfairLock(initialState: Data())
+            let errReadDone = DispatchGroup()
 
-                errReadDone.enter()
-                do {
-                    try process.run()
-                    if let inPipe, let pw = adminPassword, let pwData = (pw + "\n").data(using: .utf8) {
-                        try? inPipe.fileHandleForWriting.write(contentsOf: pwData)
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    let resumed = OSAllocatedUnfairLock(initialState: false)
+                    let resumeOnce: @Sendable (Int32, String) -> Void = { code, errText in
+                        let shouldResume = resumed.withLock { already -> Bool in
+                            if already { return false }
+                            already = true
+                            return true
+                        }
+                        if shouldResume {
+                            continuation.resume(returning: (code, errText))
+                        }
                     }
-                    try? inPipe?.fileHandleForWriting.close()
-                    try? errPipe.fileHandleForWriting.close()
-                    DispatchQueue.global(qos: .utility).async {
-                        let data = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+
+                    process.terminationHandler = { [weak self] proc in
+                        _ = errReadDone.wait(timeout: .now() + 2.0)
+                        let errData = errBox.withLock { $0 }
+                        let errStr = String(data: errData, encoding: .utf8) ?? ""
+                        Task {
+                            await self?.clearBatchProcess(id: batchID)
+                        }
+                        resumeOnce(proc.terminationStatus, errStr)
+                    }
+
+                    errReadDone.enter()
+                    do {
+                        try process.run()
+                        if let inPipe, let pw = attemptPassword, let pwData = (pw + "\n").data(using: .utf8) {
+                            try? inPipe.fileHandleForWriting.write(contentsOf: pwData)
+                        }
+                        try? inPipe?.fileHandleForWriting.close()
+                        try? errPipe.fileHandleForWriting.close()
+                        DispatchQueue.global(qos: .utility).async {
+                            let data = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+                            try? errPipe.fileHandleForReading.close()
+                            errBox.withLock { $0 = data }
+                            errReadDone.leave()
+                        }
+                    } catch {
+                        try? inPipe?.fileHandleForWriting.close()
+                        try? errPipe.fileHandleForWriting.close()
                         try? errPipe.fileHandleForReading.close()
-                        errBox.withLock { $0 = data }
                         errReadDone.leave()
+                        self.clearBatchProcess(id: batchID)
+                        resumeOnce(1, "Failed to launch privileged sudo batch: \(error.localizedDescription)")
                     }
-                } catch {
-                    try? inPipe?.fileHandleForWriting.close()
-                    try? errPipe.fileHandleForWriting.close()
-                    try? errPipe.fileHandleForReading.close()
-                    errReadDone.leave()
-                    for spec in specs {
-                        onEvent(spec.jobID, .error("Failed to launch privileged sudo batch: \(error.localizedDescription)"))
+                }
+            } onCancel: {
+                for flagPath in batchCancelFlagPaths {
+                    FileManager.default.createFile(atPath: flagPath, contents: Data("1".utf8))
+                }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5.5) {
+                    if process.isRunning {
+                        process.terminate()
                     }
-                    self.clearBatchProcess(id: batchID)
-                    resumeOnce(1)
                 }
             }
-        } onCancel: {
-            for flagPath in batchCancelFlagPaths {
-                FileManager.default.createFile(atPath: flagPath, contents: Data("1".utf8))
+        }
+
+        var attempt = await executeBatchAttempt(useZeroPrompt: useZeroPrompt, password: adminPassword)
+
+        // If Zero-Prompt runner rejects with exit 126 + ERROR: (e.g. outdated runner/whitelist/signature mismatch),
+        // fall back cleanly to interactive TCC-preserving AdminElevationPrompt instead of failing dead.
+        if useZeroPrompt && attempt.exitCode == 126 && attempt.stderr.contains("ERROR:") {
+            let reasonSummary = attempt.stderr
+                .components(separatedBy: .newlines)
+                .first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+                ?? "Zero-Prompt runner rejected batch (exit 126)"
+            for spec in specs {
+                onEvent(spec.jobID, .warning("Zero-Prompt runner returned exit 126 (\(reasonSummary)) — falling back to direct administrator elevation."))
             }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5.5) {
-                if process.isRunning {
-                    process.terminate()
+
+            let fallbackPassword: String?
+            if let existing = adminPassword {
+                fallbackPassword = existing
+            } else {
+                fallbackPassword = await AdminElevationPrompt.requestValidatedAdminPassword(
+                    reason: "Zero-Prompt runner fallback — authorize parallel macOS restore/imaging batch (\(specs.count) jobs).",
+                    offerEnableZeroPrompt: false
+                )
+            }
+
+            if let pw = fallbackPassword {
+                attempt = await executeBatchAttempt(useZeroPrompt: false, password: pw)
+            } else {
+                tailTask.cancel()
+                await tailTask.value
+                drainBatchLogs()
+                for spec in specs {
+                    onEvent(spec.jobID, .warning("Administrator authorization cancelled by user."))
+                    markFinishedOnce(spec.jobID, 128)
+                }
+                return
+            }
+        }
+
+        let batchExit = attempt.exitCode
+        if batchExit != 0 {
+            let hasFileBytes = logSnapshot.values.contains { url in
+                let sz = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
+                return sz > 0
+            }
+            let hadOutput = hasFileBytes || offsetsLock.withLock { dict in dict.values.contains(where: { $0 > 0 }) }
+            if let event = Self.formatPrivilegedStderr(attempt.stderr, hadStreamOutput: hadOutput) {
+                for spec in specs {
+                    onEvent(spec.jobID, event)
                 }
             }
         }
@@ -835,24 +888,33 @@ actor CommandExecutionService {
             return 126
         }
 
-        var useZeroPrompt = await Task.detached(priority: .userInitiated) {
-            ZeroPromptAuthService.isActive()
+        let (zpActive, bundleIssue) = await Task.detached(priority: .userInitiated) {
+            let active = ZeroPromptAuthService.isActive()
+            let issue = ZeroPromptAuthService.currentBundleCompatibilityIssue()
+            return (active, issue)
         }.value
+
+        var useZeroPrompt = zpActive && (bundleIssue == nil)
+        if zpActive, let bundleIssue {
+            onEvent(.info("Skipping Zero-Prompt runner (\(bundleIssue)) — using direct TCC-preserving administrator elevation."))
+        }
 
         var adminPassword: String? = nil
         if !useZeroPrompt {
             let cmdSummary = arguments.first.map { "macdeploy \($0)" } ?? "privileged disk operation"
             guard let pw = await AdminElevationPrompt.requestValidatedAdminPassword(
                 reason: "Authorize \(cmdSummary) on this Mac.",
-                offerEnableZeroPrompt: true
+                offerEnableZeroPrompt: bundleIssue == nil
             ) else {
                 onEvent(.warning("Administrator authorization cancelled by user."))
                 return 128
             }
             adminPassword = pw
-            useZeroPrompt = await Task.detached(priority: .userInitiated) {
-                ZeroPromptAuthService.isActive()
-            }.value
+            if bundleIssue == nil {
+                useZeroPrompt = await Task.detached(priority: .userInitiated) {
+                    ZeroPromptAuthService.isActive() && ZeroPromptAuthService.currentBundleCompatibilityIssue() == nil
+                }.value
+            }
         }
 
         let tempDir = FileManager.default.temporaryDirectory
@@ -963,97 +1025,135 @@ actor CommandExecutionService {
             }
         }
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        let inPipe: Pipe?
-        if useZeroPrompt {
-            process.arguments = ZeroPromptAuthService.zeroPromptSudoArguments(
-                mode: "--runner-script",
-                arguments: [runnerURL.path]
-            )
-            process.standardInput = FileHandle.nullDevice
-            inPipe = nil
-        } else {
-            process.arguments = AdminElevationPrompt.sudoArguments(forScriptPath: runnerURL.path)
-            let p = Pipe()
-            process.standardInput = p
-            inPipe = p
-        }
-        let errPipe = Pipe()
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = errPipe
-        activeProcesses[jobID] = process
-
         let cancelFlagPath = cancelURL.path
-        let exitCode: Int32 = await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                let resumed = OSAllocatedUnfairLock(initialState: false)
-                let errBox = OSAllocatedUnfairLock(initialState: Data())
-                let errReadDone = DispatchGroup()
-                let resumeOnce: @Sendable (Int32) -> Void = { code in
-                    let shouldResume = resumed.withLock { already -> Bool in
-                        if already { return false }
-                        already = true
-                        return true
-                    }
-                    if shouldResume {
-                        continuation.resume(returning: code)
-                    }
-                }
 
-                process.terminationHandler = { [weak self] proc in
-                    _ = errReadDone.wait(timeout: .now() + 2.0)
-                    let errData = errBox.withLock { $0 }
-                    if proc.terminationStatus != 0,
-                       let errStr = String(data: errData, encoding: .utf8) {
-                        let fileSize = (try? FileManager.default.attributesOfItem(atPath: logURL.path)[.size] as? NSNumber)?.uint64Value ?? 0
-                        let hadOutput = fileSize > 0 || drainLock.withLock { $0.offset > 0 }
-                        if let event = Self.formatPrivilegedStderr(errStr, hadStreamOutput: hadOutput) {
-                            onEvent(event)
+        func executeSingleAttempt(
+            useZeroPrompt attemptZeroPrompt: Bool,
+            password attemptPassword: String?
+        ) async -> (exitCode: Int32, stderr: String) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+            let inPipe: Pipe?
+            if attemptZeroPrompt {
+                process.arguments = ZeroPromptAuthService.zeroPromptSudoArguments(
+                    mode: "--runner-script",
+                    arguments: [runnerURL.path]
+                )
+                process.standardInput = FileHandle.nullDevice
+                inPipe = nil
+            } else {
+                process.arguments = AdminElevationPrompt.sudoArguments(forScriptPath: runnerURL.path)
+                let p = Pipe()
+                process.standardInput = p
+                inPipe = p
+            }
+            let errPipe = Pipe()
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = errPipe
+            activeProcesses[jobID] = process
+
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    let resumed = OSAllocatedUnfairLock(initialState: false)
+                    let errBox = OSAllocatedUnfairLock(initialState: Data())
+                    let errReadDone = DispatchGroup()
+                    let resumeOnce: @Sendable (Int32, String) -> Void = { code, errText in
+                        let shouldResume = resumed.withLock { already -> Bool in
+                            if already { return false }
+                            already = true
+                            return true
+                        }
+                        if shouldResume {
+                            continuation.resume(returning: (code, errText))
                         }
                     }
-                    Task {
-                        await self?.clearProcess(id: jobID)
+
+                    process.terminationHandler = { [weak self] proc in
+                        _ = errReadDone.wait(timeout: .now() + 2.0)
+                        let errData = errBox.withLock { $0 }
+                        let errStr = String(data: errData, encoding: .utf8) ?? ""
+                        Task {
+                            await self?.clearProcess(id: jobID)
+                        }
+                        resumeOnce(proc.terminationStatus, errStr)
                     }
-                    resumeOnce(proc.terminationStatus)
-                }
-                errReadDone.enter()
-                do {
-                    try process.run()
-                    if let inPipe, let pw = adminPassword, let pwData = (pw + "\n").data(using: .utf8) {
-                        try? inPipe.fileHandleForWriting.write(contentsOf: pwData)
-                    }
-                    try? inPipe?.fileHandleForWriting.close()
-                    try? errPipe.fileHandleForWriting.close()
-                    DispatchQueue.global(qos: .utility).async {
-                        let data = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+                    errReadDone.enter()
+                    do {
+                        try process.run()
+                        if let inPipe, let pw = attemptPassword, let pwData = (pw + "\n").data(using: .utf8) {
+                            try? inPipe.fileHandleForWriting.write(contentsOf: pwData)
+                        }
+                        try? inPipe?.fileHandleForWriting.close()
+                        try? errPipe.fileHandleForWriting.close()
+                        DispatchQueue.global(qos: .utility).async {
+                            let data = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+                            try? errPipe.fileHandleForReading.close()
+                            errBox.withLock { $0 = data }
+                            errReadDone.leave()
+                        }
+                    } catch {
+                        try? inPipe?.fileHandleForWriting.close()
+                        try? errPipe.fileHandleForWriting.close()
                         try? errPipe.fileHandleForReading.close()
-                        errBox.withLock { $0 = data }
                         errReadDone.leave()
+                        self.clearProcess(id: jobID)
+                        resumeOnce(1, "Failed to launch privileged sudo runner: \(error.localizedDescription)")
                     }
-                } catch {
-                    try? inPipe?.fileHandleForWriting.close()
-                    try? errPipe.fileHandleForWriting.close()
-                    try? errPipe.fileHandleForReading.close()
-                    errReadDone.leave()
-                    onEvent(.error("Failed to launch privileged sudo runner: \(error.localizedDescription)"))
-                    self.clearProcess(id: jobID)
-                    resumeOnce(1)
+                }
+            } onCancel: {
+                FileManager.default.createFile(atPath: cancelFlagPath, contents: Data("1".utf8))
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5.5) {
+                    if process.isRunning {
+                        process.terminate()
+                    }
                 }
             }
-        } onCancel: {
-            FileManager.default.createFile(atPath: cancelFlagPath, contents: Data("1".utf8))
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5.5) {
-                if process.isRunning {
-                    process.terminate()
-                }
+        }
+
+        var attempt = await executeSingleAttempt(useZeroPrompt: useZeroPrompt, password: adminPassword)
+
+        // If Zero-Prompt runner rejects with exit 126 + ERROR: (whitelist/signature/runner mismatch),
+        // fall back cleanly to interactive TCC-preserving AdminElevationPrompt instead of failing dead.
+        if useZeroPrompt && attempt.exitCode == 126 && attempt.stderr.contains("ERROR:") {
+            let reasonSummary = attempt.stderr
+                .components(separatedBy: .newlines)
+                .first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+                ?? "Zero-Prompt runner rejected request (exit 126)"
+            onEvent(.warning("Zero-Prompt runner returned exit 126 (\(reasonSummary)) — falling back to direct administrator elevation."))
+
+            let fallbackPassword: String?
+            if let existing = adminPassword {
+                fallbackPassword = existing
+            } else {
+                let cmdSummary = arguments.first.map { "macdeploy \($0)" } ?? "privileged disk operation"
+                fallbackPassword = await AdminElevationPrompt.requestValidatedAdminPassword(
+                    reason: "Zero-Prompt runner fallback — authorize \(cmdSummary) on this Mac.",
+                    offerEnableZeroPrompt: false
+                )
+            }
+
+            guard let pw = fallbackPassword else {
+                onEvent(.warning("Administrator authorization cancelled by user."))
+                tailTask.cancel()
+                await tailTask.value
+                drainLog(true)
+                return 128
+            }
+            attempt = await executeSingleAttempt(useZeroPrompt: false, password: pw)
+        }
+
+        if attempt.exitCode != 0 {
+            let fileSize = (try? FileManager.default.attributesOfItem(atPath: logURL.path)[.size] as? NSNumber)?.uint64Value ?? 0
+            let hadOutput = fileSize > 0 || drainLock.withLock { $0.offset > 0 }
+            if let event = Self.formatPrivilegedStderr(attempt.stderr, hadStreamOutput: hadOutput) {
+                onEvent(event)
             }
         }
 
         tailTask.cancel()
         await tailTask.value
         drainLog(true)
-        return exitCode
+        return attempt.exitCode
     }
 
     /// Filters raw privileged runner (`sudo` / `osascript`) stderr so user cancellations produce clean

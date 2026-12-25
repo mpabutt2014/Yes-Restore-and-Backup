@@ -56,6 +56,9 @@ struct DashboardView: View {
                     if !recentHardwareQCJobs.isEmpty {
                         recentHardwareQCGlanceCard
                     }
+                    if !controller.myShiftTodayAuditEntries.isEmpty {
+                        myShiftTodayCard
+                    }
                     unifiedWorkspaceAndDriveCard
                     preflightSection
                     LiveConsoleView(
@@ -142,7 +145,104 @@ struct DashboardView: View {
     private var standardUserLiveItems: [OperationHeroItem] {
         var items: [OperationHeroItem] = []
 
-        for job in controller.jobs.filter({ $0.category == .tdmRestore && $0.isRunning }) {
+        // 1. Active Internet Recovery Rescue
+        if controller.internetRecoveryRescue.isActive {
+            let rescue = controller.internetRecoveryRescue
+            let rescueStages: [OperationStagePillDescriptor] = [
+                .init(id: 0, title: "1. DFU & ECID"),
+                .init(id: 1, title: "2. BridgeOS DFU"),
+                .init(id: 2, title: "3. Hold-T TDM"),
+                .init(id: 3, title: "4. macOS Restore")
+            ]
+            let rescueStageIdx: Int = {
+                switch rescue.stage {
+                case .preflight, .enteringDFU, .identifyingModel: return 0
+                case .restoringDFU: return 1
+                case .waitingForTDM, .confirmingRestore: return 2
+                case .restoringTDM: return 3
+                case .completed: return 4
+                case .failed: return 0
+                }
+            }()
+            let rescueProgress: Double = {
+                if let tdmJob = rescue.activeTDMJob(in: controller) {
+                    return 0.55 + (max(0, min(1, tdmJob.progress)) * 0.45)
+                }
+                if let dfuJob = rescue.activeDFUJob(in: controller) {
+                    return 0.15 + (max(0, min(1, dfuJob.progress)) * 0.35)
+                }
+                switch rescue.stage {
+                case .preflight: return 0.05
+                case .enteringDFU: return 0.10
+                case .identifyingModel: return 0.15
+                case .restoringDFU: return 0.35
+                case .waitingForTDM: return 0.50
+                case .confirmingRestore: return 0.55
+                case .restoringTDM: return 0.75
+                case .completed: return 1.0
+                case .failed: return 0.0
+                }
+            }()
+            let rescueSubtitle = rescue.statusDetail.isEmpty
+                ? rescue.stage.title
+                : "\(rescue.stage.title) — \(rescue.statusDetail)"
+            items.append(OperationHeroItem(
+                id: "dash-rescue-active",
+                title: rescue.identity.map { "Internet Recovery Rescue: \($0.marketingName)" } ?? "Internet Recovery Rescue",
+                subtitle: rescueSubtitle,
+                progress: rescueProgress,
+                isRunning: true,
+                isDryRun: false,
+                didFail: false,
+                startedAt: rescue.activeDFUJob(in: controller)?.startedAt ?? rescue.activeTDMJob(in: controller)?.startedAt,
+                completedAt: nil,
+                accentColor: .pink,
+                stages: rescueStages,
+                activeStageIndex: rescueStageIdx,
+                onSelect: {
+                    controller.internetRecoveryRescue.isSheetPresented = true
+                }
+            ))
+        }
+
+        // 2. Active Apple Silicon OOBE (SSH Clean User Data)
+        if controller.appleSilicon.isRunningOOBE {
+            let oobeStep = controller.appleSilicon.oobeCurrentStep
+            let oobeProgress = controller.appleSilicon.oobeProgress
+            let stageIdx = OperationStageMapper.mSeriesOOBEStageIndex(
+                step: oobeStep,
+                progress: oobeProgress,
+                isRunning: true,
+                didFail: false
+            )
+            items.append(OperationHeroItem(
+                id: "dash-m-oobe",
+                title: "Apple Silicon Clean User Data (OOBE → Hello)",
+                subtitle: oobeStep.isEmpty ? "Cleaning user data over SSH…" : oobeStep,
+                progress: oobeProgress,
+                isRunning: true,
+                isDryRun: false,
+                didFail: false,
+                startedAt: controller.appleSilicon.oobeStartedAt,
+                completedAt: nil,
+                accentColor: .purple,
+                stages: OperationStageMapper.mSeriesOOBEStages,
+                activeStageIndex: stageIdx,
+                onSelect: {
+                    controller.appleSilicon.selectedTab = .oobeDataClear
+                    controller.selectedSection = .appleSilicon
+                }
+            ))
+        }
+
+        // 3. Running + Recently Completed/Failed Intel TDM Restores
+        let tdmJobs = controller.jobs.filter { $0.category == .tdmRestore }
+        let runningTDM = tdmJobs.filter(\.isRunning)
+        let recentFinishedTDM = tdmJobs
+            .filter { !$0.isRunning }
+            .sorted { ($0.completedAt ?? $0.startedAt) > ($1.completedAt ?? $1.startedAt) }
+            .prefix(3)
+        for job in runningTDM + recentFinishedTDM {
             let stages = OperationStageMapper.tdmStages(forTitle: job.title)
             let stageIdx = OperationStageMapper.tdmStageIndex(
                 title: job.title,
@@ -151,28 +251,46 @@ struct DashboardView: View {
                 isRunning: job.isRunning,
                 didFail: job.didFail
             )
+            let subtitle: String = {
+                if job.isRunning {
+                    return job.currentStep.isEmpty ? "Restoring macOS…" : job.currentStep
+                }
+                if let result = job.lastResultMessage, !result.isEmpty {
+                    return result
+                }
+                return job.currentStep.isEmpty ? (job.didFail ? "Restore failed" : "Restore completed") : job.currentStep
+            }()
+            let titlePrefix = job.portLabel.flatMap { $0.isEmpty ? nil : "\($0) — " } ?? ""
             items.append(OperationHeroItem(
                 id: "dash-tdm-\(job.id.uuidString)",
-                title: job.title,
-                subtitle: job.currentStep.isEmpty ? "Restoring macOS…" : job.currentStep,
+                title: "\(titlePrefix)\(job.title)",
+                subtitle: subtitle,
                 progress: job.progress,
                 isRunning: job.isRunning,
-                isDryRun: false,
+                isDryRun: job.isDryRun,
                 didFail: job.didFail,
                 startedAt: job.startedAt,
                 completedAt: job.completedAt,
                 accentColor: .blue,
                 stages: stages,
                 activeStageIndex: stageIdx,
+                throughputText: job.asActiveJobState().formattedThroughput,
                 onSelect: {
                     controller.selectJob(job.id)
                     controller.selectedSection = .tdmRestore
                 },
+                safeToUnplugStatusBadge: job.portLabel.map { "\($0) • Completed" } ?? "Completed",
                 hardwareQCSnapshot: job.hardwareQCSnapshot
             ))
         }
 
-        for job in controller.intelT2DFU.runningJobs {
+        // 4. Running + Recently Completed/Failed Intel T2 DFU Jobs
+        let runningT2 = controller.intelT2DFU.runningJobs
+        let recentFinishedT2 = controller.intelT2DFU.jobs
+            .filter { !$0.isRunning }
+            .sorted { ($0.completedAt ?? $0.startedAt) > ($1.completedAt ?? $1.startedAt) }
+            .prefix(2)
+        for job in runningT2 + recentFinishedT2 {
             let stageIdx = OperationStageMapper.intelT2DFUStageIndex(
                 operation: job.operation,
                 step: job.currentStep,
@@ -180,13 +298,23 @@ struct DashboardView: View {
                 isRunning: job.isRunning,
                 didFail: job.didFail
             )
+            let subtitle: String = {
+                if job.isRunning {
+                    return job.currentStep.isEmpty ? "Restoring BridgeOS…" : job.currentStep
+                }
+                if let summary = job.resultSummary, !summary.isEmpty {
+                    return summary
+                }
+                return job.currentStep.isEmpty ? (job.didFail ? "T2 DFU failed" : "T2 DFU completed") : job.currentStep
+            }()
+            let titlePrefix = job.portLabel.flatMap { $0.isEmpty ? nil : "\($0) — " } ?? ""
             items.append(OperationHeroItem(
                 id: "dash-t2-\(job.id.uuidString)",
-                title: "Intel T2 DFU: \(job.deviceDisplayName)",
-                subtitle: job.currentStep.isEmpty ? "Restoring BridgeOS…" : job.currentStep,
+                title: "\(titlePrefix)Intel T2 DFU: \(job.deviceDisplayName)",
+                subtitle: subtitle,
                 progress: job.progress,
                 isRunning: job.isRunning,
-                isDryRun: false,
+                isDryRun: job.isDryRun,
                 didFail: job.didFail,
                 isLikelyPostFlashSuccess: job.isLikelyPostFlashSuccess,
                 startedAt: job.startedAt,
@@ -194,11 +322,18 @@ struct DashboardView: View {
                 accentColor: .orange,
                 stages: OperationStageMapper.intelT2DFUStages(operation: job.operation),
                 activeStageIndex: stageIdx,
-                onSelect: { controller.selectedSection = .intelT2DFU }
+                onSelect: { controller.selectedSection = .intelT2DFU },
+                safeToUnplugStatusBadge: job.portLabel.map { "\($0) • Completed" } ?? "Completed"
             ))
         }
 
-        for job in controller.appleSilicon.runningJobs {
+        // 5. Running + Recently Completed/Failed Apple Silicon DFU Jobs
+        let runningM = controller.appleSilicon.runningJobs
+        let recentFinishedM = controller.appleSilicon.jobs
+            .filter { !$0.isRunning }
+            .sorted { ($0.completedAt ?? $0.startedAt) > ($1.completedAt ?? $1.startedAt) }
+            .prefix(2)
+        for job in runningM + recentFinishedM {
             let stageIdx = OperationStageMapper.mSeriesDFUStageIndex(
                 operation: job.operation,
                 step: job.currentStep,
@@ -206,13 +341,23 @@ struct DashboardView: View {
                 isRunning: job.isRunning,
                 didFail: job.didFail
             )
+            let subtitle: String = {
+                if job.isRunning {
+                    return job.currentStep.isEmpty ? "Restoring macOS…" : job.currentStep
+                }
+                if let result = job.lastResultMessage, !result.isEmpty {
+                    return result
+                }
+                return job.currentStep.isEmpty ? (job.didFail ? "Apple Silicon DFU failed" : "Apple Silicon DFU completed") : job.currentStep
+            }()
+            let titlePrefix = job.portLabel.flatMap { $0.isEmpty ? nil : "\($0) — " } ?? ""
             items.append(OperationHeroItem(
                 id: "dash-m-\(job.id.uuidString)",
-                title: "Apple Silicon DFU: \(job.deviceLabel)",
-                subtitle: job.currentStep.isEmpty ? "Restoring macOS…" : job.currentStep,
+                title: "\(titlePrefix)Apple Silicon DFU: \(job.deviceLabel)",
+                subtitle: subtitle,
                 progress: job.progress,
                 isRunning: job.isRunning,
-                isDryRun: false,
+                isDryRun: job.isDryRun,
                 didFail: job.didFail,
                 startedAt: job.startedAt,
                 completedAt: job.completedAt,
@@ -220,7 +365,8 @@ struct DashboardView: View {
                 stages: OperationStageMapper.mSeriesDFUStages(operation: job.operation),
                 activeStageIndex: stageIdx,
                 enableMSeriesWaitCoach: job.operation == .dfuRestore,
-                onSelect: { controller.selectedSection = .appleSilicon }
+                onSelect: { controller.selectedSection = .appleSilicon },
+                safeToUnplugStatusBadge: job.portLabel.map { "\($0) • Completed" } ?? "Completed"
             ))
         }
 
@@ -377,7 +523,7 @@ struct DashboardView: View {
 
                     FlowLayout(spacing: 8, lineSpacing: 8) {
                         Button {
-                            controller.selectedSection = .tdmRestore
+                            controller.openTDMClearDataMode()
                         } label: {
                             Label("Clear Data — Intel Mac (Sysprep → Hello)", systemImage: "sparkles")
                         }
@@ -401,7 +547,174 @@ struct DashboardView: View {
                 }
                 .padding(8)
             }
+
+            // F1: "My Shift Today" Reprint Card (1-click QR sticker & QC PDF export)
+            myShiftTodayCard
         }
+    }
+
+    // MARK: - F1 "My Shift Today" Reprint Card
+
+    private var myShiftTodayCard: some View {
+        let entries = controller.myShiftTodayAuditEntries
+        let passCount = entries.filter(\.isSuccess).count
+        let username = controller.auth.currentUsername
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "clock.badge.checkmark.fill")
+                        .font(.title3)
+                        .foregroundStyle(.teal)
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 8) {
+                            Text("My Shift Today")
+                                .font(.headline)
+                            if !entries.isEmpty {
+                                StatusPill(
+                                    text: "\(entries.count) Total • \(passCount) Passed",
+                                    icon: "checkmark.seal.fill",
+                                    tint: .green
+                                )
+                            } else {
+                                StatusPill(text: "Today's Shift", tint: .secondary)
+                            }
+                        }
+                        Text("1-click thermal QR sticker reprint and QC PDF certificate export for Macs you restored today (@\(username.isEmpty ? "technician" : username)).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        Task { await controller.refreshAuditLogs() }
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .controlSize(.small)
+                    .help("Reload today's shift restore records")
+                }
+
+                if entries.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "tray")
+                            .foregroundStyle(.secondary)
+                        Text("No completed restores recorded under your account today yet. Finished restores will appear here automatically for quick QR sticker reprints and QC PDFs.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                } else {
+                    VStack(spacing: 6) {
+                        ForEach(entries.prefix(12)) { entry in
+                            shiftReprintRow(entry)
+                        }
+                    }
+                }
+            }
+            .padding(8)
+        }
+    }
+
+    private func shiftReprintRow(_ entry: AuditLogEntry) -> some View {
+        let portLabel = extractPortLabel(from: entry.notes)
+        let statusTint: Color = entry.isSuccess ? .green : .red
+        let modelDisplay: String = {
+            if !entry.modelName.isEmpty && !entry.modelID.isEmpty && entry.modelName != entry.modelID {
+                return "\(entry.modelName) (\(entry.modelID))"
+            }
+            return !entry.modelName.isEmpty ? entry.modelName : (entry.modelID.isEmpty ? "Mac" : entry.modelID)
+        }()
+        let osDisplay = !entry.osLabel.isEmpty ? entry.osLabel : (entry.image.isEmpty ? entry.mode : entry.image)
+        let serialDisplay = entry.serial.isEmpty ? "No Serial" : entry.serial
+
+        return HStack(alignment: .center, spacing: 10) {
+            Image(systemName: entry.isSuccess ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                .font(.callout)
+                .foregroundStyle(statusTint)
+
+            VStack(alignment: .leading, spacing: 3) {
+                FlowLayout(spacing: 6, lineSpacing: 3) {
+                    Text(serialDisplay)
+                        .font(.callout.monospaced().bold())
+                        .textSelection(.enabled)
+                    StatusPill(text: entry.status.uppercased(), tint: statusTint)
+                    if let port = portLabel {
+                        StatusPill(text: port, icon: "cable.connector", tint: .indigo)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Text(modelDisplay)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    Text("•")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    Text(osDisplay)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if entry.durationSeconds > 0 {
+                        Text("• \(entry.formattedDuration)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                Button {
+                    let printed = QCLabelGenerator.printThermalLabel(
+                        for: entry,
+                        preferredPrinterName: controller.completionWebhookConfig.preferredThermalPrinterName,
+                        silent: false
+                    )
+                    controller.statusBanner = printed
+                        ? "Opened Print dialog for 2.25\" × 1.25\" thermal QC QR label (\(serialDisplay))."
+                        : "Unable to prepare thermal QC QR label for printing."
+                } label: {
+                    Label("Print QR", systemImage: "qrcode")
+                }
+                .buttonStyle(BenchSecondaryButtonStyle(tint: .green, compact: true))
+                .help("Print 2.25\" × 1.25\" thermal QC QR sticker")
+                .accessibilityLabel("Print QR sticker for \(serialDisplay)")
+
+                Button {
+                    controller.exportQCPDF(for: entry)
+                } label: {
+                    Label("QC PDF", systemImage: "doc.richtext")
+                }
+                .buttonStyle(BenchSecondaryButtonStyle(tint: .blue, compact: true))
+                .help("Save 1-page PDF Quality Control Certificate")
+                .accessibilityLabel("Export QC PDF certificate for \(serialDisplay)")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(statusTint.opacity(0.06))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                .stroke(statusTint.opacity(0.20), lineWidth: 1)
+        )
+    }
+
+    private func extractPortLabel(from notes: String) -> String? {
+        for segment in notes.components(separatedBy: CharacterSet(charactersIn: "|;")) {
+            let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased().hasPrefix("port=") {
+                let val = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !val.isEmpty {
+                    return val
+                }
+            }
+        }
+        return nil
     }
 
     // MARK: - Compact Bench Status Strip

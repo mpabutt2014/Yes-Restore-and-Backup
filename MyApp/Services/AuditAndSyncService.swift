@@ -557,6 +557,511 @@ nonisolated struct AuditAndSyncService: Sendable {
         }.value
     }
 
+    // MARK: - F4 Resilient Webhook Outbox (<drive>/logs/webhook_outbox.jsonl)
+
+    private nonisolated static let maxWebhookOutboxItems = 500
+
+    nonisolated static func loadWebhookOutbox(drivePath: String) -> [WebhookOutboxItem] {
+        let outboxURL = URL(fileURLWithPath: drivePath)
+            .appendingPathComponent("logs/webhook_outbox.jsonl")
+        return withAuditFileLock(csvURL: outboxURL, exclusive: false) {
+            loadWebhookOutboxUnlocked(at: outboxURL)
+        }
+    }
+
+    nonisolated static func saveWebhookOutbox(_ items: [WebhookOutboxItem], drivePath: String) {
+        let outboxURL = URL(fileURLWithPath: drivePath)
+            .appendingPathComponent("logs/webhook_outbox.jsonl")
+        withAuditFileLock(csvURL: outboxURL, exclusive: true) {
+            saveWebhookOutboxUnlocked(items, at: outboxURL)
+        }
+    }
+
+    nonisolated static func enqueueWebhookOutboxItem(_ item: WebhookOutboxItem, drivePath: String) {
+        let outboxURL = URL(fileURLWithPath: drivePath)
+            .appendingPathComponent("logs/webhook_outbox.jsonl")
+        withAuditFileLock(csvURL: outboxURL, exclusive: true) {
+            var existing = loadWebhookOutboxUnlocked(at: outboxURL)
+            if let idx = existing.firstIndex(where: { $0.id == item.id }) {
+                existing[idx] = item
+            } else {
+                existing.append(item)
+            }
+            if existing.count > maxWebhookOutboxItems {
+                existing = Array(existing.suffix(maxWebhookOutboxItems))
+            }
+            saveWebhookOutboxUnlocked(existing, at: outboxURL)
+        }
+    }
+
+    private nonisolated static func loadWebhookOutboxUnlocked(at url: URL) -> [WebhookOutboxItem] {
+        guard let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty else {
+            return []
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var items: [WebhookOutboxItem] = []
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { continue }
+            if let item = try? decoder.decode(WebhookOutboxItem.self, from: data) {
+                items.append(item)
+            }
+        }
+        return items
+    }
+
+    private nonisolated static func saveWebhookOutboxUnlocked(_ items: [WebhookOutboxItem], at url: URL) {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        if items.isEmpty {
+            if fm.fileExists(atPath: url.path) {
+                try? fm.removeItem(at: url)
+            }
+            return
+        }
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            var lines: [String] = []
+            lines.reserveCapacity(items.count)
+            for item in items {
+                if let data = try? encoder.encode(item),
+                   let line = String(data: data, encoding: .utf8) {
+                    lines.append(line)
+                }
+            }
+            let payload = lines.joined(separator: "\n") + "\n"
+            let tmpURL = dir.appendingPathComponent(".webhook_outbox.\(UUID().uuidString).tmp")
+            defer {
+                if fm.fileExists(atPath: tmpURL.path) {
+                    try? fm.removeItem(at: tmpURL)
+                }
+            }
+            try payload.write(to: tmpURL, atomically: true, encoding: .utf8)
+            try replaceOrMoveItem(at: url, with: tmpURL, using: fm)
+        } catch {
+            // Silently ignore if external drive is read-only or temporarily unmounted
+        }
+    }
+
+    // MARK: - F2 ECID↔Serial Pairing & Two-Stage Refurb Tickets (<drive>/logs/ecid_serial_map.json)
+
+    private nonisolated static func normalizePairingECID(_ raw: String) -> String {
+        var stripped = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = stripped.lowercased()
+        if lower.hasPrefix("ecid-") || lower.hasPrefix("ecid:") {
+            stripped = String(stripped.dropFirst(5))
+        }
+        return IntelT2DFUService.normalizeECID(stripped)
+    }
+
+    nonisolated static func loadECIDSerialMappings(drivePath: String) -> [String: ECIDSerialMapping] {
+        let mapURL = URL(fileURLWithPath: drivePath)
+            .appendingPathComponent("logs/ecid_serial_map.json")
+        return withAuditFileLock(csvURL: mapURL, exclusive: false) {
+            loadECIDSerialMappingsUnlocked(at: mapURL)
+        }
+    }
+
+    nonisolated static func saveECIDSerialMapping(
+        _ mapping: ECIDSerialMapping,
+        drivePath: String
+    ) -> [String: ECIDSerialMapping] {
+        let mapURL = URL(fileURLWithPath: drivePath)
+            .appendingPathComponent("logs/ecid_serial_map.json")
+        return withAuditFileLock(csvURL: mapURL, exclusive: true) {
+            var current = loadECIDSerialMappingsUnlocked(at: mapURL)
+            let normECID = normalizePairingECID(mapping.ecid)
+            let normSerial = SerialBarcodeNormalizer.normalize(mapping.serial)
+            guard !normECID.isEmpty, !normSerial.isEmpty else {
+                return current
+            }
+            let existing = current[normECID]
+            let resolvedModelID = mapping.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? (existing?.modelID ?? "")
+                : mapping.modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedModelName = mapping.modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? (existing?.modelName ?? "")
+                : mapping.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedMapping = ECIDSerialMapping(
+                ecid: normECID,
+                serial: normSerial,
+                modelID: resolvedModelID,
+                modelName: resolvedModelName,
+                updatedAt: mapping.updatedAt
+            )
+            current[normECID] = normalizedMapping
+            saveECIDSerialMappingsUnlocked(current, at: mapURL)
+            return current
+        }
+    }
+
+    private nonisolated static func loadECIDSerialMappingsUnlocked(at url: URL) -> [String: ECIDSerialMapping] {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else {
+            return [:]
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let decoded = try? decoder.decode([String: ECIDSerialMapping].self, from: data) else {
+            return [:]
+        }
+        var normalized: [String: ECIDSerialMapping] = [:]
+        for (key, value) in decoded {
+            let normECID = normalizePairingECID(value.ecid.isEmpty ? key : value.ecid)
+            let normSerial = SerialBarcodeNormalizer.normalize(value.serial)
+            guard !normECID.isEmpty, !normSerial.isEmpty else { continue }
+            normalized[normECID] = ECIDSerialMapping(
+                ecid: normECID,
+                serial: normSerial,
+                modelID: value.modelID,
+                modelName: value.modelName,
+                updatedAt: value.updatedAt
+            )
+        }
+        return normalized
+    }
+
+    private nonisolated static func saveECIDSerialMappingsUnlocked(
+        _ mappings: [String: ECIDSerialMapping],
+        at url: URL
+    ) {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(mappings)
+            let tmpURL = dir.appendingPathComponent(".ecid_serial_map.\(UUID().uuidString).tmp")
+            defer {
+                if fm.fileExists(atPath: tmpURL.path) {
+                    try? fm.removeItem(at: tmpURL)
+                }
+            }
+            try data.write(to: tmpURL, options: .atomic)
+            try replaceOrMoveItem(at: url, with: tmpURL, using: fm)
+        } catch {
+            // Silently ignore if external drive is read-only or temporarily unmounted
+        }
+    }
+
+    /// Pairs Intel T2 DFU (Stage 1: BridgeOS) entries with Intel TDM (Stage 2: macOS) entries
+    /// matching by normalized Serial Number or ECID (including persisted `ECIDSerialMapping` records).
+    nonisolated static func buildTwoStageRefurbTickets(
+        from entries: [AuditLogEntry],
+        mappings: [String: ECIDSerialMapping]
+    ) -> [TwoStageRefurbTicket] {
+        var byECID: [String: ECIDSerialMapping] = [:]
+        var bySerial: [String: ECIDSerialMapping] = [:]
+        for (rawKey, mapping) in mappings {
+            let normECID = normalizePairingECID(mapping.ecid.isEmpty ? rawKey : mapping.ecid)
+            let normSerial = SerialBarcodeNormalizer.normalize(mapping.serial)
+            guard !normECID.isEmpty else { continue }
+            let canonical = ECIDSerialMapping(
+                ecid: normECID,
+                serial: normSerial,
+                modelID: mapping.modelID,
+                modelName: mapping.modelName,
+                updatedAt: mapping.updatedAt
+            )
+            byECID[normECID] = canonical
+            if !normSerial.isEmpty {
+                if let existing = bySerial[normSerial] {
+                    if canonical.updatedAt >= existing.updatedAt {
+                        bySerial[normSerial] = canonical
+                    }
+                } else {
+                    bySerial[normSerial] = canonical
+                }
+            }
+        }
+
+        func extractECIDFromNotes(_ notes: String) -> String? {
+            for segment in notes.components(separatedBy: "|") {
+                let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.lowercased().hasPrefix("ecid=") {
+                    let val = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let norm = normalizePairingECID(val)
+                    if !norm.isEmpty { return norm }
+                }
+            }
+            return nil
+        }
+
+        func resolveIdentity(for entry: AuditLogEntry, isT2Mode: Bool) -> (serial: String, ecid: String, mapping: ECIDSerialMapping?) {
+            let rawSerial = entry.serial.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lowerRaw = rawSerial.lowercased()
+            let notesECID = extractECIDFromNotes(entry.notes)
+
+            var resolvedECID = notesECID ?? ""
+            var resolvedSerial = ""
+
+            let isExplicitECIDToken = lowerRaw.hasPrefix("ecid-")
+                || lowerRaw.hasPrefix("ecid:")
+                || lowerRaw.hasPrefix("0x")
+            let normalizedAsECID = normalizePairingECID(rawSerial)
+            let normalizedAsSerial = SerialBarcodeNormalizer.normalize(rawSerial)
+            let isPlaceholder = normalizedAsSerial.isEmpty
+                || normalizedAsSerial == "UNKNOWN"
+                || normalizedAsSerial == "NA"
+                || normalizedAsSerial == "NONE"
+
+            if isExplicitECIDToken || (!normalizedAsECID.isEmpty && byECID[normalizedAsECID] != nil) {
+                if resolvedECID.isEmpty {
+                    resolvedECID = normalizedAsECID
+                }
+            } else if !isPlaceholder {
+                if isT2Mode && !SerialBarcodeNormalizer.isPlausibleAppleSerial(rawSerial)
+                    && rawSerial.allSatisfy({ $0.isHexDigit }) && rawSerial.count >= 8 {
+                    if resolvedECID.isEmpty {
+                        resolvedECID = normalizedAsECID
+                    }
+                } else {
+                    resolvedSerial = normalizedAsSerial
+                }
+            }
+
+            var matchedMapping: ECIDSerialMapping? = nil
+            if !resolvedECID.isEmpty, let m = byECID[resolvedECID] {
+                matchedMapping = m
+                if resolvedSerial.isEmpty && !m.serial.isEmpty {
+                    resolvedSerial = m.serial
+                }
+            } else if !resolvedSerial.isEmpty, let m = bySerial[resolvedSerial] {
+                matchedMapping = m
+                if resolvedECID.isEmpty && !m.ecid.isEmpty {
+                    resolvedECID = m.ecid
+                }
+            }
+
+            return (resolvedSerial, resolvedECID, matchedMapping)
+        }
+
+        struct TicketAccumulator {
+            var serial: String
+            var ecid: String
+            var modelName: String
+            var t2Entry: AuditLogEntry?
+            var tdmEntry: AuditLogEntry?
+            var latestActivity: Date
+        }
+
+        var buckets: [String: TicketAccumulator] = [:]
+
+        // Seed buckets with all explicit ECID↔Serial mappings first
+        for mapping in byECID.values {
+            let key = !mapping.serial.isEmpty ? "SN:\(mapping.serial)" : "ECID:\(mapping.ecid)"
+            let label = !mapping.modelName.isEmpty ? mapping.modelName : mapping.modelID
+            buckets[key] = TicketAccumulator(
+                serial: mapping.serial,
+                ecid: mapping.ecid,
+                modelName: label,
+                t2Entry: nil,
+                tdmEntry: nil,
+                latestActivity: mapping.updatedAt
+            )
+        }
+
+        func isNewer(_ candidate: AuditLogEntry, than existing: AuditLogEntry?) -> Bool {
+            guard let existing else { return true }
+            let cDate = candidate.parsedDate ?? .distantPast
+            let eDate = existing.parsedDate ?? .distantPast
+            if cDate != eDate {
+                return cDate > eDate
+            }
+            return candidate.isSuccess && !existing.isSuccess
+        }
+
+        // First pass: register all Intel T2 DFU entries
+        var tdmEntries: [AuditLogEntry] = []
+        for entry in entries {
+            let modeLower = entry.mode.lowercased()
+            let isT2 = modeLower.contains("t2") || modeLower.contains("bridgeos") || modeLower.contains("intel_t2")
+            let isTDM = modeLower.contains("tdm") && !isT2
+            if isT2 {
+                let id = resolveIdentity(for: entry, isT2Mode: true)
+                guard !id.serial.isEmpty || !id.ecid.isEmpty else { continue }
+                let key = !id.serial.isEmpty ? "SN:\(id.serial)" : "ECID:\(id.ecid)"
+                let entryDate = entry.parsedDate ?? .distantPast
+                let candidateModel = !entry.modelName.isEmpty
+                    ? entry.modelName
+                    : (!entry.modelID.isEmpty ? entry.modelID : (id.mapping?.modelName ?? ""))
+
+                if var existing = buckets[key] {
+                    if existing.serial.isEmpty { existing.serial = id.serial }
+                    if existing.ecid.isEmpty { existing.ecid = id.ecid }
+                    if existing.modelName.isEmpty && !candidateModel.isEmpty { existing.modelName = candidateModel }
+                    if isNewer(entry, than: existing.t2Entry) {
+                        existing.t2Entry = entry
+                    }
+                    if entryDate > existing.latestActivity {
+                        existing.latestActivity = entryDate
+                    }
+                    buckets[key] = existing
+                } else {
+                    buckets[key] = TicketAccumulator(
+                        serial: id.serial,
+                        ecid: id.ecid,
+                        modelName: candidateModel,
+                        t2Entry: entry,
+                        tdmEntry: nil,
+                        latestActivity: entryDate
+                    )
+                }
+            } else if isTDM {
+                tdmEntries.append(entry)
+            }
+        }
+
+        // Second pass: pair Intel TDM entries into matching T2 / mapped buckets
+        for entry in tdmEntries {
+            let id = resolveIdentity(for: entry, isT2Mode: false)
+            guard !id.serial.isEmpty || !id.ecid.isEmpty else { continue }
+            let primaryKey = !id.serial.isEmpty ? "SN:\(id.serial)" : "ECID:\(id.ecid)"
+            let fallbackKey = !id.ecid.isEmpty ? "ECID:\(id.ecid)" : primaryKey
+
+            let matchedKey: String?
+            if buckets[primaryKey] != nil {
+                matchedKey = primaryKey
+            } else if buckets[fallbackKey] != nil {
+                matchedKey = fallbackKey
+            } else {
+                matchedKey = nil
+            }
+            guard let key = matchedKey, var existing = buckets[key] else { continue }
+
+            let entryDate = entry.parsedDate ?? .distantPast
+            if existing.serial.isEmpty && !id.serial.isEmpty { existing.serial = id.serial }
+            if existing.ecid.isEmpty && !id.ecid.isEmpty { existing.ecid = id.ecid }
+            if existing.modelName.isEmpty {
+                existing.modelName = !entry.modelName.isEmpty ? entry.modelName : entry.modelID
+            }
+            if isNewer(entry, than: existing.tdmEntry) {
+                existing.tdmEntry = entry
+            }
+            if entryDate > existing.latestActivity {
+                existing.latestActivity = entryDate
+            }
+            buckets[key] = existing
+        }
+
+        return buckets.values
+            .sorted { lhs, rhs in
+                if lhs.latestActivity != rhs.latestActivity {
+                    return lhs.latestActivity > rhs.latestActivity
+                }
+                let lKey = lhs.serial.isEmpty ? lhs.ecid : lhs.serial
+                let rKey = rhs.serial.isEmpty ? rhs.ecid : rhs.serial
+                return lKey < rKey
+            }
+            .map { acc in
+                TwoStageRefurbTicket(
+                    serial: acc.serial,
+                    ecid: acc.ecid,
+                    modelName: acc.modelName.isEmpty ? "Intel T2 Mac" : acc.modelName,
+                    t2Entry: acc.t2Entry,
+                    tdmEntry: acc.tdmEntry
+                )
+            }
+    }
+
+    // MARK: - F3 Physical Bench Port Labels & USB Location ID Detection
+
+    private nonisolated static let benchPortLabelsDefaultsKey = "YesRestoreBackup.BenchPortLabels"
+
+    nonisolated static func loadBenchPortLabels() -> [String: String] {
+        UserDefaults.standard.dictionary(forKey: benchPortLabelsDefaultsKey) as? [String: String] ?? [:]
+    }
+
+    nonisolated static func saveBenchPortLabels(_ labels: [String: String]) {
+        UserDefaults.standard.set(labels, forKey: benchPortLabelsDefaultsKey)
+    }
+
+    /// Lightweight `system_profiler SPUSBDataType -json` inspection returning a lookup table
+    /// mapping connected BSD disk names (`disk4`), USB serial strings, and DFU ECIDs to their
+    /// physical USB port `location_id` (e.g., `"0x01100000"`). Safe to call off the main thread.
+    nonisolated static func detectConnectedPortLocationIDs() -> [String: String] {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+        process.arguments = ["SPUSBDataType", "-json"]
+        process.standardInput = FileHandle.nullDevice
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+
+        let data: Data
+        do {
+            try process.run()
+            try? pipe.fileHandleForWriting.close()
+            data = pipe.fileHandleForReading.readDataToEndOfFile()
+            try? pipe.fileHandleForReading.close()
+            process.waitUntilExit()
+        } catch {
+            return [:]
+        }
+
+        guard process.terminationStatus == 0,
+              !data.isEmpty,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let controllers = root["SPUSBDataType"] as? [[String: Any]] else {
+            return [:]
+        }
+
+        var result: [String: String] = [:]
+
+        func walk(_ items: [[String: Any]]) {
+            for node in items {
+                if let rawLoc = node["location_id"] as? String {
+                    let locToken = rawLoc
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .components(separatedBy: CharacterSet.whitespaces)
+                        .first ?? ""
+                    if !locToken.isEmpty {
+                        if let rawSerial = node["serial_num"] as? String {
+                            let trimmedSerial = rawSerial.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmedSerial.isEmpty {
+                                result[trimmedSerial] = locToken
+                                let normalizedSerial = SerialBarcodeNormalizer.normalize(trimmedSerial)
+                                if !normalizedSerial.isEmpty {
+                                    result[normalizedSerial] = locToken
+                                }
+                                // Apple DFU/Recovery USB serials include `ECID:<hex>`
+                                if let range = trimmedSerial.range(of: "ECID:", options: .caseInsensitive) {
+                                    let tail = trimmedSerial[range.upperBound...]
+                                    let ecidRaw = String(tail.prefix(while: { $0.isHexDigit || $0 == "x" || $0 == "X" }))
+                                    if !ecidRaw.isEmpty {
+                                        result[ecidRaw] = locToken
+                                        let normECID = IntelT2DFUService.normalizeECID(ecidRaw)
+                                        if !normECID.isEmpty {
+                                            result[normECID] = locToken
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let mediaList = node["Media"] as? [[String: Any]] {
+                            for media in mediaList {
+                                if let bsd = media["bsd_name"] as? String, !bsd.isEmpty {
+                                    result[bsd] = locToken
+                                }
+                            }
+                        }
+                    }
+                }
+                if let children = node["_items"] as? [[String: Any]] {
+                    walk(children)
+                }
+            }
+        }
+
+        walk(controllers)
+        return result
+    }
+
     // MARK: - Self-Diagnostics & Preflight Checks
 
     nonisolated func runPreflightChecks(activeDrivePath: String) async -> [PreflightCheckItem] {

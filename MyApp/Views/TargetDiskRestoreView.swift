@@ -498,6 +498,7 @@ struct TargetDiskRestoreView: View {
         draft.perDiskModelIDs = draft.perDiskModelIDs.filter { validIDs.contains($0.key) }
         draft.perDiskOverrideImageIDs = draft.perDiskOverrideImageIDs.filter { validIDs.contains($0.key) }
         draft.perDiskSerialInputs = draft.perDiskSerialInputs.filter { validIDs.contains($0.key) }
+        draft.perDiskIntakeScorecards = draft.perDiskIntakeScorecards.filter { validIDs.contains($0.key) }
         draft.manuallyEditedModelDiskIDs.formIntersection(validIDs)
         draft.knownAutoHandledDiskIDs.formIntersection(validIDs)
         applyAutomaticTDMDetection(for: controller.externalConnectedDisks)
@@ -708,7 +709,11 @@ struct TargetDiskRestoreView: View {
 
         var notices: [String] = []
         if selectedDisks.count > 1 && !controller.dryRunMode {
-            notices.append("SINGLE ADMIN PROMPT: All \(selectedDisks.count) parallel restores will authorize together with one macOS Administrator password prompt.")
+            if controller.isZeroPromptAccessActive {
+                notices.append("Zero-Prompt Active — No Password Required: All \(selectedDisks.count) parallel restores will run automatically without prompting for an Administrator password.")
+            } else {
+                notices.append("SINGLE ADMIN PROMPT: All \(selectedDisks.count) parallel restores will authorize together with one macOS Administrator password prompt.")
+            }
         }
         if hasLockedDiskSelected || draft.forceCompleteSecurityErase {
             notices.append("SECURITY COMPLETE ERASE: No password or FileVault Recovery Key is required. Locked APFS containers and partition tables will be wiped cleanly before restoring macOS.")
@@ -1171,6 +1176,9 @@ struct TargetDiskRestoreView: View {
 
                         Spacer()
                     }
+
+                    // F5 Hardware Intake Scorecard (Grade, Keyboard, Display, Ports, MDM, Activation Lock, Notes)
+                    diskIntakeScorecardRow(for: disk)
                 }
                 .padding(.leading, 26)
 
@@ -1201,6 +1209,9 @@ struct TargetDiskRestoreView: View {
 
     @ViewBuilder
     private func diskStatusBadgesOnly(disk: ConnectedDiskInfo, isBusy: Bool, tooSmall: Bool, effectiveSerial: String?) -> some View {
+        if let portLabel = controller.displayPortLabel(forDiskOrECID: disk.id), !portLabel.isEmpty {
+            badge(portLabel, color: .teal)
+        }
         if disk.isThunderbolt {
             if let spd = disk.usbLinkSpeed, spd.speedMbps >= 20_000 {
                 badge("THUNDERBOLT \(spd.speedMbps / 1000) Gb/s", color: .blue)
@@ -1236,6 +1247,113 @@ struct TargetDiskRestoreView: View {
         if let sn = effectiveSerial, !sn.isEmpty {
             badge("SN: \(sn)", color: .teal)
         }
+    }
+
+    private func intakeScorecardBinding(for diskID: String) -> Binding<HardwareIntakeScorecard> {
+        Binding(
+            get: { draft.perDiskIntakeScorecards[diskID] ?? HardwareIntakeScorecard() },
+            set: { draft.perDiskIntakeScorecards[diskID] = $0 }
+        )
+    }
+
+    private func diskIntakeScorecardRow(for disk: ConnectedDiskInfo) -> some View {
+        let scorecard = draft.perDiskIntakeScorecards[disk.id] ?? HardwareIntakeScorecard()
+        let binding = intakeScorecardBinding(for: disk.id)
+        let mdmEnrolledBinding = Binding<Bool>(
+            get: { scorecard.mdmStatus == "MDM Enrolled" },
+            set: { isEnrolled in
+                var updated = draft.perDiskIntakeScorecards[disk.id] ?? HardwareIntakeScorecard()
+                updated.mdmStatus = isEnrolled ? "MDM Enrolled" : "Clean"
+                draft.perDiskIntakeScorecards[disk.id] = updated
+            }
+        )
+        let activationLockBinding = Binding<Bool>(
+            get: { scorecard.activationLockStatus == "Locked" },
+            set: { isLocked in
+                var updated = draft.perDiskIntakeScorecards[disk.id] ?? HardwareIntakeScorecard()
+                updated.activationLockStatus = isLocked ? "Locked" : "Off"
+                draft.perDiskIntakeScorecards[disk.id] = updated
+            }
+        )
+
+        return VStack(alignment: .leading, spacing: 6) {
+            FlowLayout(spacing: 8, lineSpacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: "checklist")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text("Intake QC:")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                }
+
+                Picker("Grade", selection: Binding(
+                    get: { scorecard.cosmeticGrade },
+                    set: { grade in
+                        var updated = draft.perDiskIntakeScorecards[disk.id] ?? HardwareIntakeScorecard()
+                        updated.cosmeticGrade = grade
+                        draft.perDiskIntakeScorecards[disk.id] = updated
+                    }
+                )) {
+                    ForEach(HardwareGrade.allCases) { grade in
+                        Text(grade == .ungraded ? "Grade —" : grade.rawValue).tag(grade)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.mini)
+                .frame(maxWidth: 230)
+                .accessibilityLabel("Cosmetic Grade for \(disk.deviceIdentifier)")
+
+                Toggle("Keyboard", isOn: binding.keyboardOK)
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .font(.caption)
+
+                Toggle("Display", isOn: binding.displayOK)
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .font(.caption)
+
+                Toggle("Ports", isOn: binding.portsOK)
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .font(.caption)
+
+                Toggle("MDM Enrolled", isOn: mdmEnrolledBinding)
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .font(.caption)
+                    .foregroundStyle(scorecard.mdmStatus == "MDM Enrolled" ? .orange : .primary)
+
+                Toggle("Activation Lock", isOn: activationLockBinding)
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .font(.caption)
+                    .foregroundStyle(scorecard.activationLockStatus == "Locked" ? .red : .primary)
+            }
+
+            HStack(spacing: 8) {
+                TextField("Short intake note (scratches, battery, missing keys…)", text: binding.notes)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .font(.caption)
+                    .frame(maxWidth: 380)
+
+                if !scorecard.compactSummary.isEmpty {
+                    StatusPill(
+                        text: scorecard.compactSummary,
+                        tint: (scorecard.activationLockStatus == "Locked" || !scorecard.keyboardOK || !scorecard.displayOK || !scorecard.portsOK)
+                            ? .orange
+                            : .teal
+                    )
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(8)
+        .background(Color.secondary.opacity(0.06))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
     }
 
     private func diskModelPickerRow(for disk: ConnectedDiskInfo) -> some View {
@@ -1891,6 +2009,9 @@ struct TargetDiskRestoreView: View {
                     if autoEjected {
                         StatusPill(text: "Auto-Ejected", icon: "eject.fill", tint: .green)
                     }
+                    if let portLabel = resolvedPortLabel(for: job), !portLabel.isEmpty {
+                        StatusPill(text: portLabel, icon: "cable.connector.horizontal", tint: .blue)
+                    }
                     if let sn = job.targetSerial, !sn.isEmpty {
                         StatusPill(text: "SN: \(sn)", icon: "barcode", tint: .teal)
                     }
@@ -1943,22 +2064,61 @@ struct TargetDiskRestoreView: View {
         .help("Dismiss card")
     }
 
+    private func resolvedPortLabel(for job: ParallelJobState) -> String? {
+        if let explicit = job.portLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+        }
+        if let diskID = job.targetDiskID, let byDisk = controller.displayPortLabel(forDiskOrECID: diskID), !byDisk.isEmpty {
+            return byDisk
+        }
+        if let sn = job.targetSerial, !sn.isEmpty, let bySN = controller.displayPortLabel(forDiskOrECID: sn), !bySN.isEmpty {
+            return bySN
+        }
+        return nil
+    }
+
     private func printTDMQCLabel(for job: ParallelJobState) {
-        if let serial = job.targetSerial, !serial.isEmpty,
-           let matched = controller.auditEntries.first(where: { $0.serial.caseInsensitiveCompare(serial) == .orderedSame }) {
-            _ = QCLabelGenerator.printThermalLabel(for: matched)
+        let preferredPrinter = controller.completionWebhookConfig.preferredThermalPrinterName
+        let completedDate = job.completedAt ?? Date()
+        let isoFormatter = ISO8601DateFormatter()
+
+        // Avoid QR reprint race: only reuse a loaded CSV audit entry if it matches this exact job's serial
+        // AND was recorded near this job's completion time; otherwise synthesize directly from ParallelJobState + HardwareQCSnapshot.
+        if let serial = job.targetSerial?.trimmingCharacters(in: .whitespacesAndNewlines), !serial.isEmpty,
+           let matched = controller.auditEntries.first(where: { entry in
+               guard entry.serial.caseInsensitiveCompare(serial) == .orderedSame else { return false }
+               if let entryDate = isoFormatter.date(from: entry.timestamp) {
+                   return abs(entryDate.timeIntervalSince(completedDate)) <= 120
+               }
+               return false
+           }) {
+            _ = QCLabelGenerator.printThermalLabel(
+                for: matched,
+                preferredPrinterName: preferredPrinter,
+                silent: false
+            )
             return
         }
-        let durationSec = max(1, Int((job.completedAt ?? Date()).timeIntervalSince(job.startedAt)))
-        let opUser = job.ownerUsername.isEmpty ? (controller.auth.currentUsername.isEmpty ? "tech" : controller.auth.currentUsername) : job.ownerUsername
+
+        let durationSec = max(1, Int(completedDate.timeIntervalSince(job.startedAt)))
+        let opUser = job.ownerUsername.isEmpty
+            ? (controller.auth.currentUsername.isEmpty ? "tech" : controller.auth.currentUsername)
+            : job.ownerUsername
         let qc = job.hardwareQCSnapshot
+        let modelID = job.targetModelLabel ?? job.title
+        let marketingName = controller.intelModels.first(where: { $0.modelIdentifier == modelID })?.marketingName ?? modelID
+        let portTag = resolvedPortLabel(for: job).map { "Port=\($0)" }
+        let noteParts = [qc?.compactSummary, portTag, "Operator=\(opUser)"]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+
         let entry = AuditLogEntry(
             id: job.id,
-            timestamp: ISO8601DateFormatter().string(from: job.completedAt ?? Date()),
+            timestamp: isoFormatter.string(from: completedDate),
             mode: "TDM_RESTORE",
             serial: job.targetSerial ?? "",
-            modelID: job.targetModelLabel ?? job.title,
-            modelName: job.targetModelLabel ?? job.title,
+            modelID: modelID,
+            modelName: marketingName,
             cpu: "Intel",
             ramGB: "",
             ssd: qc?.ssdMediaName ?? "Internal SSD",
@@ -1968,13 +2128,18 @@ struct TargetDiskRestoreView: View {
             osLabel: job.lastResultMessage ?? "macOS Restored",
             durationSeconds: durationSec,
             status: "SUCCESS",
-            notes: [qc?.compactSummary, "Operator=\(opUser)"].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " | ")
+            notes: noteParts.joined(separator: " | ")
         )
-        _ = QCLabelGenerator.printThermalLabel(for: entry)
+        _ = QCLabelGenerator.printThermalLabel(
+            for: entry,
+            preferredPrinterName: preferredPrinter,
+            silent: false
+        )
     }
 
     private func copyTDMQCSummary(for job: ParallelJobState, qcSummary: String) {
         var parts = ["SAFE TO UNPLUG — \(job.targetModelLabel ?? job.title)"]
+        if let port = resolvedPortLabel(for: job), !port.isEmpty { parts.append("Port: \(port)") }
         if let sn = job.targetSerial, !sn.isEmpty { parts.append("Serial: \(sn)") }
         if !qcSummary.isEmpty { parts.append("QC: \(qcSummary)") }
         parts.append("Elapsed: \(job.asActiveJobState().formattedElapsed())")
@@ -2123,9 +2288,10 @@ struct TargetDiskRestoreView: View {
                 isRunning: job.isRunning,
                 didFail: job.didFail
             )
+            let portTag = resolvedPortLabel(for: job).map { " [\($0)]" } ?? ""
             return OperationHeroItem(
                 id: job.id.uuidString,
-                title: job.title,
+                title: "\(job.title)\(portTag)",
                 subtitle: stepLine,
                 progress: job.progress,
                 isRunning: job.isRunning,
@@ -2145,7 +2311,11 @@ struct TargetDiskRestoreView: View {
                         pendingCancelTDMJob = job
                     }
                 } : nil,
-                onSelect: { controller.selectJob(job.id) }
+                onSelect: { controller.selectJob(job.id) },
+                hardwareQCSnapshot: job.hardwareQCSnapshot,
+                onPrintQRSticker: (!job.isRunning && !job.didFail && !job.isDryRun) ? {
+                    printTDMQCLabel(for: job)
+                } : nil
             )
         }
 

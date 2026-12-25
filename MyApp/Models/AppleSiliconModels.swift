@@ -163,10 +163,38 @@ nonisolated struct HostIPv4InterfaceInfo: Identifiable, Hashable, Sendable {
     let isThunderboltBridge: Bool
     let isVPNTunnel: Bool
     let isPrimaryRoute: Bool
+    let hasActiveLink: Bool
+
+    init(
+        interfaceName: String,
+        ipAddress: String,
+        netmask: String,
+        rangeStart: String,
+        rangeEnd: String,
+        isRFC1918Private: Bool,
+        isCGNAT: Bool,
+        isThunderboltBridge: Bool,
+        isVPNTunnel: Bool,
+        isPrimaryRoute: Bool,
+        hasActiveLink: Bool = true
+    ) {
+        self.interfaceName = interfaceName
+        self.ipAddress = ipAddress
+        self.netmask = netmask
+        self.rangeStart = rangeStart
+        self.rangeEnd = rangeEnd
+        self.isRFC1918Private = isRFC1918Private
+        self.isCGNAT = isCGNAT
+        self.isThunderboltBridge = isThunderboltBridge
+        self.isVPNTunnel = isVPNTunnel
+        self.isPrimaryRoute = isPrimaryRoute
+        self.hasActiveLink = hasActiveLink
+    }
 
     var id: String { "\(interfaceName):\(ipAddress)" }
 
     var classificationLabel: String {
+        if interfaceName == "bridge100" { return "Internet Sharing NAT Bridge (RFC 1918)" }
         if isThunderboltBridge { return "Thunderbolt / USB-C Bridge (RFC 1918)" }
         if isVPNTunnel { return "VPN Tunnel" }
         if isRFC1918Private { return "Private LAN (RFC 1918)" }
@@ -197,6 +225,15 @@ nonisolated struct ContentCacheNetworkPreflight: Sendable {
     }
 
     var recommendedBindInterface: HostIPv4InterfaceInfo? {
+        if let activeLAN = rfc1918LANInterfaces.first(where: { $0.hasActiveLink }) {
+            return activeLAN
+        }
+        if let activeBridge = rfc1918BridgeInterfaces.first(where: { $0.hasActiveLink }) {
+            return activeBridge
+        }
+        if let natBridge = rfc1918BridgeInterfaces.first(where: { $0.interfaceName == "bridge100" }) {
+            return natBridge
+        }
         if let bridge = rfc1918BridgeInterfaces.first {
             return bridge
         }
@@ -204,7 +241,9 @@ nonisolated struct ContentCacheNetworkPreflight: Sendable {
     }
 
     var recommendedListenRanges: [ContentCacheIPRange] {
-        let candidates = rfc1918BridgeInterfaces + rfc1918LANInterfaces
+        // Prioritize active RFC 1918 LAN + Internet Sharing (bridge100) + Thunderbolt Bridge (bridge0)
+        let candidates = rfc1918LANInterfaces + rfc1918BridgeInterfaces
+        // Ensure standard macOS Internet Sharing (192.168.2.x) and Thunderbolt Bridge (192.168.3.x) are covered
         var seen = Set<String>()
         var result: [ContentCacheIPRange] = []
         for iface in candidates {
@@ -213,15 +252,21 @@ nonisolated struct ContentCacheNetworkPreflight: Sendable {
                 result.append(ContentCacheIPRange(first: iface.rangeStart, last: iface.rangeEnd))
             }
         }
+        if result.isEmpty {
+            result = [
+                ContentCacheIPRange(first: "192.168.2.1", last: "192.168.2.254"),
+                ContentCacheIPRange(first: "192.168.3.1", last: "192.168.3.254")
+            ]
+        }
         return result
     }
 
     var summaryWarning: String? {
         if let bad = nonRFC1918Interfaces.first {
-            if let bridge = recommendedBindInterface {
-                return "Host interface \(bad.interfaceName) has non-private IP \(bad.ipAddress). Apple's CDN registration rejects mismatched public IPs (HTTP 403 / Code=60 timeout). Click 'Bind to \(bridge.interfaceName) (\(bridge.ipAddress)) & Retry' to fix instantly."
+            if let preferred = recommendedBindInterface {
+                return "Host interface \(bad.interfaceName) has non-private IP \(bad.ipAddress) (outside 10.x / 172.16–31.x / 192.168.x). Apple CDN registration strictly rejects mismatched public IPs (HTTP 403 / 60s timeout). Click 'Configure USB-C / Bench Preset & Activate' to bind \(preferred.interfaceName) (\(preferred.ipAddress)) + multi-bridge RFC 1918 ranges."
             }
-            return "Host interface \(bad.interfaceName) has non-private IP \(bad.ipAddress) (not 10.x / 172.16-31.x / 192.168.x). Apple Content Caching requires a private RFC 1918 subnet or a Thunderbolt Bridge (bridge0/bridge100) to register without HTTP 403 / Code=60."
+            return "Host interface \(bad.interfaceName) has non-private IP \(bad.ipAddress) (not 10.x / 172.16–31.x / 192.168.x). Apple Content Caching requires a private RFC 1918 LAN or Internet Sharing / Thunderbolt Bridge (bridge100/bridge0) to register without HTTP 403."
         }
         if let vpn = activeVPNInterfaces.first {
             return "Active VPN tunnel detected on \(vpn.interfaceName) (\(vpn.ipAddress)). Split/corporate VPN routing can cause Apple Content Caching registration to time out."
@@ -252,6 +297,24 @@ nonisolated struct ContentCacheStatus: Sendable {
     let configuredListenRangesOnly: Bool?
     let configuredListenRanges: [ContentCacheIPRange]
     let activeBridgeInterfaces: [String]
+    // v3.1.0 Extended pre-flight, telemetry & NAT/DataPath health fields
+    let canActivate: Bool
+    let canActivateReason: String?
+    let cacheStatus: String
+    let alerts: [String]
+    let allowSharedCaching: Bool
+    let cacheLimitBytes: Int64
+    let reservedVolumeSpaceBytes: Int64
+    let macSoftwareCachedBytes: Int64
+    let totalBytesDropped: Int64
+    let internetSharingEnabled: Bool
+    let internetSharingPrimaryInterface: String?
+    let internetSharingDevices: [String]
+    let configuredIdleBridgeInterfaces: [String]
+    let dataPathHealthError: String?
+    let dataPathIsExternal: Bool
+    let locatorReachable: Bool?
+    let locatorDetail: String?
 
     init(
         activated: Bool,
@@ -274,7 +337,24 @@ nonisolated struct ContentCacheStatus: Sendable {
         configuredInterface: String? = nil,
         configuredListenRangesOnly: Bool? = nil,
         configuredListenRanges: [ContentCacheIPRange] = [],
-        activeBridgeInterfaces: [String] = []
+        activeBridgeInterfaces: [String] = [],
+        canActivate: Bool = true,
+        canActivateReason: String? = nil,
+        cacheStatus: String = "",
+        alerts: [String] = [],
+        allowSharedCaching: Bool = true,
+        cacheLimitBytes: Int64 = 0,
+        reservedVolumeSpaceBytes: Int64 = 0,
+        macSoftwareCachedBytes: Int64 = 0,
+        totalBytesDropped: Int64 = 0,
+        internetSharingEnabled: Bool = false,
+        internetSharingPrimaryInterface: String? = nil,
+        internetSharingDevices: [String] = [],
+        configuredIdleBridgeInterfaces: [String] = [],
+        dataPathHealthError: String? = nil,
+        dataPathIsExternal: Bool = false,
+        locatorReachable: Bool? = nil,
+        locatorDetail: String? = nil
     ) {
         self.activated = activated
         self.active = active
@@ -297,6 +377,23 @@ nonisolated struct ContentCacheStatus: Sendable {
         self.configuredListenRangesOnly = configuredListenRangesOnly
         self.configuredListenRanges = configuredListenRanges
         self.activeBridgeInterfaces = activeBridgeInterfaces
+        self.canActivate = canActivate
+        self.canActivateReason = canActivateReason
+        self.cacheStatus = cacheStatus
+        self.alerts = alerts
+        self.allowSharedCaching = allowSharedCaching
+        self.cacheLimitBytes = cacheLimitBytes
+        self.reservedVolumeSpaceBytes = reservedVolumeSpaceBytes
+        self.macSoftwareCachedBytes = macSoftwareCachedBytes
+        self.totalBytesDropped = totalBytesDropped
+        self.internetSharingEnabled = internetSharingEnabled
+        self.internetSharingPrimaryInterface = internetSharingPrimaryInterface
+        self.internetSharingDevices = internetSharingDevices
+        self.configuredIdleBridgeInterfaces = configuredIdleBridgeInterfaces
+        self.dataPathHealthError = dataPathHealthError
+        self.dataPathIsExternal = dataPathIsExternal
+        self.locatorReachable = locatorReachable
+        self.locatorDetail = locatorDetail
     }
 
     var formattedCacheUsed: String {
@@ -315,8 +412,19 @@ nonisolated struct ContentCacheStatus: Sendable {
         ByteCountFormatter.string(fromByteCount: max(0, bytesStoredFromOrigin), countStyle: .file)
     }
 
+    var formattedMacSoftwareCached: String {
+        ByteCountFormatter.string(fromByteCount: max(0, macSoftwareCachedBytes), countStyle: .file)
+    }
+
+    var bandwidthSavedPercent: Int {
+        guard bytesReturnedToClients > 0 else { return 0 }
+        let saved = max(0, bytesReturnedToClients - bytesStoredFromOrigin)
+        let pct = Int((Double(saved) / Double(bytesReturnedToClients) * 100.0).rounded())
+        return min(100, max(0, pct))
+    }
+
     var needsThunderboltBridgeFix: Bool {
-        localSubnetsOnly != false
+        localSubnetsOnly != false || !allowSharedCaching
     }
 
     var isPublicAddressMismatchError: Bool {
@@ -328,28 +436,39 @@ nonisolated struct ContentCacheStatus: Sendable {
         if active {
             return .active
         }
+        // Only treat startup/registration failures as active errors when the cache is actually activated;
+        // a stopped cache (`activated == false`) should cleanly report `.inactive`.
+        if !activated {
+            return .inactive
+        }
         let st = startupStatus.uppercased()
         if st == "FAILED" || registrationStatus < 0 || !(registrationError ?? "").isEmpty {
             return .registrationFailed
         }
-        if activated {
-            return .starting
-        }
-        return .inactive
+        return .starting
     }
 
     var humanReadableDiagnosis: String? {
+        if !canActivate, let reason = canActivateReason, !reason.isEmpty {
+            return "Content Caching cannot activate on this Host: \(reason)"
+        }
+        if let dpErr = dataPathHealthError, !dpErr.isEmpty {
+            return dpErr
+        }
         if isPublicAddressMismatchError {
             let priv = privateAddresses.joined(separator: ", ")
             let pub = publicAddress ?? "unknown"
-            return "Apple CDN rejected registration (HTTP \(registrationResponseCode ?? 403) • \(registrationError ?? "MISMATCHED_PUBLIC_ADDRESSES_NOT_SUPPORTED")). This Host reports non-RFC 1918 local IP [\(priv)] behind public IP \(pub). Bind Content Caching to an RFC 1918 Thunderbolt Bridge (bridge0/bridge100) or private LAN interface, or disable VPN / switch to a 192.168.x / 10.x router."
+            return "Apple CDN rejected registration (HTTP \(registrationResponseCode ?? 403) • \(registrationError ?? "MISMATCHED_PUBLIC_ADDRESSES_NOT_SUPPORTED")). This Host reports non-RFC 1918 local IP [\(priv)] behind public IP \(pub). Use 'Configure USB-C / Bench Preset & Activate' to bind RFC 1918 bridge subnets (bridge100/bridge0) or switch to a 192.168.x / 10.x router."
         }
-        if let regErr = registrationError, !regErr.isEmpty {
+        if activated, let regErr = registrationError, !regErr.isEmpty, regErr != "NOT_ACTIVATED" {
             let codeText = registrationResponseCode.map { "HTTP \($0) • " } ?? ""
             return "Apple Content Caching registration failed (\(codeText)\(regErr)). Check internet access to lcdn-registration.apple.com, disable VPN/proxy, or Reset & Retry."
         }
-        if startupStatus.uppercased() == "FAILED" {
+        if activated && startupStatus.uppercased() == "FAILED" {
             return "AssetCache daemon failed to start (StartupStatus=FAILED). Click Reset Content Caching Config & Retry."
+        }
+        if !alerts.isEmpty {
+            return "macOS Content Caching Alert: \(alerts.joined(separator: "; "))"
         }
         return errorMessage
     }
@@ -709,4 +828,7 @@ nonisolated struct AppleSiliconJobState: Identifiable, Sendable {
     var consoleLines: [ConsoleLine]
     var rawConsoleLines: [ConsoleLine] = []
     var diagnosis: DFUErrorDiagnosis?
+    var ownerUsername: String = ""
+    var targetSerial: String? = nil
+    var portLabel: String? = nil
 }

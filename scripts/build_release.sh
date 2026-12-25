@@ -19,7 +19,7 @@ setopt NULL_GLOB
 
 ROOT_DIR="${0:A:h:h}"
 DEFAULT_VERSION="$(/usr/bin/grep -E 'static let baseVersion[[:space:]]*=' "$ROOT_DIR/MyApp/Models/AppModels.swift" | /usr/bin/sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/' | /usr/bin/head -n 1 || true)"
-VERSION="${DEFAULT_VERSION:-3.0.0}"
+VERSION="${DEFAULT_VERSION:-3.1.0}"
 BUILD_NUM="1"
 REPO_SLUG="mpabutt2014/Yes-Restore-and-Backup"
 OUTPUT_DIR="dist"

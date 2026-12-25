@@ -8,11 +8,13 @@
 import AppKit
 import Foundation
 import Observation
+import os
 
 @Observable
 @MainActor
 final class AppleSiliconController {
     @ObservationIgnored var operatorUsernameProvider: (@MainActor () -> String)?
+    @ObservationIgnored var isAdminProvider: (@MainActor () -> Bool)?
     @ObservationIgnored var onDeviceCompleted: (@MainActor (_ deviceLabel: String, _ modeLabel: String, _ detail: String, _ succeeded: Bool) -> Void)?
     @ObservationIgnored var onAuditEntryRecorded: (@MainActor (_ csvRow: String, _ operatorUsername: String?) -> Void)?
     var selectedTab: AppleSiliconTab = .dfuRestore
@@ -40,15 +42,22 @@ final class AppleSiliconController {
     // Without-DFU Host OS Content Cache State
     var contentCacheStatus: ContentCacheStatus?
     var contentCachePreflight: ContentCacheNetworkPreflight = .empty
+    var contentCacheServedRateMBps: Double = 0
     var isUpdatingContentCache: Bool = false
+    var isTestingCacheReachability: Bool = false
+    var isWarmingContentCache: Bool = false
     var isManagingConfiguratorCache: Bool = false
     var cacheConsoleLines: [ConsoleLine] = []
     var cacheCurrentStep: String = ""
     var cacheDidFail: Bool = false
     var cacheLastResult: String?
+    @ObservationIgnored private var cachePollingTask: Task<Void, Never>?
+    @ObservationIgnored private var lastCacheBytesReturned: Int64?
+    @ObservationIgnored private var lastCacheSampleAt: Date?
 
     // Apple Silicon Clean User Data & OOBE ("Hello" Screen) Engine State
     var oobePreflight: AppleSiliconOOBEPreflight?
+    var latestOOBEInspection: OOBEInspectionSnapshot? = nil
     var isRunningOOBE: Bool = false
     var oobeConsoleLines: [ConsoleLine] = []
     var oobeProgress: Double = 0
@@ -57,6 +66,7 @@ final class AppleSiliconController {
     var oobeCompletedAt: Date?
     var oobeDidFail: Bool = false
     var oobeLastResult: String?
+    @ObservationIgnored private var activeOOBETask: Task<Void, Never>?
 
     static let appleLatestIPSWToken = "__APPLE_LATEST__"
 
@@ -167,7 +177,7 @@ final class AppleSiliconController {
         }
         syncSelectedIPSWAfterScan()
         self.hostPortInventory = portInv
-        self.contentCacheStatus = cacheStatus
+        updateContentCacheTelemetry(with: cacheStatus)
         self.contentCachePreflight = await Task.detached(priority: .utility) {
             AppleSiliconService.inspectContentCacheNetworkPreflight()
         }.value
@@ -335,7 +345,154 @@ final class AppleSiliconController {
         dfuCountdownSeconds = 10
     }
 
-    // MARK: - Without-DFU Host OS Content Cache Controls
+    // MARK: - Admin Role Guard
+
+    private func requireAdmin(_ action: String, logToCacheConsole: Bool = true) -> Bool {
+        if let provider = isAdminProvider, !provider() {
+            let msg = "Administrator role required to \(action)."
+            statusMessage = msg
+            if logToCacheConsole {
+                cacheDidFail = true
+                cacheLastResult = msg
+                appendCacheLine("[ERROR] \(msg)")
+            }
+            return false
+        }
+        return true
+    }
+
+    // MARK: - Without-DFU Host OS Content Cache Controls & Auto-Polling
+
+    private func applyLocatorResult(
+        to status: ContentCacheStatus,
+        reachable: Bool?,
+        detail: String?
+    ) -> ContentCacheStatus {
+        ContentCacheStatus(
+            activated: status.activated,
+            active: status.active,
+            port: status.port,
+            cacheUsedBytes: status.cacheUsedBytes,
+            cacheFreeBytes: status.cacheFreeBytes,
+            bytesReturnedToClients: status.bytesReturnedToClients,
+            bytesStoredFromOrigin: status.bytesStoredFromOrigin,
+            cachePath: status.cachePath,
+            localSubnetsOnly: status.localSubnetsOnly,
+            thunderboltBridgeActive: status.thunderboltBridgeActive,
+            errorMessage: status.errorMessage,
+            startupStatus: status.startupStatus,
+            registrationStatus: status.registrationStatus,
+            registrationResponseCode: status.registrationResponseCode,
+            registrationError: status.registrationError,
+            privateAddresses: status.privateAddresses,
+            publicAddress: status.publicAddress,
+            configuredInterface: status.configuredInterface,
+            configuredListenRangesOnly: status.configuredListenRangesOnly,
+            configuredListenRanges: status.configuredListenRanges,
+            activeBridgeInterfaces: status.activeBridgeInterfaces,
+            canActivate: status.canActivate,
+            canActivateReason: status.canActivateReason,
+            cacheStatus: status.cacheStatus,
+            alerts: status.alerts,
+            allowSharedCaching: status.allowSharedCaching,
+            cacheLimitBytes: status.cacheLimitBytes,
+            reservedVolumeSpaceBytes: status.reservedVolumeSpaceBytes,
+            macSoftwareCachedBytes: status.macSoftwareCachedBytes,
+            totalBytesDropped: status.totalBytesDropped,
+            internetSharingEnabled: status.internetSharingEnabled,
+            internetSharingPrimaryInterface: status.internetSharingPrimaryInterface,
+            internetSharingDevices: status.internetSharingDevices,
+            configuredIdleBridgeInterfaces: status.configuredIdleBridgeInterfaces,
+            dataPathHealthError: status.dataPathHealthError,
+            dataPathIsExternal: status.dataPathIsExternal,
+            locatorReachable: reachable,
+            locatorDetail: detail
+        )
+    }
+
+    private func updateContentCacheTelemetry(
+        with newStatus: ContentCacheStatus,
+        overrideLocator: (reachable: Bool, detail: String)? = nil
+    ) {
+        let now = Date()
+        if newStatus.active,
+           let prevBytes = lastCacheBytesReturned,
+           let prevTime = lastCacheSampleAt {
+            let dt = now.timeIntervalSince(prevTime)
+            let deltaBytes = newStatus.bytesReturnedToClients - prevBytes
+            if dt >= 0.5 && deltaBytes >= 0 {
+                contentCacheServedRateMBps = (Double(deltaBytes) / dt) / 1_000_000.0
+            } else if deltaBytes < 0 {
+                contentCacheServedRateMBps = 0
+            }
+        } else if !newStatus.active {
+            contentCacheServedRateMBps = 0
+        }
+        lastCacheBytesReturned = newStatus.bytesReturnedToClients
+        lastCacheSampleAt = now
+
+        if let overrideLocator {
+            contentCacheStatus = applyLocatorResult(
+                to: newStatus,
+                reachable: overrideLocator.reachable,
+                detail: overrideLocator.detail
+            )
+        } else if newStatus.locatorReachable == nil,
+                  newStatus.active,
+                  let prevReach = contentCacheStatus?.locatorReachable {
+            contentCacheStatus = applyLocatorResult(
+                to: newStatus,
+                reachable: prevReach,
+                detail: contentCacheStatus?.locatorDetail
+            )
+        } else {
+            contentCacheStatus = newStatus
+        }
+    }
+
+    func startContentCacheAutoPolling() {
+        if let existing = cachePollingTask, !existing.isCancelled {
+            return
+        }
+        cachePollingTask = Task { [weak self] in
+            var tickCount = 0
+            while !Task.isCancelled {
+                guard let self else { return }
+                let intervalSeconds: Int
+                switch self.contentCacheStatus?.lifecycleState {
+                case .starting:
+                    intervalSeconds = 2
+                case .active:
+                    intervalSeconds = 5
+                default:
+                    intervalSeconds = 15
+                }
+                try? await Task.sleep(for: .seconds(intervalSeconds))
+                if Task.isCancelled { break }
+                if self.isUpdatingContentCache || self.isWarmingContentCache {
+                    continue
+                }
+                tickCount += 1
+                let st = await self.service.fetchContentCacheStatus()
+                if Task.isCancelled { break }
+                self.updateContentCacheTelemetry(with: st)
+                if tickCount % 3 == 0 {
+                    let pf = await Task.detached(priority: .utility) {
+                        AppleSiliconService.inspectContentCacheNetworkPreflight()
+                    }.value
+                    if !Task.isCancelled {
+                        self.contentCachePreflight = pf
+                    }
+                }
+            }
+        }
+    }
+
+    func stopContentCacheAutoPolling() {
+        cachePollingTask?.cancel()
+        cachePollingTask = nil
+        contentCacheServedRateMBps = 0
+    }
 
     func refreshContentCacheStatus() async {
         async let statusTask = service.fetchContentCacheStatus()
@@ -343,11 +500,32 @@ final class AppleSiliconController {
             AppleSiliconService.inspectContentCacheNetworkPreflight()
         }.value
         let (st, pf) = await (statusTask, preflightTask)
-        contentCacheStatus = st
+        updateContentCacheTelemetry(with: st)
         contentCachePreflight = pf
     }
 
+    func configureBenchContentCache() async {
+        guard requireAdmin("configure and activate the USB-C / Bench Content Cache preset") else { return }
+        guard !isUpdatingContentCache else { return }
+        isUpdatingContentCache = true
+        cacheDidFail = false
+        contentCachePreflight = await Task.detached(priority: .utility) {
+            AppleSiliconService.inspectContentCacheNetworkPreflight()
+        }.value
+        cacheCurrentStep = "Applying USB-C / Bench Content Cache preset (RFC 1918 multi-bridge ListenRanges) & activating..."
+        appendCacheLine("=== \(cacheCurrentStep) ===")
+        let res = await service.configureBenchContentCache(preflight: contentCachePreflight)
+        appendCacheLine(res.success ? "[DONE] \(res.message)" : "[ERROR] \(res.message)")
+        cacheDidFail = !res.success
+        cacheLastResult = res.message
+        statusMessage = res.message
+        try? await Task.sleep(for: .milliseconds(800))
+        await refreshContentCacheStatus()
+        isUpdatingContentCache = false
+    }
+
     func bindContentCacheToInterface(_ iface: HostIPv4InterfaceInfo) async {
+        guard requireAdmin("bind Content Caching to \(iface.interfaceName)") else { return }
         guard !isUpdatingContentCache else { return }
         isUpdatingContentCache = true
         cacheDidFail = false
@@ -364,6 +542,7 @@ final class AppleSiliconController {
     }
 
     func resetContentCacheConfigAndRetry() async {
+        guard requireAdmin("reset Content Caching configuration") else { return }
         guard !isUpdatingContentCache else { return }
         isUpdatingContentCache = true
         cacheDidFail = false
@@ -380,18 +559,29 @@ final class AppleSiliconController {
     }
 
     func toggleContentCache() async {
+        guard requireAdmin("start or stop Host Content Caching") else { return }
         guard !isUpdatingContentCache else { return }
-        isUpdatingContentCache = true
-        cacheDidFail = false
         let currentlyActivated = contentCacheStatus?.activated ?? false
         if !currentlyActivated {
-            contentCachePreflight = await Task.detached(priority: .utility) {
+            let freshPreflight = await Task.detached(priority: .utility) {
                 AppleSiliconService.inspectContentCacheNetworkPreflight()
             }.value
-            if let warn = contentCachePreflight.summaryWarning {
+            contentCachePreflight = freshPreflight
+            if freshPreflight.hasPublicAddressMismatchRisk {
+                let badIPs = freshPreflight.nonRFC1918Interfaces
+                    .map { "\($0.interfaceName)=\($0.ipAddress)" }
+                    .joined(separator: ", ")
+                appendCacheLine("[PREFLIGHT AUTO-PRESET] Host has non-RFC 1918 IP (\(badIPs)). Automatically applying USB-C / Bench Preset (RFC 1918 ListenRanges) instead of plain activate to prevent Apple CDN HTTP 403 / 60s timeout.")
+                await configureBenchContentCache()
+                return
+            }
+            if let warn = freshPreflight.summaryWarning {
                 appendCacheLine("[PREFLIGHT WARNING] \(warn)")
             }
         }
+
+        isUpdatingContentCache = true
+        cacheDidFail = false
         cacheCurrentStep = currentlyActivated ? "Stopping Apple Content Caching..." : "Activating Apple Content Caching..."
         appendCacheLine("=== \(cacheCurrentStep) ===")
         let res = currentlyActivated
@@ -402,15 +592,16 @@ final class AppleSiliconController {
         cacheLastResult = res.message
         statusMessage = res.message
         try? await Task.sleep(for: .milliseconds(800))
-        contentCacheStatus = await service.fetchContentCacheStatus()
+        await refreshContentCacheStatus()
         isUpdatingContentCache = false
     }
 
     func fixThunderboltBridgeCaching() async {
+        guard requireAdmin("configure Thunderbolt Bridge Content Caching settings") else { return }
         guard !isUpdatingContentCache else { return }
         isUpdatingContentCache = true
         cacheDidFail = false
-        cacheCurrentStep = "Configuring LocalSubnetsOnly = false for Thunderbolt Bridge NAT..."
+        cacheCurrentStep = "Configuring AllowSharedCaching = true & LocalSubnetsOnly = false for Thunderbolt Bridge NAT..."
         appendCacheLine("=== \(cacheCurrentStep) ===")
         let res = await service.configureThunderboltBridgeCaching()
         appendCacheLine(res.success ? "[DONE] \(res.message)" : "[ERROR] \(res.message)")
@@ -418,15 +609,16 @@ final class AppleSiliconController {
         cacheLastResult = res.message
         statusMessage = res.message
         try? await Task.sleep(for: .milliseconds(600))
-        contentCacheStatus = await service.fetchContentCacheStatus()
+        await refreshContentCacheStatus()
         isUpdatingContentCache = false
     }
 
     func moveContentCacheToDrive(_ drivePath: String) async {
+        guard requireAdmin("move Host Content Cache to external drive") else { return }
         guard !isUpdatingContentCache else { return }
         isUpdatingContentCache = true
         cacheDidFail = false
-        cacheCurrentStep = "Moving Apple Content Cache to \(drivePath)..."
+        cacheCurrentStep = "Validating drive & moving Apple Content Cache to \(drivePath)..."
         appendCacheLine("=== \(cacheCurrentStep) ===")
         let res = await service.moveContentCache(toDrive: drivePath)
         appendCacheLine(res.success ? "[DONE] \(res.message)" : "[ERROR] \(res.message)")
@@ -434,11 +626,46 @@ final class AppleSiliconController {
         cacheLastResult = res.message
         statusMessage = res.message
         try? await Task.sleep(for: .milliseconds(800))
-        contentCacheStatus = await service.fetchContentCacheStatus()
+        await refreshContentCacheStatus()
+        isUpdatingContentCache = false
+    }
+
+    func moveContentCacheToInternalSSD() async {
+        guard requireAdmin("move Host Content Cache back to the internal SSD") else { return }
+        guard !isUpdatingContentCache else { return }
+        isUpdatingContentCache = true
+        cacheDidFail = false
+        cacheCurrentStep = "Moving Apple Content Cache back to internal SSD..."
+        appendCacheLine("=== \(cacheCurrentStep) ===")
+        let res = await service.moveContentCacheToInternalSSD()
+        appendCacheLine(res.success ? "[DONE] \(res.message)" : "[ERROR] \(res.message)")
+        cacheDidFail = !res.success
+        cacheLastResult = res.message
+        statusMessage = res.message
+        try? await Task.sleep(for: .milliseconds(800))
+        await refreshContentCacheStatus()
+        isUpdatingContentCache = false
+    }
+
+    func resetContentCacheDataPath() async {
+        guard requireAdmin("reset the Content Cache DataPath to the internal SSD") else { return }
+        guard !isUpdatingContentCache else { return }
+        isUpdatingContentCache = true
+        cacheDidFail = false
+        cacheCurrentStep = "Resetting Content Cache DataPath to internal SSD..."
+        appendCacheLine("=== \(cacheCurrentStep) ===")
+        let res = await service.resetContentCacheDataPath()
+        appendCacheLine(res.success ? "[DONE] \(res.message)" : "[ERROR] \(res.message)")
+        cacheDidFail = !res.success
+        cacheLastResult = res.message
+        statusMessage = res.message
+        try? await Task.sleep(for: .milliseconds(800))
+        await refreshContentCacheStatus()
         isUpdatingContentCache = false
     }
 
     func flushSharedContentCache() async {
+        guard requireAdmin("flush the shared Host Content Cache") else { return }
         guard !isUpdatingContentCache else { return }
         isUpdatingContentCache = true
         cacheDidFail = false
@@ -450,8 +677,38 @@ final class AppleSiliconController {
         cacheLastResult = res.message
         statusMessage = res.message
         try? await Task.sleep(for: .milliseconds(600))
-        contentCacheStatus = await service.fetchContentCacheStatus()
+        await refreshContentCacheStatus()
         isUpdatingContentCache = false
+    }
+
+    func checkContentCacheReachability() async {
+        guard !isTestingCacheReachability else { return }
+        isTestingCacheReachability = true
+        defer { isTestingCacheReachability = false }
+        cacheCurrentStep = "Checking Apple Content Cache reachability (AssetCacheLocatorUtil)..."
+        appendCacheLine("=== \(cacheCurrentStep) ===")
+        let res = await service.checkContentCacheReachability()
+        appendCacheLine(res.reachable ? "[DONE] \(res.detail)" : "[WARN] \(res.detail)")
+        cacheDidFail = !res.reachable
+        cacheLastResult = res.detail
+        statusMessage = res.detail
+        let latestStatus = await service.fetchContentCacheStatus()
+        updateContentCacheTelemetry(with: latestStatus, overrideLocator: (res.reachable, res.detail))
+    }
+
+    func warmContentCache() async {
+        guard !isWarmingContentCache && !isUpdatingContentCache else { return }
+        isWarmingContentCache = true
+        defer { isWarmingContentCache = false }
+        cacheDidFail = false
+        cacheCurrentStep = "Verifying live Content Cache with Apple Locator & softwareupdate --list..."
+        appendCacheLine("=== \(cacheCurrentStep) ===")
+        let res = await service.warmContentCache()
+        appendCacheLine(res.success ? "[DONE] \(res.message)" : "[WARN] \(res.message)")
+        cacheDidFail = !res.success
+        cacheLastResult = res.message
+        statusMessage = res.message
+        await refreshContentCacheStatus()
     }
 
     func clearCacheConsole() {
@@ -462,11 +719,117 @@ final class AppleSiliconController {
 
     // MARK: - Apple Silicon Clean User Data & OOBE ("Hello" Screen) Engine
 
+    nonisolated static func parseOOBEInspectionSnapshot(
+        hostAddress: String,
+        lines: [String],
+        capturedAt: Date = Date()
+    ) -> OOBEInspectionSnapshot? {
+        var hostname = ""
+        var archChip = ""
+        var modelID = ""
+        var serial = ""
+        var macOSVersion = ""
+        var fileVault = ""
+        var findMy = ""
+        var mdm = ""
+        var battery = ""
+        var users: [String] = []
+        var sawAnyMetadata = false
+
+        func valueAfterColon(in line: String) -> String {
+            guard let idx = line.firstIndex(of: ":") else { return "" }
+            return String(line[line.index(after: idx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        for raw in lines {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let lower = line.lowercased()
+
+            if lower.contains("hostname") && line.contains(":") {
+                hostname = valueAfterColon(in: line)
+                sawAnyMetadata = true
+            } else if lower.contains("arch/chip") && line.contains(":") {
+                archChip = valueAfterColon(in: line)
+                sawAnyMetadata = true
+            } else if (lower.hasPrefix("[info] model") || lower.hasPrefix("model")) && line.contains(":") {
+                modelID = valueAfterColon(in: line)
+                sawAnyMetadata = true
+            } else if lower.contains("serial") && line.contains(":") {
+                serial = valueAfterColon(in: line)
+                sawAnyMetadata = true
+            } else if (lower.hasPrefix("[info] macos") || lower.hasPrefix("macos")) && line.contains(":") {
+                macOSVersion = valueAfterColon(in: line)
+                sawAnyMetadata = true
+            } else if lower.contains("filevault") && line.contains(":") {
+                fileVault = valueAfterColon(in: line)
+                sawAnyMetadata = true
+            } else if lower.contains("find my") && line.contains(":") {
+                let rawVal = valueAfterColon(in: line)
+                let rawLower = rawVal.lowercased()
+                if rawLower.contains("inactive") || rawLower.contains("off") || rawLower.contains("disabled") {
+                    findMy = "Inactive"
+                } else if rawLower.contains("active") || rawLower.contains("enabled") || rawLower.contains("on") {
+                    findMy = "Enabled (ACTIVE)"
+                } else {
+                    findMy = rawVal
+                }
+                sawAnyMetadata = true
+            } else if lower.contains("mdm") && line.contains(":") {
+                mdm = valueAfterColon(in: line)
+                sawAnyMetadata = true
+            } else if lower.contains("battery") && line.contains(":") {
+                battery = valueAfterColon(in: line)
+                sawAnyMetadata = true
+            } else if line.hasPrefix("- ") && line.contains("(UID") {
+                users.append(String(line.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines))
+                sawAnyMetadata = true
+            }
+        }
+
+        guard sawAnyMetadata else { return nil }
+
+        let combinedModel: String = {
+            let parts = [modelID, archChip].filter { !$0.isEmpty }
+            if !parts.isEmpty { return parts.joined(separator: " • ") }
+            return hostname.isEmpty ? hostAddress : hostname
+        }()
+
+        let usersSummary: String = users.isEmpty
+            ? "None detected"
+            : "\(users.count) user(s): \(users.joined(separator: ", "))"
+
+        return OOBEInspectionSnapshot(
+            hostAddress: hostAddress,
+            modelName: combinedModel,
+            serialNumber: serial.isEmpty ? "Not reported via SSH" : serial,
+            macOSVersion: macOSVersion.isEmpty ? "Unknown" : macOSVersion,
+            fileVaultStatus: fileVault.isEmpty ? "Unknown" : fileVault,
+            findMyStatus: findMy.isEmpty ? "Unknown" : findMy,
+            mdmStatus: mdm.isEmpty ? "Not checked" : mdm,
+            usersSummary: usersSummary,
+            batterySummary: battery.isEmpty ? "N/A" : battery,
+            capturedAt: capturedAt
+        )
+    }
+
+    func cancelOOBEOperation() {
+        activeOOBETask?.cancel()
+        activeOOBETask = nil
+        guard isRunningOOBE else { return }
+        isRunningOOBE = false
+        oobeDidFail = true
+        oobeCompletedAt = Date()
+        oobeCurrentStep = "Cancelled by operator"
+        oobeLastResult = "OOBE operation cancelled."
+        statusMessage = oobeLastResult
+        appendOOBELine("[WARN] OOBE operation cancelled by operator.")
+    }
+
     func runLocalOOBEPreflight() async {
         guard !isRunningOOBE else { return }
         isRunningOOBE = true
         sleepManager.beginActivity(reason: "Apple Silicon OOBE pre-flight inspection")
-        defer { sleepManager.endActivity() }
         oobeDidFail = false
         oobeProgress = 0.25
         oobeCurrentStep = "Inspecting Apple Silicon hardware, Volume Owners & Find My status..."
@@ -475,27 +838,34 @@ final class AppleSiliconController {
         oobeLastResult = nil
         oobeConsoleLines.removeAll()
 
-        let report = await oobeService.runLocalPreflight { [weak self] line in
-            Task { @MainActor [weak self] in
-                self?.appendOOBELine(line)
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.sleepManager.endActivity() }
+            let report = await self.oobeService.runLocalPreflight { [weak self] line in
+                Task { @MainActor [weak self] in
+                    self?.appendOOBELine(line)
+                }
             }
+            guard !Task.isCancelled else { return }
+            self.oobePreflight = report
+            self.oobeProgress = 1.0
+            self.oobeCompletedAt = Date()
+            self.oobeCurrentStep = "Pre-flight inspection complete"
+            self.oobeLastResult = report.canLaunchEraseAssistant
+                ? "Apple Silicon OOBE Ready (\(report.localUsers.count) user(s), \(report.volumeOwnerCount) Volume Owner(s))."
+                : (report.warnings.first ?? "Pre-flight complete.")
+            self.statusMessage = self.oobeLastResult
+            self.isRunningOOBE = false
+            self.activeOOBETask = nil
         }
-        oobePreflight = report
-        oobeProgress = 1.0
-        oobeCompletedAt = Date()
-        oobeCurrentStep = "Pre-flight inspection complete"
-        oobeLastResult = report.canLaunchEraseAssistant
-            ? "Apple Silicon OOBE Ready (\(report.localUsers.count) user(s), \(report.volumeOwnerCount) Volume Owner(s))."
-            : (report.warnings.first ?? "Pre-flight complete.")
-        statusMessage = oobeLastResult
-        isRunningOOBE = false
+        activeOOBETask = task
+        await task.value
     }
 
     func launchLocalEraseAssistant(drivePath: String) async {
         guard !isRunningOOBE else { return }
         isRunningOOBE = true
         sleepManager.beginActivity(reason: "Apple Silicon Erase All Content & Settings")
-        defer { sleepManager.endActivity() }
         oobeDidFail = false
         oobeProgress = 0.5
         oobeCurrentStep = "Launching Apple Erase All Content & Settings..."
@@ -503,24 +873,32 @@ final class AppleSiliconController {
         oobeCompletedAt = nil
         oobeLastResult = nil
 
-        let res = await oobeService.launchLocalEraseAssistant { [weak self] line in
-            Task { @MainActor [weak self] in
-                self?.appendOOBELine(line)
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.sleepManager.endActivity() }
+            let res = await self.oobeService.launchLocalEraseAssistant { [weak self] line in
+                Task { @MainActor [weak self] in
+                    self?.appendOOBELine(line)
+                }
             }
-        }
-        oobeDidFail = !res.success
-        oobeProgress = res.success ? 1.0 : oobeProgress
-        oobeCompletedAt = Date()
-        oobeCurrentStep = res.success ? "Erase Assistant launched" : "Failed to launch Erase Assistant"
-        oobeLastResult = res.message
-        statusMessage = res.message
-        isRunningOOBE = false
+            guard !Task.isCancelled else { return }
+            self.oobeDidFail = !res.success
+            self.oobeProgress = res.success ? 1.0 : self.oobeProgress
+            self.oobeCompletedAt = Date()
+            self.oobeCurrentStep = res.success ? "Erase Assistant launched" : "Failed to launch Erase Assistant"
+            self.oobeLastResult = res.message
+            self.statusMessage = res.message
+            self.isRunningOOBE = false
+            self.activeOOBETask = nil
 
-        _ = await auditService.saveJobLog(
-            title: "MSeries_OOBE_EraseAssistant",
-            lines: oobeConsoleLines.map(\.text),
-            toDrive: drivePath
-        )
+            _ = await self.auditService.saveJobLog(
+                title: "MSeries_OOBE_EraseAssistant",
+                lines: self.oobeConsoleLines.map(\.text),
+                toDrive: drivePath
+            )
+        }
+        activeOOBETask = task
+        await task.value
     }
 
     func deleteExtraLocalUser(_ user: AppleSiliconLocalUserInfo, drivePath: String) async {
@@ -528,7 +906,6 @@ final class AppleSiliconController {
         let allUsers = oobePreflight?.localUsers ?? []
         isRunningOOBE = true
         sleepManager.beginActivity(reason: "Apple Silicon secondary account cleanup")
-        defer { sleepManager.endActivity() }
         oobeDidFail = false
         oobeProgress = 0.35
         oobeCurrentStep = "Removing secondary account '\(user.username)' (preserving Volume Owner)..."
@@ -536,35 +913,42 @@ final class AppleSiliconController {
         oobeCompletedAt = nil
         oobeLastResult = nil
 
-        let res = await oobeService.deleteExtraLocalUser(user: user, allUsers: allUsers) { [weak self] line in
-            Task { @MainActor [weak self] in
-                self?.appendOOBELine(line)
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.sleepManager.endActivity() }
+            let res = await self.oobeService.deleteExtraLocalUser(user: user, allUsers: allUsers) { [weak self] line in
+                Task { @MainActor [weak self] in
+                    self?.appendOOBELine(line)
+                }
+            }
+            guard !Task.isCancelled else { return }
+            self.oobeDidFail = !res.success
+            self.oobeProgress = res.success ? 1.0 : self.oobeProgress
+            self.oobeCompletedAt = Date()
+            self.oobeCurrentStep = res.success ? "Secondary account removed" : "Account cleanup blocked/failed"
+            self.oobeLastResult = res.message
+            self.statusMessage = res.message
+            self.isRunningOOBE = false
+            self.activeOOBETask = nil
+
+            _ = await self.auditService.saveJobLog(
+                title: "MSeries_CleanUser_\(user.username)",
+                lines: self.oobeConsoleLines.map(\.text),
+                toDrive: drivePath
+            )
+
+            if res.success {
+                await self.runLocalOOBEPreflight()
             }
         }
-        oobeDidFail = !res.success
-        oobeProgress = res.success ? 1.0 : oobeProgress
-        oobeCompletedAt = Date()
-        oobeCurrentStep = res.success ? "Secondary account removed" : "Account cleanup blocked/failed"
-        oobeLastResult = res.message
-        statusMessage = res.message
-        isRunningOOBE = false
-
-        _ = await auditService.saveJobLog(
-            title: "MSeries_CleanUser_\(user.username)",
-            lines: oobeConsoleLines.map(\.text),
-            toDrive: drivePath
-        )
-
-        if res.success {
-            await runLocalOOBEPreflight()
-        }
+        activeOOBETask = task
+        await task.value
     }
 
     func deployMOOBEHelpers(toDrive drivePath: String) async {
         guard !isRunningOOBE else { return }
         isRunningOOBE = true
         sleepManager.beginActivity(reason: "Deploying Apple Silicon OOBE helpers")
-        defer { sleepManager.endActivity() }
         oobeDidFail = false
         oobeProgress = 0.4
         oobeCurrentStep = "Deploying m-oobe & M-Series OOBE Reset.command to \(drivePath)..."
@@ -572,51 +956,72 @@ final class AppleSiliconController {
         oobeCompletedAt = nil
         oobeLastResult = nil
 
-        let res = await oobeService.deployMOOBEHelpers(toDrive: drivePath) { [weak self] line in
-            Task { @MainActor [weak self] in
-                self?.appendOOBELine(line)
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.sleepManager.endActivity() }
+            let res = await self.oobeService.deployMOOBEHelpers(toDrive: drivePath) { [weak self] line in
+                Task { @MainActor [weak self] in
+                    self?.appendOOBELine(line)
+                }
             }
+            guard !Task.isCancelled else { return }
+            self.oobeDidFail = !res.success
+            self.oobeProgress = res.success ? 1.0 : self.oobeProgress
+            self.oobeCompletedAt = Date()
+            self.oobeCurrentStep = res.success ? "M-Series OOBE drive helpers deployed" : "Deploy failed"
+            self.oobeLastResult = res.message
+            self.statusMessage = res.message
+            self.isRunningOOBE = false
+            self.activeOOBETask = nil
         }
-        oobeDidFail = !res.success
-        oobeProgress = res.success ? 1.0 : oobeProgress
-        oobeCompletedAt = Date()
-        oobeCurrentStep = res.success ? "M-Series OOBE drive helpers deployed" : "Deploy failed"
-        oobeLastResult = res.message
-        statusMessage = res.message
-        isRunningOOBE = false
+        activeOOBETask = task
+        await task.value
     }
 
     func runRemoteSSHInspect(host: String, adminUser: String) async {
         guard !isRunningOOBE else { return }
         isRunningOOBE = true
         sleepManager.beginActivity(reason: "Apple Silicon remote SSH inspection")
-        defer { sleepManager.endActivity() }
         oobeDidFail = false
         oobeProgress = 0.4
         oobeCurrentStep = "Connecting via SSH to \(host)..."
         oobeStartedAt = Date()
         oobeCompletedAt = nil
         oobeLastResult = nil
+        latestOOBEInspection = nil
 
-        let res = await oobeService.runRemoteSSHInspect(host: host, adminUser: adminUser) { [weak self] line in
-            Task { @MainActor [weak self] in
-                self?.appendOOBELine(line)
+        let capturedBox = OSAllocatedUnfairLock(initialState: [String]())
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.sleepManager.endActivity() }
+            let res = await self.oobeService.runRemoteSSHInspect(host: host, adminUser: adminUser) { [weak self] line in
+                capturedBox.withLock { $0.append(line) }
+                Task { @MainActor [weak self] in
+                    self?.appendOOBELine(line)
+                }
             }
+            guard !Task.isCancelled else { return }
+            if res.success {
+                let lines = capturedBox.withLock { $0 }
+                self.latestOOBEInspection = Self.parseOOBEInspectionSnapshot(hostAddress: host, lines: lines)
+            }
+            self.oobeDidFail = !res.success
+            self.oobeProgress = res.success ? 1.0 : self.oobeProgress
+            self.oobeCompletedAt = Date()
+            self.oobeCurrentStep = res.success ? "Remote inspection complete" : "Remote SSH failed"
+            self.oobeLastResult = res.message
+            self.statusMessage = res.message
+            self.isRunningOOBE = false
+            self.activeOOBETask = nil
         }
-        oobeDidFail = !res.success
-        oobeProgress = res.success ? 1.0 : oobeProgress
-        oobeCompletedAt = Date()
-        oobeCurrentStep = res.success ? "Remote inspection complete" : "Remote SSH failed"
-        oobeLastResult = res.message
-        statusMessage = res.message
-        isRunningOOBE = false
+        activeOOBETask = task
+        await task.value
     }
 
     func runRemoteSSHLaunchEraseAssistant(host: String, adminUser: String, drivePath: String) async {
         guard !isRunningOOBE else { return }
         isRunningOOBE = true
         sleepManager.beginActivity(reason: "Apple Silicon remote Erase Assistant")
-        defer { sleepManager.endActivity() }
         oobeDidFail = false
         oobeProgress = 0.5
         oobeCurrentStep = "Launching Erase Assistant on remote M-Series Mac (\(host))..."
@@ -624,24 +1029,32 @@ final class AppleSiliconController {
         oobeCompletedAt = nil
         oobeLastResult = nil
 
-        let res = await oobeService.runRemoteSSHLaunchEraseAssistant(host: host, adminUser: adminUser) { [weak self] line in
-            Task { @MainActor [weak self] in
-                self?.appendOOBELine(line)
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.sleepManager.endActivity() }
+            let res = await self.oobeService.runRemoteSSHLaunchEraseAssistant(host: host, adminUser: adminUser) { [weak self] line in
+                Task { @MainActor [weak self] in
+                    self?.appendOOBELine(line)
+                }
             }
-        }
-        oobeDidFail = !res.success
-        oobeProgress = res.success ? 1.0 : oobeProgress
-        oobeCompletedAt = Date()
-        oobeCurrentStep = res.success ? "Erase Assistant opened on remote screen" : "Remote launch failed"
-        oobeLastResult = res.message
-        statusMessage = res.message
-        isRunningOOBE = false
+            guard !Task.isCancelled else { return }
+            self.oobeDidFail = !res.success
+            self.oobeProgress = res.success ? 1.0 : self.oobeProgress
+            self.oobeCompletedAt = Date()
+            self.oobeCurrentStep = res.success ? "Erase Assistant opened on remote screen" : "Remote launch failed"
+            self.oobeLastResult = res.message
+            self.statusMessage = res.message
+            self.isRunningOOBE = false
+            self.activeOOBETask = nil
 
-        _ = await auditService.saveJobLog(
-            title: "MSeries_RemoteOOBE_\(host)",
-            lines: oobeConsoleLines.map(\.text),
-            toDrive: drivePath
-        )
+            _ = await self.auditService.saveJobLog(
+                title: "MSeries_RemoteOOBE_\(host)",
+                lines: self.oobeConsoleLines.map(\.text),
+                toDrive: drivePath
+            )
+        }
+        activeOOBETask = task
+        await task.value
     }
 
     func clearOOBEConsole() {
@@ -649,6 +1062,7 @@ final class AppleSiliconController {
         oobeLastResult = nil
         oobeDidFail = false
         oobeProgress = 0
+        latestOOBEInspection = nil
     }
 
     func moveConfiguratorMacIPSWsToDrive(drivePath: String) async {
@@ -662,6 +1076,7 @@ final class AppleSiliconController {
     }
 
     func clearConfiguratorFirmwareCache(drivePath: String) async {
+        guard requireAdmin("clear Apple Configurator Firmware cache", logToCacheConsole: false) else { return }
         guard !isManagingConfiguratorCache else { return }
         isManagingConfiguratorCache = true
         statusMessage = "Clearing Apple Configurator Firmware cache..."
@@ -839,6 +1254,7 @@ final class AppleSiliconController {
     }
 
     func deleteIPSW(_ ipsw: IPSWImageInfo, drivePath: String) async {
+        guard requireAdmin("delete cached IPSW images", logToCacheConsole: false) else { return }
         do {
             try await service.deleteLocalIPSW(ipsw, drivePath: drivePath)
             statusMessage = "Deleted \(ipsw.fileName)."
@@ -872,6 +1288,10 @@ final class AppleSiliconController {
         ipsw: IPSWImageInfo?,
         drivePath: String,
         dryRun: Bool,
+        serialOverride: String? = nil,
+        portLabel: String? = nil,
+        perECIDSerialOverrides: [String: String] = [:],
+        perECIDPortLabels: [String: String] = [:],
         onAuditUpdated: @escaping @MainActor () async -> Void
     ) async {
         let eligible = targetDevices.filter { !runningDeviceECIDs.contains($0.ecid) }
@@ -885,9 +1305,28 @@ final class AppleSiliconController {
             return
         }
 
+        // Capture launching operator at job start so mid-job shift changes never misattribute audit rows.
+        let launchingOperator = operatorUsernameProvider?() ?? ""
+        let trimmedGlobalSerial = serialOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedGlobalPort = portLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+
         var launched: [(UUID, AppleSiliconDevice)] = []
         for device in eligible {
             let jobID = UUID()
+            let perSerial = perECIDSerialOverrides[device.ecid]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedSerial: String? = {
+                if let perSerial, !perSerial.isEmpty { return perSerial }
+                if eligible.count == 1, let trimmedGlobalSerial, !trimmedGlobalSerial.isEmpty { return trimmedGlobalSerial }
+                if !device.serialNumber.isEmpty { return device.serialNumber }
+                if let trimmedGlobalSerial, !trimmedGlobalSerial.isEmpty { return trimmedGlobalSerial }
+                return nil
+            }()
+            let perPort = perECIDPortLabels[device.ecid]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedPort: String? = {
+                if let perPort, !perPort.isEmpty { return perPort }
+                if let trimmedGlobalPort, !trimmedGlobalPort.isEmpty { return trimmedGlobalPort }
+                return device.locationID.isEmpty ? nil : "USB \(device.locationID)"
+            }()
             let job = AppleSiliconJobState(
                 id: jobID,
                 ecid: device.ecid,
@@ -903,7 +1342,10 @@ final class AppleSiliconController {
                 startedAt: Date(),
                 completedAt: nil,
                 consoleLines: [],
-                diagnosis: nil
+                diagnosis: nil,
+                ownerUsername: launchingOperator,
+                targetSerial: resolvedSerial,
+                portLabel: resolvedPort
             )
             jobs.insert(job, at: 0)
             if selectedJobID == nil {
@@ -976,6 +1418,13 @@ final class AppleSiliconController {
     func cancelAllActive() {
         postVDMPollTask?.cancel()
         dfuCountdownTask?.cancel()
+        stopContentCacheAutoPolling()
+        if isRunningOOBE {
+            cancelOOBEOperation()
+        } else {
+            activeOOBETask?.cancel()
+            activeOOBETask = nil
+        }
         service.processRegistry.cancelAll()
     }
 
@@ -1100,10 +1549,18 @@ final class AppleSiliconController {
         let chip = device.matchedModel?.chipFamily ?? "Apple Silicon"
         let modelID = device.deviceType.isEmpty ? "AppleSilicon" : device.deviceType
         let modelName = device.displayName
-        let serial = device.serialNumber.isEmpty ? "ECID:\(device.ecid)" : device.serialNumber
+        let jobSnapshot = jobs.first(where: { $0.id == jobID })
+        let serial: String = {
+            if let overrideSerial = jobSnapshot?.targetSerial?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !overrideSerial.isEmpty {
+                return overrideSerial
+            }
+            return device.serialNumber.isEmpty ? "ECID:\(device.ecid)" : device.serialNumber
+        }()
         let imageLabel = ipsw?.fileName ?? "Apple-Latest-IPSW"
         let osLabel = ipsw?.displayLabel ?? "Latest Signed macOS"
-        let notes = "ECID=\(device.ecid); State=\(device.bootState.rawValue)"
+        let portNote = jobSnapshot?.portLabel.flatMap { $0.isEmpty ? nil : "; Port=\($0)" } ?? ""
+        let notes = "ECID=\(device.ecid); State=\(device.bootState.rawValue)\(portNote)"
 
         let csvFields = [
             ts,
@@ -1123,7 +1580,9 @@ final class AppleSiliconController {
             notes
         ]
         let csvRow = csvFields.map(Self.escapeCSV).joined(separator: ",")
-        let operatorName = self.operatorUsernameProvider?()
+        // Stamp the launching operator stored on the job (immune to mid-job shift changes).
+        let storedOwner = jobSnapshot?.ownerUsername.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let operatorName: String? = storedOwner.isEmpty ? nil : storedOwner
         let savedAudit = await auditService.appendRawAuditCSVRow(
             csvRow,
             toDrive: drivePath,

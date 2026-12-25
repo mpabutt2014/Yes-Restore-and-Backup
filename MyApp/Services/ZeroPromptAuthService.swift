@@ -7,6 +7,7 @@
 
 import Darwin
 import Foundation
+import os
 
 nonisolated enum ZeroPromptStatus: Equatable, Sendable {
     case active
@@ -34,7 +35,7 @@ nonisolated enum ZeroPromptAuthService {
     static let runnerDirectory = "/Library/PrivilegedHelperTools"
     static let runnerPath = "/Library/PrivilegedHelperTools/com.muzammal.yes-restore-backup.runner"
     static let sudoersPath = "/etc/sudoers.d/yes-restore-backup"
-    static let pingToken = "YES_ROOT_RUNNER_OK_V2"
+    static let pingToken = "YES_ROOT_RUNNER_OK_V3"
     static let whitelistedScriptHeader = "# YES_RESTORE_WHITELISTED_SCRIPT_V2"
 
     /// Validates a POSIX username for safe inclusion in `/etc/sudoers.d/`.
@@ -83,6 +84,12 @@ nonisolated enum ZeroPromptAuthService {
                 | /usr/bin/grep -F '"Yes Restore & Backup Bench Signer"' \
                 | /usr/bin/grep -v "CSSMERR_" \
                 | /usr/bin/awk '{ for (i=1; i<=NF; i++) if ($i ~ /^[0-9A-Fa-f]{40}$/) { print toupper($i); exit } }' || true
+        }
+
+        fix_assetcache_plist_perms() {
+            local plist="$1"
+            /usr/sbin/chown _assetcache:_assetcache "$plist" 2>/dev/null || true
+            /bin/chmod 644 "$plist" 2>/dev/null || true
         }
 
         validate_bundled_resource() {
@@ -257,13 +264,17 @@ nonisolated enum ZeroPromptAuthService {
 
             # Validate every line against strict runner-script command allowlist and reject shell injection.
             local found_engine=0
-            local raw_line trimmed stripped invoked_script
+            local raw_line trimmed stripped unquoted_line invoked_script
+            local re_ticks='^elif \(\( (cancel_)?ticks >= [0-9]+ \)\); then$'
             while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
                 trimmed="${raw_line#"${raw_line%%[![:space:]]*}"}"
                 trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
                 [[ -z "$trimmed" || "$trimmed" == "#"* ]] && continue
 
-                if [[ "$trimmed" == *'`'* || "$trimmed" == *'<('* || "$trimmed" == *'>('* ]]; then
+                # Strip single-quoted literal arguments first so volume names or passwords containing
+                # backticks inside single quotes are not falsely rejected as command substitution.
+                unquoted_line="$(printf '%s' "$trimmed" | /usr/bin/sed -E "s/'\\\\''//g; s/'[^']*'//g")"
+                if [[ "$unquoted_line" == *'`'* || "$unquoted_line" == *'<('* || "$unquoted_line" == *'>('* ]]; then
                     echo "ERROR: Rejected forbidden shell syntax in runner script." >&2
                     exit 126
                 fi
@@ -303,8 +314,8 @@ nonisolated enum ZeroPromptAuthService {
                     'pid="${CHILD_PIDS[$k]}"'|'ticks="${CANCEL_TICKS[$k]:-0}"'|\
                     'if /bin/kill -0 "$pid" 2>/dev/null; then'|\
                     'if [[ -f "${CANCEL_FLAGS[$k]}" ]]; then'|\
-                    'if (( ticks == 0 )); then'|'elif (( ticks >= 8 )); then'|\
-                    'if (( cancel_ticks == 0 )); then'|'elif (( cancel_ticks >= 8 )); then'|\
+                    'if (( ticks == 0 )); then'|\
+                    'if (( cancel_ticks == 0 )); then'|\
                     'CANCEL_TICKS[$k]=$(( ticks + 1 ))'|\
                     '[[ "$alive" -eq 0 ]] && break'|\
                     'fi'|'done'|'wait "$child_pid"'|'wait || true'|'exit $?'|'exit 0')
@@ -313,7 +324,8 @@ nonisolated enum ZeroPromptAuthService {
                 esac
 
                 if [[ "$trimmed" =~ ^/bin/sleep\ 0\.[0-9]+$ ]] \
-                   || [[ "$trimmed" =~ ^CHILD_PIDS\[job_[0-9]+\]=\$!$ ]]; then
+                   || [[ "$trimmed" =~ ^CHILD_PIDS\[job_[0-9]+\]=\$!$ ]] \
+                   || [[ "$trimmed" =~ $re_ticks ]]; then
                     continue
                 fi
 
@@ -349,7 +361,7 @@ nonisolated enum ZeroPromptAuthService {
 
         case "$MODE" in
             --ping)
-                echo "YES_ROOT_RUNNER_OK_V2"
+                echo "YES_ROOT_RUNNER_OK_V3"
                 exit 0
                 ;;
 
@@ -392,14 +404,18 @@ nonisolated enum ZeroPromptAuthService {
             --asset-cache)
                 ACTION="${1:-}"
                 shift || true
-                local ac_plist="/Library/Preferences/com.apple.AssetCache.plist"
+                AC_PLIST="/Library/Preferences/com.apple.AssetCache.plist"
                 case "$ACTION" in
                     activate|deactivate|status|settings|isActivated|canActivate|reloadSettings|flushSharedCache)
                         exec /usr/bin/AssetCacheManagerUtil "$ACTION"
                         ;;
                     enable-tb-bridge)
-                        /usr/bin/defaults write "$ac_plist" LocalSubnetsOnly -bool false
-                        exec /usr/bin/AssetCacheManagerUtil reloadSettings
+                        /usr/bin/defaults write "$AC_PLIST" AllowSharedCaching -bool true
+                        /usr/bin/defaults write "$AC_PLIST" LocalSubnetsOnly -bool false
+                        /usr/bin/defaults write "$AC_PLIST" PeerLocalSubnetsOnly -bool false
+                        fix_assetcache_plist_perms "$AC_PLIST"
+                        /usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true
+                        exit 0
                         ;;
                     bind-interface)
                         IFACE="${1:-}"
@@ -409,39 +425,147 @@ nonisolated enum ZeroPromptAuthService {
                             echo "ERROR: Invalid interface name: $IFACE" >&2
                             exit 126
                         fi
-                        /usr/bin/defaults write "$ac_plist" Interface -string "$IFACE"
-                        /usr/bin/defaults write "$ac_plist" LocalSubnetsOnly -bool false
-                        /usr/bin/defaults delete "$ac_plist" PublicRanges 2>/dev/null || true
+                        /usr/bin/defaults write "$AC_PLIST" Interface -string "$IFACE"
+                        /usr/bin/defaults write "$AC_PLIST" AllowSharedCaching -bool true
+                        /usr/bin/defaults write "$AC_PLIST" LocalSubnetsOnly -bool false
+                        /usr/bin/defaults write "$AC_PLIST" PeerLocalSubnetsOnly -bool false
+                        /usr/bin/defaults delete "$AC_PLIST" PublicRanges 2>/dev/null || true
                         if [[ -n "$RANGE_FIRST" && -n "$RANGE_LAST" && "$RANGE_FIRST" =~ ^[0-9.]+$ && "$RANGE_LAST" =~ ^[0-9.]+$ ]]; then
-                            /usr/bin/defaults write "$ac_plist" ListenRangesOnly -bool true
-                            /usr/libexec/PlistBuddy -c "Delete :ListenRanges" "$ac_plist" 2>/dev/null || true
-                            /usr/libexec/PlistBuddy -c "Add :ListenRanges array" "$ac_plist"
-                            /usr/libexec/PlistBuddy -c "Add :ListenRanges:0 dict" "$ac_plist"
-                            /usr/libexec/PlistBuddy -c "Add :ListenRanges:0:type string IPv4" "$ac_plist"
-                            /usr/libexec/PlistBuddy -c "Add :ListenRanges:0:first string $RANGE_FIRST" "$ac_plist"
-                            /usr/libexec/PlistBuddy -c "Add :ListenRanges:0:last string $RANGE_LAST" "$ac_plist"
+                            /usr/bin/defaults write "$AC_PLIST" ListenRangesOnly -bool true
+                            /usr/bin/defaults write "$AC_PLIST" ListenRanges -array \
+                                "<dict><key>type</key><string>IPv4</string><key>first</key><string>${RANGE_FIRST}</string><key>last</key><string>${RANGE_LAST}</string></dict>"
                         else
-                            /usr/bin/defaults delete "$ac_plist" ListenRangesOnly 2>/dev/null || true
-                            /usr/bin/defaults delete "$ac_plist" ListenRanges 2>/dev/null || true
+                            /usr/bin/defaults delete "$AC_PLIST" ListenRangesOnly 2>/dev/null || true
+                            /usr/bin/defaults delete "$AC_PLIST" ListenRanges 2>/dev/null || true
                         fi
-                        /usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true
+                        fix_assetcache_plist_perms "$AC_PLIST"
                         /usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true
+                        /bin/sleep 1
+                        /usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true
                         exec /usr/bin/AssetCacheManagerUtil activate
                         ;;
-                    reset-config)
-                        /usr/bin/defaults delete "$ac_plist" Interface 2>/dev/null || true
-                        /usr/bin/defaults delete "$ac_plist" ListenRangesOnly 2>/dev/null || true
-                        /usr/bin/defaults delete "$ac_plist" ListenRanges 2>/dev/null || true
-                        /usr/bin/defaults delete "$ac_plist" PublicRanges 2>/dev/null || true
-                        /usr/bin/defaults write "$ac_plist" LocalSubnetsOnly -bool false
-                        /usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true
+                    configure-bench)
+                        IFACE="${1:-}"
+                        CSV_RANGES="${2:-}"
+                        RESERVED="${3:-0}"
+                        RE_BENCH_RANGES='^([0-9.]+-[0-9.]+)(,[0-9.]+-[0-9.]+)*$'
+                        if [[ -z "$IFACE" || ( "$IFACE" != "auto" && ! "$IFACE" =~ ^[a-z0-9]+$ ) ]]; then
+                            echo "ERROR: Invalid interface name: $IFACE" >&2
+                            exit 126
+                        fi
+                        if [[ -z "$CSV_RANGES" || ! "$CSV_RANGES" =~ $RE_BENCH_RANGES ]]; then
+                            echo "ERROR: Invalid listen ranges: $CSV_RANGES" >&2
+                            exit 126
+                        fi
+                        if [[ -z "$RESERVED" || ! "$RESERVED" =~ ^[0-9]+$ ]]; then
+                            echo "ERROR: Invalid reserved bytes: $RESERVED" >&2
+                            exit 126
+                        fi
+                        RANGE_ENTRIES=("${(@s:,:)CSV_RANGES}")
+                        RANGE_DICTS=()
+                        for R_ENTRY in "${RANGE_ENTRIES[@]}"; do
+                            R_FIRST="${R_ENTRY%%-*}"
+                            R_LAST="${R_ENTRY#*-}"
+                            if [[ -z "$R_FIRST" || -z "$R_LAST" || ! "$R_FIRST" =~ ^[0-9.]+$ || ! "$R_LAST" =~ ^[0-9.]+$ ]]; then
+                                echo "ERROR: Invalid IPv4 range entry: $R_ENTRY" >&2
+                                exit 126
+                            fi
+                            RANGE_DICTS+=("<dict><key>type</key><string>IPv4</string><key>first</key><string>${R_FIRST}</string><key>last</key><string>${R_LAST}</string></dict>")
+                        done
+                        /usr/bin/defaults write "$AC_PLIST" AllowSharedCaching -bool true
+                        /usr/bin/defaults write "$AC_PLIST" LocalSubnetsOnly -bool false
+                        /usr/bin/defaults write "$AC_PLIST" PeerLocalSubnetsOnly -bool false
+                        /usr/bin/defaults write "$AC_PLIST" ListenRangesOnly -bool true
+                        /usr/bin/defaults delete "$AC_PLIST" PublicRanges 2>/dev/null || true
+                        /usr/bin/defaults write "$AC_PLIST" ListenRanges -array "${RANGE_DICTS[@]}"
+                        if [[ "$IFACE" == "auto" ]]; then
+                            /usr/bin/defaults delete "$AC_PLIST" Interface 2>/dev/null || true
+                        else
+                            /usr/bin/defaults write "$AC_PLIST" Interface -string "$IFACE"
+                        fi
+                        if (( RESERVED > 0 )); then
+                            /usr/bin/defaults write "$AC_PLIST" ReservedVolumeSpace -int "$RESERVED"
+                        fi
+                        fix_assetcache_plist_perms "$AC_PLIST"
                         /usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true
+                        /bin/sleep 1
+                        /usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true
+                        exec /usr/bin/AssetCacheManagerUtil activate
+                        ;;
+                    reset-datapath)
+                        /usr/bin/defaults write "$AC_PLIST" DataPath -string "/Library/Application Support/Apple/AssetCache/Data"
+                        fix_assetcache_plist_perms "$AC_PLIST"
+                        /usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true
+                        exit 0
+                        ;;
+                    reset-config)
+                        /usr/bin/defaults delete "$AC_PLIST" Interface 2>/dev/null || true
+                        /usr/bin/defaults delete "$AC_PLIST" ListenRangesOnly 2>/dev/null || true
+                        /usr/bin/defaults delete "$AC_PLIST" ListenRanges 2>/dev/null || true
+                        /usr/bin/defaults delete "$AC_PLIST" PublicRanges 2>/dev/null || true
+                        /usr/bin/defaults write "$AC_PLIST" AllowSharedCaching -bool true
+                        /usr/bin/defaults write "$AC_PLIST" LocalSubnetsOnly -bool false
+                        /usr/bin/defaults write "$AC_PLIST" PeerLocalSubnetsOnly -bool false
+                        CUR_DATAPATH="$(/usr/bin/defaults read "$AC_PLIST" DataPath 2>/dev/null || echo "")"
+                        if [[ -n "$CUR_DATAPATH" ]]; then
+                            CUR_DATAPATH_PARENT="$(/usr/bin/dirname "$CUR_DATAPATH")"
+                            SHOULD_RESET_DATAPATH=0
+                            if [[ ! -d "$CUR_DATAPATH_PARENT" ]]; then
+                                SHOULD_RESET_DATAPATH=1
+                            elif [[ "$CUR_DATAPATH" == /Volumes/* ]]; then
+                                CUR_VOL_REL="${CUR_DATAPATH#/Volumes/}"
+                                CUR_VOL_NAME="${CUR_VOL_REL%%/*}"
+                                CUR_VOL_MOUNT="/Volumes/$CUR_VOL_NAME"
+                                CUR_VOL_DEV="$(/usr/bin/stat -f '%d' "$CUR_VOL_MOUNT" 2>/dev/null || echo "")"
+                                ROOT_VOL_DEV="$(/usr/bin/stat -f '%d' "/Volumes" 2>/dev/null || echo "")"
+                                if [[ -z "$CUR_VOL_DEV" || -z "$ROOT_VOL_DEV" || "$CUR_VOL_DEV" == "$ROOT_VOL_DEV" ]]; then
+                                    SHOULD_RESET_DATAPATH=1
+                                fi
+                            fi
+                            if [[ "$SHOULD_RESET_DATAPATH" -eq 1 ]]; then
+                                /usr/bin/defaults write "$AC_PLIST" DataPath -string "/Library/Application Support/Apple/AssetCache/Data"
+                            fi
+                        fi
+                        fix_assetcache_plist_perms "$AC_PLIST"
+                        /usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true
+                        /bin/sleep 1
+                        /usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true
                         exec /usr/bin/AssetCacheManagerUtil activate
                         ;;
                     moveCacheTo)
                         TARGET_DIR="${1:-}"
                         reject_path_traversal "$TARGET_DIR"
                         case "$TARGET_DIR" in
+                            /Volumes/*|/Library/Application\ Support/Apple/AssetCache|/Library/Application\ Support/Apple/AssetCache/*)
+                                ;;
+                            *)
+                                echo "ERROR: Target cache path must start with /Volumes/ or /Library/Application Support/Apple/AssetCache: $TARGET_DIR" >&2
+                                exit 126
+                                ;;
+                        esac
+                        if [[ "$TARGET_DIR" == /Volumes/* ]]; then
+                            VOL_REL="${TARGET_DIR#/Volumes/}"
+                            VOL_NAME="${VOL_REL%%/*}"
+                            if [[ -z "$VOL_NAME" ]]; then
+                                echo "ERROR: Missing external volume name in path: $TARGET_DIR" >&2
+                                exit 126
+                            fi
+                            VOL_MOUNT="/Volumes/$VOL_NAME"
+                            if [[ ! -d "$VOL_MOUNT" || -L "$VOL_MOUNT" ]]; then
+                                echo "ERROR: External volume is not mounted: $VOL_MOUNT" >&2
+                                exit 126
+                            fi
+                            VOL_DEV="$(/usr/bin/stat -f '%d' "$VOL_MOUNT" 2>/dev/null || echo "")"
+                            ROOT_VOL_DEV="$(/usr/bin/stat -f '%d' "/Volumes" 2>/dev/null || echo "")"
+                            if [[ -z "$VOL_DEV" || -z "$ROOT_VOL_DEV" || "$VOL_DEV" == "$ROOT_VOL_DEV" ]]; then
+                                echo "ERROR: $VOL_MOUNT is not a mounted external volume (refusing to create ghost directory on internal SSD)." >&2
+                                exit 126
+                            fi
+                        fi
+                        case "$TARGET_DIR" in
+                            /Library/Application\ Support/Apple/AssetCache|/Library/Application\ Support/Apple/AssetCache/)
+                                TARGET_DIR="/Library/Application Support/Apple/AssetCache/Data"
+                                ;;
                             */Library/Application\ Support/Apple/AssetCache/Data)
                                 ;;
                             *)
@@ -449,6 +573,7 @@ nonisolated enum ZeroPromptAuthService {
                                 ;;
                         esac
                         /bin/mkdir -p "$TARGET_DIR"
+                        /usr/sbin/chown _assetcache:_assetcache "$TARGET_DIR" 2>/dev/null || true
                         exec /usr/bin/AssetCacheManagerUtil moveCacheTo "$TARGET_DIR"
                         ;;
                     *)
@@ -569,6 +694,87 @@ nonisolated enum ZeroPromptAuthService {
         """# + "\n"
     }
 
+    /// Queries the currently installed privileged runner via non-interactive `sudo -n <runner> --ping`
+    /// and returns its version handshake token (e.g. `YES_ROOT_RUNNER_OK_V3`, `YES_ROOT_RUNNER_OK_V2`),
+    /// or `nil` if not installed or not authorized.
+    static func installedRunnerVersionToken() -> String? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: runnerPath), fm.isExecutableFile(atPath: runnerPath) else {
+            return nil
+        }
+        let ping = runSync("/usr/bin/sudo", arguments: ["-n", runnerPath, "--ping"], timeout: 10)
+        guard ping.exitCode == 0 else { return nil }
+        for rawLine in ping.output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("YES_ROOT_RUNNER_OK_") {
+                return line
+            }
+        }
+        return nil
+    }
+
+    /// Returns `true` when the root runner exists on disk and responds with an older version handshake
+    /// token (e.g. `YES_ROOT_RUNNER_OK_V2` or `YES_ROOT_RUNNER_OK_V1`) instead of the current `V3` token.
+    static func isRunnerUpgradeAvailable() -> Bool {
+        guard FileManager.default.fileExists(atPath: runnerPath),
+              let installedToken = installedRunnerVersionToken() else {
+            return false
+        }
+        return installedToken != pingToken
+    }
+
+    /// Checks whether the running app bundle will be rejected by the root runner's `validate_bundled_resource`
+    /// check (e.g., outside `/Applications/` and not root-owned, wrong bundle ID, or ad-hoc/unsigned).
+    /// Returns `nil` if the bundle is compatible with Zero-Prompt execution, or a human-readable reason otherwise.
+    static func currentBundleCompatibilityIssue(bundleURL: URL = Bundle.main.bundleURL) -> String? {
+        let fm = FileManager.default
+        let standardizedURL = bundleURL.standardizedFileURL
+        guard standardizedURL.pathExtension.lowercased() == "app" else {
+            return "Not running from a signed .app bundle (\(standardizedURL.lastPathComponent))."
+        }
+
+        let canonicalPath = standardizedURL.resolvingSymlinksInPath().path
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: canonicalPath, isDirectory: &isDir), isDir.boolValue else {
+            return "App bundle does not exist at '\(canonicalPath)'."
+        }
+
+        let isInApplications: Bool = {
+            guard canonicalPath.hasPrefix("/Applications/") else { return false }
+            let relative = String(canonicalPath.dropFirst("/Applications/".count))
+            let parts = relative.split(separator: "/")
+            return (parts.count == 1 || parts.count == 2) && canonicalPath.hasSuffix(".app")
+        }()
+
+        if !isInApplications {
+            let ownerUID = (try? fm.attributesOfItem(atPath: canonicalPath)[.ownerAccountID] as? NSNumber)?.uint32Value
+            if ownerUID != 0 {
+                return "App bundle is running from '\(canonicalPath)' (outside /Applications/ and not root-owned)."
+            }
+        }
+
+        let bundleID = Bundle(url: standardizedURL)?.bundleIdentifier
+        if bundleID != BenchCodeSigningService.bundleIdentifier {
+            return "Bundle identifier '\(bundleID ?? "unknown")' does not match '\(BenchCodeSigningService.bundleIdentifier)'."
+        }
+
+        let signing = BenchCodeSigningService.evaluateStatus(bundleURL: standardizedURL)
+        switch signing.signatureKind {
+        case .persistentBenchSigner:
+            return nil
+        case .developerIDOrTrustedCert:
+            let authority = signing.authorityName ?? ""
+            if authority.hasPrefix("Developer ID Application:") || authority.hasPrefix("Apple Development:") {
+                return nil
+            }
+            return "Signing authority '\(authority)' is not trusted by the Zero-Prompt runner (requires Developer ID, Apple Development, or Bench Signer)."
+        case .adHoc:
+            return "App bundle is ad-hoc signed or failed strict verification (sign with Local Bench Signer or Developer ID for Zero-Prompt)."
+        case .unsigned:
+            return "App bundle is unsigned (Zero-Prompt requires Local Bench Signer or Developer ID)."
+        }
+    }
+
     /// Evaluates whether One-Time Zero-Prompt Access is installed, root-owned, and actively working
     /// via a non-interactive `/usr/bin/sudo -n <runner> --ping` check (never prompts the user).
     static func evaluateStatus() -> ZeroPromptStatus {
@@ -585,12 +791,18 @@ nonisolated enum ZeroPromptAuthService {
             return .misconfigured("Privileged runner is not owned by root (UID \(ownerID)).")
         }
 
-        let ping = runSync("/usr/bin/sudo", arguments: ["-n", runnerPath, "--ping"])
+        let ping = runSync("/usr/bin/sudo", arguments: ["-n", runnerPath, "--ping"], timeout: 10)
         if ping.exitCode == 0 && ping.output.contains(pingToken) {
             return .active
         }
+        if ping.exitCode == 0 && ping.output.contains("YES_ROOT_RUNNER_OK_V2") {
+            return .misconfigured("Outdated v2 root runner installed — click Upgrade Runner for v3.1 compatibility.")
+        }
         if ping.exitCode == 0 && ping.output.contains("YES_ROOT_RUNNER_OK_V1") {
-            return .misconfigured("One-Time Access runner is v1 (outdated). Click Enable One-Time Access once to upgrade to v2.7.0 hardened runner.")
+            return .misconfigured("Outdated v1 root runner installed — click Upgrade Runner for v3.1 compatibility.")
+        }
+        if ping.exitCode == 0 && ping.output.contains("YES_ROOT_RUNNER_OK_") {
+            return .misconfigured("Outdated root runner installed — click Upgrade Runner for v3.1 compatibility.")
         }
         return .misconfigured("One-Time Access runner is present but sudoers authorization needs re-enabling.")
     }
@@ -619,8 +831,12 @@ nonisolated enum ZeroPromptAuthService {
     }
 
     /// Runs a whitelisted mode through Zero-Prompt `sudo -n` and returns `(exitCode, combinedOutput)`.
-    static func runWhitelisted(mode: String, arguments: [String]) -> (exitCode: Int32, output: String) {
-        runSync("/usr/bin/sudo", arguments: zeroPromptSudoArguments(mode: mode, arguments: arguments))
+    static func runWhitelisted(
+        mode: String,
+        arguments: [String],
+        timeout: TimeInterval = 120
+    ) -> (exitCode: Int32, output: String) {
+        runSync("/usr/bin/sudo", arguments: zeroPromptSudoArguments(mode: mode, arguments: arguments), timeout: timeout)
     }
 
     /// Installs the root-owned whitelisted runner + `visudo -cf`-validated sudoers rule using a single
@@ -676,17 +892,18 @@ nonisolated enum ZeroPromptAuthService {
             }
 
             if isActive() {
-                return (true, "One-Time Zero-Prompt Access enabled for '\(username)'. Future restores, backups, and DFU tools will run with zero password prompts.")
+                return (true, "One-Time Zero-Prompt Access enabled (v3 runner) for '\(username)'. Future restores, backups, and DFU tools will run with zero password prompts.")
             }
             return (false, "Files installed, but non-interactive verification failed. Please check /etc/sudoers.d permissions.")
         }.value
     }
 
     /// Cleanly removes `/etc/sudoers.d/yes-restore-backup` and the privileged runner binary.
-    /// If Zero-Prompt Access is already active, uninstalls immediately with zero prompts via `--self-uninstall`.
+    /// If Zero-Prompt Access is already active (or an older runner is still sudoers-authorized),
+    /// uninstalls immediately with zero prompts via `--self-uninstall`.
     static func revoke(adminPassword: String? = nil) async -> (success: Bool, message: String) {
         return await Task.detached(priority: .userInitiated) {
-            if isActive() {
+            if isActive() || installedRunnerVersionToken() != nil {
                 let res = runWhitelisted(mode: "--self-uninstall", arguments: [])
                 if res.exitCode == 0 && !FileManager.default.fileExists(atPath: runnerPath) {
                     return (true, "One-Time Zero-Prompt Access revoked and removed cleanly.")
@@ -725,13 +942,17 @@ nonisolated enum ZeroPromptAuthService {
         }.value
     }
 
-    // MARK: - Private Helpers
+    // MARK: - Process Helpers
 
     private static func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    private static func runSync(_ executable: String, arguments: [String]) -> (exitCode: Int32, output: String) {
+    static func runSync(
+        _ executable: String,
+        arguments: [String],
+        timeout: TimeInterval = 120
+    ) -> (exitCode: Int32, output: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -739,14 +960,52 @@ nonisolated enum ZeroPromptAuthService {
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
+
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        let readGroup = DispatchGroup()
+        let outputBox = OSAllocatedUnfairLock(initialState: Data())
+
+        process.terminationHandler = { _ in
+            exitSemaphore.signal()
+        }
+
         do {
             try process.run()
             try? pipe.fileHandleForWriting.close()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            try? pipe.fileHandleForReading.close()
-            process.waitUntilExit()
+
+            readGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
+                try? pipe.fileHandleForReading.close()
+                outputBox.withLock { $0 = data }
+                readGroup.leave()
+            }
+
+            let effectiveTimeout = max(1.0, timeout)
+            if exitSemaphore.wait(timeout: .now() + effectiveTimeout) == .timedOut {
+                if process.isRunning {
+                    process.terminate()
+                    if exitSemaphore.wait(timeout: .now() + 2.0) == .timedOut && process.isRunning {
+                        Darwin.kill(process.processIdentifier, SIGKILL)
+                        _ = exitSemaphore.wait(timeout: .now() + 1.0)
+                    }
+                }
+                try? pipe.fileHandleForReading.close()
+                _ = readGroup.wait(timeout: .now() + 1.0)
+                let partial = String(data: outputBox.withLock { $0 }, encoding: .utf8) ?? ""
+                let timeoutNote = "ERROR: Command timed out after \(Int(effectiveTimeout))s."
+                let combined = partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? timeoutNote
+                    : partial + "\n" + timeoutNote
+                return (124, combined)
+            }
+
+            _ = readGroup.wait(timeout: .now() + 2.0)
+            let data = outputBox.withLock { $0 }
             return (process.terminationStatus, String(data: data, encoding: .utf8) ?? "")
         } catch {
+            try? pipe.fileHandleForWriting.close()
+            try? pipe.fileHandleForReading.close()
             return (1, error.localizedDescription)
         }
     }

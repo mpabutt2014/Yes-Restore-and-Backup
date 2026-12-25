@@ -24,6 +24,22 @@ struct IntelT2DFURestoreView: View {
     @State private var liveHeroScrollTrigger = 0
     @State private var pendingCancelJob: IntelT2JobState?
     @State private var dismissedSafeToUnplugJobIDs: Set<UUID> = []
+    @State private var focusedBarcodeECID: String?
+    @State private var barcodeFeedbackBanner: String?
+
+    private var t2DFUExecutionBlockReason: String? {
+        guard !controller.dryRunMode else { return nil }
+        if t2.readiness?.cfgutilPath == nil {
+            return "Apple Configurator CLI (cfgutil) is not installed — install Apple Configurator to enable T2 DFU Restore & Revive."
+        }
+        if t2.readiness?.appleConfiguratorAppRunning == true {
+            return "Apple Configurator GUI is open and locks USB DFU devices — click 'Quit Configurator GUI' above before flashing."
+        }
+        if t2.readiness?.tssReachable == false {
+            return "Apple TSS signing server is unreachable — connect to the internet to sign BridgeOS firmware."
+        }
+        return nil
+    }
 
     private var t2: IntelT2DFUController { controller.intelT2DFU }
 
@@ -50,7 +66,8 @@ struct IntelT2DFURestoreView: View {
                         operation: .dfuRevive,
                         ipsw: t2.selectedIPSW,
                         drivePath: controller.activeDrivePath,
-                        dryRun: controller.dryRunMode
+                        dryRun: controller.dryRunMode,
+                        portLabel: controller.displayPortLabel(forDiskOrECID: dev.ecid)
                     ) {
                         await controller.refreshAuditLogs()
                     }
@@ -135,6 +152,18 @@ struct IntelT2DFURestoreView: View {
                 .disabled(t2.isScanningDevices)
             }
         }
+        .onAppear {
+            consumePendingT2BarcodeIfNeeded()
+        }
+        .onChange(of: controller.pendingBarcodeDispatch) { _, _ in
+            consumePendingT2BarcodeIfNeeded()
+        }
+        .onChange(of: t2.devices) { _, newDevices in
+            let validECIDs = Set(newDevices.map(\.ecid))
+            if let focused = focusedBarcodeECID, !validECIDs.contains(focused) {
+                focusedBarcodeECID = nil
+            }
+        }
         .task {
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                 await t2.refreshAll(drivePath: controller.activeDrivePath, checkRemoteFeed: t2.lastFirmwareCheck == nil)
@@ -166,7 +195,8 @@ struct IntelT2DFURestoreView: View {
                         operation: .dfuRestore,
                         ipsw: t2.selectedIPSW,
                         drivePath: controller.activeDrivePath,
-                        dryRun: controller.dryRunMode
+                        dryRun: controller.dryRunMode,
+                        portLabel: controller.displayPortLabel(forDiskOrECID: dev.ecid)
                     ) {
                         await controller.refreshAuditLogs()
                     }
@@ -265,8 +295,16 @@ struct IntelT2DFURestoreView: View {
         let headline = isRestore
             ? "SAFE TO UNPLUG — BridgeOS Restored (Hold 'T' for TDM)"
             : "SAFE TO UNPLUG — BridgeOS Revive Complete"
+        let resolvedPort = (job.portLabel?.isEmpty == false ? job.portLabel : controller.displayPortLabel(forDiskOrECID: job.ecid))
+        let resolvedSerial = job.targetSerial?.trimmingCharacters(in: .whitespacesAndNewlines)
         let subtitle: String = {
             var parts = [job.deviceDisplayName]
+            if let port = resolvedPort, !port.isEmpty {
+                parts.append(port)
+            }
+            if let serial = resolvedSerial, !serial.isEmpty {
+                parts.append("S/N \(serial)")
+            }
             if let m = job.matchedModel {
                 parts.append("\(m.macModelIdentifier) (\(m.aNumber))")
             }
@@ -315,6 +353,12 @@ struct IntelT2DFURestoreView: View {
                     Text(headline)
                         .font(.headline.bold())
                         .foregroundStyle(.green)
+                    if let port = (job.portLabel?.isEmpty == false ? job.portLabel : controller.displayPortLabel(forDiskOrECID: job.ecid)), !port.isEmpty {
+                        StatusPill(text: port, icon: "cable.connector.horizontal", tint: .teal)
+                    }
+                    if let serial = job.targetSerial, !serial.isEmpty {
+                        StatusPill(text: "S/N \(serial)", icon: "barcode", tint: .indigo)
+                    }
                     if job.isDryRun {
                         StatusPill(text: "DRY-RUN", tint: .orange)
                     }
@@ -328,10 +372,16 @@ struct IntelT2DFURestoreView: View {
 
     @ViewBuilder
     private func safeToUnplugActions(job: IntelT2JobState, isRestore: Bool) -> some View {
+        let qrButtonTitle: String = {
+            if let serial = job.targetSerial, !serial.isEmpty {
+                return "Print QR (\(serial))"
+            }
+            return "Print QC QR Sticker"
+        }()
         Button {
             printT2QCLabel(for: job)
         } label: {
-            Label("Print QC QR Sticker", systemImage: "qrcode")
+            Label(qrButtonTitle, systemImage: "qrcode")
         }
         .buttonStyle(BenchSecondaryButtonStyle(tint: .green, compact: true))
 
@@ -358,11 +408,20 @@ struct IntelT2DFURestoreView: View {
     private func printT2QCLabel(for job: IntelT2JobState) {
         let durationSec = max(1, Int((job.completedAt ?? Date()).timeIntervalSince(job.startedAt)))
         let opUser = controller.auth.currentUsername.isEmpty ? "tech" : controller.auth.currentUsername
+        let pairedSerial = job.targetSerial?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSerial = (pairedSerial?.isEmpty == false) ? pairedSerial! : "ECID-\(job.ecid)"
+        let resolvedPort = (job.portLabel?.isEmpty == false ? job.portLabel : controller.displayPortLabel(forDiskOrECID: job.ecid))
+        var noteParts = ["ECID=\(job.ecid)"]
+        if let port = resolvedPort, !port.isEmpty {
+            noteParts.append("Port=\(port)")
+        }
+        noteParts.append("Operator=\(opUser)")
+
         let entry = AuditLogEntry(
             id: job.id,
             timestamp: ISO8601DateFormatter().string(from: job.completedAt ?? Date()),
             mode: job.operation.rawValue,
-            serial: "ECID-\(job.ecid)",
+            serial: resolvedSerial,
             modelID: job.matchedModel?.macModelIdentifier ?? "Intel-T2",
             modelName: job.deviceDisplayName,
             cpu: "Intel T2",
@@ -374,9 +433,13 @@ struct IntelT2DFURestoreView: View {
             osLabel: job.operation == .dfuRestore ? "BridgeOS DFU Restore" : "BridgeOS DFU Revive",
             durationSeconds: durationSec,
             status: "SUCCESS",
-            notes: "ECID=\(job.ecid) | Operator=\(opUser)"
+            notes: noteParts.joined(separator: " | ")
         )
-        _ = QCLabelGenerator.printThermalLabel(for: entry)
+        _ = QCLabelGenerator.printThermalLabel(
+            for: entry,
+            preferredPrinterName: controller.completionWebhookConfig.preferredThermalPrinterName,
+            silent: false
+        )
     }
 
     private func t2LiveProgressHero(scrollProxy: ScrollViewProxy) -> some View {
@@ -427,10 +490,17 @@ struct IntelT2DFURestoreView: View {
                 isRunning: job.isRunning,
                 didFail: job.didFail
             )
+            let resolvedPort = (job.portLabel?.isEmpty == false ? job.portLabel : controller.displayPortLabel(forDiskOrECID: job.ecid))
+            let titleTags: String = {
+                var tags: [String] = []
+                if let port = resolvedPort, !port.isEmpty { tags.append(port) }
+                if let serial = job.targetSerial, !serial.isEmpty { tags.append("S/N \(serial)") }
+                return tags.isEmpty ? "" : " [\(tags.joined(separator: " • "))]"
+            }()
             items.append(
                 OperationHeroItem(
                     id: job.id.uuidString,
-                    title: "\(opTitle) -> \(job.deviceDisplayName)",
+                    title: "\(opTitle) -> \(job.deviceDisplayName)\(titleTags)",
                     subtitle: stepLine,
                     progress: job.progress,
                     isRunning: job.isRunning,
@@ -455,7 +525,10 @@ struct IntelT2DFURestoreView: View {
                             pendingCancelJob = job
                         }
                     } : nil,
-                    onSelect: { t2.selectedJobID = job.id }
+                    onSelect: { t2.selectedJobID = job.id },
+                    onPrintQRSticker: (!job.isRunning && !job.didFail && !job.isDryRun) ? {
+                        printT2QCLabel(for: job)
+                    } : nil
                 )
             )
         }
@@ -981,10 +1054,42 @@ struct IntelT2DFURestoreView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 18)
                 } else {
-                    HStack {
+                    if let blockReason = t2DFUExecutionBlockReason {
+                        InlineNoticeBar(
+                            icon: "exclamationmark.triangle.fill",
+                            message: blockReason,
+                            tone: .warning
+                        )
+                    }
+
+                    if let feedback = barcodeFeedbackBanner {
+                        InlineNoticeBar(
+                            icon: "barcode.viewfinder",
+                            message: feedback,
+                            tone: .success
+                        ) {
+                            Button {
+                                barcodeFeedbackBanner = nil
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
                         Text("\(t2.devices.count) Intel T2 Mac\(t2.devices.count == 1 ? "" : "s") Ready")
                             .font(.subheadline.bold())
                         Spacer()
+                        Button {
+                            controller.isBarcodeScannerPresented = true
+                        } label: {
+                            Label("Scan Serial (⌘B)", systemImage: "barcode.viewfinder")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo, compact: true))
+                        .help("Scan or enter a Mac serial/box barcode to pair with the active T2 DFU device (⌘B)")
+
                         if t2.devices.filter({ !$0.detectedViaNativeUSBOnly }).count >= 2 {
                             Button {
                                 confirmBatchRestore = true
@@ -992,28 +1097,44 @@ struct IntelT2DFURestoreView: View {
                                 Label("Batch Erase & Restore All T2 Macs", systemImage: "square.stack.3d.up.fill")
                             }
                             .buttonStyle(BenchPrimaryButtonStyle(tint: .red, compact: true))
+                            .disabled(t2DFUExecutionBlockReason != nil || t2.hasRunningJob)
+                            .help(t2DFUExecutionBlockReason ?? "Erase & Restore BridgeOS on all cfgutil-ready connected Intel T2 Macs simultaneously.")
                         }
                     }
 
                     ForEach(t2.devices) { device in
                         let isBusy = t2.runningDeviceECIDs.contains(device.ecid)
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 12) {
-                                t2DeviceMetadata(device)
-                                Spacer(minLength: 8)
-                                t2DeviceActions(device, isBusy: isBusy)
-                            }
-                            VStack(alignment: .leading, spacing: 10) {
-                                t2DeviceMetadata(device)
-                                HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 12) {
+                                    t2DeviceMetadata(device)
+                                    Spacer(minLength: 8)
                                     t2DeviceActions(device, isBusy: isBusy)
-                                    Spacer()
                                 }
-                                .padding(.leading, 48)
+                                VStack(alignment: .leading, spacing: 10) {
+                                    t2DeviceMetadata(device)
+                                    HStack(spacing: 8) {
+                                        t2DeviceActions(device, isBusy: isBusy)
+                                        Spacer()
+                                    }
+                                    .padding(.leading, 48)
+                                }
                             }
+                            t2DeviceSerialPairingRow(device, isBusy: isBusy)
                         }
                         .padding(10)
-                        .background(Color.secondary.opacity(0.06))
+                        .background(
+                            focusedBarcodeECID == device.ecid
+                                ? Color.indigo.opacity(0.08)
+                                : Color.secondary.opacity(0.06)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(
+                                    focusedBarcodeECID == device.ecid ? Color.indigo.opacity(0.4) : Color.clear,
+                                    lineWidth: 1
+                                )
+                        )
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                 }
@@ -1061,6 +1182,11 @@ struct IntelT2DFURestoreView: View {
                             .foregroundStyle(.blue)
                             .clipShape(Capsule())
                     }
+                    if let portLabel = controller.displayPortLabel(forDiskOrECID: device.ecid)
+                        ?? (!device.locationID.isEmpty ? controller.displayPortLabel(forDiskOrECID: device.locationID) : nil),
+                       !portLabel.isEmpty {
+                        StatusPill(text: portLabel, icon: "cable.connector.horizontal", tint: .teal)
+                    }
                 }
                 Text(device.displaySubtitle)
                     .font(.caption.monospaced())
@@ -1071,6 +1197,88 @@ struct IntelT2DFURestoreView: View {
                         .foregroundStyle(.blue)
                 }
             }
+        }
+    }
+
+    private func t2DeviceSerialPairingRow(_ device: IntelT2Device, isBusy: Bool) -> some View {
+        let currentValue = t2.perECIDSerialInputs[device.ecid] ?? device.serialNumber
+        let normalizedCurrent = SerialBarcodeNormalizer.normalize(currentValue)
+        let isTargeted = (focusedBarcodeECID == device.ecid) || (focusedBarcodeECID == nil && t2.devices.first?.ecid == device.ecid)
+
+        return HStack(spacing: 8) {
+            Image(systemName: "barcode")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 24, alignment: .trailing)
+
+            TextField(
+                "Pair Serial / Box Barcode (⌘B)…",
+                text: Binding(
+                    get: { t2.perECIDSerialInputs[device.ecid] ?? device.serialNumber },
+                    set: { rawVal in
+                        let normalized = SerialBarcodeNormalizer.normalize(rawVal)
+                        if SerialBarcodeNormalizer.isPlausibleAppleSerial(normalized) {
+                            _ = t2.pairSerial(normalized, for: device)
+                        } else {
+                            t2.perECIDSerialInputs[device.ecid] = rawVal.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                        }
+                    }
+                )
+            )
+            .textFieldStyle(.roundedBorder)
+            .controlSize(.small)
+            .font(.caption.monospaced())
+            .frame(maxWidth: 260)
+            .disabled(isBusy)
+            .onSubmit {
+                let raw = t2.perECIDSerialInputs[device.ecid] ?? ""
+                let paired = t2.pairSerial(raw, for: device)
+                if !paired.isEmpty {
+                    barcodeFeedbackBanner = "Paired Serial \(paired) → \(device.displayName)"
+                }
+            }
+
+            if !normalizedCurrent.isEmpty && SerialBarcodeNormalizer.isPlausibleAppleSerial(normalizedCurrent) {
+                StatusPill(text: "Paired: \(normalizedCurrent)", icon: "checkmark.circle.fill", tint: .green)
+            }
+
+            if t2.devices.count > 1 {
+                Button {
+                    focusedBarcodeECID = device.ecid
+                } label: {
+                    Text(isTargeted ? "⌘B Target" : "Target ⌘B")
+                        .font(.caption2.bold())
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .tint(isTargeted ? .indigo : .secondary)
+                .help("Route next ⌘B barcode scan directly to this T2 Mac")
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.leading, 24)
+    }
+
+    private func consumePendingT2BarcodeIfNeeded() {
+        guard let serial = controller.consumePendingBarcode(for: .intelT2DFU) else { return }
+        let normalized = SerialBarcodeNormalizer.normalize(serial)
+        guard !normalized.isEmpty else { return }
+
+        let targetDevice: IntelT2Device? = {
+            if let focused = focusedBarcodeECID,
+               let match = t2.devices.first(where: { $0.ecid == focused }) {
+                return match
+            }
+            return t2.devices.first
+        }()
+
+        if let target = targetDevice {
+            let paired = t2.pairSerial(normalized, for: target)
+            focusedBarcodeECID = target.ecid
+            barcodeFeedbackBanner = "Paired Serial \(paired) → \(target.displayName) (ECID \(target.ecid))"
+        } else {
+            barcodeFeedbackBanner = "Scanned Serial \(normalized) — connect a T2 Mac in DFU mode, then rescan or paste to pair."
         }
     }
 
@@ -1194,7 +1402,8 @@ struct IntelT2DFURestoreView: View {
                                     Circle()
                                         .fill(job.isRunning ? Color.orange : (job.didFail ? Color.red : Color.green))
                                         .frame(width: 8, height: 8)
-                                    Text("\(job.deviceDisplayName) (\(Int(job.progress * 100))%)")
+                                    let pillPort = (job.portLabel?.isEmpty == false ? job.portLabel : controller.displayPortLabel(forDiskOrECID: job.ecid))
+                                    Text("\(job.deviceDisplayName)\(pillPort.map { " • \($0)" } ?? "")\(job.targetSerial.map { $0.isEmpty ? "" : " • \($0)" } ?? "") (\(Int(job.progress * 100))%)")
                                         .font(.caption.bold())
                                 }
                                 .padding(.horizontal, 10)
@@ -1209,10 +1418,46 @@ struct IntelT2DFURestoreView: View {
             }
 
             if let job = t2.selectedJob {
+                let jobPort = (job.portLabel?.isEmpty == false ? job.portLabel : controller.displayPortLabel(forDiskOrECID: job.ecid))
+                let jobSerial = job.targetSerial?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let jobMetaSubtitle: String = {
+                    var parts = [job.operation.displayTitle, job.ipswLabel]
+                    if let port = jobPort, !port.isEmpty { parts.append(port) }
+                    if let sn = jobSerial, !sn.isEmpty { parts.append("S/N \(sn)") }
+                    return parts.joined(separator: " • ")
+                }()
+
+                HStack(spacing: 8) {
+                    Text(job.deviceDisplayName)
+                        .font(.subheadline.bold())
+                    if let port = jobPort, !port.isEmpty {
+                        StatusPill(text: port, icon: "cable.connector.horizontal", tint: .teal)
+                    }
+                    if let sn = jobSerial, !sn.isEmpty {
+                        StatusPill(text: "S/N \(sn)", icon: "barcode", tint: .indigo)
+                    }
+                    Spacer()
+                    if !job.isRunning && !job.didFail && !job.isDryRun {
+                        Button {
+                            printT2QCLabel(for: job)
+                        } label: {
+                            Label(
+                                (jobSerial?.isEmpty == false) ? "Print QR (\(jobSerial!))" : "Print QC QR Sticker",
+                                systemImage: "qrcode"
+                            )
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .green, compact: true))
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.secondary.opacity(0.06))
+                .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+
                 if controller.auth.isAdmin {
                     ConsoleTerminalView(
                         title: "Intel T2 DFU Console — \(job.deviceDisplayName)",
-                        subtitle: "\(job.operation.displayTitle) • \(job.ipswLabel)",
+                        subtitle: jobMetaSubtitle,
                         lines: job.consoleLines,
                         emptyPlaceholder: "Waiting for Intel T2 BridgeOS output...",
                         isRunning: job.isRunning,

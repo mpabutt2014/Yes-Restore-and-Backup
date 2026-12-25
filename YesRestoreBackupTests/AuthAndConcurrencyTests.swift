@@ -1071,5 +1071,398 @@ struct V3HardeningAndBenchTests {
     }
 }
 
+@Suite("v3.1.0 No-DFU Cache, Zero-Prompt V3 & Bench Workflows")
+struct V31NoDFUCacheAndBenchTests {
 
+    @Test
+    func zeroPromptRunnerV3ScriptHardeningAndBenchCacheConfig() throws {
+        #expect(ZeroPromptAuthService.pingToken == "YES_ROOT_RUNNER_OK_V3")
+        let script = ZeroPromptAuthService.runnerScriptContent()
 
+        #expect(script.contains("YES_ROOT_RUNNER_OK_V3"))
+        #expect(script.contains("configure-bench)"))
+        #expect(script.contains("reset-datapath)"))
+        #expect(script.contains("defaults write"))
+        #expect(script.contains("_assetcache"))
+        #expect(!script.contains("osascript"))
+
+        // Asset Cache handler must use `defaults` + `_assetcache` ownership with zero PlistBuddy or osascript
+        let cacheStart = try #require(script.range(of: "--asset-cache)")?.lowerBound)
+        let cacheEnd = try #require(script.range(of: "--supports-resign)", range: cacheStart..<script.endIndex)?.lowerBound)
+        let assetCacheSection = String(script[cacheStart..<cacheEnd])
+        #expect(assetCacheSection.contains("configure-bench)"))
+        #expect(assetCacheSection.contains("reset-datapath)"))
+        #expect(assetCacheSection.contains("defaults write"))
+        #expect(assetCacheSection.contains("_assetcache"))
+        #expect(!assetCacheSection.contains("PlistBuddy"))
+        #expect(!assetCacheSection.contains("osascript"))
+
+        // Tick-count whitelist regex must permit both `ticks >= 15` and `cancel_ticks >= 17` while rejecting injection
+        let tickRegexPattern = #"^elif \(\( (cancel_)?ticks >= [0-9]+ \)\); then$"#
+        #expect(script.contains("re_ticks='\(tickRegexPattern)'"))
+        let regex = try NSRegularExpression(pattern: tickRegexPattern)
+        for validLine in ["elif (( ticks >= 15 )); then", "elif (( cancel_ticks >= 17 )); then"] {
+            let range = NSRange(validLine.startIndex..., in: validLine)
+            #expect(regex.firstMatch(in: validLine, range: range) != nil)
+        }
+        let injectedLine = "elif (( ticks >= 15 )); then /bin/sh"
+        #expect(regex.firstMatch(in: injectedLine, range: NSRange(injectedLine.startIndex..., in: injectedLine)) == nil)
+    }
+
+    @Test
+    func contentCacheLifecycleBandwidthAndNetworkPreflight() {
+        // Stopped cache (`activated == false && active == false`) must report `.inactive`, never `.registrationFailed`
+        let stoppedStatus = ContentCacheStatus(
+            activated: false,
+            active: false,
+            port: 0,
+            cacheUsedBytes: 0,
+            cacheFreeBytes: 250_000_000_000,
+            bytesReturnedToClients: 0,
+            bytesStoredFromOrigin: 0,
+            cachePath: "/Library/Application Support/Apple/AssetCache/Data",
+            localSubnetsOnly: false,
+            thunderboltBridgeActive: false,
+            errorMessage: nil,
+            startupStatus: "FAILED",
+            registrationStatus: -1,
+            registrationError: "NOT_ACTIVATED"
+        )
+        #expect(stoppedStatus.lifecycleState == .inactive)
+        #expect(stoppedStatus.bandwidthSavedPercent == 0)
+
+        // Active cache computes bandwidthSavedPercent accurately
+        let activeStatus = ContentCacheStatus(
+            activated: true,
+            active: true,
+            port: 54321,
+            cacheUsedBytes: 18_000_000_000,
+            cacheFreeBytes: 200_000_000_000,
+            bytesReturnedToClients: 20_000_000_000,
+            bytesStoredFromOrigin: 5_000_000_000,
+            cachePath: "/Library/Application Support/Apple/AssetCache/Data",
+            localSubnetsOnly: false,
+            thunderboltBridgeActive: true,
+            errorMessage: nil
+        )
+        #expect(activeStatus.lifecycleState == .active)
+        #expect(activeStatus.bandwidthSavedPercent == 75)
+
+        let zeroSavingsStatus = ContentCacheStatus(
+            activated: true,
+            active: true,
+            port: 54321,
+            cacheUsedBytes: 10_000_000_000,
+            cacheFreeBytes: 200_000_000_000,
+            bytesReturnedToClients: 10_000_000_000,
+            bytesStoredFromOrigin: 10_000_000_000,
+            cachePath: "/Library/Application Support/Apple/AssetCache/Data",
+            localSubnetsOnly: false,
+            thunderboltBridgeActive: true,
+            errorMessage: nil
+        )
+        #expect(zeroSavingsStatus.bandwidthSavedPercent == 0)
+
+        // Network preflight prefers active RFC 1918 LAN, then active bridge100
+        let activeLAN = HostIPv4InterfaceInfo(
+            interfaceName: "en0",
+            ipAddress: "192.168.1.50",
+            netmask: "255.255.255.0",
+            rangeStart: "192.168.1.1",
+            rangeEnd: "192.168.1.254",
+            isRFC1918Private: true,
+            isCGNAT: false,
+            isThunderboltBridge: false,
+            isVPNTunnel: false,
+            isPrimaryRoute: true,
+            hasActiveLink: true
+        )
+        let idleLAN = HostIPv4InterfaceInfo(
+            interfaceName: "en0",
+            ipAddress: "192.168.1.50",
+            netmask: "255.255.255.0",
+            rangeStart: "192.168.1.1",
+            rangeEnd: "192.168.1.254",
+            isRFC1918Private: true,
+            isCGNAT: false,
+            isThunderboltBridge: false,
+            isVPNTunnel: false,
+            isPrimaryRoute: false,
+            hasActiveLink: false
+        )
+        let idleBridge0 = HostIPv4InterfaceInfo(
+            interfaceName: "bridge0",
+            ipAddress: "192.168.3.1",
+            netmask: "255.255.255.0",
+            rangeStart: "192.168.3.1",
+            rangeEnd: "192.168.3.254",
+            isRFC1918Private: true,
+            isCGNAT: false,
+            isThunderboltBridge: true,
+            isVPNTunnel: false,
+            isPrimaryRoute: false,
+            hasActiveLink: false
+        )
+        let activeBridge100 = HostIPv4InterfaceInfo(
+            interfaceName: "bridge100",
+            ipAddress: "192.168.2.1",
+            netmask: "255.255.255.0",
+            rangeStart: "192.168.2.1",
+            rangeEnd: "192.168.2.254",
+            isRFC1918Private: true,
+            isCGNAT: false,
+            isThunderboltBridge: true,
+            isVPNTunnel: false,
+            isPrimaryRoute: false,
+            hasActiveLink: true
+        )
+
+        let preflightWithActiveLAN = ContentCacheNetworkPreflight(
+            interfaces: [activeLAN, idleBridge0, activeBridge100],
+            primaryInterface: activeLAN,
+            nonRFC1918Interfaces: [],
+            rfc1918BridgeInterfaces: [idleBridge0, activeBridge100],
+            rfc1918LANInterfaces: [activeLAN],
+            activeVPNInterfaces: []
+        )
+        #expect(preflightWithActiveLAN.recommendedBindInterface?.interfaceName == "en0")
+
+        let preflightWithActiveBridge100 = ContentCacheNetworkPreflight(
+            interfaces: [idleLAN, idleBridge0, activeBridge100],
+            primaryInterface: nil,
+            nonRFC1918Interfaces: [],
+            rfc1918BridgeInterfaces: [idleBridge0, activeBridge100],
+            rfc1918LANInterfaces: [idleLAN],
+            activeVPNInterfaces: []
+        )
+        #expect(preflightWithActiveBridge100.recommendedBindInterface?.interfaceName == "bridge100")
+    }
+
+    @Test
+    func serialBarcodeNormalizerPreserves12CharSSerialAndStripsBoxPrefixes() {
+        #expect(SerialBarcodeNormalizer.normalize("S02ABCD12345") == "S02ABCD12345")
+        #expect(SerialBarcodeNormalizer.normalize("SC02ABCD12345") == "C02ABCD12345")
+        #expect(SerialBarcodeNormalizer.normalize("SC02ABCD123") == "C02ABCD123")
+        #expect(SerialBarcodeNormalizer.isPlausibleAppleSerial("S02ABCD12345") == true)
+    }
+
+    @Test
+    func webhookOutboxEnqueueLoadSaveRoundTrip() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory
+            .appendingPathComponent("YesRestoreWebhookOutbox-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let payload = CompletionWebhookPayload(
+            event: "restore.completed",
+            timestamp: "2026-12-25T08:00:00Z",
+            appVersion: AppMetadata.baseVersion,
+            hostMac: "Bench-Host-01",
+            operatorUsername: "tech01",
+            action: "TDM",
+            status: "SUCCESS",
+            modelID: "MacBookPro16,1",
+            modelName: "MacBook Pro (16-inch, 2019)",
+            serial: "C02ZK123MD6R",
+            osName: "macOS 15 Sequoia",
+            osVersion: "15.4",
+            targetDisk: "APPLE SSD AP1024N",
+            imageFile: "Sequoia.dmg",
+            durationSec: 280,
+            details: "Grade A",
+            hardwareQC: nil
+        )
+        var item1 = WebhookOutboxItem(
+            id: UUID(),
+            payload: payload,
+            endpointURL: "https://erp.example.com/webhooks/restore",
+            createdAt: Date(timeIntervalSince1970: 1_766_649_600),
+            attemptCount: 1,
+            lastError: "Offline"
+        )
+        AuditAndSyncService.enqueueWebhookOutboxItem(item1, drivePath: tempDir.path)
+
+        let loadedOnce = AuditAndSyncService.loadWebhookOutbox(drivePath: tempDir.path)
+        #expect(loadedOnce.count == 1)
+        #expect(loadedOnce[0].id == item1.id)
+        #expect(loadedOnce[0].payload.serial == "C02ZK123MD6R")
+        #expect(loadedOnce[0].attemptCount == 1)
+
+        // Re-enqueuing with the same ID updates in place without duplicating
+        item1.attemptCount = 2
+        item1.lastError = "HTTP 503"
+        AuditAndSyncService.enqueueWebhookOutboxItem(item1, drivePath: tempDir.path)
+
+        let item2 = WebhookOutboxItem(
+            id: UUID(),
+            payload: payload,
+            endpointURL: "https://erp.example.com/webhooks/restore",
+            createdAt: Date(timeIntervalSince1970: 1_766_649_660),
+            attemptCount: 1,
+            lastError: "Timeout"
+        )
+        AuditAndSyncService.enqueueWebhookOutboxItem(item2, drivePath: tempDir.path)
+
+        let loadedTwice = AuditAndSyncService.loadWebhookOutbox(drivePath: tempDir.path)
+        #expect(loadedTwice.count == 2)
+        #expect(loadedTwice.first(where: { $0.id == item1.id })?.attemptCount == 2)
+        #expect(loadedTwice.first(where: { $0.id == item1.id })?.lastError == "HTTP 503")
+
+        // Saving empty array clears outbox cleanly
+        AuditAndSyncService.saveWebhookOutbox([], drivePath: tempDir.path)
+        #expect(AuditAndSyncService.loadWebhookOutbox(drivePath: tempDir.path).isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func ecidSerialMappingPersistenceAndTwoStageRefurbTicketPairing() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory
+            .appendingPathComponent("YesRestoreECIDMap-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let mapping = ECIDSerialMapping(
+            ecid: "0x0011223344556677",
+            serial: "SC02ZK123MD6R",
+            modelID: "MacBookPro16,1",
+            modelName: "MacBook Pro (16-inch, 2019)",
+            updatedAt: Date(timeIntervalSince1970: 1_766_649_600)
+        )
+        let saved = AuditAndSyncService.saveECIDSerialMapping(mapping, drivePath: tempDir.path)
+        #expect(saved["11223344556677"]?.serial == "C02ZK123MD6R")
+
+        let reloaded = AuditAndSyncService.loadECIDSerialMappings(drivePath: tempDir.path)
+        #expect(reloaded.count == 1)
+        #expect(reloaded["11223344556677"]?.serial == "C02ZK123MD6R")
+        #expect(reloaded["11223344556677"]?.modelID == "MacBookPro16,1")
+
+        let t2Entry = AuditLogEntry(
+            id: UUID(),
+            timestamp: "2026-12-25T08:00:00Z",
+            mode: "T2_DFU_RESTORE",
+            serial: "ECID-0011223344556677",
+            modelID: "MacBookPro16,1",
+            modelName: "MacBook Pro (16-inch, 2019)",
+            cpu: "Intel Core i9",
+            ramGB: "16",
+            ssd: "N/A",
+            smart: "N/A",
+            batteryCycles: "N/A",
+            image: "iBridge_11.0_Restore.ipsw",
+            osLabel: "BridgeOS 11.0",
+            durationSeconds: 145,
+            status: "SUCCESS",
+            notes: "Stage 1 DFU | Operator=tech01"
+        )
+        let tdmEntry = AuditLogEntry(
+            id: UUID(),
+            timestamp: "2026-12-25T08:15:00Z",
+            mode: "TDM",
+            serial: "C02ZK123MD6R",
+            modelID: "MacBookPro16,1",
+            modelName: "MacBook Pro (16-inch, 2019)",
+            cpu: "Intel Core i9",
+            ramGB: "16",
+            ssd: "APPLE SSD AP1024N",
+            smart: "Verified",
+            batteryCycles: "88",
+            image: "Sequoia_15.4.dmg",
+            osLabel: "macOS 15 Sequoia",
+            durationSeconds: 310,
+            status: "SUCCESS",
+            notes: "Grade A | Operator=tech01"
+        )
+
+        let tickets = AuditAndSyncService.buildTwoStageRefurbTickets(from: [tdmEntry, t2Entry], mappings: reloaded)
+        #expect(tickets.count == 1)
+        let ticket = try #require(tickets.first)
+        #expect(ticket.serial == "C02ZK123MD6R")
+        #expect(ticket.ecid == "11223344556677")
+        #expect(ticket.t2Entry?.mode == "T2_DFU_RESTORE")
+        #expect(ticket.tdmEntry?.mode == "TDM")
+        #expect(ticket.isFullyCompleted == true)
+        #expect(ticket.stageSummary == "BridgeOS DFU + macOS TDM Complete")
+
+        let combinedPDF = try #require(QCPDFReportGenerator.generateTwoStageTicketPDFData(for: ticket))
+        #expect(String(data: combinedPDF.prefix(5), encoding: .ascii) == "%PDF-")
+        #expect(combinedPDF.count > 1024)
+    }
+
+    @Test
+    func hardwareIntakeScorecardAndBackwardCompatibleWebhookConfigDecoding() throws {
+        let emptyCard = HardwareIntakeScorecard()
+        #expect(emptyCard.compactSummary.isEmpty)
+
+        let scorecard = HardwareIntakeScorecard(
+            cosmeticGrade: .gradeB,
+            keyboardOK: false,
+            displayOK: true,
+            portsOK: false,
+            mdmStatus: "Clear",
+            activationLockStatus: "Off",
+            notes: "Minor top-case scuff"
+        )
+        #expect(scorecard.compactSummary == "Grade B • KB:Issue/Ports:Issue • MDM:Clear • ActLock:Off")
+
+        let qc = HardwareQCSnapshot(
+            smartStatus: "Verified",
+            ssdMediaName: "APPLE SSD AP0512Q",
+            ssdCapacityBytes: 512_000_000_000,
+            batteryCycleCount: 64,
+            batteryMaxCapacityPercent: 93,
+            activationLockSummary: "Off",
+            capturedAt: Date(),
+            intakeScorecard: scorecard
+        )
+        #expect(qc.compactSummary.contains("Grade B • KB:Issue/Ports:Issue • MDM:Clear • ActLock:Off"))
+
+        // Legacy v3.0.0 JSON without `preferredThermalPrinterName` must decode cleanly with empty default
+        let legacyJSON = """
+        {
+          "isEnabled": true,
+          "endpointURL": "https://erp.example.com/api/restore",
+          "authBearerToken": "tok_12345",
+          "includeHardwareQC": true,
+          "autoPrintQRStickerOnSuccess": true
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(CompletionWebhookConfig.self, from: legacyJSON)
+        #expect(decoded.isEnabled == true)
+        #expect(decoded.endpointURL == "https://erp.example.com/api/restore")
+        #expect(decoded.authBearerToken == "tok_12345")
+        #expect(decoded.includeHardwareQC == true)
+        #expect(decoded.autoPrintQRStickerOnSuccess == true)
+        #expect(decoded.preferredThermalPrinterName == "")
+    }
+
+    @Test
+    @MainActor
+    func goldenImageCoverageMatrixCoversAllThreePlatforms() {
+        let controller = AppController()
+        let rows = controller.computeGoldenImageCoverage()
+
+        let expectedCount = controller.intelModels.count
+            + controller.intelT2DFU.models.count
+            + controller.appleSilicon.models.count
+        #expect(rows.count == expectedCount)
+        #expect(!rows.isEmpty)
+
+        let platforms = Set(rows.map(\.platform))
+        if !controller.intelModels.isEmpty {
+            #expect(platforms.contains("Intel TDM"))
+        }
+        if !controller.intelT2DFU.models.isEmpty {
+            #expect(platforms.contains("Intel T2 DFU"))
+        }
+        if !controller.appleSilicon.models.isEmpty {
+            #expect(platforms.contains("Apple Silicon DFU"))
+        }
+
+        if let first = rows.first {
+            #expect(first.id == "\(first.platform)-\(first.modelIdentifier)")
+            #expect(!first.requiredOSLabel.isEmpty)
+        }
+    }
+}

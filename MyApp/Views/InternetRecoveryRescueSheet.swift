@@ -40,6 +40,12 @@ struct InternetRecoveryRescueSheet: View {
             footerBar
         }
         .frame(minWidth: 760, idealWidth: 820, maxWidth: 920, minHeight: 620, idealHeight: 680)
+        .onAppear {
+            consumePendingRescueBarcodeIfNeeded()
+        }
+        .onChange(of: controller.pendingBarcodeDispatch) { _, _ in
+            consumePendingRescueBarcodeIfNeeded()
+        }
         .onDisappear {
             dfuTimerTask?.cancel()
             dfuTimerPhase = nil
@@ -1181,6 +1187,24 @@ struct InternetRecoveryRescueSheet: View {
         if rescue.selectedConfirmImage(in: controller) == nil { return "No compatible DMG" }
         if compat?.isIncompatible == true { return "Incompatible image (⊘)" }
         return nil
+    }
+
+    private func consumePendingRescueBarcodeIfNeeded() {
+        guard let token = controller.pendingBarcodeDispatch else { return }
+        let normalized = SerialBarcodeNormalizer.normalize(token.serial)
+        controller.pendingBarcodeDispatch = nil
+        guard !normalized.isEmpty else { return }
+        rescue.confirmSerialNumber = normalized
+        if let ecid = rescue.identity?.ecid, !ecid.isEmpty {
+            controller.pairSerial(
+                normalized,
+                toECID: ecid,
+                modelID: rescue.confirmModelID,
+                modelName: rescue.selectedConfirmModel(in: controller)?.marketingName ?? ""
+            )
+        }
+        serialDecodeBanner = "Scanned Serial (⌘B): \(normalized)"
+        decodeRescueSerialIfReady(normalized)
     }
 
     private func decodeRescueSerialIfReady(_ rawSerial: String) {

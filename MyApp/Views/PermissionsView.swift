@@ -14,6 +14,13 @@ struct PermissionsView: View {
     @State private var isRefreshingPermissions: Bool = false
     @State private var showBenchChecklist: Bool = false
 
+    // Zero-Prompt Runner V3 & Bundle Compatibility diagnostics (loaded off main thread)
+    @State private var installedRunnerVersionToken: String? = nil
+    @State private var isRunnerUpgradeAvailable: Bool = false
+    @State private var zeroPromptStatus: ZeroPromptStatus = .notInstalled
+    @State private var bundleCompatibilityIssue: String? = nil
+    @State private var hasLoadedRunnerDiagnostics: Bool = false
+
     private var summary: (granted: Int, total: Int) {
         PermissionManagerService.computeReadinessSummary(items: controller.managedPermissions)
     }
@@ -26,10 +33,34 @@ struct PermissionsView: View {
         controller.benchSigningStatus?.isFDAUpdateProof ?? false
     }
 
+    private var shortInstalledRunnerVersion: String? {
+        guard let token = installedRunnerVersionToken, !token.isEmpty else { return nil }
+        if token.hasPrefix("YES_ROOT_RUNNER_OK_") {
+            return String(token.dropFirst("YES_ROOT_RUNNER_OK_".count))
+        }
+        return token
+    }
+
+    private var zeroPromptMisconfiguredReason: String? {
+        if case .misconfigured(let reason) = zeroPromptStatus {
+            return reason
+        }
+        return nil
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 readinessHeaderCard
+
+                if let compatIssue = bundleCompatibilityIssue, !compatIssue.isEmpty {
+                    InlineNoticeBar(
+                        icon: "exclamationmark.triangle.fill",
+                        message: "Bundle Compatibility Warning: \(compatIssue) Move Yes Restore & Backup.app to /Applications and sign with Local Bench Signer so the V3 Zero-Prompt runner allows privileged execution.",
+                        tone: .warning
+                    )
+                }
+
                 permanentFDACard
                 oneTimeZeroPromptCard
 
@@ -65,6 +96,7 @@ struct PermissionsView: View {
                     Task {
                         isRefreshingPermissions = true
                         await controller.refreshPermissions()
+                        await refreshRunnerDiagnostics()
                         isRefreshingPermissions = false
                     }
                 } label: {
@@ -86,7 +118,10 @@ struct PermissionsView: View {
             titleVisibility: .visible
         ) {
             Button("Revoke Root Runner", role: .destructive) {
-                Task { await controller.revokeZeroPromptAccess() }
+                Task {
+                    await controller.revokeZeroPromptAccess()
+                    await refreshRunnerDiagnostics()
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -94,6 +129,13 @@ struct PermissionsView: View {
         }
         .task {
             await controller.refreshPermissions()
+            await refreshRunnerDiagnostics()
+        }
+        .onChange(of: controller.isZeroPromptAccessActive) { _, _ in
+            Task { await refreshRunnerDiagnostics() }
+        }
+        .onChange(of: controller.benchSigningStatus?.isFDAUpdateProof) { _, _ in
+            Task { await refreshRunnerDiagnostics() }
         }
         .task(id: controller.isWaitingForFDAGrant) {
             guard controller.isWaitingForFDAGrant else { return }
@@ -103,6 +145,35 @@ struct PermissionsView: View {
                 await controller.refreshPermissions()
             }
         }
+    }
+
+    private func refreshRunnerDiagnostics() async {
+        let (token, upgradeAvail, status, compatIssue) = await Task.detached(priority: .utility) {
+            (
+                ZeroPromptAuthService.installedRunnerVersionToken(),
+                ZeroPromptAuthService.isRunnerUpgradeAvailable(),
+                ZeroPromptAuthService.evaluateStatus(),
+                ZeroPromptAuthService.currentBundleCompatibilityIssue()
+            )
+        }.value
+        installedRunnerVersionToken = token
+        isRunnerUpgradeAvailable = upgradeAvail
+        zeroPromptStatus = status
+        bundleCompatibilityIssue = compatIssue
+        hasLoadedRunnerDiagnostics = true
+    }
+
+    private func upgradeZeroPromptRunner() async {
+        guard controller.auth.isAdmin else { return }
+        guard !controller.isConfiguringZeroPrompt else { return }
+        controller.isConfiguringZeroPrompt = true
+        defer { controller.isConfiguringZeroPrompt = false }
+
+        let result = await PermissionManagerService().upgradeZeroPromptAccess()
+        controller.permissionStatusMessage = result.message
+        controller.statusBanner = result.message
+        await controller.refreshPermissions()
+        await refreshRunnerDiagnostics()
     }
 
     private var permanentFDACard: some View {
@@ -148,7 +219,10 @@ struct PermissionsView: View {
 
                         if !fullyLocked {
                             Button {
-                                Task { await controller.configurePermanentFullDiskAccess() }
+                                Task {
+                                    await controller.configurePermanentFullDiskAccess()
+                                    await refreshRunnerDiagnostics()
+                                }
                             } label: {
                                 if controller.isConfiguringPermanentFDA {
                                     HStack(spacing: 6) {
@@ -168,7 +242,10 @@ struct PermissionsView: View {
                             .help(canAutoFix ? "Uses your Mac admin password once to install a free Local Bench Signer, clear old broken FDA entries, and preserve FDA across all future updates." : "Copy Yes Restore & Backup.app to /Applications first.")
                         } else {
                             Button {
-                                Task { await controller.configurePermanentFullDiskAccess() }
+                                Task {
+                                    await controller.configurePermanentFullDiskAccess()
+                                    await refreshRunnerDiagnostics()
+                                }
                             } label: {
                                 Label(controller.isConfiguringPermanentFDA ? "Re-Signing…" : "Repair / Re-Sign", systemImage: "arrow.clockwise")
                             }
@@ -284,49 +361,96 @@ struct PermissionsView: View {
 
     private var oneTimeZeroPromptCard: some View {
         let active = controller.isZeroPromptAccessActive
+        let needsUpgrade = isRunnerUpgradeAvailable || (zeroPromptMisconfiguredReason != nil && !active)
+
         return GroupBox {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center, spacing: 12) {
-                    Image(systemName: active ? "checkmark.seal.fill" : "key.radiowaves.forward.fill")
+                    Image(systemName: active ? "checkmark.seal.fill" : (needsUpgrade ? "arrow.up.circle.fill" : "key.radiowaves.forward.fill"))
                         .font(.title)
-                        .foregroundStyle(active ? .green : .blue)
+                        .foregroundStyle(active ? .green : (needsUpgrade ? .orange : .blue))
                     VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 8) {
+                        FlowLayout(spacing: 6, lineSpacing: 4) {
                             Text("One-Time Zero-Prompt Access")
                                 .font(.headline)
                             StatusPill(
-                                text: active ? "ACTIVE — ZERO PROMPTS" : "NOT ENABLED",
+                                text: active ? "ACTIVE — ZERO PROMPTS" : (isRunnerUpgradeAvailable ? "OUTDATED RUNNER" : "NOT ENABLED"),
                                 color: active ? .green : .orange
                             )
+                            if let ver = shortInstalledRunnerVersion {
+                                let isCurrentV3 = installedRunnerVersionToken == ZeroPromptAuthService.pingToken
+                                StatusPill(
+                                    text: isCurrentV3 ? "RUNNER \(ver)" : "INSTALLED: \(ver) → V3 AVAILABLE",
+                                    icon: isCurrentV3 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                                    tint: isCurrentV3 ? .green : .orange
+                                )
+                            } else if hasLoadedRunnerDiagnostics && zeroPromptMisconfiguredReason != nil {
+                                StatusPill(
+                                    text: "RUNNER MISCONFIGURED",
+                                    icon: "exclamationmark.triangle.fill",
+                                    tint: .orange
+                                )
+                            }
                         }
                         Text(
                             active
-                            ? "All TDM restores, backups, EFI Boot repairs, VDM DFU restarts, and Content Cache actions run silently with zero password prompts."
-                            : "Enter your macOS admin password ONCE to install our root-owned, visudo-validated whitelisted runner."
+                            ? "All TDM restores, backups, EFI Boot repairs, VDM DFU restarts, and Content Cache actions run silently with zero password prompts (V3 runner verified)."
+                            : (zeroPromptMisconfiguredReason
+                               ?? "Enter your macOS admin password ONCE to install our root-owned, visudo-validated whitelisted V3 runner.")
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    if active {
-                        Button(role: .destructive) {
-                            showRevokeConfirm = true
-                        } label: {
-                            Label(controller.isConfiguringZeroPrompt ? "Revoking…" : "Revoke Access", systemImage: "xmark.shield")
+                    HStack(spacing: 8) {
+                        if isRunnerUpgradeAvailable || (zeroPromptMisconfiguredReason != nil && !active) {
+                            Button {
+                                Task { await upgradeZeroPromptRunner() }
+                            } label: {
+                                Label(
+                                    controller.isConfiguringZeroPrompt ? "Upgrading…" : "Upgrade Runner to V3",
+                                    systemImage: "arrow.up.circle.fill"
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.regular)
+                            .disabled(controller.isConfiguringZeroPrompt || controller.hasAnyActiveOperation)
+                            .help("Reinstalls the latest root-owned V3 Zero-Prompt runner for v3.1.0 compatibility.")
                         }
-                        .controlSize(.regular)
-                        .disabled(controller.isConfiguringZeroPrompt || controller.hasAnyActiveOperation)
-                        .help(controller.hasAnyActiveOperation ? "Wait for active jobs to complete before revoking Zero-Prompt access." : "Revoke Zero-Prompt root runner")
-                    } else {
-                        Button {
-                            Task { await controller.enableZeroPromptAccess() }
-                        } label: {
-                            Label(controller.isConfiguringZeroPrompt ? "Enabling…" : "Enable One-Time Access", systemImage: "bolt.shield.fill")
+
+                        if active {
+                            Button(role: .destructive) {
+                                showRevokeConfirm = true
+                            } label: {
+                                Label(controller.isConfiguringZeroPrompt ? "Revoking…" : "Revoke Access", systemImage: "xmark.shield")
+                            }
+                            .controlSize(.regular)
+                            .disabled(controller.isConfiguringZeroPrompt || controller.hasAnyActiveOperation)
+                            .help(controller.hasAnyActiveOperation ? "Wait for active jobs to complete before revoking Zero-Prompt access." : "Revoke Zero-Prompt root runner")
+                        } else if !isRunnerUpgradeAvailable && zeroPromptMisconfiguredReason == nil {
+                            Button {
+                                Task {
+                                    await controller.enableZeroPromptAccess()
+                                    await refreshRunnerDiagnostics()
+                                }
+                            } label: {
+                                Label(controller.isConfiguringZeroPrompt ? "Enabling…" : "Enable One-Time Access", systemImage: "bolt.shield.fill")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular)
+                            .disabled(controller.isConfiguringZeroPrompt)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.regular)
-                        .disabled(controller.isConfiguringZeroPrompt)
                     }
+                }
+
+                if isRunnerUpgradeAvailable {
+                    let installedLabel = shortInstalledRunnerVersion ?? "outdated"
+                    InlineNoticeBar(
+                        icon: "arrow.up.circle.fill",
+                        message: "Outdated Zero-Prompt runner detected (\(installedLabel)). Click 'Upgrade Runner to V3' to install the v3.1.0 hardened runner.",
+                        tone: .warning
+                    )
                 }
 
                 Divider()
@@ -339,17 +463,29 @@ struct PermissionsView: View {
                         actionTitle: (fdaGranted && isFDAUpdateProof) ? nil : (fdaGranted ? "Lock Updates" : "Auto-Fix & Lock"),
                         doneLabel: "Granted (Permanent)"
                     ) {
-                        Task { await controller.configurePermanentFullDiskAccess() }
+                        Task {
+                            await controller.configurePermanentFullDiskAccess()
+                            await refreshRunnerDiagnostics()
+                        }
                     }
 
                     setupStepBadge(
                         step: "2",
                         title: "Zero-Prompt Root",
-                        done: active,
-                        actionTitle: active ? nil : "Enable Now",
-                        doneLabel: "Verified Active"
+                        done: active && !isRunnerUpgradeAvailable,
+                        actionTitle: (active && !isRunnerUpgradeAvailable)
+                            ? nil
+                            : (isRunnerUpgradeAvailable ? "Upgrade to V3" : "Enable Now"),
+                        doneLabel: "Verified Active (V3)"
                     ) {
-                        Task { await controller.enableZeroPromptAccess() }
+                        Task {
+                            if isRunnerUpgradeAvailable || zeroPromptMisconfiguredReason != nil {
+                                await upgradeZeroPromptRunner()
+                            } else {
+                                await controller.enableZeroPromptAccess()
+                                await refreshRunnerDiagnostics()
+                            }
+                        }
                     }
 
                     setupStepBadge(
@@ -442,7 +578,10 @@ struct PermissionsView: View {
             VStack(alignment: .trailing, spacing: 6) {
                 if item.id == .fullDiskAccess && item.canAutoFix {
                     Button(controller.isConfiguringPermanentFDA ? "Configuring…" : (fdaGranted ? "Lock Updates" : "Auto-Fix & Lock")) {
-                        Task { await controller.configurePermanentFullDiskAccess() }
+                        Task {
+                            await controller.configurePermanentFullDiskAccess()
+                            await refreshRunnerDiagnostics()
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -459,16 +598,30 @@ struct PermissionsView: View {
                 }
 
                 if item.id == .adminAutomation {
-                    if !controller.isZeroPromptAccessActive {
+                    if isRunnerUpgradeAvailable {
+                        Button(controller.isConfiguringZeroPrompt ? "Upgrading…" : "Upgrade Runner to V3") {
+                            Task { await upgradeZeroPromptRunner() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                        .disabled(controller.isConfiguringZeroPrompt || controller.hasAnyActiveOperation || item.state == .unavailable)
+                    } else if !controller.isZeroPromptAccessActive {
                         Button(controller.isConfiguringZeroPrompt ? "Enabling…" : "Enable One-Time") {
-                            Task { await controller.enableZeroPromptAccess() }
+                            Task {
+                                await controller.enableZeroPromptAccess()
+                                await refreshRunnerDiagnostics()
+                            }
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .disabled(controller.isConfiguringZeroPrompt || item.state == .unavailable)
                     }
                     Button {
-                        Task { await controller.testAdministratorElevation() }
+                        Task {
+                            await controller.testAdministratorElevation()
+                            await refreshRunnerDiagnostics()
+                        }
                     } label: {
                         Text(controller.isTestingAdminAuth ? "Testing…" : "Verify Root")
                     }
@@ -512,7 +665,7 @@ struct PermissionsView: View {
             DisclosureGroup(isExpanded: $showBenchChecklist) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("• Permanent Full Disk Access (Local Bench Signer): Clicking 'Auto-Fix & Lock Across Updates' uses your Mac admin password once to create a free code-signing certificate in System.keychain, sign this app with a stable identity, and automatically wipe stale FDA entries. Every future in-app update auto-resigns with the same certificate so Full Disk Access never breaks again.")
-                    Text("• Zero-Prompt Root Runner: Installed at /Library/PrivilegedHelperTools/com.muzammal.yes-restore-backup.runner with a visudo-validated rule — runs restores, backups, and update re-signing silently with zero password prompts (revoke anytime in 1 click).")
+                    Text("• Zero-Prompt Root Runner (V3): Installed at /Library/PrivilegedHelperTools/com.muzammal.yes-restore-backup.runner with a visudo-validated rule — runs restores, backups, and update re-signing silently with zero password prompts (revoke anytime in 1 click).")
                     Text("• Fleet MDM Profile (.mobileconfig): Workshops using Jamf, Kandji, Mosyle, or Apple Business Manager can click 'Export MDM (.mobileconfig)' to deploy zero-touch Full Disk Access across supervised Macs.")
                     Text("• Apple Silicon Host USB Accessories: In Privacy & Security → 'Allow accessories to connect', choose 'Always' so plugging in target Macs never pauses on an approval prompt.")
                 }

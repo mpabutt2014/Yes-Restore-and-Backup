@@ -55,6 +55,16 @@ struct LoginGateView: View {
                             activeBackgroundBanner
                         }
 
+                        if let notice = controller.loginScreenNotice, !notice.isEmpty {
+                            InlineNoticeBar(
+                                icon: "checkmark.circle.fill",
+                                message: notice,
+                                tone: .success,
+                                onDismiss: { controller.loginScreenNotice = nil }
+                            )
+                            .frame(maxWidth: 440)
+                        }
+
                         VStack(spacing: 20) {
                             headerSection
 
@@ -456,7 +466,9 @@ struct LoginGateView: View {
             password = ""
             errorMessage = nil
             showRecoverySheet = false
-            controller.statusBanner = "Administrator password reset for '\(adminUsername)'. Sign in with your new password."
+            let confirmation = "Administrator password reset for '\(adminUsername)'. Sign in with your new password."
+            controller.loginScreenNotice = confirmation
+            controller.statusBanner = confirmation
         } catch {
             recoveryError = error.localizedDescription
         }

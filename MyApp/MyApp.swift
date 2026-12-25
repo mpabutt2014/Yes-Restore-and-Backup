@@ -12,9 +12,66 @@ import SwiftUI
 final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
     weak var controller: AppController?
 
+    private func isAdminOwnedUsername(_ username: String, in controller: AppController) -> Bool {
+        let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return controller.auth.users.contains { user in
+            user.role == .admin && user.username.caseInsensitiveCompare(trimmed) == .orderedSame
+        }
+    }
+
+    private func hasActiveAdminOperations(in controller: AppController) -> Bool {
+        if controller.runningJobs.contains(where: { $0.category != .tdmRestore || $0.ownerRole == .admin }) {
+            return true
+        }
+        if controller.isSyncingImages
+            || controller.isDeploying
+            || controller.isSettingUpHost
+            || controller.isVerifyingAllImages
+            || controller.appleSilicon.isUpdatingContentCache
+            || controller.appleSilicon.isDownloadingIPSW
+            || controller.intelT2DFU.isDownloadingFirmware {
+            return true
+        }
+        if controller.appleSilicon.runningJobs.contains(where: { isAdminOwnedUsername($0.ownerUsername, in: controller) }) {
+            return true
+        }
+        if controller.intelT2DFU.runningJobs.contains(where: { isAdminOwnedUsername($0.ownerUsername, in: controller) }) {
+            return true
+        }
+        return false
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let controller, controller.hasAnyActiveOperation, !controller.isUpdating else {
             return .terminateNow
+        }
+
+        // Lock-screen quit protection: prevent terminating background operations while signed out.
+        if !controller.auth.isAuthenticated {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Active Bench Operations Are Running"
+            alert.informativeText = "Background restore, backup, or sync operations are currently running while the app is locked. Sign in as an Administrator before quitting."
+            alert.addButton(withTitle: "Keep Running")
+            _ = alert.runModal()
+            return .terminateCancel
+        }
+
+        // Standard User quit protection: block terminating active Admin Sync/Backup or Admin-owned operations.
+        if !controller.auth.isAdmin && hasActiveAdminOperations(in: controller) {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Administrator Operations Are Currently Running"
+            alert.informativeText = "One or more Administrator-owned operations (Backup, Library Sync, Firmware Download, Content Cache, or Restore) are currently running in the background. Standard Users cannot terminate Administrator operations.\n\nPlease wait for them to finish, ask an Administrator to sign in, or Log Out instead — background operations will continue safely."
+            alert.addButton(withTitle: "Keep Running")
+            alert.addButton(withTitle: "Log Out Instead")
+
+            let response = alert.runModal()
+            if response == .alertSecondButtonReturn {
+                controller.logoutCurrentUser()
+            }
+            return .terminateCancel
         }
 
         let alert = NSAlert()
@@ -27,18 +84,25 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
 
         let response = alert.runModal()
         if response == .alertSecondButtonReturn {
+            let isAdmin = controller.auth.isAdmin
             Task { @MainActor in
                 await controller.cancelAllJobs()
                 controller.appleSilicon.cancelAllActive()
                 for job in controller.intelT2DFU.runningJobs {
                     controller.intelT2DFU.cancelJob(job)
                 }
-                controller.intelT2DFU.cancelFirmwareDownload()
+                if isAdmin {
+                    controller.intelT2DFU.cancelFirmwareDownload()
+                    controller.appleSilicon.cancelIPSWDownload()
+                    if controller.isSyncingImages {
+                        controller.cancelSync()
+                    }
+                }
+                if controller.appleSilicon.isRunningOOBE {
+                    controller.appleSilicon.cancelOOBEOperation()
+                }
                 if controller.internetRecoveryRescue.isActive {
                     controller.internetRecoveryRescue.cancelRescue(app: controller)
-                }
-                if controller.isSyncingImages {
-                    controller.cancelSync()
                 }
                 sender.reply(toApplicationShouldTerminate: true)
             }
@@ -53,6 +117,50 @@ struct YesRestoreBackupApp: App {
     @NSApplicationDelegateAdaptor(AppLifecycleDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
     @State private var controller = AppController()
+
+    private var menuBarActiveSummary: (count: Int, progresses: [Double]) {
+        if controller.auth.isAdmin {
+            var progresses = controller.runningJobs.map(\.progress)
+                + controller.appleSilicon.runningJobs.map(\.progress)
+                + controller.intelT2DFU.runningJobs.map(\.progress)
+            if controller.appleSilicon.isDownloadingIPSW {
+                progresses.append(controller.appleSilicon.ipswDownloadProgress)
+            }
+            if controller.intelT2DFU.isDownloadingFirmware {
+                progresses.append(controller.intelT2DFU.firmwareDownloadProgress)
+            }
+            if controller.appleSilicon.isRunningOOBE {
+                progresses.append(controller.appleSilicon.oobeProgress)
+            }
+            if controller.isSyncingImages, let syncProg = controller.syncProgress {
+                progresses.append(syncProg.fraction)
+            }
+            let total = controller.hasAnyActiveOperation ? max(1, controller.totalRunningOperationsCount) : 0
+            return (total, progresses)
+        } else {
+            let visibleJobs = controller.runningJobs.filter { $0.category == .tdmRestore || $0.ownerRole == .standard }
+            let t2Jobs = controller.auth.canAccess(.intelT2DFU) ? controller.intelT2DFU.runningJobs : []
+            let mJobs = controller.auth.canAccess(.appleSilicon) ? controller.appleSilicon.runningJobs : []
+            let showOOBE = controller.appleSilicon.isRunningOOBE && controller.auth.canAccess(.appleSilicon)
+            let showRescue = controller.internetRecoveryRescue.isActive && controller.auth.canAccess(.tdmRestore)
+            let showMIPSW = controller.appleSilicon.isDownloadingIPSW && controller.auth.canAccess(.appleSilicon)
+            let showT2IPSW = controller.intelT2DFU.isDownloadingFirmware && controller.auth.canAccess(.intelT2DFU)
+
+            var progresses = visibleJobs.map(\.progress) + t2Jobs.map(\.progress) + mJobs.map(\.progress)
+            if showOOBE { progresses.append(controller.appleSilicon.oobeProgress) }
+            if showMIPSW { progresses.append(controller.appleSilicon.ipswDownloadProgress) }
+            if showT2IPSW { progresses.append(controller.intelT2DFU.firmwareDownloadProgress) }
+
+            let total = visibleJobs.count
+                + t2Jobs.count
+                + mJobs.count
+                + (showOOBE ? 1 : 0)
+                + (showRescue ? 1 : 0)
+                + (showMIPSW ? 1 : 0)
+                + (showT2IPSW ? 1 : 0)
+            return (total, progresses)
+        }
+    }
 
     var body: some Scene {
         Window(AppMetadata.appName, id: "main") {
@@ -172,11 +280,13 @@ struct YesRestoreBackupApp: App {
                     appDelegate.controller = controller
                 }
         } label: {
-            if controller.hasAnyActiveOperation {
-                let progresses = controller.runningJobs.map(\.progress)
-                    + controller.appleSilicon.runningJobs.map(\.progress)
-                    + controller.intelT2DFU.runningJobs.map(\.progress)
-                let totalCount = max(1, controller.totalRunningOperationsCount)
+            if !controller.auth.isAuthenticated {
+                // Lock-screen privacy: show neutral app icon/label only and hide active job progress/details.
+                Label(AppMetadata.appName, systemImage: "externaldrive.connected.to.line.below")
+            } else if menuBarActiveSummary.count > 0 {
+                let summary = menuBarActiveSummary
+                let totalCount = summary.count
+                let progresses = summary.progresses
                 let avgPct = progresses.isEmpty ? 0 : Int((progresses.reduce(0, +) / Double(progresses.count)) * 100)
                 let labelText: String = {
                     if progresses.isEmpty {
@@ -185,8 +295,6 @@ struct YesRestoreBackupApp: App {
                     return totalCount > 1 ? "\(totalCount)× \(avgPct)%" : "\(avgPct)%"
                 }()
                 Label(labelText, systemImage: "externaldrive.badge.timemachine")
-            } else if !controller.auth.isAuthenticated {
-                Label("Locked", systemImage: "lock.fill")
             } else if controller.auth.isAdmin && controller.availableUpdateRelease != nil {
                 Label("Update", systemImage: "arrow.down.app.fill")
             } else {

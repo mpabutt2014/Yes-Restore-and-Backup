@@ -9,10 +9,28 @@ import AppKit
 import SwiftUI
 
 private enum RestoreImagesCategoryFilter: String, CaseIterable, Identifiable {
-    case all = "All Restore Images"
+    case all = "All Images"
     case tdm = "Intel TDM (.dmg)"
-    case intelT2 = "Intel T2 DFU (.ipsw)"
-    case appleSilicon = "Apple Silicon DFU (.ipsw)"
+    case intelT2 = "Intel T2 (.ipsw)"
+    case appleSilicon = "Apple Silicon (.ipsw)"
+    case coverageMatrix = "Coverage Matrix"
+
+    var id: String { rawValue }
+}
+
+private enum CoveragePlatformFilter: String, CaseIterable, Identifiable {
+    case all = "All Platforms"
+    case intelTDM = "Intel TDM"
+    case intelT2 = "Intel T2 DFU"
+    case appleSilicon = "Apple Silicon DFU"
+
+    var id: String { rawValue }
+}
+
+private enum CoverageStatusFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case covered = "Covered Offline"
+    case missing = "Missing"
 
     var id: String { rawValue }
 }
@@ -28,6 +46,8 @@ struct RestoreImagesLibraryView: View {
     @State private var searchText: String = ""
     @State private var inspectingImage: OSImageItem?
     @State private var isRescanningAll: Bool = false
+    @State private var coveragePlatformFilter: CoveragePlatformFilter = .all
+    @State private var coverageStatusFilter: CoverageStatusFilter = .all
 
     private var t2: IntelT2DFUController { controller.intelT2DFU }
     private var mSeries: AppleSiliconController { controller.appleSilicon }
@@ -82,6 +102,18 @@ struct RestoreImagesLibraryView: View {
                         categoryFilterPicker
                         searchFieldBox
                     }
+                }
+
+                if !controller.auth.isAdmin {
+                    InlineNoticeBar(
+                        icon: "lock.shield.fill",
+                        message: "Standard User Read-Only Library — You can inspect, search, review Golden Image Coverage, and select cached images for restore. Downloading 15 GB IPSWs, importing, or deleting images requires an Administrator.",
+                        tone: .info
+                    )
+                }
+
+                if categoryFilter == .coverageMatrix {
+                    goldenImageCoverageMatrixSection
                 }
 
                 if categoryFilter == .all || categoryFilter == .tdm {
@@ -188,6 +220,8 @@ struct RestoreImagesLibraryView: View {
                     Text("Inspect and select verified macOS .dmg backup images for Intel TDM restores and signed Apple .ipsw firmware images for Intel T2 & Apple Silicon DFU restores.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                    let coverageRows = controller.computeGoldenImageCoverage()
+                    let coveredCount = coverageRows.filter(\.coveredOffline).count
                     HStack(spacing: 12) {
                         Label("\(controller.images.count) Intel TDM (.dmg)", systemImage: "bolt.horizontal.circle.fill")
                             .font(.caption.bold())
@@ -198,6 +232,20 @@ struct RestoreImagesLibraryView: View {
                         Label("\(mSeries.localIPSWs.count) M-Series macOS (.ipsw)", systemImage: "cpu")
                             .font(.caption.bold())
                             .foregroundStyle(.indigo)
+                        if !coverageRows.isEmpty {
+                            Button {
+                                categoryFilter = .coverageMatrix
+                            } label: {
+                                Label(
+                                    "Coverage: \(coveredCount)/\(coverageRows.count)",
+                                    systemImage: coveredCount == coverageRows.count ? "checkmark.seal.fill" : "square.grid.2x2"
+                                )
+                                .font(.caption.bold())
+                                .foregroundStyle(coveredCount == coverageRows.count ? .green : .teal)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Open Golden Image Coverage Matrix")
+                        }
                     }
                 }
 
@@ -360,7 +408,7 @@ struct RestoreImagesLibraryView: View {
 
                     Spacer()
 
-                    if t2.localIPSWs.isEmpty {
+                    if controller.auth.isAdmin && t2.localIPSWs.isEmpty {
                         Button {
                             Task { await t2.downloadLatestAndAutoSelect(drivePath: controller.activeDrivePath) }
                         } label: {
@@ -390,6 +438,13 @@ struct RestoreImagesLibraryView: View {
                             Text("\(Int(t2.firmwareDownloadProgress * 100))%")
                                 .font(.caption.bold().monospacedDigit())
                                 .foregroundStyle(.orange)
+                            if controller.auth.isAdmin {
+                                Button("Cancel", role: .destructive) {
+                                    t2.cancelFirmwareDownload()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
                         }
                         ProgressView(value: t2.firmwareDownloadProgress).tint(.orange)
                         Text(t2.firmwareDownloadStep)
@@ -405,8 +460,10 @@ struct RestoreImagesLibraryView: View {
 
                 if t2.localIPSWs.isEmpty {
                     InlineNoticeBar(
-                        icon: "icloud.and.arrow.down",
-                        message: "No local BridgeOS .ipsw cached in \(controller.activeDrivePath)/ipsw/intel-t2/. Click 'Download Official BridgeOS IPSW' above (~740 MB) or launch Rescue Stuck Mac to download automatically.",
+                        icon: controller.auth.isAdmin ? "icloud.and.arrow.down" : "lock.shield.fill",
+                        message: controller.auth.isAdmin
+                            ? "No local BridgeOS .ipsw cached in \(controller.activeDrivePath)/ipsw/intel-t2/. Click 'Download Official BridgeOS IPSW' above (~740 MB) or launch Rescue Stuck Mac to download automatically."
+                            : "No local BridgeOS .ipsw cached on the bench drive. Library downloads, imports, and deletions require an Administrator — ask an Admin to download the BridgeOS IPSW.",
                         tone: .info
                     )
                 } else if filteredT2IPSWs.isEmpty {
@@ -497,7 +554,7 @@ struct RestoreImagesLibraryView: View {
 
                     Spacer()
 
-                    if mSeries.localIPSWs.isEmpty {
+                    if controller.auth.isAdmin && mSeries.localIPSWs.isEmpty {
                         Button {
                             Task { await mSeries.downloadLatestMacOSAndAutoSelect(drivePath: controller.activeDrivePath) }
                         } label: {
@@ -528,6 +585,13 @@ struct RestoreImagesLibraryView: View {
                             Text("\(Int(mSeries.ipswDownloadProgress * 100))%")
                                 .font(.caption.bold().monospacedDigit())
                                 .foregroundStyle(.indigo)
+                            if controller.auth.isAdmin {
+                                Button("Cancel", role: .destructive) {
+                                    mSeries.cancelIPSWDownload()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
                         }
                         ProgressView(value: mSeries.ipswDownloadProgress).tint(.indigo)
                         Text(mSeries.ipswDownloadStep)
@@ -580,8 +644,10 @@ struct RestoreImagesLibraryView: View {
 
                 if mSeries.localIPSWs.isEmpty {
                     InlineNoticeBar(
-                        icon: "info.circle.fill",
-                        message: "No local UniversalMac_*.ipsw cached in \(controller.activeDrivePath)/ipsw/. Click 'Download Official macOS IPSW' above for fast offline restores, or use Online Auto-Download.",
+                        icon: controller.auth.isAdmin ? "info.circle.fill" : "lock.shield.fill",
+                        message: controller.auth.isAdmin
+                            ? "No local UniversalMac_*.ipsw cached in \(controller.activeDrivePath)/ipsw/. Click 'Download Official macOS IPSW' above (~15 GB) for fast offline restores, or use Online Auto-Download."
+                            : "No local UniversalMac_*.ipsw cached on the bench drive. 15 GB IPSW downloads, imports, and deletions require an Administrator — ask an Admin to populate the bench drive, or select Online Auto-Download.",
                         tone: .info
                     )
                 } else if filteredMSeriesIPSWs.isEmpty {
@@ -650,6 +716,204 @@ struct RestoreImagesLibraryView: View {
             }
             .padding(6)
         }
+    }
+
+    // MARK: - Section 4: F6 Golden Image Coverage Matrix
+
+    private var goldenImageCoverageMatrixSection: some View {
+        let allRows = controller.computeGoldenImageCoverage()
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let platformFiltered = allRows.filter { row in
+            switch coveragePlatformFilter {
+            case .all: return true
+            case .intelTDM: return row.platform == "Intel TDM"
+            case .intelT2: return row.platform == "Intel T2 DFU"
+            case .appleSilicon: return row.platform == "Apple Silicon DFU"
+            }
+        }
+
+        let statusFiltered = platformFiltered.filter { row in
+            switch coverageStatusFilter {
+            case .all: return true
+            case .covered: return row.coveredOffline
+            case .missing: return !row.coveredOffline
+            }
+        }
+
+        let visibleRows = statusFiltered.filter { row in
+            guard !q.isEmpty else { return true }
+            return row.modelIdentifier.localizedCaseInsensitiveContains(q)
+                || row.marketingName.localizedCaseInsensitiveContains(q)
+                || row.requiredOSLabel.localizedCaseInsensitiveContains(q)
+                || row.platform.localizedCaseInsensitiveContains(q)
+                || (row.matchedFileName?.localizedCaseInsensitiveContains(q) ?? false)
+        }
+
+        let coveredTotal = allRows.filter(\.coveredOffline).count
+        let missingTotal = allRows.count - coveredTotal
+        let signingWarnings = allRows.filter(\.isSigningWarning).count
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Label("Golden Image Coverage Matrix", systemImage: "square.grid.2x2.fill")
+                                .font(.headline)
+                                .foregroundStyle(.teal)
+                            StatusPill(
+                                text: "\(coveredTotal)/\(allRows.count) Covered Offline",
+                                icon: missingTotal == 0 ? "checkmark.seal.fill" : "checklist",
+                                tint: missingTotal == 0 ? .green : .teal
+                            )
+                            if missingTotal > 0 {
+                                StatusPill(text: "\(missingTotal) Missing", icon: "exclamationmark.triangle.fill", tint: .orange)
+                            }
+                            if signingWarnings > 0 {
+                                StatusPill(text: "\(signingWarnings) Signing Warning\(signingWarnings == 1 ? "" : "s")", icon: "signature", tint: .red)
+                            }
+                        }
+                        Text("Verifies offline restore readiness across every Intel TDM (.dmg), Intel T2 BridgeOS (.ipsw), and Apple Silicon (.ipsw) hardware line against images currently stored on the active bench drive.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                // Filter controls (platform + coverage status)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        Picker("Platform", selection: $coveragePlatformFilter) {
+                            ForEach(CoveragePlatformFilter.allCases) { plat in
+                                Text(plat.rawValue).tag(plat)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .accessibilityLabel("Coverage Matrix Platform Filter")
+
+                        Picker("Coverage Status", selection: $coverageStatusFilter) {
+                            ForEach(CoverageStatusFilter.allCases) { st in
+                                Text(st.rawValue).tag(st)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(maxWidth: 280)
+                        .accessibilityLabel("Coverage Status Filter")
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Picker("Platform", selection: $coveragePlatformFilter) {
+                            ForEach(CoveragePlatformFilter.allCases) { plat in
+                                Text(plat.rawValue).tag(plat)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        Picker("Coverage Status", selection: $coverageStatusFilter) {
+                            ForEach(CoverageStatusFilter.allCases) { st in
+                                Text(st.rawValue).tag(st)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    }
+                }
+
+                Divider()
+
+                if visibleRows.isEmpty {
+                    InlineNoticeBar(
+                        icon: "magnifyingglass",
+                        message: "No hardware lines match the current platform, status, and search filters.",
+                        tone: .info
+                    )
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        ForEach(visibleRows) { row in
+                            coverageMatrixRowCard(row)
+                        }
+                    }
+                }
+            }
+            .padding(6)
+        }
+    }
+
+    private func coverageMatrixRowCard(_ row: GoldenImageCoverageRow) -> some View {
+        let platformColor: Color = {
+            switch row.platform {
+            case "Intel TDM": return .blue
+            case "Intel T2 DFU": return .orange
+            case "Apple Silicon DFU": return .indigo
+            default: return .secondary
+            }
+        }()
+
+        return HStack(spacing: 10) {
+            Image(systemName: row.coveredOffline ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                .font(.title3)
+                .foregroundStyle(row.coveredOffline ? (row.isSigningWarning ? .orange : .green) : .orange)
+                .frame(width: 24)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(row.modelIdentifier)
+                        .font(.subheadline.bold().monospaced())
+                    Text(row.marketingName)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    StatusPill(text: row.platform, tint: platformColor)
+                }
+                HStack(spacing: 8) {
+                    Text("Required: \(row.requiredOSLabel)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let matched = row.matchedFileName {
+                        Text("• Matched: \(matched)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.green)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        Text("• No compatible local image on bench drive")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                if let signLabel = row.signingStatusLabel, !signLabel.isEmpty {
+                    StatusPill(
+                        text: signLabel,
+                        icon: row.isSigningWarning ? "exclamationmark.triangle.fill" : "checkmark.shield.fill",
+                        tint: row.isSigningWarning ? .orange : .teal
+                    )
+                }
+                StatusPill(
+                    text: row.coveredOffline ? "COVERED" : "MISSING",
+                    tint: row.coveredOffline ? .green : .red
+                )
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(row.coveredOffline ? Color.green.opacity(0.05) : Color.orange.opacity(0.07))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                .stroke(
+                    row.coveredOffline
+                        ? (row.isSigningWarning ? Color.orange.opacity(0.32) : Color.green.opacity(0.22))
+                        : Color.orange.opacity(0.32),
+                    lineWidth: 1
+                )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
     }
 
     private func rescanAllImages() async {

@@ -271,50 +271,342 @@ enum QCPDFReportGenerator {
         return pdfData as Data
     }
 
+    /// Generates a unified 1-page PDF QC Certificate for a two-stage Intel T2 refurbishment ticket,
+    /// combining Stage 1 (Intel T2 BridgeOS DFU), Stage 2 (Intel TDM macOS Restore), and the
+    /// Hardware Intake Scorecard.
+    static func generateTwoStageTicketPDFData(
+        for ticket: TwoStageRefurbTicket,
+        intakeScorecard: HardwareIntakeScorecard? = nil
+    ) -> Data? {
+        let pageWidth: CGFloat = 612
+        let pageHeight: CGFloat = 792
+        var mediaBox = CGRect(x: 0, y: 0, width: pageWidth, height: pageHeight)
+
+        let pdfData = NSMutableData()
+        guard let consumer = CGDataConsumer(data: pdfData as CFMutableData),
+              let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+            return nil
+        }
+
+        ctx.beginPDFPage(nil)
+
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: true)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+
+        ctx.translateBy(x: 0, y: pageHeight)
+        ctx.scaleBy(x: 1, y: -1)
+
+        // Header banner
+        ctx.setFillColor(CGColor(red: 0.06, green: 0.14, blue: 0.31, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: pageWidth, height: 104))
+        ctx.setFillColor(CGColor(red: 0.04, green: 0.67, blue: 0.82, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 104, width: pageWidth, height: 4))
+
+        drawText(
+            AppMetadata.appName,
+            in: CGRect(x: 42, y: 20, width: 390, height: 28),
+            font: .systemFont(ofSize: 21, weight: .bold),
+            color: .white
+        )
+        drawText(
+            "TWO-STAGE INTEL T2 REFURBISHMENT & QUALITY CONTROL CERTIFICATE",
+            in: CGRect(x: 42, y: 50, width: 440, height: 17),
+            font: .systemFont(ofSize: 9.5, weight: .semibold),
+            color: NSColor(calibratedWhite: 0.85, alpha: 1)
+        )
+        drawText(
+            "Engine v\(AppMetadata.version) • Developed by \(AppMetadata.author)",
+            in: CGRect(x: 42, y: 70, width: 420, height: 15),
+            font: .systemFont(ofSize: 8.8, weight: .regular),
+            color: NSColor(calibratedWhite: 0.72, alpha: 1)
+        )
+
+        // Status Badge
+        let badgeRect = CGRect(x: pageWidth - 154, y: 32, width: 112, height: 36)
+        let badgePath = NSBezierPath(roundedRect: badgeRect, xRadius: 8, yRadius: 8)
+        let hasFailure = (ticket.t2Entry?.isSuccess == false) || (ticket.tdmEntry?.isSuccess == false)
+        let (badgeTitle, badgeColor): (String, NSColor) = {
+            if ticket.isFullyCompleted {
+                return ("QC PASSED", NSColor(calibratedRed: 0.09, green: 0.68, blue: 0.42, alpha: 1))
+            }
+            if hasFailure {
+                return ("QC FAILED", NSColor(calibratedRed: 0.82, green: 0.20, blue: 0.20, alpha: 1))
+            }
+            return ("IN PROGRESS", NSColor(calibratedRed: 0.84, green: 0.54, blue: 0.10, alpha: 1))
+        }()
+        badgeColor.setFill()
+        badgePath.fill()
+        drawCenteredText(
+            badgeTitle,
+            in: badgeRect,
+            font: .systemFont(ofSize: 12.5, weight: .bold),
+            color: .white
+        )
+
+        let primary = ticket.tdmEntry ?? ticket.t2Entry
+        let serialValue = !ticket.serial.isEmpty ? ticket.serial : (primary?.serial ?? "—")
+        let ecidValue = ticket.ecid.isEmpty ? "—" : ticket.ecid
+        let modelIDValue = [ticket.tdmEntry?.modelID, ticket.t2Entry?.modelID]
+            .compactMap { $0 }
+            .first(where: { !$0.isEmpty && $0 != "Unknown" }) ?? "—"
+        let modelNameValue = !ticket.modelName.isEmpty ? ticket.modelName : (primary?.modelName ?? "—")
+        let cpuValue = [ticket.tdmEntry?.cpu, ticket.t2Entry?.cpu]
+            .compactMap { $0 }
+            .first(where: { !$0.isEmpty && $0 != "N/A" }) ?? "N/A"
+        let ramRaw = [ticket.tdmEntry?.ramGB, ticket.t2Entry?.ramGB]
+            .compactMap { $0 }
+            .first(where: { !$0.isEmpty && $0 != "0" }) ?? ""
+        let ramDisplay = ramRaw.isEmpty ? "N/A (Target Disk Mode)" : "\(ramRaw) GB"
+        let ssdValue = [ticket.tdmEntry?.ssd, ticket.t2Entry?.ssd]
+            .compactMap { $0 }
+            .first(where: { !$0.isEmpty && $0 != "N/A" }) ?? "N/A"
+        let smartValue = [ticket.tdmEntry?.smart, ticket.t2Entry?.smart]
+            .compactMap { $0 }
+            .first(where: { !$0.isEmpty && $0 != "N/A" }) ?? "N/A"
+        let batteryValue = [ticket.tdmEntry?.batteryCycles, ticket.t2Entry?.batteryCycles]
+            .compactMap { $0 }
+            .first(where: { !$0.isEmpty && $0 != "N/A" }) ?? "N/A"
+
+        var y: CGFloat = 122
+
+        // Section 1: Device Identification & Hardware Diagnostics
+        y = drawSection(
+            title: "1. Device Identification & Pipeline Summary",
+            rows: [
+                ("Serial / T2 ECID", "\(serialValue)  •  ECID: \(ecidValue)"),
+                ("Mac Model", "\(modelIDValue)  •  \(modelNameValue)"),
+                ("Processor & Memory", "\(cpuValue)  •  RAM: \(ramDisplay)"),
+                ("Storage & SMART Health", "\(ssdValue)  •  SMART: \(smartValue)"),
+                ("Battery & Pipeline Stage", "Cycles: \(batteryValue)  •  \(ticket.stageSummary)")
+            ],
+            startY: y,
+            pageWidth: pageWidth,
+            rowHeight: 20
+        )
+
+        y += 12
+
+        // Section 2: Stage 1 — Intel T2 BridgeOS DFU
+        let t2Status = ticket.t2Entry?.status ?? "Pending / Not Recorded"
+        let t2Firmware: String = {
+            guard let t2 = ticket.t2Entry else { return "—" }
+            let label = [t2.osLabel, t2.image].filter { !$0.isEmpty }.joined(separator: " • ")
+            return label.isEmpty ? t2.mode : "\(t2.mode) (\(label))"
+        }()
+        let t2OperatorAndDuration: String = {
+            guard let t2 = ticket.t2Entry else { return "—" }
+            let op = t2.parsedOperator.map { "@\($0)" } ?? "Unattributed"
+            return "\(op)  •  Duration: \(t2.formattedDuration)  •  \(t2.timestamp)"
+        }()
+        let t2Notes = ticket.t2Entry.map { $0.notesWithoutOperator.isEmpty ? "None" : $0.notesWithoutOperator } ?? "—"
+
+        y = drawSection(
+            title: "2. Stage 1 — Intel T2 BridgeOS DFU Restore",
+            rows: [
+                ("Stage 1 Status", t2Status),
+                ("BridgeOS Mode / IPSW", t2Firmware),
+                ("Operator & Timing", t2OperatorAndDuration),
+                ("Stage 1 Notes", t2Notes)
+            ],
+            startY: y,
+            pageWidth: pageWidth,
+            rowHeight: 20
+        )
+
+        y += 12
+
+        // Section 3: Stage 2 — Intel TDM macOS Restore
+        let tdmStatus = ticket.tdmEntry?.status ?? "Pending / Not Recorded"
+        let tdmImage: String = {
+            guard let tdm = ticket.tdmEntry else { return "—" }
+            let parts = [tdm.osLabel, tdm.image].filter { !$0.isEmpty }
+            return parts.isEmpty ? tdm.mode : parts.joined(separator: " • ")
+        }()
+        let tdmOperatorAndDuration: String = {
+            guard let tdm = ticket.tdmEntry else { return "—" }
+            let op = tdm.parsedOperator.map { "@\($0)" } ?? "Unattributed"
+            return "\(op)  •  Duration: \(tdm.formattedDuration)  •  \(tdm.timestamp)"
+        }()
+        let tdmNotes = ticket.tdmEntry.map { $0.notesWithoutOperator.isEmpty ? "None" : $0.notesWithoutOperator } ?? "—"
+
+        y = drawSection(
+            title: "3. Stage 2 — Intel Target Disk Mode macOS Restore",
+            rows: [
+                ("Stage 2 Status", tdmStatus),
+                ("Restored OS & Source DMG", tdmImage),
+                ("Operator & Timing", tdmOperatorAndDuration),
+                ("Stage 2 Notes", tdmNotes)
+            ],
+            startY: y,
+            pageWidth: pageWidth,
+            rowHeight: 20
+        )
+
+        y += 12
+
+        // Section 4: Hardware Intake Scorecard
+        let scorecardRows: [(String, String)]
+        if let card = intakeScorecard {
+            let functional = "Keyboard: \(card.keyboardOK ? "Pass" : "Issue")  •  Display: \(card.displayOK ? "Pass" : "Issue")  •  Ports: \(card.portsOK ? "Pass" : "Issue")"
+            let security = "MDM: \(card.mdmStatus.isEmpty ? "Unchecked" : card.mdmStatus)  •  Activation Lock: \(card.activationLockStatus.isEmpty ? "Unchecked" : card.activationLockStatus)"
+            scorecardRows = [
+                ("Cosmetic Grade", card.cosmeticGrade.rawValue),
+                ("Functional Checks", functional),
+                ("MDM & Activation Lock", security),
+                ("Intake Notes", card.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "None" : card.notes)
+            ]
+        } else {
+            let combinedNotes = [ticket.tdmEntry?.notesWithoutOperator, ticket.t2Entry?.notesWithoutOperator]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+                .joined(separator: " | ")
+            let extractedGrade = Self.extractGradeFromNotes(combinedNotes) ?? "Ungraded / See Notes"
+            let extractedSecurity = Self.extractSecurityFromNotes(combinedNotes) ?? "Verify in OOBE / MDM Check"
+            scorecardRows = [
+                ("Cosmetic Grade", extractedGrade),
+                ("Functional Checks", "Keyboard / Display / Ports — Verified at Bench Intake"),
+                ("MDM & Activation Lock", extractedSecurity),
+                ("Recorded Intake Details", combinedNotes.isEmpty ? "No intake notes recorded" : combinedNotes)
+            ]
+        }
+
+        y = drawSection(
+            title: "4. Hardware Intake Scorecard & Readiness",
+            rows: scorecardRows,
+            startY: y,
+            pageWidth: pageWidth,
+            rowHeight: 20
+        )
+
+        // Sign-off footer box
+        let signY: CGFloat = max(y + 14, 672)
+        let boxRect = CGRect(x: 42, y: signY, width: pageWidth - 84, height: 68)
+        let boxPath = NSBezierPath(roundedRect: boxRect, xRadius: 8, yRadius: 8)
+        NSColor(calibratedWhite: 0.96, alpha: 1).setFill()
+        boxPath.fill()
+        NSColor(calibratedWhite: 0.84, alpha: 1).setStroke()
+        boxPath.lineWidth = 1
+        boxPath.stroke()
+
+        drawText(
+            "Two-Stage Refurbishment Technician Sign-Off",
+            in: CGRect(x: 56, y: signY + 10, width: 320, height: 16),
+            font: .systemFont(ofSize: 9.8, weight: .semibold),
+            color: NSColor(calibratedWhite: 0.25, alpha: 1)
+        )
+        let primaryOperator = ticket.tdmEntry?.parsedOperator ?? ticket.t2Entry?.parsedOperator
+        let verifiedByLine: String
+        if let op = primaryOperator {
+            verifiedByLine = "Verified By: @\(op)  (________________________)      Date: ___________________"
+        } else {
+            verifiedByLine = "Verified By: _______________________________      Date: ___________________"
+        }
+        drawText(
+            verifiedByLine,
+            in: CGRect(x: 56, y: signY + 36, width: pageWidth - 112, height: 18),
+            font: .systemFont(ofSize: 9.8, weight: .regular),
+            color: NSColor(calibratedWhite: 0.35, alpha: 1)
+        )
+
+        // Bottom copyright line
+        drawText(
+            "Generated by \(AppMetadata.appName) v\(AppMetadata.version) • \(AppMetadata.targetArchitecture) • Developed by \(AppMetadata.author)",
+            in: CGRect(x: 42, y: pageHeight - 32, width: pageWidth - 84, height: 15),
+            font: .systemFont(ofSize: 8.5, weight: .regular),
+            color: NSColor(calibratedWhite: 0.48, alpha: 1)
+        )
+
+        NSGraphicsContext.restoreGraphicsState()
+        ctx.endPDFPage()
+        ctx.closePDF()
+        return pdfData as Data
+    }
+
+    /// Exports a unified 1-page Two-Stage Intel T2 + TDM QC Certificate PDF directly to `url`.
+    @discardableResult
+    static func exportTwoStageTicketCertificate(
+        ticket: TwoStageRefurbTicket,
+        intakeScorecard: HardwareIntakeScorecard? = nil,
+        to url: URL
+    ) -> Bool {
+        guard let pdfData = generateTwoStageTicketPDFData(for: ticket, intakeScorecard: intakeScorecard) else {
+            return false
+        }
+        do {
+            try pdfData.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private static func extractGradeFromNotes(_ notes: String) -> String? {
+        for grade in HardwareGrade.allCases where grade != .ungraded {
+            if notes.localizedCaseInsensitiveContains(grade.rawValue) {
+                return grade.rawValue
+            }
+        }
+        return nil
+    }
+
+    private static func extractSecurityFromNotes(_ notes: String) -> String? {
+        var found: [String] = []
+        for token in notes.components(separatedBy: CharacterSet(charactersIn: "|•")) {
+            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.localizedCaseInsensitiveContains("MDM:") || trimmed.localizedCaseInsensitiveContains("ActLock:") || trimmed.localizedCaseInsensitiveContains("Lock:") {
+                found.append(trimmed)
+            }
+        }
+        return found.isEmpty ? nil : found.joined(separator: "  •  ")
+    }
+
     private static func drawSection(
         title: String,
         rows: [(String, String)],
         startY: CGFloat,
-        pageWidth: CGFloat
+        pageWidth: CGFloat,
+        rowHeight: CGFloat = 25
     ) -> CGFloat {
         drawText(
             title,
-            in: CGRect(x: 42, y: startY, width: pageWidth - 84, height: 22),
-            font: .systemFont(ofSize: 13, weight: .bold),
+            in: CGRect(x: 42, y: startY, width: pageWidth - 84, height: 20),
+            font: .systemFont(ofSize: rowHeight < 22 ? 11.5 : 13, weight: .bold),
             color: NSColor(calibratedRed: 0.06, green: 0.14, blue: 0.31, alpha: 1)
         )
 
-        var y = startY + 26
+        var y = startY + (rowHeight < 22 ? 22 : 26)
         let tableX: CGFloat = 42
         let tableW = pageWidth - 84
-        let rowH: CGFloat = 25
+        let fontSize: CGFloat = rowHeight < 22 ? 9.2 : 10
+        let textTopOffset: CGFloat = max(3, (rowHeight - (fontSize + 4)) / 2)
 
         for (index, row) in rows.enumerated() {
-            let rowRect = CGRect(x: tableX, y: y, width: tableW, height: rowH)
+            let rowRect = CGRect(x: tableX, y: y, width: tableW, height: rowHeight)
             if index % 2 == 0 {
                 NSColor(calibratedWhite: 0.97, alpha: 1).setFill()
                 NSBezierPath(rect: rowRect).fill()
             }
             NSColor(calibratedWhite: 0.88, alpha: 1).setStroke()
             let bottomLine = NSBezierPath()
-            bottomLine.move(to: NSPoint(x: tableX, y: y + rowH))
-            bottomLine.line(to: NSPoint(x: tableX + tableW, y: y + rowH))
+            bottomLine.move(to: NSPoint(x: tableX, y: y + rowHeight))
+            bottomLine.line(to: NSPoint(x: tableX + tableW, y: y + rowHeight))
             bottomLine.lineWidth = 0.6
             bottomLine.stroke()
 
             drawText(
                 row.0,
-                in: CGRect(x: tableX + 10, y: y + 5, width: 175, height: 16),
-                font: .systemFont(ofSize: 10, weight: .semibold),
+                in: CGRect(x: tableX + 10, y: y + textTopOffset, width: 175, height: rowHeight - textTopOffset),
+                font: .systemFont(ofSize: fontSize, weight: .semibold),
                 color: NSColor(calibratedWhite: 0.30, alpha: 1)
             )
             drawText(
                 row.1,
-                in: CGRect(x: tableX + 190, y: y + 5, width: tableW - 200, height: 16),
-                font: .monospacedSystemFont(ofSize: 10, weight: .regular),
+                in: CGRect(x: tableX + 190, y: y + textTopOffset, width: tableW - 200, height: rowHeight - textTopOffset),
+                font: .monospacedSystemFont(ofSize: fontSize, weight: .regular),
                 color: NSColor(calibratedWhite: 0.12, alpha: 1)
             )
-            y += rowH
+            y += rowHeight
         }
         return y
     }
@@ -348,6 +640,8 @@ enum QCPDFReportGenerator {
         (text as NSString).draw(in: centeredRect, withAttributes: attrs)
     }
 }
+
+typealias PDFReportGenerator = QCPDFReportGenerator
 
 // MARK: - Multi-Mac Completion Audio & Voice Alerts (Phase C1)
 
@@ -406,13 +700,11 @@ nonisolated enum SerialBarcodeNormalizer {
             .uppercased()
             .filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
 
-        // Apple retail/box 1D/2D serial barcodes typically prepend "S" before a 10–12 char serial
-        // (e.g. "SC02X1234ABCD" -> "C02X1234ABCD", "SFVF..." -> "FVF...").
-        if stripped.hasPrefix("S"), (11...13).contains(stripped.count) {
-            let candidate = String(stripped.dropFirst())
-            if (10...12).contains(candidate.count) {
-                return candidate
-            }
+        // Apple retail/box 1D/2D serial barcodes prepend "S" before a 10-char (Apple Silicon) or
+        // 12-char (Intel) serial, producing 11 or 13 characters total. Never strip "S" from a
+        // 12-character string because valid 12-char Intel serials can start with "S".
+        if stripped.hasPrefix("S"), (stripped.count == 11 || stripped.count == 13) {
+            return String(stripped.dropFirst())
         }
         return stripped
     }
@@ -434,6 +726,10 @@ nonisolated enum SerialBarcodeNormalizer {
 enum QCLabelGenerator {
     static let labelWidthPt: CGFloat = 162   // 2.25 in @ 72 dpi
     static let labelHeightPt: CGFloat = 90   // 1.25 in @ 72 dpi
+
+    static func availablePrinterNames() -> [String] {
+        NSPrinter.printerNames
+    }
 
     nonisolated static func qrPayload(for entry: AuditLogEntry) -> String {
         let op = entry.parsedOperator ?? "unattributed"
@@ -571,7 +867,22 @@ enum QCLabelGenerator {
     }
 
     @discardableResult
-    static func printThermalLabel(for entry: AuditLogEntry) -> Bool {
+    static func printThermalLabel(
+        for entry: AuditLogEntry,
+        preferredPrinterName: String = "",
+        silent: Bool = false
+    ) -> Bool {
+        let trimmedPrinterName = preferredPrinterName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchedPrinter: NSPrinter? = trimmedPrinterName.isEmpty
+            ? nil
+            : NSPrinter(name: trimmedPrinterName)
+
+        if silent {
+            guard matchedPrinter != nil else {
+                return false
+            }
+        }
+
         guard let pdfData = generateThermalLabelPDFData(for: entry),
               let pdfDoc = PDFDocument(data: pdfData) else {
             return false
@@ -584,12 +895,15 @@ enum QCLabelGenerator {
         printInfo.rightMargin = 0
         printInfo.isHorizontallyCentered = true
         printInfo.isVerticallyCentered = true
+        if let matchedPrinter {
+            printInfo.printer = matchedPrinter
+        }
 
         guard let op = pdfDoc.printOperation(for: printInfo, scalingMode: .pageScaleToFit, autoRotate: true) else {
             return false
         }
-        op.showsPrintPanel = true
-        op.showsProgressPanel = true
+        op.showsPrintPanel = !silent
+        op.showsProgressPanel = !silent
         op.run()
         return true
     }

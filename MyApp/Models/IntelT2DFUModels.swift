@@ -400,6 +400,9 @@ final class IntelT2JobState: Identifiable {
     var diagnosis: DFUErrorDiagnosis?
     var savedLogURL: URL?
     var consoleLines: [ConsoleLine] = []
+    var ownerUsername: String = ""
+    var targetSerial: String? = nil
+    var portLabel: String? = nil
 
     init(
         id: UUID = UUID(),
@@ -409,7 +412,10 @@ final class IntelT2JobState: Identifiable {
         operation: IntelT2OperationKind,
         ipswLabel: String,
         isDryRun: Bool = false,
-        startedAt: Date = Date()
+        startedAt: Date = Date(),
+        ownerUsername: String = "",
+        targetSerial: String? = nil,
+        portLabel: String? = nil
     ) {
         self.id = id
         self.ecid = ecid
@@ -419,6 +425,9 @@ final class IntelT2JobState: Identifiable {
         self.ipswLabel = ipswLabel
         self.isDryRun = isDryRun
         self.startedAt = startedAt
+        self.ownerUsername = ownerUsername
+        self.targetSerial = targetSerial
+        self.portLabel = portLabel
     }
 
     var formattedElapsed: String {

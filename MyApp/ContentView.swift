@@ -11,8 +11,14 @@ import SwiftUI
 struct ContentView: View {
     @Bindable var controller: AppController
     @State private var showChangeOwnPasswordSheet: Bool = false
+    @State private var isRunnerUpgradeAvailable: Bool = false
+    @State private var isZeroPromptMisconfigured: Bool = false
 
     private static let lowFreeSpaceThresholdBytes: Int64 = 25_000_000_000 // 25 GB
+
+    private var runnerDiagnosticsTaskKey: String {
+        "\(controller.auth.isAuthenticated)-\(controller.auth.isAdmin)-\(controller.isZeroPromptAccessActive)-\(controller.managedPermissions.count)-\(controller.permissionStatusMessage ?? "")"
+    }
 
     var body: some View {
         Group {
@@ -25,6 +31,23 @@ struct ContentView: View {
         .task {
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                 await controller.refreshAll()
+            }
+        }
+        .task(id: runnerDiagnosticsTaskKey) {
+            guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+            guard controller.auth.isAuthenticated && controller.auth.isAdmin else {
+                isRunnerUpgradeAvailable = false
+                isZeroPromptMisconfigured = false
+                return
+            }
+            let (upgradeAvailable, zpStatus) = await Task.detached(priority: .utility) {
+                (ZeroPromptAuthService.isRunnerUpgradeAvailable(), ZeroPromptAuthService.evaluateStatus())
+            }.value
+            isRunnerUpgradeAvailable = upgradeAvailable
+            if case .misconfigured = zpStatus {
+                isZeroPromptMisconfigured = true
+            } else {
+                isZeroPromptMisconfigured = false
             }
         }
         .task(id: controller.auth.inactivityLockMinutes) {
@@ -306,6 +329,16 @@ struct ContentView: View {
 
     // MARK: - Sidebar Footer Bench Health Strip
 
+    private var standardUserVisibleActiveJobsCount: Int {
+        let tdmCount = controller.runningJobs.filter { $0.category == .tdmRestore || $0.ownerRole == .standard }.count
+        let t2Count = controller.intelT2DFU.runningJobs.count + (controller.intelT2DFU.isDownloadingFirmware ? 1 : 0)
+        let mCount = controller.appleSilicon.runningJobs.count
+            + (controller.appleSilicon.isRunningOOBE ? 1 : 0)
+            + (controller.appleSilicon.isDownloadingIPSW ? 1 : 0)
+        let rescueCount = controller.internetRecoveryRescue.isActive ? 1 : 0
+        return tdmCount + t2Count + mCount + rescueCount
+    }
+
     private var sidebarBenchHealthStrip: some View {
         let driveBytes: Int64? = {
             if let b = controller.storageBreakdown, b.isMounted {
@@ -316,16 +349,110 @@ struct ContentView: View {
             }
             return nil
         }()
-        let driveLabel: String = {
-            guard let bytes = driveBytes else { return "Drive Off" }
-            return ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
-        }()
+        let driveMounted = driveBytes != nil
+        let driveFreeFormatted: String? = driveBytes.map {
+            ByteCountFormatter.string(fromByteCount: max(0, $0), countStyle: .file)
+        }
         let driveHealthy = (driveBytes ?? 0) >= Self.lowFreeSpaceThresholdBytes
+
+        return VStack(alignment: .leading, spacing: 5) {
+            if controller.auth.isAdmin {
+                adminBenchHealthContent(
+                    driveBytes: driveBytes,
+                    driveFreeFormatted: driveFreeFormatted,
+                    driveHealthy: driveHealthy
+                )
+            } else {
+                standardUserBenchHealthContent(
+                    driveMounted: driveMounted,
+                    driveFreeFormatted: driveFreeFormatted,
+                    driveHealthy: driveHealthy
+                )
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                .fill(Color.primary.opacity(0.04))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                .stroke(Color.primary.opacity(0.07), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func standardUserBenchHealthContent(
+        driveMounted: Bool,
+        driveFreeFormatted: String?,
+        driveHealthy: Bool
+    ) -> some View {
+        let activeJobs = standardUserVisibleActiveJobsCount
+        let driveStatusLabel = driveMounted ? "Drive Ready" : "Drive Missing"
+        let driveStatusColor: Color = driveMounted ? (driveHealthy ? .green : .orange) : .red
         let driveTooltip: String = {
-            guard let bytes = driveBytes else {
+            if let free = driveFreeFormatted {
+                return driveHealthy
+                    ? "Restore drive ready with \(free) free space. Click to view Dashboard."
+                    : "Restore drive mounted with low free space (\(free)). Click to view Dashboard."
+            }
+            return "Restore drive is not connected. Connect the imaging drive or ask an Administrator."
+        }()
+        let spaceLabel = driveFreeFormatted.map { "\($0) Free" } ?? "No Space Data"
+        let jobsLabel = activeJobs == 0 ? "0 Active Jobs" : "\(activeJobs) Active Job\(activeJobs == 1 ? "" : "s")"
+        let totalImages = controller.images.count + controller.intelT2DFU.localIPSWs.count + controller.appleSilicon.localIPSWs.count
+
+        HStack(spacing: 4) {
+            Text("BENCH STATUS")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 2)
+        }
+
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 5), GridItem(.flexible(), spacing: 5)], spacing: 5) {
+            healthChip(
+                label: driveStatusLabel,
+                dotColor: driveStatusColor,
+                tooltip: driveTooltip,
+                destination: .dashboard
+            )
+            healthChip(
+                label: spaceLabel,
+                dotColor: driveMounted ? (driveHealthy ? .green : .orange) : .secondary,
+                tooltip: driveMounted
+                    ? "Available free space on restore library drive: \(spaceLabel)."
+                    : "Connect the restore library drive to view available free space.",
+                destination: .dashboard
+            )
+            healthChip(
+                label: jobsLabel,
+                dotColor: activeJobs > 0 ? .blue : .green,
+                tooltip: activeJobs > 0
+                    ? "\(activeJobs) restore or rescue job(s) currently running on this bench."
+                    : "No active restore jobs running.",
+                destination: .dashboard
+            )
+            healthChip(
+                label: "\(totalImages) Images",
+                dotColor: totalImages > 0 ? .teal : .orange,
+                tooltip: "\(controller.images.count) macOS DMG(s) and \(controller.intelT2DFU.localIPSWs.count + controller.appleSilicon.localIPSWs.count) DFU IPSW(s) ready.",
+                destination: .restoreImages
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func adminBenchHealthContent(
+        driveBytes: Int64?,
+        driveFreeFormatted: String?,
+        driveHealthy: Bool
+    ) -> some View {
+        let driveLabel = driveFreeFormatted ?? "Drive Off"
+        let driveTooltip: String = {
+            guard let formatted = driveFreeFormatted else {
                 return "Active workspace drive is not mounted (\(controller.activeDrivePath))."
             }
-            let formatted = ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
             return driveHealthy
                 ? "Active workspace free space: \(formatted)"
                 : "Low workspace free space: \(formatted) (< 25 GB recommended)"
@@ -335,6 +462,9 @@ struct ContentView: View {
         let zpTooltip = zpActive
             ? "Zero-Prompt Root active — restores & backups run without password prompts."
             : "Zero-Prompt Root not active — password prompt required for privileged operations."
+
+        let adminPermActionRequired = controller.managedPermissions.first(where: { $0.id == .adminAutomation })?.state == .actionRequired
+        let showUpgradeRunnerPill = isRunnerUpgradeAvailable || isZeroPromptMisconfigured || adminPermActionRequired
 
         let fdaItem = controller.managedPermissions.first(where: { $0.id == .fullDiskAccess })
         let fdaGranted = fdaItem?.state == .granted
@@ -351,72 +481,89 @@ struct ContentView: View {
 
         let cacheStatus = controller.appleSilicon.contentCacheStatus
 
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 4) {
-                Text("BENCH HEALTH")
-                    .font(.system(size: 9, weight: .bold))
+        HStack(spacing: 4) {
+            Text("BENCH HEALTH")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 2)
+            Button {
+                Task { await controller.refreshAll() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(.secondary)
-                Spacer(minLength: 2)
-                if controller.auth.isAdmin {
-                    Button {
-                        Task { await controller.refreshAll() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(controller.isRefreshingDisks)
-                    .help("Refresh bench health status")
-                    .accessibilityLabel("Refresh bench health status")
-                }
             }
+            .buttonStyle(.plain)
+            .disabled(controller.isRefreshingDisks)
+            .help("Refresh bench health status")
+            .accessibilityLabel("Refresh bench health status")
+        }
 
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 5), GridItem(.flexible(), spacing: 5)], spacing: 5) {
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 5), GridItem(.flexible(), spacing: 5)], spacing: 5) {
+            healthChip(
+                label: driveLabel,
+                dotColor: driveHealthy ? .green : .orange,
+                tooltip: driveTooltip,
+                destination: .dashboard
+            )
+            healthChip(
+                label: zpActive ? "Root: Auto" : "Root: Ask",
+                dotColor: zpActive ? .green : .orange,
+                tooltip: zpTooltip,
+                destination: .permissions
+            )
+            healthChip(
+                label: fdaLabel,
+                dotColor: fdaColor,
+                tooltip: fdaTooltip,
+                destination: .permissions
+            )
+            if let cache = cacheStatus {
+                let cacheHasError = (cache.activated && !cache.active) || (cache.registrationError != nil && !cache.registrationError!.isEmpty)
+                let cacheColor: Color = cache.active ? .green : (cacheHasError ? .orange : .secondary)
+                let cacheLabel = cache.active ? "Cache: ON" : (cacheHasError ? "Cache: Fix" : "Cache: Off")
+                let cacheTip = cache.active
+                    ? "Apple Content Cache active (\(cache.formattedCacheUsed) cached)."
+                    : (cacheHasError ? "Apple Content Cache enabled with registration warning." : "Apple Content Cache is currently off.")
                 healthChip(
-                    label: driveLabel,
-                    dotColor: driveHealthy ? .green : .orange,
-                    tooltip: driveTooltip,
-                    destination: .dashboard
+                    label: cacheLabel,
+                    dotColor: cacheColor,
+                    tooltip: cacheTip,
+                    destination: .appleSilicon
                 )
-                healthChip(
-                    label: zpActive ? "Root: Auto" : "Root: Ask",
-                    dotColor: zpActive ? .green : .orange,
-                    tooltip: zpTooltip,
-                    destination: .permissions
-                )
-                healthChip(
-                    label: fdaLabel,
-                    dotColor: fdaColor,
-                    tooltip: fdaTooltip,
-                    destination: .permissions
-                )
-                if let cache = cacheStatus {
-                    let cacheHasError = (cache.activated && !cache.active) || (cache.registrationError != nil && !cache.registrationError!.isEmpty)
-                    let cacheColor: Color = cache.active ? .green : (cacheHasError ? .orange : .secondary)
-                    let cacheLabel = cache.active ? "Cache: ON" : (cacheHasError ? "Cache: Fix" : "Cache: Off")
-                    let cacheTip = cache.active
-                        ? "Apple Content Cache active (\(cache.formattedCacheUsed) cached)."
-                        : (cacheHasError ? "Apple Content Cache enabled with registration warning." : "Apple Content Cache is currently off.")
-                    healthChip(
-                        label: cacheLabel,
-                        dotColor: cacheColor,
-                        tooltip: cacheTip,
-                        destination: .appleSilicon
-                    )
-                }
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
-                .fill(Color.primary.opacity(0.04))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
-                .stroke(Color.primary.opacity(0.07), lineWidth: 1)
-        )
+
+        if showUpgradeRunnerPill {
+            Button {
+                controller.selectedSection = .permissions
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 10, weight: .bold))
+                    Text("Upgrade Runner")
+                        .font(.system(size: 10, weight: .bold))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8, weight: .bold))
+                        .opacity(0.7)
+                }
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity)
+                .background(Color.orange.opacity(0.14))
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(Color.orange.opacity(0.40), lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .help("Outdated or misconfigured Zero-Prompt root runner detected. Click to open Permissions & upgrade to V3.")
+            .accessibilityLabel("Upgrade Zero-Prompt Runner to V3 in Permissions")
+        }
     }
 
     @ViewBuilder
@@ -426,7 +573,7 @@ struct ContentView: View {
         tooltip: String,
         destination: AppSection
     ) -> some View {
-        let canOpen = controller.auth.isAdmin && controller.auth.canAccess(destination)
+        let canOpen = controller.auth.canAccess(destination)
         let chipBody = HStack(spacing: 4) {
             Circle()
                 .fill(dotColor)

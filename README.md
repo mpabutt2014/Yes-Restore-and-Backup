@@ -2,8 +2,8 @@
 
 **Standalone Intel Mac (`x86_64`), Intel T2 BridgeOS DFU & Apple Silicon (`M1`–`M5`) macOS Restore, 1-Click DFU / Restart VDM Control, Simultaneous Multi-Mac Port Slot Cards, RBAC & Login Gate, Hardware QC Intake Snapshot, Completion Webhook Sync, Target Disk Sysprep ("Hello" Screen), APFS SSV Backup & Recovery CLI Workbench**
 
-> **Version:** `3.0.0`  
-> **Latest Release:** [GitHub Releases (`v3.0.0`)](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/latest)  
+> **Version:** `3.1.0`  
+> **Latest Release:** [GitHub Releases (`v3.1.0`)](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/latest)  
 > **Preserved Archive Releases:** [`v2.5.1 — Core Stable`](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/tag/v2.5.1) and [`v2.2.10 — Intel Only`](https://github.com/mpabutt2014/Yes-Restore-and-Backup/releases/tag/v2.2.10) (preserved permanently alongside full Git release history)  
 > **Author:** Muhammad Muzammal Ashraf  
 > **Target Hardware:** **Intel Mac Series (`x86_64`)** (47 models, 2013–2020, TDM / Recovery / APFS `.dmg`) **+ Dedicated Intel T2 Security Chip DFU Engine** (16 models, 2018–2020, BridgeOS `.ipsw` + USB `CPID:0x8012` / `BDID` hardware probe) **+ Dedicated Isolated Apple Silicon (`M1`–`M5`) Section** (50-model official Apple `120694` DFU port guide with M5 `Mac17,*` readiness, built-in 1-Click `Put Mac into DFU` & `Restart Target Mac` USB-PD VDM engine, 4-Layer `!` iBoot Recovery Rescue, parallel ECID DFU `.ipsw` Restore/Revive, and Zero-USB / Zero-`.app` Host OS Cache Accelerator). **Both Apple Silicon (`arm64`) and Intel (`x86_64`) Macs can run the Host Desktop App**.  
@@ -12,7 +12,24 @@
 
 ---
 
-## What's New in `v3.0.0`
+## What's New in `v3.1.0`
+
+- **No-DFU Host OS Content Cache Overhaul:**
+  - Deep pre-flight & live diagnostics combining `AssetCacheManagerUtil canActivate`, `settings --json`, and `/Library/Preferences/SystemConfiguration/com.apple.nat` Internet Sharing telemetry.
+  - **1-Click USB-C / Bench Preset & Activate** writes clean `/Library/Preferences/com.apple.AssetCache.plist` settings via `/usr/bin/defaults` with `_assetcache:_assetcache` ownership (zero `PlistBuddy` or `osascript`), distinguishes active-carrier vs. idle bridge interfaces, validates external APFS cache volume ownership (`reset-datapath`), verifies reachability via `AssetCacheLocatorUtil` + **Warm Cache**, displays live **Served MB/s** and **Bandwidth Saved %**, and surfaces read-only Content Cache visibility to Standard Users.
+- **Zero-Prompt Root Runner V3 & Hardening:**
+  - Upgraded to `YES_ROOT_RUNNER_OK_V3` with fixed `--runner-script` tick-count whitelisting (`ticks >= N` / `cancel_ticks >= N`, preventing spurious `exit 126` rejections), quote-aware backtick validation (so volume names containing backticks inside single quotes are never misclassified), **1-Click Runner V3 Upgrade**, pre-flight bundle compatibility checks, automatic interactive fallback on `exit 126`, and bounded `runSync` command timeouts.
+- **Enterprise Bench Reliability & RBAC Polish:**
+  - Accurate shift-change operator attribution (`ownerUsername` stamped on every job), lock-screen Menu Bar privacy, Admin-operation Quit protection, `SerialBarcodeNormalizer` 12-char `S...` Intel serial preservation (only stripping `'S'` on 11-char / 13-char Apple box barcodes), `⌘B` barcode routing to Intel T2 DFU & Internet Recovery Rescue, structured Apple Silicon OOBE inspection with Cancel support, and clean Standard User read-only Restore Images Library / Clear Data routing.
+- **6 New Refurbishment Features (`F1`–`F6`):**
+  - **F1 — `"My Shift Today"` QC/QR Reprint & Silent Direct Thermal Printing:** Standard Users can view their own shift completions and reprint QC Certificates or 2.25″ × 1.25″ QR stickers directly to a configured Dymo / Zebra / Rollo thermal printer without dialogs.
+  - **F2 — ECID↔Serial Pairing & Two-Stage T2→TDM Unified Refurb Tickets:** Persists ECID↔Serial mappings (`logs/ecid_serial_map.json`) and automatically joins Stage 1 Intel T2 BridgeOS DFU runs with Stage 2 Intel TDM macOS restores into unified `TwoStageRefurbTicket` records with a 1-page **Combined QC Certificate PDF**.
+  - **F3 — Physical Bench Port / Cable Naming:** Assign custom bench port/cable names (e.g., *Port A — Left TB4*) that persist across refreshes and surface across Port Slot Cards and DFU monitors.
+  - **F4 — Offline-Resilient Completion Webhook Outbox & Retry:** Persists failed ERP/RMA webhook deliveries to `logs/webhook_outbox.jsonl` with automatic/manual retry and outbox management.
+  - **F5 — Hardware Intake Scorecard:** Record structured pre-restore cosmetic grade (`Grade A` / `B` / `C`), Keyboard / Display / Ports checks, MDM, and Activation Lock status directly into QC snapshots, audit logs, webhooks, and Combined QC PDFs.
+  - **F6 — Golden Image Coverage & IPSW Signing Matrix:** Cross-references all 3 platform catalogs (47 Intel TDM, 16 Intel T2 DFU, 50 Apple Silicon M1–M5) against local offline DMGs/IPSWs and live signed Apple firmware feeds to spotlight missing or outdated images before a shift starts.
+
+### `v3.0.0` Highlights (Included in `v3.1.0`)
 
 - **Port Slot Cards & Safe-to-Unplug Completion Overlay:**
   - Dedicated **Port Slot Cards** surface every connected Intel TDM, Intel T2 DFU, and Apple Silicon DFU Mac with negotiated bus speed (`THUNDERBOLT 40 Gb/s`, `USB 3.2 10 Gb/s`, or amber **`SLOW CABLE` USB 2.0 480 Mb/s** warning), live `MB/s` transfer speed, elapsed time, and dynamic ETA.
@@ -28,7 +45,7 @@
 - **v3.0 Engine, Helper & Release Hardening:**
   - Shell engine hardening (`macdeploy.sh`, `recovery_restore.sh`, `sysprep.sh`), C helper hardening (`yes-vdm-helper` & `yes-apfs-efi-embed`), inside-out `codesign` (removing deprecated `--deep`), optional Developer ID + `xcrun notarytool` support, CI retry/detach logic for `hdiutil create`, `NSAppleEventsUsageDescription` in `Info.plist`, and full Git tag/release history preservation in CI.
 
-### `v2.6.0` – `v2.9.0` Enterprise Bench Highlights (Included in `v3.0.0`)
+### `v2.6.0` – `v2.9.0` Enterprise Bench Highlights (Included in `v3.1.0`)
 
 - **Mandatory Login Gate, RBAC & Standard User 5-Screen Workspace:**
   - Every launch starts at the **Login Gate** with per-user **PBKDF2-HMAC-SHA512 (100,000 iterations)** password hashing, macOS **Keychain HMAC-SHA256** store tamper detection, self-service **Change My Password**, non-disruptive **Log Out (`⇧⌘L`)** (background jobs continue uninterrupted), automatic `Operator=<username>` attribution, and **AES-256-GCM encrypted `.yesusers` multi-bench roster sync**.
@@ -80,8 +97,8 @@
 | **`yes-vdm-helper`** | Pure C + `IOKit` (`arm64` + `x86_64`) | Apple Silicon Host Macs (macOS 14.0+, SIP ON) | Native zero-dependency AppleHPM USB-PD VDM controller powering 1-Click **`Put Mac into DFU (1-Click)`**, **`Restart Target Mac`**, and read-only Host USB-C port (`RID`) enumeration |
 | **`yes-apfs-efi-embed`** | Pure C (`arm64` + `x86_64`) | Apple Silicon & Intel Host Macs (macOS 14.0+) | Native zero-dependency APFS EFI Jumpstart (`nx_efi_jumpstart` / `JSDR`) embedder that embeds Apple-signed `apfs.efi` + validates with `fsck_apfs` so 2013–2017 Intel Macs boot cleanly from macOS 26/27 Apple Silicon restores |
 | **`/Volumes/<drive>/macdeploy`** | `/bin/bash` smart launcher | Full macOS Terminal & **every** Intel macOS Recovery | Auto-selects `macdeploy.sh` when `/bin/zsh` exists, or transparently falls back to `recovery_restore.sh` (Pure Bash 3.2) on older Recovery images lacking `/bin/zsh` |
-| **`macdeploy.sh`** | `/bin/zsh -f` | Full macOS Terminal & modern macOS Recovery (Catalina 10.15+) | Full **18-command** Intel CLI engine (`v3.0.0`) powering both the GUI and terminal automation |
-| **`recovery_restore.sh`** | `/bin/bash` (Bash 3.2) | **All** Intel macOS Recovery environments (High Sierra 10.13 – Tahoe 26+) | Lightweight Pure Bash 3.2 Intel Recovery fallback (`v3.0.0`) for `menu`, `info`, `restore`, and `logs` |
+| **`macdeploy.sh`** | `/bin/zsh -f` | Full macOS Terminal & modern macOS Recovery (Catalina 10.15+) | Full **18-command** Intel CLI engine (`v3.1.0`) powering both the GUI and terminal automation |
+| **`recovery_restore.sh`** | `/bin/bash` (Bash 3.2) | **All** Intel macOS Recovery environments (High Sierra 10.13 – Tahoe 26+) | Lightweight Pure Bash 3.2 Intel Recovery fallback (`v3.1.0`) for `menu`, `info`, `restore`, and `logs` |
 | **`sysprep.sh`** | `/bin/zsh` | Full macOS (on a freshly prepared Intel master Mac) | Safe OOBE / *"Hello"* screen reset (removes temp user, `.AppleSetupDone`, NVRAM `boot-args`, local snapshots, Trash) without breaking SIP |
 
 ---
@@ -94,8 +111,8 @@ When you click **Deploy App & CLI to Drive** in the app (e.g., to `/Volumes/os`)
 /Volumes/os/
 ├── Yes Restore & Backup.app/          # Standalone Universal macOS app + bundled CLI, C helpers & model catalogs
 │   └── Contents/Resources/
-│       ├── macdeploy.sh               # Full 18-command Zsh Intel CLI engine (v3.0.0)
-│       ├── recovery_restore.sh        # Pure Bash 3.2 Intel Recovery fallback engine (v3.0.0)
+│       ├── macdeploy.sh               # Full 18-command Zsh Intel CLI engine (v3.1.0)
+│       ├── recovery_restore.sh        # Pure Bash 3.2 Intel Recovery fallback engine (v3.1.0)
 │       ├── sysprep.sh                 # Safe OOBE "Hello"-screen sysprep script
 │       ├── yes-vdm-helper             # Universal arm64+x86_64 AppleHPM USB-PD DFU/Restart helper
 │       ├── yes-apfs-efi-embed         # Universal arm64+x86_64 APFS EFI Jumpstart embedder
@@ -623,7 +640,7 @@ docs/
 └── Yes_Restore_and_Backup_User_Guide.pdf
 scripts/
 ├── build_release.sh                   # Universal arm64 + x86_64 .app, C helpers, inside-out signing, .zip, .dmg, SHA256SUMS.txt & update.json
-└── generate_user_guide.swift          # CLI PDF User & Technician Manual generator (v3.0.0)
+└── generate_user_guide.swift          # CLI PDF User & Technician Manual generator (v3.1.0)
 MyApp/
 ├── MyApp.swift                        # Single-window app entry, Bench menu shortcuts, MenuBarExtra & quit-guard delegate
 ├── ContentView.swift                  # Login Gate, NavigationSplitView, Bench Health Strip & Safe-to-Unplug overlay
@@ -637,8 +654,8 @@ MyApp/
 │   ├── intel_models.json              # 47 Intel Mac models (JSON)
 │   ├── intel_models.tsv               # 47 Intel Mac models (Recovery-safe TSV)
 │   ├── intel_t2_models.json           # 16 Intel T2 BridgeOS DFU models
-│   ├── macdeploy.sh                   # Full 18-command Zsh Intel CLI engine (v3.0.0)
-│   ├── recovery_restore.sh            # Pure Bash 3.2 Intel Recovery fallback engine (v3.0.0)
+│   ├── macdeploy.sh                   # Full 18-command Zsh Intel CLI engine (v3.1.0)
+│   ├── recovery_restore.sh            # Pure Bash 3.2 Intel Recovery fallback engine (v3.1.0)
 │   ├── sysprep.sh                     # Safe OOBE "Hello"-screen sysprep script
 │   ├── yes-vdm-helper                 # Bundled Universal arm64 + x86_64 AppleHPM VDM helper
 │   └── yes-apfs-efi-embed             # Bundled Universal arm64 + x86_64 APFS EFI Jumpstart helper
@@ -676,14 +693,14 @@ chmod 755 MyApp/Resources/yes-vdm-helper MyApp/Resources/yes-apfs-efi-embed
 
 ### Building a Universal (`arm64` + `x86_64`) Release Package
 ```zsh
-./scripts/build_release.sh --version 3.0.0 --build 1
+./scripts/build_release.sh --version 3.1.0 --build 1
 ```
 Optionally pass `CODESIGN_IDENTITY="Developer ID Application: ..."` and `NOTARY_KEYCHAIN_PROFILE="..."` (or `NOTARY_APPLE_ID` / `NOTARY_TEAM_ID` / `NOTARY_APP_PASSWORD`) to enable Hardened Runtime inside-out Developer ID signing and Apple notarization.
 
 Produces in `dist/`:
 - `Yes Restore & Backup.app` (inside-out signed Universal binary + Universal `yes-vdm-helper` + Universal `yes-apfs-efi-embed`)
-- `Yes-Restore-and-Backup-v3.0.0-macOS-Universal.zip`
-- `Yes-Restore-and-Backup-v3.0.0-macOS-Universal.dmg`
+- `Yes-Restore-and-Backup-v3.1.0-macOS-Universal.zip`
+- `Yes-Restore-and-Backup-v3.1.0-macOS-Universal.dmg`
 - `Yes_Restore_and_Backup_User_Guide.pdf`
 - `SHA256SUMS.txt` (includes `.zip`, `.dmg`, and User Guide `.pdf`) & `update.json`
 

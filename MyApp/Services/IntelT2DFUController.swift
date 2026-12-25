@@ -13,6 +13,9 @@ import Observation
 @MainActor
 final class IntelT2DFUController {
     @ObservationIgnored var operatorUsernameProvider: (@MainActor () -> String)?
+    @ObservationIgnored var isAdminProvider: (@MainActor () -> Bool)?
+    @ObservationIgnored var portLabelProvider: (@MainActor (_ key: String) -> String?)?
+    @ObservationIgnored var onECIDSerialPaired: (@MainActor (_ ecid: String, _ serial: String, _ modelID: String, _ modelName: String) -> Void)?
     @ObservationIgnored var onDeviceCompleted: (@MainActor (_ deviceLabel: String, _ modeLabel: String, _ detail: String, _ succeeded: Bool) -> Void)?
     @ObservationIgnored var onAuditEntryRecorded: (@MainActor (_ csvRow: String, _ operatorUsername: String?) -> Void)?
     var models: [IntelT2MacModel] = []
@@ -22,6 +25,9 @@ final class IntelT2DFUController {
     var ignoredNonT2Count: Int = 0
     var lastScanError: String?
     var isScanningDevices: Bool = false
+
+    // F2: Per-ECID Serial Number Entry for Two-Stage (T2 DFU -> Intel TDM) Audit Pairing
+    var perECIDSerialInputs: [String: String] = [:]
 
     // Built-In 1-Click USB-PD VDM DFU & Restart State (shares yes-vdm-helper)
     var hostPortInventory: HostVDMPortInventory?
@@ -70,6 +76,31 @@ final class IntelT2DFUController {
 
     init() {
         self.models = t2Service.loadCatalog()
+    }
+
+    /// Defense-in-depth RBAC guard for Admin-only BridgeOS firmware library mutations.
+    @discardableResult
+    private func requireAdmin(_ actionName: String) -> Bool {
+        if let provider = isAdminProvider, !provider() {
+            statusMessage = "Administrator privileges are required for \(actionName)."
+            return false
+        }
+        return true
+    }
+
+    /// Pairs a scanned or manually entered Mac chassis serial number to a connected T2 DFU ECID.
+    @discardableResult
+    func pairSerial(_ rawSerial: String, for device: IntelT2Device) -> String {
+        let normalized = SerialBarcodeNormalizer.normalize(rawSerial)
+        guard !normalized.isEmpty else { return "" }
+        perECIDSerialInputs[device.ecid] = normalized
+        onECIDSerialPaired?(
+            device.ecid,
+            normalized,
+            device.matchedModel?.macModelIdentifier ?? device.iBridgeType,
+            device.displayName
+        )
+        return normalized
     }
 
     var selectedIPSW: IPSWImageInfo? {
@@ -228,6 +259,7 @@ final class IntelT2DFUController {
     }
 
     func downloadLatestAndAutoSelect(drivePath: String) async {
+        guard requireAdmin("downloading BridgeOS IPSW firmware") else { return }
         guard !isDownloadingFirmware else { return }
         if officialFeedEntries.isEmpty {
             await checkForLatestBridgeOSFirmware(drivePath: drivePath)
@@ -240,6 +272,7 @@ final class IntelT2DFUController {
     }
 
     func downloadFirmwareEntry(_ entry: OfficialIPSWFeedEntry, drivePath: String) async {
+        guard requireAdmin("downloading BridgeOS IPSW firmware") else { return }
         guard !isDownloadingFirmware else { return }
         let jobID = UUID()
         activeDownloadJobID = jobID
@@ -308,11 +341,13 @@ final class IntelT2DFUController {
 
     func cancelFirmwareDownload() {
         if let id = activeDownloadJobID {
+            firmwareDownloadStep = "Cancelling BridgeOS download..."
             firmwareEngine.cancelDownload(jobID: id)
         }
     }
 
     func importLocalIPSW(from url: URL, drivePath: String) async {
+        guard requireAdmin("importing BridgeOS IPSW firmware") else { return }
         sleepManager.beginActivity(reason: "Importing BridgeOS IPSW")
         defer { sleepManager.endActivity() }
         do {
@@ -329,6 +364,7 @@ final class IntelT2DFUController {
     }
 
     func deleteLocalIPSW(_ ipsw: IPSWImageInfo, drivePath: String) async {
+        guard requireAdmin("deleting BridgeOS IPSW firmware") else { return }
         do {
             try await firmwareEngine.deleteLocalIPSW(ipsw, track: .intelT2BridgeOS, drivePath: drivePath)
             self.localIPSWs = await firmwareEngine.scanLocalIPSWLibrary(for: .intelT2BridgeOS, drivePath: drivePath)
@@ -474,12 +510,49 @@ final class IntelT2DFUController {
         ipsw: IPSWImageInfo?,
         drivePath: String,
         dryRun: Bool,
+        portLabel: String? = nil,
         onAuditRecorded: @escaping () async -> Void
     ) {
         guard !runningDeviceECIDs.contains(device.ecid) else {
             statusMessage = "A T2 DFU job is already running for \(device.displayName)."
             return
         }
+
+        // Capture operator identity at job launch so shift-changes / logouts never misattribute audit rows.
+        let launchingOperator = operatorUsernameProvider?() ?? ""
+
+        // Resolve & normalize target serial from per-ECID input or device metadata, and persist ECID↔Serial pairing.
+        let rawInputSerial = perECIDSerialInputs[device.ecid]
+            ?? perECIDSerialInputs[IntelT2DFUService.normalizeECID(device.ecid)]
+            ?? ""
+        let normalizedInputSerial = SerialBarcodeNormalizer.normalize(rawInputSerial)
+        let normalizedDeviceSerial = SerialBarcodeNormalizer.normalize(device.serialNumber)
+        let resolvedTargetSerial: String? = {
+            if !normalizedInputSerial.isEmpty { return normalizedInputSerial }
+            if !normalizedDeviceSerial.isEmpty { return normalizedDeviceSerial }
+            return nil
+        }()
+        if let serialToPair = resolvedTargetSerial {
+            onECIDSerialPaired?(
+                device.ecid,
+                serialToPair,
+                device.matchedModel?.macModelIdentifier ?? device.iBridgeType,
+                device.displayName
+            )
+        }
+
+        let resolvedPortLabel: String? = {
+            if let explicit = portLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+                return explicit
+            }
+            if let byECID = portLabelProvider?(device.ecid), !byECID.isEmpty {
+                return byECID
+            }
+            if !device.locationID.isEmpty, let byLoc = portLabelProvider?(device.locationID), !byLoc.isEmpty {
+                return byLoc
+            }
+            return nil
+        }()
 
         let effectiveIPSW = ipsw ?? selectedIPSW
         let ipswLabel = effectiveIPSW?.displayLabel ?? "Latest Signed BridgeOS (Apple)"
@@ -489,7 +562,10 @@ final class IntelT2DFUController {
             matchedModel: device.matchedModel,
             operation: operation,
             ipswLabel: ipswLabel,
-            isDryRun: dryRun
+            isDryRun: dryRun,
+            ownerUsername: launchingOperator,
+            targetSerial: resolvedTargetSerial,
+            portLabel: resolvedPortLabel
         )
         jobs.insert(job, at: 0)
         selectedJobID = job.id
@@ -542,7 +618,13 @@ final class IntelT2DFUController {
             }
             if !dryRun {
                 let succeeded = (result.exitCode == 0 || likelyPostFlash)
-                let deviceLabel = device.matchedModel.map { "\($0.marketingName) (\($0.aNumber))" } ?? device.displayName
+                let baseLabel = device.matchedModel.map { "\($0.marketingName) (\($0.aNumber))" } ?? device.displayName
+                let deviceLabel: String = {
+                    if let port = job.portLabel, !port.isEmpty {
+                        return "\(port) — \(baseLabel)"
+                    }
+                    return baseLabel
+                }()
                 let modeLabel = "Intel T2 \(operation.displayTitle)"
                 if let onDeviceCompleted = self.onDeviceCompleted {
                     onDeviceCompleted(deviceLabel, modeLabel, result.summary, succeeded)
@@ -572,10 +654,33 @@ final class IntelT2DFUController {
             let durationSec = max(1, Int((job.completedAt ?? Date()).timeIntervalSince(job.startedAt)))
             let statusStr = dryRun ? "DRY-RUN" : (result.exitCode == 0 ? "SUCCESS" : "FAILED")
             let ts = ISO8601DateFormatter().string(from: Date())
+
+            let auditSerial: String = {
+                if let targetSerial = job.targetSerial, !targetSerial.isEmpty {
+                    return targetSerial
+                }
+                if !device.serialNumber.isEmpty {
+                    return device.serialNumber
+                }
+                return device.ecid.uppercased().hasPrefix("ECID-") ? device.ecid : "ECID-\(device.ecid)"
+            }()
+
+            var noteParts: [String] = []
+            if !result.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                noteParts.append(result.summary)
+            }
+            if !device.ecid.isEmpty && !auditSerial.localizedCaseInsensitiveContains(device.ecid) {
+                noteParts.append("ECID=\(device.ecid)")
+            }
+            if let port = job.portLabel, !port.isEmpty {
+                noteParts.append("Port=\(port)")
+            }
+            let combinedNotes = noteParts.joined(separator: " | ")
+
             let fields: [String] = [
                 ts,
                 operation.rawValue,
-                device.serialNumber.isEmpty ? device.ecid : device.serialNumber,
+                auditSerial,
                 device.matchedModel?.macModelIdentifier ?? device.iBridgeType,
                 device.displayName,
                 "Apple T2 (CPID:0x8012)",
@@ -587,14 +692,15 @@ final class IntelT2DFUController {
                 effectiveIPSW?.displayLabel ?? "BridgeOS",
                 "\(durationSec)",
                 statusStr,
-                result.summary
+                combinedNotes
             ]
             if !dryRun {
                 let csvRow = fields.map { field -> String in
                     let escaped = field.replacingOccurrences(of: "\"", with: "\"\"")
                     return "\"\(escaped)\""
                 }.joined(separator: ",")
-                let operatorName = self.operatorUsernameProvider?()
+                // Stamp operator captured at job launch (immune to mid-job shift change / logout)
+                let operatorName = job.ownerUsername.isEmpty ? nil : job.ownerUsername
                 let savedAudit = await self.auditService.appendRawAuditCSVRow(
                     csvRow,
                     toDrive: drivePath,

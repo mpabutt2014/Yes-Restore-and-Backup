@@ -1,7 +1,7 @@
 #!/usr/bin/env swift
 //
 //  generate_user_guide.swift
-//  Yes Restore & Backup — Official User & Technician Guide PDF Generator (v3.0.0)
+//  Yes Restore & Backup — Official User & Technician Guide PDF Generator (v3.1.0)
 //  Developed by Muhammad Muzammal Ashraf
 //
 
@@ -78,7 +78,7 @@ final class GuideBuilder {
                 )
             }
             drawText(
-                "Yes Restore & Backup • v3.0.0",
+                "Yes Restore & Backup • v3.1.0",
                 in: CGRect(x: pageWidth - marginX - 150, y: 26, width: 150, height: 14),
                 font: .systemFont(ofSize: 8.2, weight: .medium),
                 color: inkMuted,
@@ -307,7 +307,7 @@ final class GuideBuilder {
     }
 }
 
-// MARK: - Build 8-Page Guide (v3.0.0)
+// MARK: - Build 8-Page Guide (v3.1.0)
 
 let guide = GuideBuilder()
 
@@ -319,7 +319,7 @@ guide.fillRoundedRect(CGRect(x: 0, y: 308, width: pageWidth, height: 7), radius:
 
 guide.fillRoundedRect(CGRect(x: marginX, y: 50, width: 326, height: 24), radius: 12, fill: blueAccent.withAlphaComponent(0.28), stroke: blueAccent, lineWidth: 0.8)
 guide.drawText(
-    "OFFICIAL BENCH & TECHNICIAN MANUAL  •  VERSION 3.0.0",
+    "OFFICIAL BENCH & TECHNICIAN MANUAL  •  VERSION 3.1.0",
     in: CGRect(x: marginX + 12, y: 56, width: 304, height: 14),
     font: .systemFont(ofSize: 9, weight: .bold),
     color: .white
@@ -360,13 +360,13 @@ for (idx, item) in coverBadges.enumerated() {
 }
 
 guide.cursorY = 334
-guide.subHeading("What's New in v3.0.0", color: blueAccent)
+guide.subHeading("What's New in v3.1.0", color: blueAccent)
 guide.bulletList([
-    ("Port Slot Cards & Safe-to-Unplug Overlay:", "High-visibility port slot cards track each connected Mac's live progress, transfer speed (MB/s), and slow USB-2.0 cable warnings, culminating in a bold Safe-to-Unplug completion overlay with voice and chime alerts."),
-    ("Hardware QC Intake Snapshot & Bench Health Strip:", "Automatically captures a pre-restore hardware QC intake snapshot (model, serial, SSD/SMART, link speed) while the persistent Bench Health Strip surfaces Host SSD headroom, FDA/Zero-Prompt readiness, and active slot load."),
-    ("Completion Webhook Sync (ERP / RMA / Inventory):", "Optionally POST signed JSON completion payloads to your shop's webhook endpoint whenever a restore, DFU flash, or backup finishes — enabling real-time inventory and grading sync."),
-    ("Standard User 5-Screen Workspace, Clear Data & Internet Recovery Rescue (⇧⌘R):", "Standard Technicians get a streamlined 5-screen workspace (Dashboard, Intel TDM, Intel T2 DFU, Apple Silicon DFU, Restore Images Library) plus Clear Data and the guided Internet Recovery Rescue wizard, while Audit History, Console, Backup, and Admin settings remain strictly Admin-only."),
-    ("Permanent Local Bench Signer FDA & M5 Readiness:", "Automated local code-signing authority locks Full Disk Access permanently across updates at zero cost, paired with Apple Silicon M5 (Mac17,*) catalog readiness and v3.0 engine/signing hardening.")
+    ("No-DFU Host OS Content Cache Bench Preset:", "Full canActivate + com.apple.nat Internet Sharing diagnostics, 1-click USB-C/Bench Preset (defaults + _assetcache), active vs. idle bridge detection, external APFS validation, locator reachability + Warm Cache, live Served MB/s + Bandwidth Saved %, and read-only Standard User visibility."),
+    ("Zero-Prompt Root Runner V3 & Hardening:", "Upgraded V3 runner with tick-count whitelist fix (eliminating exit-126 failures), quote-safe backtick checks, 1-click Runner Upgrade, bundle compatibility check, exit-126 interactive fallback, and bounded command timeouts."),
+    ("My Shift Today & Silent Direct Thermal QR Printing (F1):", "Standard Users can review their own shift completions and reprint QC Certificates or 2.25\" × 1.25\" QR stickers directly to a configured thermal printer with zero print dialogs."),
+    ("Two-Stage T2→TDM Unified Tickets & Bench Port Labels (F2–F3):", "Pairs ECID↔Serial across Stage 1 Intel T2 DFU and Stage 2 Intel TDM restores into unified tickets with a 1-page Combined QC PDF, plus custom physical bench port/cable naming."),
+    ("Resilient Webhook Outbox, Intake Scorecard & Coverage Matrix (F4–F6):", "Offline-resilient JSONL webhook retry outbox, Grade A/B/C Hardware Intake Scorecard (KB/Display/Ports/MDM/ActLock), and 3-platform Golden Image Coverage & IPSW Signing Matrix.")
 ], bulletColor: blueAccent, spacingAfter: 8)
 
 guide.fillRoundedRect(CGRect(x: marginX, y: 696, width: contentWidth, height: 60), radius: 8, fill: cardBG, stroke: cardBorder, lineWidth: 1)
@@ -396,7 +396,7 @@ guide.table(
 )
 
 guide.subHeading("1.2 Live Bench Health Strip & Permanent Full Disk Access")
-guide.paragraph("The persistent Bench Health Strip summarizes Host SSD free space (>= 60 GB recommended for IPSW extraction), Permanent Full Disk Access, Zero-Prompt status, and active restore slots at a glance. Ad-hoc signed macOS apps change their CDHash on every update, causing macOS TCC to revoke Full Disk Access — Yes Restore & Backup v3.0.0 solves this permanently at zero cost:")
+guide.paragraph("The persistent Bench Health Strip summarizes Host SSD free space (>= 60 GB recommended for IPSW extraction), Permanent Full Disk Access, Zero-Prompt status, and active restore slots at a glance. Ad-hoc signed macOS apps change their CDHash on every update, causing macOS TCC to revoke Full Disk Access — Yes Restore & Backup v3.1.0 solves this permanently at zero cost:")
 guide.bulletList([
     ("1-Click Auto-Fix & Lock Across Updates:", "Open Permissions -> Permanent Full Disk Access and click Auto-Fix & Lock Across Updates. The app creates a trusted local signing certificate ('Yes Restore & Backup Bench Signer') in /Library/Keychains/System.keychain, signs the bundle with a CDHash-free Designated Requirement anchored to that certificate's SHA-1 fingerprint, and clears stale TCC rows."),
     ("Automatic Update Re-Signing:", "Whenever the built-in Auto Updater downloads a new GitHub release, it automatically re-signs the incoming .app with your local Bench Signer (passwordless if Zero-Prompt Access is enabled, or inside the updater's single elevated swap) so macOS preserves Full Disk Access forever."),
@@ -404,8 +404,8 @@ guide.bulletList([
 ], bulletColor: greenAccent)
 
 guide.calloutBox(
-    title: "Zero-Prompt Bench Mode (Eliminate Repeated Admin Password Prompts)",
-    body: "Enable Zero-Prompt Admin Access in Permissions once per Host Mac. It installs a root-owned, path-locked, codesign-verified runner (/usr/local/libexec/yes-restore-root-runner) so parallel TDM restores, ASR backups, APFS EFI repairs, and update re-signing execute instantly with zero macOS password dialogs.",
+    title: "Zero-Prompt Bench Mode V3 (Eliminate Repeated Admin Password Prompts)",
+    body: "Enable or 1-click upgrade Zero-Prompt Admin Access (V3) in Permissions once per Host Mac. It installs a root-owned, codesign-verified runner (/Library/PrivilegedHelperTools/com.muzammal.yes-restore-backup.runner) with automatic exit-126 fallback so parallel TDM restores, Content Cache Bench Presets, ASR backups, and update re-signing run cleanly without repeated dialogs.",
     accent: blueAccent
 )
 guide.endPage()
@@ -436,7 +436,7 @@ guide.subHeading("2.2 Self-Service Password Changes & Session Safety")
 guide.bulletList([
     ("Change My Password:", "Both Standard Users and Admins can click the key icon next to their signed-in badge in the bottom-left sidebar at any time to change their own password."),
     ("Non-Disruptive Sign-Out (⇧⌘L):", "Pressing ⇧⌘L or clicking Sign Out returns immediately to the Login Gate for shift handoff without cancelling or interrupting any active TDM, DFU, or Backup jobs running in the background."),
-    ("Automatic Operator Attribution:", "Every TDM restore, Clear Data run, T2 DFU restore, M-Series DFU restore, and ASR backup automatically stamps Operator=<username> into restore_history.csv, webhook payloads, QC Certificates, and thermal QR stickers.")
+    ("Shift-Safe Operator Attribution & My Shift Today (F1):", "Every job pins ownerUsername at launch (preserving attribution across shift handoffs) into restore_history.csv, webhooks, QC PDFs, and QR stickers. Standard Users can view My Shift Today to reprint their own QC/QR labels.")
 ], bulletColor: tealAccent)
 
 guide.subHeading("2.3 Multi-Bench Encrypted Roster Transfer (.yesusers)")
@@ -453,7 +453,7 @@ guide.sectionHeading("3.", "Parallel Intel TDM, Port Slot Cards & Safe-to-Unplug
 guide.subHeading("3.1 Connecting Intel Macs, Hardware QC Intake Snapshot & Clear Data")
 guide.bulletList([
     ("Boot Target Mac & Port Slot Cards:", "Power on the target Intel Mac while holding T until the Thunderbolt/USB-C icon appears. Each connected disk renders as a dedicated Port Slot Card showing model, negotiated bus speed, capacity, and FileVault status."),
-    ("Hardware QC Intake Snapshot:", "Before wiping or restoring, Yes Restore & Backup captures an intake QC snapshot — walking IOKit ancestors (<5 ms), checking Preboot/Recovery/EFI Board-IDs, decoding 12-char Intel serial EEEE codes, and recording SSD size, SMART health, and link speed into the audit record."),
+    ("Hardware Intake Scorecard & Bench Port Naming (F3, F5):", "Assign persistent physical bench port/cable labels to Port Slot Cards, auto-capture IOKit/SMART/link telemetry, and record cosmetic Grade A/B/C plus Keyboard, Display, Ports, MDM, and Activation Lock checks directly into audit logs and QC PDFs."),
     ("Zero-⊘ Guard & APFS EFI Jumpstart:", "Automatically picks the highest compatible Intel macOS image (preventing Prohibitory Sign ⊘ errors) and runs bundled Universal yes-apfs-efi-embed + bless --noapfsdriver so 2013–2017 Non-T2 Intel Macs never show a flashing '?' folder."),
     ("Clear Data (OOBE 'Hello' Screen) & Locked FileVault:", "Use Clear Data to wipe user accounts and reset a restored Mac to the 'Hello' screen without re-imaging macOS, or enable Complete Security Erase for FileVault-locked SSDs.")
 ], bulletColor: blueAccent)
@@ -481,14 +481,14 @@ guide.subHeading("4.1 Intel T2 Security Chip DFU (16 Models, 2018–2020)")
 guide.bulletList([
     ("Built-In BridgeOS Auto-Firmware Engine:", "Checks Apple's official BridgeOS feed, caches signed BridgeOS IPSWs in <Drive>/ipsw/, and reuses them offline across benches."),
     ("Native USB CPID:0x8012 / BDID Hardware Probe:", "Identifies exact Intel T2 Mac models (e.g., A2141, A2179, A2251, A2289) even on completely bricked or blank-SSD machines."),
-    ("Interactive T2 DFU Countdown, 1-Click VDM & TDM Handoff:", "Guides technicians through the T2 DFU key combo or triggers DFU/Restart via bundled Universal yes-vdm-helper, then passes the verified model straight to Target Disk Restore.")
+    ("Two-Stage T2→TDM Unified Tickets & ECID↔Serial Pairing (F2):", "Guides T2 DFU entry or triggers 1-Click VDM, pairs each T2 ECID to its chassis serial in ecid_serial_map.json, hands off the model to TDM Restore, and joins both stages into a 1-page Combined QC Certificate PDF.")
 ], bulletColor: amberAccent)
 
 guide.subHeading("4.2 Apple Silicon (M1, M2, M3, M4 & M5 Readiness — 50 Models)")
 guide.bulletList([
     ("Parallel DFU Restore & Revive (cfgutil):", "Flashes signed macOS IPSW firmware onto 1–4 M-Series Macs in parallel with live AMRestore step parsing — eliminating 49% apparent stalls via unified log and ANRI bulk transfer telemetry."),
     ("Built-In 1-Click USB-PD VDM & 4-Layer '!' Rescue:", "Put supported M-Series Macs into DFU mode or force-restart them over USB-PD via yes-vdm-helper, and rescue Macs stuck in '!' iBoot Recovery using exact Apple 120694 DFU port guides."),
-    ("Clean User Data (OOBE) & Admin Host OS Content Cache:", "Standard and Admin users can clear user data while protecting sole Volume Owners; Admins can additionally operate the Without-DFU Host OS Content Cache accelerator.")
+    ("Clean User Data (OOBE) & Overhauled No-DFU Content Cache:", "Includes structured OOBE inspection with Cancel support, plus the overhauled Host OS Content Cache (1-click USB-C/Bench Preset, com.apple.nat & locator checks, live MB/s + Bandwidth Saved %, and Standard User read-only status).")
 ], bulletColor: greenAccent)
 
 guide.subHeading("4.3 Guided Internet Recovery Rescue Wizard (⇧⌘R)")
@@ -515,7 +515,7 @@ guide.bulletList([
 guide.subHeading("5.2 Admin Audit Analytics, PDF QC Certificates & Thermal QR Stickers")
 guide.bulletList([
     ("Per-Technician KPI Strip (Admin Only):", "Audit History displays clickable per-technician metrics (e.g., @alex_tech • 14 today / 128 total • 98% pass), mode/status/date filters, and filtered CSV export."),
-    ("PDF QC Certificates & 2.25\" × 1.25\" Thermal QR Stickers:", "Export single-page Letter PDF QC Certificates with hardware intake specs, SMART status, restored macOS, and Verified By: @<operator>, or print exact 162 × 90 pt vector QR labels directly to Dymo / Zebra / Rollo thermal printers.")
+    ("PDF QC Certificates & Silent Direct Thermal QR Printing (F1):", "Export 1-page Letter QC Certificates (or Two-Stage Combined T2+TDM QC PDFs) and print exact 162 × 90 pt vector QR stickers silently to your configured Dymo / Zebra / Rollo thermal printer.")
 ], bulletColor: tealAccent)
 
 guide.table(
@@ -529,8 +529,8 @@ guide.table(
     colRatios: [0.26, 0.74]
 )
 
-guide.subHeading("5.3 Completion Webhook Sync (Settings -> Webhook Integration)")
-guide.paragraph("Admins can configure a Completion Webhook URL (HTTPS) and optional Bearer token / secret header in Settings. On every finished restore, DFU operation, Clear Data run, or backup, Yes Restore & Backup dispatches a structured JSON payload (serial, model, OS label, mode, status, duration, operator, timestamp, QC notes) to your ERP, RMA, or inventory dashboard without blocking bench operations.")
+guide.subHeading("5.3 Completion Webhook Sync & Offline Retry Outbox (F4)")
+guide.paragraph("Admins can configure an HTTPS Completion Webhook URL and Bearer token in Settings to POST structured JSON completion payloads (including Hardware Intake Scorecard & Operator) to your ERP/RMA system. Failed or offline deliveries queue automatically in logs/webhook_outbox.jsonl for automatic or 1-click manual retry.")
 guide.endPage()
 
 // ===================== PAGE 7: BACKUP, MASTER DRIVE BUILDER & RECOVERY CLI =====================
@@ -540,7 +540,7 @@ guide.sectionHeading("6.", "Backup Hub, Master Drive Builder & Offline Recovery 
 guide.subHeading("6.1 Backup, Master Images & Official Installers Hub (Admin)")
 guide.bulletList([
     ("ASR Golden Image Capture:", "Capture any external macOS volume into a compressed ULFO or UDZO master .dmg with automatic Clean OOBE ('Hello' Screen) preparation, APFS EFI embedding, and ASR scan-for-restore verification."),
-    ("Resumable Master Feed & Apple Installers:", "Download official Apple macOS installers directly via softwareupdate, or pull golden .dmg libraries from your shop's HTTPS master feed with SHA-256 verification. Standard Users can browse and pick verified images from their Restore Images Library screen (⌘5)."),
+    ("Golden Image Coverage & IPSW Signing Matrix (F6):", "Cross-references all 47 Intel TDM, 16 Intel T2 DFU, and 50 Apple Silicon M1–M5 models against your local DMGs/IPSWs and live Apple signing feeds to spotlight missing or outdated images. Standard Users browse verified images read-only in Restore Images (⌘5)."),
     ("Automated Master Multi-Boot Bench Drive Builder:", "Partition and flash a single external SSD with multiple bootable macOS installers plus your portable Yes Restore & Backup.app and image library in one unattended pass.")
 ], bulletColor: blueAccent)
 

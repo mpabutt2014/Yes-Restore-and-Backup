@@ -146,9 +146,7 @@ struct AppleSiliconRestoreView: View {
             )) {
                 Text("DFU Restore & Rescue").tag(AppleSiliconTab.dfuRestore)
                 Text("Clean User Data (OOBE)").tag(AppleSiliconTab.oobeDataClear)
-                if controller.auth.isAdmin {
-                    Text("No-DFU Host OS Cache").tag(AppleSiliconTab.noDFUHostCache)
-                }
+                Text("No-DFU Host OS Cache").tag(AppleSiliconTab.noDFUHostCache)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -183,11 +181,7 @@ struct AppleSiliconRestoreView: View {
                     case .oobeDataClear:
                         oobeDataClearSection(scrollProxy: scrollProxy)
                     case .noDFUHostCache:
-                        if controller.auth.isAdmin {
-                            noDFUHostCacheSection
-                        } else {
-                            dfuRestoreSection(scrollProxy: scrollProxy)
-                        }
+                        noDFUHostCacheSection
                     }
                 }
                 .padding(18)
@@ -252,7 +246,7 @@ struct AppleSiliconRestoreView: View {
             .task {
                 if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                     await mSeries.refreshAll(drivePath: controller.activeDrivePath)
-                    if mSeries.lastFirmwareCheck == nil {
+                    if controller.auth.isAdmin && mSeries.lastFirmwareCheck == nil {
                         await mSeries.checkForLatestMacOSFirmware(drivePath: controller.activeDrivePath)
                     }
                     if mSeries.hasAnyDeviceInIBootRecovery {
@@ -324,6 +318,11 @@ struct AppleSiliconRestoreView: View {
                 ) {
                     let targets = selectedDevices
                     let ipsw = selectedLocalIPSW
+                    let serialOverrides = draft.perECIDSerialInputs
+                    let portLabels = Dictionary(uniqueKeysWithValues: targets.compactMap { dev -> (String, String)? in
+                        guard let label = controller.displayPortLabel(forDiskOrECID: dev.ecid), !label.isEmpty else { return nil }
+                        return (dev.ecid, label)
+                    })
                     liveHeroScrollTrigger += 1
                     Task {
                         await mSeries.runDFUBatch(
@@ -332,6 +331,8 @@ struct AppleSiliconRestoreView: View {
                             ipsw: ipsw,
                             drivePath: controller.activeDrivePath,
                             dryRun: controller.dryRunMode,
+                            perECIDSerialOverrides: serialOverrides,
+                            perECIDPortLabels: portLabels,
                             onAuditUpdated: { await controller.refreshAuditLogs() }
                         )
                     }
@@ -344,6 +345,11 @@ struct AppleSiliconRestoreView: View {
                 Button("Start DFU Revive (\(selectedDevices.count) Mac\(selectedDevices.count == 1 ? "" : "s"))") {
                     let targets = selectedDevices
                     let ipsw = selectedLocalIPSW
+                    let serialOverrides = draft.perECIDSerialInputs
+                    let portLabels = Dictionary(uniqueKeysWithValues: targets.compactMap { dev -> (String, String)? in
+                        guard let label = controller.displayPortLabel(forDiskOrECID: dev.ecid), !label.isEmpty else { return nil }
+                        return (dev.ecid, label)
+                    })
                     liveHeroScrollTrigger += 1
                     Task {
                         await mSeries.runDFUBatch(
@@ -352,6 +358,8 @@ struct AppleSiliconRestoreView: View {
                             ipsw: ipsw,
                             drivePath: controller.activeDrivePath,
                             dryRun: controller.dryRunMode,
+                            perECIDSerialOverrides: serialOverrides,
+                            perECIDPortLabels: portLabels,
                             onAuditUpdated: { await controller.refreshAuditLogs() }
                         )
                     }
@@ -409,6 +417,17 @@ struct AppleSiliconRestoreView: View {
             if !mSeries.jobs.isEmpty || mSeries.isDownloadingIPSW || mSeries.ipswDownloadResult != nil {
                 mSeriesLiveProgressHero(scrollProxy: scrollProxy)
             }
+            if !controller.auth.isAdmin && mSeries.jobs.contains(where: { !$0.isRunning }) {
+                HStack {
+                    Spacer()
+                    Button {
+                        mSeries.clearFinishedJobs()
+                    } label: {
+                        Label("Clear Finished Jobs", systemImage: "trash")
+                    }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
+                }
+            }
             connectedDevicesCard
             ipswSelectionAndActionCard
             vdmHardwareControlCard
@@ -424,8 +443,18 @@ struct AppleSiliconRestoreView: View {
         }
     }
 
+    private func resolvedPortLabel(for job: AppleSiliconJobState) -> String? {
+        if let explicit = job.portLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+        }
+        if let byECID = controller.displayPortLabel(forDiskOrECID: job.ecid), !byECID.isEmpty {
+            return byECID
+        }
+        return nil
+    }
+
     private func mSeriesSafeToUnplugBanner(for job: AppleSiliconJobState) -> some View {
-        let pairedSerial = SerialBarcodeNormalizer.normalize(draft.perECIDSerialInputs[job.ecid] ?? "")
+        let pairedSerial = SerialBarcodeNormalizer.normalize(job.targetSerial ?? draft.perECIDSerialInputs[job.ecid] ?? "")
         let elapsed = OperationStageMapper.formatElapsed(startedAt: job.startedAt, completedAt: job.completedAt, now: Date()) ?? "done"
         let title = job.operation == .dfuRestore
             ? "SAFE TO UNPLUG — M-Series DFU Restore Complete"
@@ -456,7 +485,8 @@ struct AppleSiliconRestoreView: View {
     }
 
     private func mSeriesSafeToUnplugInfo(job: AppleSiliconJobState, title: String, pairedSerial: String, elapsed: String) -> some View {
-        HStack(spacing: 12) {
+        let portLabel = resolvedPortLabel(for: job)
+        return HStack(spacing: 12) {
             Image(systemName: "checkmark.seal.fill")
                 .font(.system(size: 30, weight: .bold))
                 .foregroundStyle(.white)
@@ -469,6 +499,9 @@ struct AppleSiliconRestoreView: View {
                     Text(title)
                         .font(.headline.bold())
                         .foregroundStyle(.green)
+                    if let portLabel, !portLabel.isEmpty {
+                        StatusPill(text: portLabel, icon: "cable.connector.horizontal", tint: .blue)
+                    }
                     if job.isDryRun {
                         StatusPill(text: "DRY-RUN", tint: .orange)
                     }
@@ -476,7 +509,7 @@ struct AppleSiliconRestoreView: View {
                         StatusPill(text: "SN: \(pairedSerial)", icon: "barcode", tint: .teal)
                     }
                 }
-                Text("\(job.deviceLabel) • ECID \(job.ecid) • \(job.ipswName) • Elapsed \(elapsed)")
+                Text("\(job.deviceLabel)\(portLabel.map { " • \($0)" } ?? "") • ECID \(job.ecid) • \(job.ipswName) • Elapsed \(elapsed)")
                     .font(.caption)
                     .foregroundStyle(.primary)
             }
@@ -488,7 +521,7 @@ struct AppleSiliconRestoreView: View {
         Button {
             printMSeriesQCLabel(for: job, serial: pairedSerial)
         } label: {
-            Label("Print QC QR Sticker", systemImage: "qrcode")
+            Label(pairedSerial.isEmpty ? "Print QC QR Sticker" : "Print QR (\(pairedSerial))", systemImage: "qrcode")
         }
         .buttonStyle(BenchSecondaryButtonStyle(tint: .green, compact: true))
 
@@ -506,6 +539,11 @@ struct AppleSiliconRestoreView: View {
     private func printMSeriesQCLabel(for job: AppleSiliconJobState, serial: String) {
         let durationSec = max(1, Int((job.completedAt ?? Date()).timeIntervalSince(job.startedAt)))
         let opUser = controller.auth.currentUsername.isEmpty ? "tech" : controller.auth.currentUsername
+        var noteParts = ["ECID=\(job.ecid)"]
+        if let port = resolvedPortLabel(for: job), !port.isEmpty {
+            noteParts.append("Port=\(port)")
+        }
+        noteParts.append("Operator=\(opUser)")
         let entry = AuditLogEntry(
             id: job.id,
             timestamp: ISO8601DateFormatter().string(from: job.completedAt ?? Date()),
@@ -522,9 +560,13 @@ struct AppleSiliconRestoreView: View {
             osLabel: job.operation == .dfuRestore ? "macOS DFU Restore" : "macOS DFU Revive",
             durationSeconds: durationSec,
             status: "SUCCESS",
-            notes: "ECID=\(job.ecid) | Operator=\(opUser)"
+            notes: noteParts.joined(separator: " | ")
         )
-        _ = QCLabelGenerator.printThermalLabel(for: entry)
+        _ = QCLabelGenerator.printThermalLabel(
+            for: entry,
+            preferredPrinterName: controller.completionWebhookConfig.preferredThermalPrinterName,
+            silent: false
+        )
     }
 
     private func mSeriesLiveProgressHero(scrollProxy: ScrollViewProxy) -> some View {
@@ -575,10 +617,12 @@ struct AppleSiliconRestoreView: View {
                 isRunning: job.isRunning,
                 didFail: job.didFail
             )
+            let portTag = resolvedPortLabel(for: job).map { " [\($0)]" } ?? ""
+            let pairedSN = SerialBarcodeNormalizer.normalize(job.targetSerial ?? draft.perECIDSerialInputs[job.ecid] ?? "")
             items.append(
                 OperationHeroItem(
                     id: job.id.uuidString,
-                    title: "\(opTitle) -> \(job.deviceLabel)",
+                    title: "\(opTitle) -> \(job.deviceLabel)\(portTag)",
                     subtitle: stepLine,
                     progress: job.progress,
                     isRunning: job.isRunning,
@@ -604,7 +648,10 @@ struct AppleSiliconRestoreView: View {
                             pendingCancelJob = job
                         }
                     } : nil,
-                    onSelect: { mSeries.selectedJobID = job.id }
+                    onSelect: { mSeries.selectedJobID = job.id },
+                    onPrintQRSticker: (!job.isRunning && !job.didFail && !job.isDryRun) ? {
+                        printMSeriesQCLabel(for: job, serial: pairedSN)
+                    } : nil
                 )
             )
         }
@@ -706,11 +753,26 @@ struct AppleSiliconRestoreView: View {
 
     private var hostReadinessHasIssues: Bool {
         guard let r = mSeries.readiness else { return false }
+        let adminOnlyIssues = controller.auth.isAdmin && r.configuratorCache.hasCachedFiles
         return !r.isCfgutilReady
             || r.appleConfiguratorAppRunning
             || !r.tssReachable
             || !r.hasRecommendedHostFreeSpace
-            || r.configuratorCache.hasCachedFiles
+            || adminOnlyIssues
+    }
+
+    private var dfuExecutionBlockReason: String? {
+        guard !controller.dryRunMode else { return nil }
+        if mSeries.readiness?.isCfgutilReady != true {
+            return "Apple Configurator CLI (cfgutil) is missing — install Apple Configurator to enable DFU Restore & Revive."
+        }
+        if mSeries.readiness?.appleConfiguratorAppRunning == true {
+            return "Apple Configurator GUI is open and locks USB DFU devices — quit Apple Configurator before flashing."
+        }
+        if mSeries.readiness?.tssReachable == false {
+            return "Apple TSS signing server (gs.apple.com) is unreachable — connect to the internet to sign macOS firmware."
+        }
+        return nil
     }
 
     private var hostReadinessCard: some View {
@@ -1443,6 +1505,22 @@ struct AppleSiliconRestoreView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
 
+                if let blockReason = dfuExecutionBlockReason {
+                    InlineNoticeBar(
+                        icon: "exclamationmark.triangle.fill",
+                        message: blockReason,
+                        tone: .warning,
+                        trailing: {
+                            if mSeries.readiness?.appleConfiguratorAppRunning == true {
+                                Button("Quit Configurator GUI") {
+                                    Task { await mSeries.quitAppleConfiguratorGUIAndRefresh() }
+                                }
+                                .buttonStyle(BenchPrimaryButtonStyle(tint: .orange, compact: true))
+                            }
+                        }
+                    )
+                }
+
                 HStack(spacing: 10) {
                     Button {
                         showingRestoreConfirm = true
@@ -1453,7 +1531,8 @@ struct AppleSiliconRestoreView: View {
                         )
                     }
                     .buttonStyle(BenchPrimaryButtonStyle(tint: controller.dryRunMode ? .orange : .red))
-                    .disabled(selectedDevices.isEmpty || selectedHasIPSWMismatch || (!controller.dryRunMode && mSeries.readiness?.isCfgutilReady != true))
+                    .disabled(selectedDevices.isEmpty || selectedHasIPSWMismatch || dfuExecutionBlockReason != nil)
+                    .help(dfuExecutionBlockReason ?? "Erase all data and install clean macOS to the 'Hello' screen.")
 
                     Button {
                         showingReviveConfirm = true
@@ -1464,7 +1543,8 @@ struct AppleSiliconRestoreView: View {
                         )
                     }
                     .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo))
-                    .disabled(selectedDevices.isEmpty || selectedHasIPSWMismatch || (!controller.dryRunMode && mSeries.readiness?.isCfgutilReady != true))
+                    .disabled(selectedDevices.isEmpty || selectedHasIPSWMismatch || dfuExecutionBlockReason != nil)
+                    .help(dfuExecutionBlockReason ?? "Repair Apple Silicon firmware and RecoveryOS without erasing user data.")
 
                     Spacer()
 
@@ -1499,6 +1579,9 @@ struct AppleSiliconRestoreView: View {
                                 HStack(spacing: 6) {
                                     Text(job.deviceLabel)
                                         .font(.subheadline.bold())
+                                    if let port = resolvedPortLabel(for: job), !port.isEmpty {
+                                        pill(port, color: .teal)
+                                    }
                                     pill(job.operation == .dfuRestore ? "RESTORE" : "REVIVE", color: job.operation == .dfuRestore ? .red : .indigo)
                                     if job.isDryRun { pill("DRY-RUN", color: .secondary) }
                                     if job.didFail {
@@ -1543,9 +1626,10 @@ struct AppleSiliconRestoreView: View {
                 if let activeJob = mSeries.selectedJob ?? mSeries.jobs.first(where: { $0.diagnosis != nil }) {
                     VStack(alignment: .leading, spacing: 10) {
                         if controller.auth.isAdmin {
+                            let activePort = resolvedPortLabel(for: activeJob)
                             ConsoleTerminalView(
                                 title: "Live DFU Console — \(activeJob.deviceLabel)",
-                                subtitle: "ECID \(activeJob.ecid)",
+                                subtitle: "ECID \(activeJob.ecid)\(activePort.map { " • \($0)" } ?? "")",
                                 lines: activeJob.consoleLines,
                                 rawLines: activeJob.rawConsoleLines.isEmpty ? nil : activeJob.rawConsoleLines,
                                 emptyPlaceholder: "Waiting for Apple cfgutil output...",
@@ -1828,6 +1912,10 @@ struct AppleSiliconRestoreView: View {
             oobeMode2DFUZeroPasswordCard
             oobeMode3RemoteSSHAndRecoveryCard
 
+            if let snapshot = mSeries.latestOOBEInspection {
+                oobeInspectionSnapshotCard(snapshot)
+            }
+
             if controller.auth.isAdmin {
                 ConsoleTerminalView(
                     title: "Apple Silicon Clean User Data & OOBE Console",
@@ -1846,6 +1934,9 @@ struct AppleSiliconRestoreView: View {
                         Task { await controller.refreshSavedJobLogs() }
                         showingSavedLogsSheet = true
                     },
+                    onCancel: mSeries.isRunningOOBE ? {
+                        mSeries.cancelOOBEOperation()
+                    } : nil,
                     onClear: !mSeries.isRunningOOBE ? {
                         mSeries.clearOOBEConsole()
                     } : nil
@@ -1880,7 +1971,10 @@ struct AppleSiliconRestoreView: View {
             completedAt: mSeries.oobeCompletedAt,
             accentColor: .purple,
             stages: OperationStageMapper.mSeriesOOBEStages,
-            activeStageIndex: stageIdx
+            activeStageIndex: stageIdx,
+            onCancel: mSeries.isRunningOOBE ? {
+                mSeries.cancelOOBEOperation()
+            } : nil
         )
         return LiveOperationProgressHeroSection(
             runningTitle: "Live M-Series OOBE Progress — Real-Time Status",
@@ -1925,13 +2019,21 @@ struct AppleSiliconRestoreView: View {
                     .foregroundStyle(.secondary)
 
                 HStack(spacing: 10) {
-                    Button {
-                        Task { await mSeries.deployMOOBEHelpers(toDrive: controller.activeDrivePath) }
-                    } label: {
-                        Label("Deploy m-oobe Bench Helper to Drive", systemImage: "externaldrive.badge.plus")
+                    if controller.auth.isAdmin {
+                        Button {
+                            Task { await mSeries.deployMOOBEHelpers(toDrive: controller.activeDrivePath) }
+                        } label: {
+                            Label("Deploy m-oobe Bench Helper to Drive", systemImage: "externaldrive.badge.plus")
+                        }
+                        .buttonStyle(BenchPrimaryButtonStyle(tint: .purple))
+                        .disabled(mSeries.isRunningOOBE)
+                    } else {
+                        InlineNoticeBar(
+                            icon: "lock.shield.fill",
+                            message: "Deploying or updating the m-oobe bench helper on the drive requires an Administrator. You can still run the pre-deployed 'M-Series OOBE Reset.command' directly on target Macs.",
+                            tone: .info
+                        )
                     }
-                    .buttonStyle(BenchPrimaryButtonStyle(tint: .purple))
-                    .disabled(mSeries.isRunningOOBE)
 
                     Spacer()
 
@@ -2058,26 +2160,20 @@ struct AppleSiliconRestoreView: View {
                         }
                         .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary))
                         .disabled(sshDisabled)
-
-                        Spacer()
-
-                        Button {
-                            mSeries.selectedTab = .noDFUHostCache
-                        } label: {
-                            Label("Recovery + Host Cache Guide", systemImage: "bolt.shield")
-                        }
-                        .buttonStyle(BenchSecondaryButtonStyle(tint: .green))
-                    } else {
-                        Spacer()
                     }
+
+                    Spacer()
+
+                    Button {
+                        mSeries.selectedTab = .noDFUHostCache
+                    } label: {
+                        Label("Recovery + Host Cache Guide", systemImage: "bolt.shield")
+                    }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .green))
                 }
 
                 Divider()
-                Text(
-                    controller.auth.isAdmin
-                        ? "Locked Mac Without DFU (Recovery Mode): Power off → Hold Power until 'Loading startup options' → Options → Menu bar: Recovery Assistant → Erase Mac… → Reinstall macOS via Tab 3 Host OS Cache Accelerator."
-                        : "Locked Mac Without DFU (Recovery Mode): Power off → Hold Power until 'Loading startup options' → Options → Menu bar: Recovery Assistant → Erase Mac…, or use Mode 2 Zero-Password DFU Restore above."
-                )
+                Text("Locked Mac Without DFU (Recovery Mode): Power off → Hold Power until 'Loading startup options' → Options → Menu bar: Recovery Assistant → Erase Mac… → Reinstall macOS via Tab 3 Host OS Cache Accelerator.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
@@ -2089,36 +2185,121 @@ struct AppleSiliconRestoreView: View {
         }
     }
 
+    private func oobeInspectionSnapshotCard(_ snap: OOBEInspectionSnapshot) -> some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    StatusPill(
+                        text: snap.isCleanForHandoff ? "CLEAN FOR HANDOFF" : "LOCK / SECURITY ACTION NEEDED",
+                        icon: snap.isCleanForHandoff ? "checkmark.seal.fill" : "exclamationmark.triangle.fill",
+                        tint: snap.isCleanForHandoff ? .green : .orange
+                    )
+                    StatusPill(text: snap.hostAddress, icon: "network", tint: .indigo)
+                    Spacer()
+                    Text("Captured \(snap.capturedAt.formatted(date: .omitted, time: .shortened))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 185), spacing: 8, alignment: .leading)],
+                    alignment: .leading,
+                    spacing: 8
+                ) {
+                    oobeInspectTile(title: "Model", value: snap.modelName, tint: .primary)
+                    oobeInspectTile(title: "Serial Number", value: snap.serialNumber, tint: .teal)
+                    oobeInspectTile(title: "macOS Version", value: snap.macOSVersion, tint: .blue)
+                    oobeInspectTile(
+                        title: "FileVault",
+                        value: snap.fileVaultStatus,
+                        tint: snap.fileVaultStatus.localizedCaseInsensitiveContains("on") ? .orange : .green
+                    )
+                    oobeInspectTile(
+                        title: "Find My / Activation Lock",
+                        value: snap.findMyStatus,
+                        tint: snap.findMyStatus.localizedCaseInsensitiveContains("enabled") ? .red : .green
+                    )
+                    oobeInspectTile(
+                        title: "MDM / DEP",
+                        value: snap.mdmStatus,
+                        tint: snap.mdmStatus.localizedCaseInsensitiveContains("enrolled") ? .orange : .green
+                    )
+                    oobeInspectTile(title: "Local Users", value: snap.usersSummary, tint: .primary)
+                    oobeInspectTile(title: "Battery", value: snap.batterySummary, tint: .primary)
+                }
+            }
+            .padding(6)
+        } label: {
+            Label("Target Mac Pre-Flight Inspection Snapshot", systemImage: "checklist.checked")
+                .font(.headline)
+                .foregroundStyle(.purple)
+        }
+    }
+
+    private func oobeInspectTile(title: String, value: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value.isEmpty ? "—" : value)
+                .font(.caption.bold())
+                .foregroundStyle(tint)
+                .textSelection(.enabled)
+                .lineLimit(2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.secondary.opacity(0.07))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+    }
+
     // MARK: - TAB 3: WITHOUT DFU MODE (ZERO USB, ZERO .APP — HOST OS CACHE & RECOVERY)
 
     private var noDFUHostCacheSection: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if !controller.auth.isAdmin {
+                InlineNoticeBar(
+                    icon: "lock.shield.fill",
+                    message: "Standard User Read-Only Mode — Live Content Caching status, Active/Idle Bridge & Internet Sharing readiness, Served telemetry, and Guides A & B are visible below. Starting, configuring, warming, moving, or flushing the Host OS Cache requires an Administrator.",
+                    tone: .info
+                )
+            }
+
             hostContentCacheCard
             withoutDFUWorkflowACard
             withoutDFUWorkflowBCard
 
-            ConsoleTerminalView(
-                title: "Host OS Content Cache & Thunderbolt Bridge Console",
-                lines: mSeries.cacheConsoleLines,
-                emptyPlaceholder: "Start Content Caching, Fix Thunderbolt Bridge NAT, Move Cache to Drive, or Flush Shared Cache — live output streams here in clear large font.",
-                isRunning: mSeries.isUpdatingContentCache,
-                didFail: mSeries.cacheDidFail,
-                progress: mSeries.isUpdatingContentCache ? 0.5 : (mSeries.cacheLastResult != nil ? 1.0 : 0),
-                currentStep: mSeries.cacheCurrentStep,
-                resultMessage: mSeries.cacheLastResult,
-                accentColor: .green,
-                savedLogsCount: controller.savedJobLogs.count,
-                onOpenSavedLogs: {
-                    Task { await controller.refreshSavedJobLogs() }
-                    showingSavedLogsSheet = true
-                },
-                onClear: !mSeries.isUpdatingContentCache ? {
-                    mSeries.clearCacheConsole()
-                } : nil
-            )
-            .padding(12)
-            .background(.quaternary.opacity(0.35))
-            .clipShape(RoundedRectangle(cornerRadius: 12))
+            if controller.auth.isAdmin {
+                ConsoleTerminalView(
+                    title: "Host OS Content Cache & Thunderbolt Bridge Console",
+                    lines: mSeries.cacheConsoleLines,
+                    emptyPlaceholder: "Configure Bench Preset, Start Content Caching, Verify Reachability, Warm Cache, Fix Bridge NAT, or Move Cache — live output streams here in clear large font.",
+                    isRunning: mSeries.isUpdatingContentCache || mSeries.isWarmingContentCache,
+                    didFail: mSeries.cacheDidFail,
+                    progress: (mSeries.isUpdatingContentCache || mSeries.isWarmingContentCache) ? 0.5 : (mSeries.cacheLastResult != nil ? 1.0 : 0),
+                    currentStep: mSeries.cacheCurrentStep,
+                    resultMessage: mSeries.cacheLastResult,
+                    accentColor: .green,
+                    savedLogsCount: controller.savedJobLogs.count,
+                    onOpenSavedLogs: {
+                        Task { await controller.refreshSavedJobLogs() }
+                        showingSavedLogsSheet = true
+                    },
+                    onClear: (!mSeries.isUpdatingContentCache && !mSeries.isWarmingContentCache) ? {
+                        mSeries.clearCacheConsole()
+                    } : nil
+                )
+                .padding(12)
+                .background(.quaternary.opacity(0.35))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .onAppear {
+            mSeries.startContentCacheAutoPolling()
+        }
+        .onDisappear {
+            mSeries.stopContentCacheAutoPolling()
         }
     }
 
@@ -2126,40 +2307,98 @@ struct AppleSiliconRestoreView: View {
         let cache = mSeries.contentCacheStatus
         let preflight = mSeries.contentCachePreflight
         let lifecycle = cache?.lifecycleState ?? .inactive
-        let bridgesText: String = {
-            let names = cache?.activeBridgeInterfaces ?? []
-            if !names.isEmpty {
-                return "Bridge Active (\(names.joined(separator: ", ")))"
+        let isAdmin = controller.auth.isAdmin
+        let cannotActivate = (cache?.canActivate == false)
+        let activeBridges = cache?.activeBridgeInterfaces ?? []
+        let idleBridges = cache?.configuredIdleBridgeInterfaces ?? []
+        let servedRateText: String = {
+            let rate = mSeries.contentCacheServedRateMBps
+            if rate >= 0.1 {
+                return String(format: "%.1f MB/s", rate)
             }
-            return "Bridge Idle (Enable Internet Sharing)"
+            return "0.0 MB/s"
         }()
 
         return GroupBox {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Turn this Host Mac into a local Apple macOS Recovery Cache Server (built-in Apple AssetCacheManagerUtil). When you reinstall macOS without DFU over Thunderbolt/USB-C or Ethernet, the target Mac downloads the ~15 GB macOS OS directly from this Host at local Gigabit/Thunderbolt speed — zero USB installer and zero .app installer needed.")
+                Text("Turn this Host Mac into a local Apple macOS Recovery Cache Server (built-in Apple AssetCacheManagerUtil). When reinstalling macOS without DFU over Thunderbolt/USB-C or Ethernet, target Macs download the ~15 GB macOS OS directly from this Host at local Gigabit/Thunderbolt speed — zero USB installer and zero .app installer needed.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                // 4-State Live Status Pills (Active / Starting / Registration Failed / Inactive)
+                // Live Readiness Pills: Lifecycle, Bridge NAT, Active vs Idle Bridge, Internet Sharing (com.apple.nat)
                 LazyVGrid(
                     columns: [GridItem(.adaptive(minimum: 220), spacing: 8, alignment: .leading)],
                     alignment: .leading,
                     spacing: 8
                 ) {
                     contentCacheLifecyclePill(lifecycle: lifecycle, port: cache?.port ?? 0, code: cache?.registrationResponseCode)
+
                     statusPill(
                         ok: cache?.localSubnetsOnly == false,
                         okText: "Thunderbolt Bridge NAT Fixed",
                         badText: "LocalSubnetsOnly = true (Blocks Bridge!)"
                     )
-                    statusPill(
-                        ok: cache?.thunderboltBridgeActive ?? false,
-                        okText: bridgesText,
-                        badText: bridgesText
+
+                    // Active Carrier Bridge (green) vs Configured Idle Bridge (amber/slate)
+                    contentCacheBridgePill(activeBridges: activeBridges, idleBridges: idleBridges)
+
+                    // Live Internet Sharing (com.apple.nat) readiness pill
+                    contentCacheInternetSharingPill(cache: cache)
+                }
+
+                // Prominent diagnostic banner when !status.canActivate
+                if cannotActivate {
+                    InlineNoticeBar(
+                        icon: "xmark.octagon.fill",
+                        message: "Content Caching Cannot Activate on This Host: \(cache?.canActivateReason ?? "Host Mac prerequisites not met (check macOS Content Caching restrictions, disk space, or MDM profile).")",
+                        tone: .error
                     )
                 }
 
-                // Live Registration / Network Preflight Diagnostic Callout + 1-Click Recovery
+                // Storage DataPath Health Error callout + Admin Reset Storage Path button
+                if let pathErr = cache?.dataPathHealthError, !pathErr.isEmpty {
+                    InlineNoticeBar(
+                        icon: "externaldrive.badge.exclamationmark",
+                        message: "Cache Storage Path Issue: \(pathErr)",
+                        tone: .error,
+                        trailing: {
+                            if isAdmin {
+                                Button {
+                                    Task { await mSeries.resetContentCacheDataPath() }
+                                } label: {
+                                    Label("Reset Storage Path", systemImage: "arrow.counterclockwise")
+                                }
+                                .buttonStyle(BenchPrimaryButtonStyle(tint: .orange, compact: true))
+                                .disabled(mSeries.isUpdatingContentCache)
+                            }
+                        }
+                    )
+                }
+
+                // Apple Content Caching Alerts (status.alerts)
+                if let alerts = cache?.alerts, !alerts.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label("Apple Content Caching Alerts (\(alerts.count))", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption.bold())
+                            .foregroundStyle(.orange)
+                        ForEach(Array(alerts.enumerated()), id: \.offset) { _, alertText in
+                            Text("• \(alertText)")
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.10))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                            .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                }
+
+                // Live Registration / Network Preflight Diagnostic Callout + Admin 1-Click Recovery
                 if let diag = cache?.humanReadableDiagnosis ?? preflight.summaryWarning {
                     let isFailure = (lifecycle == .registrationFailed) || preflight.hasPublicAddressMismatchRisk
                     VStack(alignment: .leading, spacing: 8) {
@@ -2183,40 +2422,42 @@ struct AppleSiliconRestoreView: View {
                             }
                         }
 
-                        HStack(spacing: 8) {
-                            if let recIface = preflight.recommendedBindInterface {
-                                Button {
-                                    Task { await mSeries.bindContentCacheToInterface(recIface) }
-                                } label: {
-                                    Label(
-                                        "Bind to \(recIface.interfaceName) (\(recIface.ipAddress)) & Retry",
-                                        systemImage: "link.circle.fill"
-                                    )
+                        if isAdmin {
+                            HStack(spacing: 8) {
+                                if let recIface = preflight.recommendedBindInterface {
+                                    Button {
+                                        Task { await mSeries.bindContentCacheToInterface(recIface) }
+                                    } label: {
+                                        Label(
+                                            "Bind to \(recIface.interfaceName) (\(recIface.ipAddress)) & Retry",
+                                            systemImage: "link.circle.fill"
+                                        )
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.green)
+                                    .controlSize(.small)
+                                    .disabled(mSeries.isUpdatingContentCache)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.green)
+
+                                Button {
+                                    Task { await mSeries.resetContentCacheConfigAndRetry() }
+                                } label: {
+                                    Label("Reset Config & Retry", systemImage: "arrow.counterclockwise.circle")
+                                }
+                                .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 .disabled(mSeries.isUpdatingContentCache)
-                            }
 
-                            Button {
-                                Task { await mSeries.resetContentCacheConfigAndRetry() }
-                            } label: {
-                                Label("Reset Config & Retry", systemImage: "arrow.counterclockwise.circle")
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(mSeries.isUpdatingContentCache)
-
-                            if preflight.recommendedBindInterface == nil {
-                                Button {
-                                    mSeries.openInternetSharingSettings()
-                                } label: {
-                                    Label("Enable Internet Sharing (Creates bridge100)", systemImage: "network.badge.shield.half.filled")
+                                if preflight.recommendedBindInterface == nil {
+                                    Button {
+                                        mSeries.openInternetSharingSettings()
+                                    } label: {
+                                        Label("Enable Internet Sharing (Creates bridge100)", systemImage: "network.badge.shield.half.filled")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.indigo)
+                                    .controlSize(.small)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.indigo)
-                                .controlSize(.small)
                             }
                         }
                     }
@@ -2234,87 +2475,174 @@ struct AppleSiliconRestoreView: View {
                         .foregroundStyle(.orange)
                 }
 
-                // Metrics Row
+                // Reachability Result Callout (if checked)
+                if let reachable = cache?.locatorReachable {
+                    InlineNoticeBar(
+                        icon: reachable ? "checkmark.seal.fill" : "wifi.exclamationmark",
+                        message: "Cache Reachability Check: \(reachable ? "Reachable" : "Not Reachable")\(cache?.locatorDetail.map { " — \($0)" } ?? "")",
+                        tone: reachable ? .success : .warning
+                    )
+                }
+
+                // Live Telemetry Metrics Grid
                 if let cache {
-                    HStack(spacing: 16) {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 130), spacing: 8, alignment: .leading)],
+                        alignment: .leading,
+                        spacing: 8
+                    ) {
                         metricTile(title: "Cache Used", value: cache.formattedCacheUsed)
+                        metricTile(title: "Mac Software", value: cache.formattedMacSoftwareCached)
                         metricTile(title: "Cache Free", value: cache.formattedCacheFree)
                         metricTile(title: "Served to Macs", value: cache.formattedBytesReturned)
                         metricTile(title: "Downloaded Once", value: cache.formattedBytesFromOrigin)
+                        metricTile(title: "Bandwidth Saved", value: "\(cache.bandwidthSavedPercent)%")
+                        metricTile(title: "Live Served Rate", value: servedRateText)
                     }
 
-                    HStack(spacing: 12) {
+                    FlowLayout(spacing: 8, lineSpacing: 6) {
                         Text("Cache Storage Path: \(cache.cachePath)")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
+                        if cache.dataPathIsExternal {
+                            pill("EXTERNAL DRIVE", color: .indigo)
+                        }
                         if let iface = cache.configuredInterface, !iface.isEmpty {
                             pill("Interface: \(iface)", color: .blue)
+                        }
+                        if isAdmin && cache.dataPathIsExternal {
+                            Button {
+                                Task { await mSeries.moveContentCacheToInternalSSD() }
+                            } label: {
+                                Label("Move Cache Back to Internal SSD", systemImage: "internaldrive")
+                            }
+                            .buttonStyle(BenchSecondaryButtonStyle(tint: .teal, compact: true))
+                            .disabled(mSeries.isUpdatingContentCache)
                         }
                     }
                 }
 
-                // Compact Action Bar (Primary + Cache Tools Menu — Zero Horizontal Overflow)
-                HStack(spacing: 8) {
-                    Button {
-                        Task { await mSeries.toggleContentCache() }
-                    } label: {
-                        Label(
-                            (cache?.activated ?? false) ? "Stop Content Caching" : "Start Content Caching",
-                            systemImage: (cache?.activated ?? false) ? "stop.circle.fill" : "play.circle.fill"
-                        )
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint((cache?.activated ?? false) ? .orange : .green)
-                    .disabled(mSeries.isUpdatingContentCache)
-
-                    Button {
-                        Task { await mSeries.fixThunderboltBridgeCaching() }
-                    } label: {
-                        Label("Fix Bridge NAT", systemImage: "network")
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.indigo)
-                    .disabled(mSeries.isUpdatingContentCache)
-
-                    Spacer()
-
-                    Menu {
+                // Action Bar (Admin full controls vs Standard User read-only refresh)
+                if isAdmin {
+                    FlowLayout(spacing: 8, lineSpacing: 8) {
                         Button {
-                            Task { await mSeries.moveContentCacheToDrive(controller.activeDrivePath) }
+                            Task { await mSeries.configureBenchContentCache() }
                         } label: {
-                            Label("Move Cache to Drive (\(controller.activeDrivePath))", systemImage: "externaldrive.fill")
+                            Label("Configure USB-C / Bench Preset & Activate", systemImage: "wand.and.stars")
                         }
-                        .disabled(mSeries.isUpdatingContentCache)
-
-                        Button(role: .destructive) {
-                            showingFlushSharedCacheConfirm = true
-                        } label: {
-                            Label("Flush Shared Cache", systemImage: "trash")
-                        }
-                        .disabled(mSeries.isUpdatingContentCache)
-
-                        Divider()
+                        .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
+                        .disabled(mSeries.isUpdatingContentCache || cannotActivate)
+                        .help(cannotActivate ? (cache?.canActivateReason ?? "Cannot activate Content Caching on this Host.") : "Configure LocalSubnetsOnly=false, shared caching, and activate Apple Content Caching for USB-C / Thunderbolt Bridge bench restores.")
 
                         Button {
-                            mSeries.openInternetSharingSettings()
+                            Task { await mSeries.toggleContentCache() }
                         } label: {
-                            Label("Open Internet Sharing Settings…", systemImage: "gear")
+                            Label(
+                                (cache?.activated ?? false) ? "Stop Content Caching" : "Start Content Caching",
+                                systemImage: (cache?.activated ?? false) ? "stop.circle.fill" : "play.circle.fill"
+                            )
                         }
-                    } label: {
-                        Label("Cache Tools", systemImage: "ellipsis.circle")
-                    }
-                    .controlSize(.small)
+                        .buttonStyle(BenchPrimaryButtonStyle(tint: (cache?.activated ?? false) ? .orange : .green, compact: true))
+                        .disabled(mSeries.isUpdatingContentCache || (!(cache?.activated ?? false) && cannotActivate))
 
-                    Button {
-                        Task { await mSeries.refreshContentCacheStatus() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
+                        Button {
+                            Task { await mSeries.checkContentCacheReachability() }
+                        } label: {
+                            Label(
+                                mSeries.isTestingCacheReachability ? "Checking…" : "Verify Reachability",
+                                systemImage: "antenna.radiowaves.left.and.right"
+                            )
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .teal, compact: true))
+                        .disabled(mSeries.isTestingCacheReachability || mSeries.isUpdatingContentCache)
+
+                        Button {
+                            Task { await mSeries.warmContentCache() }
+                        } label: {
+                            Label(
+                                mSeries.isWarmingContentCache ? "Warming Cache…" : "Warm Cache",
+                                systemImage: "flame.fill"
+                            )
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
+                        .disabled(mSeries.isWarmingContentCache || mSeries.isUpdatingContentCache || !(cache?.active ?? false))
+
+                        Button {
+                            Task { await mSeries.fixThunderboltBridgeCaching() }
+                        } label: {
+                            Label("Fix Bridge NAT", systemImage: "network")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .blue, compact: true))
+                        .disabled(mSeries.isUpdatingContentCache)
+
+                        Menu {
+                            Button {
+                                Task { await mSeries.moveContentCacheToDrive(controller.activeDrivePath) }
+                            } label: {
+                                Label("Move Cache to Drive (\(controller.activeDrivePath))", systemImage: "externaldrive.fill")
+                            }
+                            .disabled(mSeries.isUpdatingContentCache)
+
+                            if cache?.dataPathIsExternal == true {
+                                Button {
+                                    Task { await mSeries.moveContentCacheToInternalSSD() }
+                                } label: {
+                                    Label("Move Cache Back to Internal SSD", systemImage: "internaldrive")
+                                }
+                                .disabled(mSeries.isUpdatingContentCache)
+                            }
+
+                            Button {
+                                Task { await mSeries.resetContentCacheDataPath() }
+                            } label: {
+                                Label("Reset Storage Path", systemImage: "arrow.counterclockwise")
+                            }
+                            .disabled(mSeries.isUpdatingContentCache)
+
+                            Button(role: .destructive) {
+                                showingFlushSharedCacheConfirm = true
+                            } label: {
+                                Label("Flush Shared Cache", systemImage: "trash")
+                            }
+                            .disabled(mSeries.isUpdatingContentCache)
+
+                            Divider()
+
+                            Button {
+                                mSeries.openInternetSharingSettings()
+                            } label: {
+                                Label("Open Internet Sharing Settings…", systemImage: "gear")
+                            }
+                        } label: {
+                            Label("Cache Tools", systemImage: "ellipsis.circle")
+                        }
+                        .controlSize(.small)
+
+                        Button {
+                            Task { await mSeries.refreshContentCacheStatus() }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .controlSize(.small)
+                        .disabled(mSeries.isUpdatingContentCache)
+                        .accessibilityLabel("Refresh Content Caching status")
+                        .help("Refresh Content Caching status")
                     }
-                    .controlSize(.small)
-                    .disabled(mSeries.isUpdatingContentCache)
-                    .accessibilityLabel("Refresh Content Caching status")
-                    .help("Refresh Content Caching status")
+                } else {
+                    HStack(spacing: 8) {
+                        Text("Auto-refreshing live Host Content Cache telemetry every few seconds.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            Task { await mSeries.refreshContentCacheStatus() }
+                        } label: {
+                            Label("Refresh Status", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .teal, compact: true))
+                        .disabled(mSeries.isUpdatingContentCache)
+                    }
                 }
             }
             .padding(4)
@@ -2323,8 +2651,49 @@ struct AppleSiliconRestoreView: View {
                 Label("Host OS Cache Accelerator (Apple Built-In AssetCacheManagerUtil)", systemImage: "bolt.shield.fill")
                     .font(.headline)
                 pill("ZERO USB • ZERO .APP", color: .green)
+                if !isAdmin {
+                    pill("READ-ONLY", color: .teal)
+                }
             }
         }
+    }
+
+    private func contentCacheBridgePill(activeBridges: [String], idleBridges: [String]) -> some View {
+        let (icon, label, color): (String, String, Color) = {
+            if !activeBridges.isEmpty {
+                return ("checkmark.circle.fill", "Active Bridge (\(activeBridges.joined(separator: ", ")))", .green)
+            }
+            if !idleBridges.isEmpty {
+                return ("cable.connector.horizontal", "Idle (\(idleBridges.joined(separator: ", "))) — connect USB-C cable & enable Internet Sharing", .orange)
+            }
+            return ("cable.connector.slash", "No Active Bridge — connect USB-C & enable Internet Sharing", .secondary)
+        }()
+        return HStack(spacing: 5) {
+            Image(systemName: icon)
+                .foregroundStyle(color)
+            Text(label)
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(color.opacity(0.12))
+        .clipShape(Capsule())
+    }
+
+    private func contentCacheInternetSharingPill(cache: ContentCacheStatus?) -> some View {
+        let enabled = cache?.internetSharingEnabled ?? false
+        let primary = cache?.internetSharingPrimaryInterface
+        let devices = cache?.internetSharingDevices ?? []
+        let label: String = {
+            if enabled {
+                let via = primary.map { " via \($0)" } ?? ""
+                let toDev = devices.isEmpty ? "" : " → \(devices.joined(separator: ", "))"
+                return "Internet Sharing ON\(via)\(toDev)"
+            }
+            return "Internet Sharing OFF (com.apple.nat)"
+        }()
+        return statusPill(ok: enabled, okText: label, badText: label)
     }
 
     private func contentCacheLifecyclePill(lifecycle: ContentCacheLifecycleState, port: Int, code: Int?) -> some View {

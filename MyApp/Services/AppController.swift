@@ -128,6 +128,7 @@ final class AppController {
     var cancellingJobIDs: Set<UUID> = []
     var isPreventingSleep: Bool = false
     var statusBanner: String?
+    var loginScreenNotice: String? = nil
 
     // Multi-Mac Completion Ready-to-Unplug Banner, Audio/Voice Alerts & Barcode Scanner (Phases C1 & C3)
     var completedReadyToUnplug: [CompletedDeviceBannerItem] = []
@@ -151,9 +152,16 @@ final class AppController {
     let auditFilterDraft = AuditFilterDraftState()
     let modelRulesDraft = ModelRulesDraftState()
 
-    // Enterprise Completion Webhook & Auto-QR Print Configuration (v3.0.0)
+    // Enterprise Completion Webhook, Resilient Outbox & Auto-QR Print Configuration (v3.0.0 / v3.1.0)
     var completionWebhookConfig: CompletionWebhookConfig = .default
     var lastWebhookStatus: String? = nil
+    var pendingWebhookOutbox: [WebhookOutboxItem] = []
+    var isRetryingWebhooks: Bool = false
+
+    // F2 ECID↔Serial Pairing & F3 Physical Bench Port Labels (v3.1.0)
+    var ecidSerialMappings: [String: ECIDSerialMapping] = [:]
+    var benchPortLabels: [String: String] = AuditAndSyncService.loadBenchPortLabels()
+    var detectedPortLocationByDeviceKey: [String: String] = [:]
 
     // Coalescing & internal sequencing state (non-UI)
     @ObservationIgnored private var pendingDiskRefresh = false
@@ -252,6 +260,9 @@ final class AppController {
         self.appleSilicon.operatorUsernameProvider = { [weak self] in
             self?.auth.currentUsername ?? ""
         }
+        self.appleSilicon.isAdminProvider = { [weak self] in
+            self?.auth.isAdmin ?? false
+        }
         self.completionWebhookConfig = Self.loadPersistedWebhookConfig(isUnitTest: isRunningUnitTests)
 
         self.appleSilicon.onDeviceCompleted = { [weak self] deviceLabel, modeLabel, detail, succeeded in
@@ -267,6 +278,15 @@ final class AppController {
         }
         self.intelT2DFU.operatorUsernameProvider = { [weak self] in
             self?.auth.currentUsername ?? ""
+        }
+        self.intelT2DFU.isAdminProvider = { [weak self] in
+            self?.auth.isAdmin ?? false
+        }
+        self.intelT2DFU.onECIDSerialPaired = { [weak self] ecid, serial, modelID, modelName in
+            self?.pairSerial(serial, toECID: ecid, modelID: modelID, modelName: modelName)
+        }
+        self.intelT2DFU.portLabelProvider = { [weak self] key in
+            self?.displayPortLabel(forDiskOrECID: key)
         }
         self.intelT2DFU.onDeviceCompleted = { [weak self] deviceLabel, modeLabel, detail, succeeded in
             self?.recordCompletedDevice(
@@ -289,6 +309,7 @@ final class AppController {
     /// Ensures the active navigation section and mode match the currently signed-in user's role.
     func enforceRoleNavigation() {
         guard auth.isAuthenticated else { return }
+        loginScreenNotice = nil
         if !auth.canAccess(selectedSection) {
             selectedSection = .dashboard
         }
@@ -325,6 +346,12 @@ final class AppController {
         } else {
             logoutCurrentUser()
         }
+    }
+
+    /// Navigates directly into Intel TDM Restore with Clean Data Erase mode armed.
+    func openTDMClearDataMode() {
+        tdmDraft.cleanDataEraseMode = true
+        selectedSection = .tdmRestore
     }
 
     /// Signs out the current user and returns to the Login Gate without cancelling any running restores/backups.
@@ -414,11 +441,15 @@ final class AppController {
         count += appleSilicon.runningJobs.count
         if appleSilicon.isDownloadingIPSW { count += 1 }
         if appleSilicon.isRunningOOBE { count += 1 }
+        if appleSilicon.isUpdatingContentCache { count += 1 }
         count += intelT2DFU.runningJobs.count
         if intelT2DFU.isDownloadingFirmware { count += 1 }
+        if internetRecoveryRescue.isActive { count += 1 }
         if isSyncingImages { count += 1 }
         if isDeploying { count += 1 }
+        if isSettingUpHost { count += 1 }
         if isVerifyingAllImages { count += 1 }
+        if isUpdating { count += 1 }
         return count
     }
 
@@ -538,8 +569,19 @@ final class AppController {
         async let hostExtTask: Void = refreshHostAndExternalState()
         async let mSeriesTask: Void = appleSilicon.refreshAll(drivePath: activeDrivePath)
         async let t2Task: Void = intelT2DFU.refreshAll(drivePath: activeDrivePath, checkRemoteFeed: false)
-        _ = await (preflightTask, imagesTask, localInstallersTask, auditTask, savedLogsTask, permissionsTask, disksTask, sipTask, hostExtTask, mSeriesTask, t2Task)
+        async let ecidMapTask: Void = refreshECIDSerialMappings()
+        async let outboxTask: Void = refreshWebhookOutbox()
+        _ = await (preflightTask, imagesTask, localInstallersTask, auditTask, savedLogsTask, permissionsTask, disksTask, sipTask, hostExtTask, mSeriesTask, t2Task, ecidMapTask, outboxTask)
         await checkForUpdatesIfScheduled()
+    }
+
+    func refreshDriveContents() async {
+        async let imagesTask: Void = refreshImages()
+        async let auditTask: Void = refreshAuditLogs()
+        async let ecidMapTask: Void = refreshECIDSerialMappings()
+        async let outboxTask: Void = refreshWebhookOutbox()
+        async let preflightTask: Void = refreshPreflight()
+        _ = await (imagesTask, auditTask, ecidMapTask, outboxTask, preflightTask)
     }
 
     func refreshSIPStatus() async {
@@ -876,6 +918,13 @@ final class AppController {
             )
         } while pendingDiskRefresh
 
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            let portMap = await Task.detached(priority: .utility) {
+                AuditAndSyncService.detectConnectedPortLocationIDs()
+            }.value
+            detectedPortLocationByDeviceKey = portMap
+        }
+
         // Background async 4-char EEEE serial lookup for any blank USB TDM disk exposing a 12-char Intel serial
         let unresolvedSerialDisks = connectedDisks.filter {
             $0.isTDMTargetAllowed && $0.detectedModelHint == nil && $0.detectedSerialHint != nil
@@ -945,7 +994,18 @@ final class AppController {
     }
 
     func refreshAuditLogs() async {
-        auditEntries = await auditSyncService.loadAuditHistory(fromDrive: activeDrivePath)
+        let drive = activeDrivePath
+        async let loadedAudit = auditSyncService.loadAuditHistory(fromDrive: drive)
+        async let loadedMappings: [String: ECIDSerialMapping] = Task.detached(priority: .utility) {
+            AuditAndSyncService.loadECIDSerialMappings(drivePath: drive)
+        }.value
+        async let loadedOutbox: [WebhookOutboxItem] = Task.detached(priority: .utility) {
+            AuditAndSyncService.loadWebhookOutbox(drivePath: drive)
+        }.value
+        let (entries, mappings, outbox) = await (loadedAudit, loadedMappings, loadedOutbox)
+        auditEntries = entries
+        ecidSerialMappings = mappings
+        pendingWebhookOutbox = outbox
     }
 
     func refreshSavedJobLogs() async {
@@ -1511,6 +1571,30 @@ final class AppController {
                 args.append("--dry-run")
             }
 
+            let intakeScorecard = tdmDraft.perDiskIntakeScorecards[disk.id]
+            var resolvedQCSnapshot = hardwareQCSnapshots[disk.id]
+            if let intake = intakeScorecard {
+                if var existing = resolvedQCSnapshot {
+                    if existing.intakeScorecard == nil {
+                        existing.intakeScorecard = intake
+                    }
+                    resolvedQCSnapshot = existing
+                } else {
+                    resolvedQCSnapshot = HardwareQCSnapshot(
+                        smartStatus: disk.smartStatus,
+                        ssdMediaName: disk.mediaName.isEmpty ? nil : disk.mediaName,
+                        ssdCapacityBytes: disk.sizeBytes > 0 ? disk.sizeBytes : nil,
+                        batteryCycleCount: nil,
+                        batteryMaxCapacityPercent: nil,
+                        activationLockSummary: intake.activationLockStatus == "Unchecked" ? nil : intake.activationLockStatus,
+                        capturedAt: Date(),
+                        intakeScorecard: intake
+                    )
+                }
+            }
+            let resolvedPortLabel = displayPortLabel(forDiskOrECID: disk.id)
+                ?? (!cleanedSerial.isEmpty ? displayPortLabel(forDiskOrECID: cleanedSerial) : nil)
+
             let modelSuffix = assignment.model.map { " (\($0.modelIdentifier))" } ?? ""
             batchItems.append(
                 BatchJobRequest(
@@ -1524,7 +1608,8 @@ final class AppController {
                     preferredJobID: preferredJobIDs[disk.id],
                     targetModelLabel: assignment.model?.modelIdentifier,
                     targetSerial: cleanedSerial.isEmpty ? nil : cleanedSerial,
-                    hardwareQCSnapshot: hardwareQCSnapshots[disk.id]
+                    hardwareQCSnapshot: resolvedQCSnapshot,
+                    portLabel: resolvedPortLabel
                 )
             )
         }
@@ -2140,7 +2225,7 @@ final class AppController {
     func cancelJob(id: UUID) async {
         guard let idx = jobs.firstIndex(where: { $0.id == id }), jobs[idx].isRunning else { return }
         if auth.isAuthenticated && !auth.isAdmin {
-            if jobs[idx].ownerRole == .admin && jobs[idx].category != .tdmRestore {
+            if jobs[idx].ownerRole != .standard {
                 statusBanner = "Administrator privileges are required to cancel admin-owned \(jobs[idx].category.rawValue) jobs."
                 return
             }
@@ -2165,7 +2250,7 @@ final class AppController {
         let isRestrictedStandard = auth.isAuthenticated && !auth.isAdmin
         let runningPermitted = jobs.filter { job in
             guard job.isRunning else { return false }
-            if isRestrictedStandard && job.ownerRole == .admin && job.category != .tdmRestore {
+            if isRestrictedStandard && job.ownerRole != .standard {
                 return false
             }
             return true
@@ -2312,10 +2397,18 @@ final class AppController {
         deviceLabel: String,
         modeLabel: String,
         detail: String,
-        succeeded: Bool
+        succeeded: Bool,
+        portLabel: String? = nil
     ) {
+        let trimmedPort = portLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let effectiveLabel: String
+        if !trimmedPort.isEmpty && !deviceLabel.localizedCaseInsensitiveContains(trimmedPort) {
+            effectiveLabel = "\(trimmedPort) — \(deviceLabel)"
+        } else {
+            effectiveLabel = deviceLabel
+        }
         let item = CompletedDeviceBannerItem(
-            deviceLabel: deviceLabel,
+            deviceLabel: effectiveLabel,
             modeLabel: modeLabel,
             detail: detail,
             succeeded: succeeded
@@ -2325,7 +2418,7 @@ final class AppController {
             completedReadyToUnplug = Array(completedReadyToUnplug.prefix(12))
         }
         BenchCompletionAlertService.shared.announceCompletion(
-            deviceLabel: deviceLabel,
+            deviceLabel: effectiveLabel,
             modeLabel: modeLabel,
             succeeded: succeeded
         )
@@ -2436,6 +2529,7 @@ final class AppController {
         var normalized = config
         normalized.endpointURL = config.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
         normalized.authBearerToken = config.authBearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalized.preferredThermalPrinterName = config.preferredThermalPrinterName.trimmingCharacters(in: .whitespacesAndNewlines)
         completionWebhookConfig = normalized
 
         let isUnitTest = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
@@ -2505,25 +2599,383 @@ final class AppController {
         let config = completionWebhookConfig
         if config.isEnabled && config.hasValidHTTPSURL {
             let hostMac = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+            let effectiveQC = config.includeHardwareQC ? hardwareQC : nil
+            let payload = CompletionWebhookService.buildPayload(from: entry, hostMac: hostMac, hardwareQC: effectiveQC)
+            let drive = activeDrivePath
             Task { [weak self] in
                 let result = await CompletionWebhookService.send(
-                    entry: entry,
-                    config: config,
-                    hostMac: hostMac,
-                    hardwareQC: hardwareQC
+                    payload: payload,
+                    config: config
                 )
-                await MainActor.run {
-                    self?.lastWebhookStatus = result.message
+                if !result.success {
+                    let outboxItem = WebhookOutboxItem(
+                        payload: payload,
+                        endpointURL: config.endpointURL,
+                        createdAt: Date(),
+                        attemptCount: 1,
+                        lastError: result.message
+                    )
+                    let updatedOutbox = await Task.detached(priority: .utility) { () -> [WebhookOutboxItem] in
+                        AuditAndSyncService.enqueueWebhookOutboxItem(outboxItem, drivePath: drive)
+                        return AuditAndSyncService.loadWebhookOutbox(drivePath: drive)
+                    }.value
+                    await MainActor.run {
+                        self?.pendingWebhookOutbox = updatedOutbox
+                        self?.lastWebhookStatus = "\(result.message) — Queued in offline outbox (\(updatedOutbox.count) pending)."
+                    }
+                } else {
+                    await MainActor.run {
+                        self?.lastWebhookStatus = result.message
+                    }
                 }
             }
         }
 
-        if config.autoPrintQRStickerOnSuccess,
+        // F1: Auto-Print QR only when authenticated AND a dedicated thermal printer is configured (never pop modal dialog over LoginGateView)
+        let preferredPrinter = config.preferredThermalPrinterName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if auth.isAuthenticated,
+           config.autoPrintQRStickerOnSuccess,
+           !preferredPrinter.isEmpty,
            entry.isSuccess,
            !entry.mode.lowercased().contains("backup"),
            ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-            _ = QCLabelGenerator.printThermalLabel(for: entry)
+            _ = QCLabelGenerator.printThermalLabel(
+                for: entry,
+                preferredPrinterName: preferredPrinter,
+                silent: true
+            )
         }
+    }
+
+    // MARK: - F1 Standard User "My Shift Today", F2 ECID↔Serial Pairing, F3 Bench Port Labels, F4 Webhook Outbox, F6 Golden Image Coverage (v3.1.0)
+
+    /// Audit entries completed today strictly by the currently signed-in technician.
+    var myShiftTodayAuditEntries: [AuditLogEntry] {
+        let currentUser = auth.currentUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !currentUser.isEmpty else { return [] }
+        let calendar = Calendar.current
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
+        let todayPrefix = df.string(from: Date())
+        return auditEntries.filter { entry in
+            guard let op = entry.parsedOperator,
+                  op.caseInsensitiveCompare(currentUser) == .orderedSame else {
+                return false
+            }
+            if let date = entry.parsedDate {
+                return calendar.isDateInToday(date)
+            }
+            return entry.timestamp.hasPrefix(todayPrefix)
+        }
+    }
+
+    func refreshECIDSerialMappings() async {
+        let drive = activeDrivePath
+        let loaded = await Task.detached(priority: .utility) {
+            AuditAndSyncService.loadECIDSerialMappings(drivePath: drive)
+        }.value
+        ecidSerialMappings = loaded
+    }
+
+    func pairSerial(
+        _ rawSerial: String,
+        toECID ecid: String,
+        modelID: String = "",
+        modelName: String = ""
+    ) {
+        let normalizedSerial = SerialBarcodeNormalizer.normalize(rawSerial)
+        var strippedECID = ecid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if strippedECID.lowercased().hasPrefix("ecid-") || strippedECID.lowercased().hasPrefix("ecid:") {
+            strippedECID = String(strippedECID.dropFirst(5))
+        }
+        let normalizedECID = IntelT2DFUService.normalizeECID(strippedECID)
+        guard !normalizedSerial.isEmpty, !normalizedECID.isEmpty else { return }
+
+        let mapping = ECIDSerialMapping(
+            ecid: normalizedECID,
+            serial: normalizedSerial,
+            modelID: modelID,
+            modelName: modelName,
+            updatedAt: Date()
+        )
+        let persisted = AuditAndSyncService.saveECIDSerialMapping(mapping, drivePath: activeDrivePath)
+        if !persisted.isEmpty {
+            ecidSerialMappings = persisted
+        } else {
+            ecidSerialMappings[normalizedECID] = mapping
+        }
+    }
+
+    func serialForECID(_ ecid: String) -> String? {
+        var stripped = ecid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if stripped.lowercased().hasPrefix("ecid-") || stripped.lowercased().hasPrefix("ecid:") {
+            stripped = String(stripped.dropFirst(5))
+        }
+        let normalized = IntelT2DFUService.normalizeECID(stripped)
+        if let hit = ecidSerialMappings[normalized]?.serial, !hit.isEmpty {
+            return hit
+        }
+        if let direct = ecidSerialMappings[ecid]?.serial, !direct.isEmpty {
+            return direct
+        }
+        return nil
+    }
+
+    var twoStageRefurbTickets: [TwoStageRefurbTicket] {
+        AuditAndSyncService.buildTwoStageRefurbTickets(from: auditEntries, mappings: ecidSerialMappings)
+    }
+
+    func setBenchPortLabel(_ label: String, forPortKey key: String) {
+        let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else { return }
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedLabel.isEmpty {
+            benchPortLabels.removeValue(forKey: trimmedKey)
+        } else {
+            benchPortLabels[trimmedKey] = trimmedLabel
+        }
+        AuditAndSyncService.saveBenchPortLabels(benchPortLabels)
+    }
+
+    func displayPortLabel(forDiskOrECID key: String) -> String? {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        func nonEmpty(_ val: String?) -> String? {
+            guard let v = val?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty else { return nil }
+            return v
+        }
+
+        if let direct = nonEmpty(benchPortLabels[trimmed]) {
+            return direct
+        }
+        let normECID = IntelT2DFUService.normalizeECID(trimmed)
+        if !normECID.isEmpty, let byNormECID = nonEmpty(benchPortLabels[normECID]) {
+            return byNormECID
+        }
+        if let locID = detectedPortLocationByDeviceKey[trimmed], let byLoc = nonEmpty(benchPortLabels[locID]) {
+            return byLoc
+        }
+        if !normECID.isEmpty, let locID = detectedPortLocationByDeviceKey[normECID], let byLoc = nonEmpty(benchPortLabels[locID]) {
+            return byLoc
+        }
+        if let t2Dev = intelT2DFU.devices.first(where: {
+            $0.ecid == trimmed || IntelT2DFUService.normalizeECID($0.ecid) == normECID
+        }), !t2Dev.locationID.isEmpty, let byLoc = nonEmpty(benchPortLabels[t2Dev.locationID]) {
+            return byLoc
+        }
+        if let mDev = appleSilicon.devices.first(where: {
+            $0.ecid == trimmed || IntelT2DFUService.normalizeECID($0.ecid) == normECID
+        }), !mDev.locationID.isEmpty, let byLoc = nonEmpty(benchPortLabels[mDev.locationID]) {
+            return byLoc
+        }
+        if let disk = connectedDisks.first(where: { $0.id == trimmed || $0.deviceIdentifier == trimmed }),
+           let sn = disk.detectedSerialHint, !sn.isEmpty {
+            if let bySN = nonEmpty(benchPortLabels[sn]) { return bySN }
+            if let locID = detectedPortLocationByDeviceKey[sn], let byLoc = nonEmpty(benchPortLabels[locID]) {
+                return byLoc
+            }
+        }
+        return nil
+    }
+
+    func refreshWebhookOutbox() async {
+        let drive = activeDrivePath
+        let loaded = await Task.detached(priority: .utility) {
+            AuditAndSyncService.loadWebhookOutbox(drivePath: drive)
+        }.value
+        pendingWebhookOutbox = loaded
+    }
+
+    func retryPendingWebhooks() async {
+        guard !isRetryingWebhooks else { return }
+        guard !pendingWebhookOutbox.isEmpty else {
+            lastWebhookStatus = "Webhook outbox is empty."
+            return
+        }
+        isRetryingWebhooks = true
+        defer { isRetryingWebhooks = false }
+
+        let snapshot = pendingWebhookOutbox
+        let baseConfig = completionWebhookConfig
+        let drive = activeDrivePath
+        var remaining: [WebhookOutboxItem] = []
+        var deliveredCount = 0
+
+        for var item in snapshot {
+            var effectiveConfig = baseConfig
+            if !item.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                effectiveConfig.endpointURL = item.endpointURL
+            }
+            let result = await CompletionWebhookService.send(payload: item.payload, config: effectiveConfig)
+            if result.success {
+                deliveredCount += 1
+            } else {
+                item.attemptCount += 1
+                item.lastError = result.message
+                remaining.append(item)
+            }
+        }
+
+        await Task.detached(priority: .utility) {
+            AuditAndSyncService.saveWebhookOutbox(remaining, drivePath: drive)
+        }.value
+
+        pendingWebhookOutbox = remaining
+        if remaining.isEmpty {
+            lastWebhookStatus = "Delivered all \(deliveredCount) queued webhook(s)."
+        } else {
+            lastWebhookStatus = "Delivered \(deliveredCount) queued webhook(s); \(remaining.count) still pending."
+        }
+        statusBanner = lastWebhookStatus
+    }
+
+    func clearWebhookOutbox() {
+        guard requireAdmin("clearing the webhook outbox") else { return }
+        pendingWebhookOutbox = []
+        AuditAndSyncService.saveWebhookOutbox([], drivePath: activeDrivePath)
+        lastWebhookStatus = "Cleared webhook retry outbox."
+        statusBanner = lastWebhookStatus
+    }
+
+    /// F6: Cross-references all 3 platform catalogs (Intel TDM, Intel T2 DFU, Apple Silicon DFU)
+    /// against local offline DMGs/IPSWs and latest remote signed Apple firmware feeds.
+    func computeGoldenImageCoverage() -> [GoldenImageCoverageRow] {
+        var rows: [GoldenImageCoverageRow] = []
+        rows.reserveCapacity(intelModels.count + intelT2DFU.models.count + appleSilicon.models.count)
+
+        // 1. Intel TDM (macOS DMG library)
+        for model in intelModels {
+            let match = bestImageMatch(for: model)
+            let covered = (match != nil)
+            let statusLabel: String
+            let isWarning: Bool
+            if let match {
+                switch match.quality {
+                case .latestAvailableFallback:
+                    statusLabel = "Fallback DMG (\(match.image.displayOS)) — Ceiling: \(model.latestOSLabel)"
+                    isWarning = true
+                case .customOverride:
+                    statusLabel = "Custom Override (\(match.image.displayOS))"
+                    isWarning = false
+                case .exactCeiling, .legacyHint, .osNameMatch:
+                    statusLabel = "Ready Offline (\(match.image.displayOS))"
+                    isWarning = false
+                }
+            } else {
+                statusLabel = "Missing DMG — Need \(model.latestOSLabel)"
+                isWarning = true
+            }
+            rows.append(
+                GoldenImageCoverageRow(
+                    modelIdentifier: model.modelIdentifier,
+                    marketingName: model.marketingName,
+                    platform: "Intel TDM",
+                    requiredOSLabel: model.latestOSLabel,
+                    coveredOffline: covered,
+                    matchedFileName: match?.image.fileName,
+                    signingStatusLabel: statusLabel,
+                    isSigningWarning: isWarning
+                )
+            )
+        }
+
+        // 2. Intel T2 DFU (BridgeOS IPSW library)
+        let latestBridgeRemote = intelT2DFU.officialFeedEntries.first
+        for t2Model in intelT2DFU.models {
+            let bestLocal = DFUFirmwareEngineService.selectBestLocalIPSW(
+                from: intelT2DFU.localIPSWs,
+                forModelIdentifier: t2Model.iBridgeIdentifier
+            )
+            let compatibleLocal: IPSWImageInfo? = {
+                guard let candidate = bestLocal else { return nil }
+                return candidate.supports(deviceType: t2Model.iBridgeIdentifier) == false ? nil : candidate
+            }()
+            let isOutdated = DFUFirmwareEngineService.isRemoteNewer(latestBridgeRemote, thanLocal: compatibleLocal)
+            let requiredLabel = latestBridgeRemote.map { "BridgeOS \($0.productVersion) (\($0.buildVersion))" }
+                ?? "BridgeOS (macOS \(t2Model.latestMacOSMajor) \(t2Model.latestMacOSName))"
+            let signingLabel: String
+            let isWarning: Bool
+            if compatibleLocal == nil {
+                if let latest = latestBridgeRemote {
+                    signingLabel = "Not downloaded — Latest signed: \(latest.productVersion) (\(latest.buildVersion))"
+                } else {
+                    signingLabel = "No local BridgeOS IPSW"
+                }
+                isWarning = true
+            } else if isOutdated, let latest = latestBridgeRemote {
+                signingLabel = "Outdated — Latest signed: BridgeOS \(latest.productVersion) (\(latest.buildVersion))"
+                isWarning = true
+            } else if latestBridgeRemote != nil {
+                signingLabel = "Signed & Up to Date"
+                isWarning = false
+            } else {
+                signingLabel = "Local Cached (Offline)"
+                isWarning = false
+            }
+            rows.append(
+                GoldenImageCoverageRow(
+                    modelIdentifier: t2Model.macModelIdentifier,
+                    marketingName: "\(t2Model.marketingName) (\(t2Model.aNumber))",
+                    platform: "Intel T2 DFU",
+                    requiredOSLabel: requiredLabel,
+                    coveredOffline: compatibleLocal != nil,
+                    matchedFileName: compatibleLocal?.fileName,
+                    signingStatusLabel: signingLabel,
+                    isSigningWarning: isWarning
+                )
+            )
+        }
+
+        // 3. Apple Silicon DFU (Universal M-Series macOS IPSW library)
+        let latestMSeriesRemote = appleSilicon.officialFeedEntries.first
+        for mModel in appleSilicon.models {
+            let bestLocal = DFUFirmwareEngineService.selectBestLocalIPSW(
+                from: appleSilicon.localIPSWs,
+                forModelIdentifier: mModel.modelIdentifier
+            )
+            let compatibleLocal: IPSWImageInfo? = {
+                guard let candidate = bestLocal else { return nil }
+                return candidate.supports(deviceType: mModel.modelIdentifier) == false ? nil : candidate
+            }()
+            let isOutdated = DFUFirmwareEngineService.isRemoteNewer(latestMSeriesRemote, thanLocal: compatibleLocal)
+            let requiredLabel = latestMSeriesRemote.map { "macOS \($0.productVersion) (\($0.buildVersion))" }
+                ?? "macOS \(mModel.minOSMajor)+"
+            let signingLabel: String
+            let isWarning: Bool
+            if compatibleLocal == nil {
+                if let latest = latestMSeriesRemote {
+                    signingLabel = "Not downloaded — Latest signed: macOS \(latest.productVersion) (\(latest.buildVersion))"
+                } else {
+                    signingLabel = "No local M-Series IPSW"
+                }
+                isWarning = true
+            } else if isOutdated, let latest = latestMSeriesRemote {
+                signingLabel = "Outdated / Signing Risk — Latest: macOS \(latest.productVersion) (\(latest.buildVersion))"
+                isWarning = true
+            } else if latestMSeriesRemote != nil {
+                signingLabel = "Signed & Up to Date"
+                isWarning = false
+            } else {
+                signingLabel = "Local Cached (Offline)"
+                isWarning = false
+            }
+            rows.append(
+                GoldenImageCoverageRow(
+                    modelIdentifier: mModel.modelIdentifier,
+                    marketingName: "\(mModel.marketingName) (\(mModel.chipFamily))",
+                    platform: "Apple Silicon DFU",
+                    requiredOSLabel: requiredLabel,
+                    coveredOffline: compatibleLocal != nil,
+                    matchedFileName: compatibleLocal?.fileName,
+                    signingStatusLabel: signingLabel,
+                    isSigningWarning: isWarning
+                )
+            )
+        }
+
+        return rows
     }
 
     private static func appendNoteSegment(_ segment: String, toCSVRow csvRow: String) -> String {
@@ -2556,6 +3008,7 @@ final class AppController {
         var targetModelLabel: String? = nil
         var targetSerial: String? = nil
         var hardwareQCSnapshot: HardwareQCSnapshot? = nil
+        var portLabel: String? = nil
     }
 
     private func effectiveEngineArguments(_ arguments: [String]) -> [String] {
@@ -2596,7 +3049,8 @@ final class AppController {
                 preferredJobID: only.preferredJobID,
                 targetModelLabel: only.targetModelLabel,
                 targetSerial: only.targetSerial,
-                hardwareQCSnapshot: only.hardwareQCSnapshot
+                hardwareQCSnapshot: only.hardwareQCSnapshot,
+                portLabel: only.portLabel
             )
             return
         }
@@ -2631,10 +3085,13 @@ final class AppController {
                 ownerUsername: currentOwnerUsername,
                 targetModelLabel: item.targetModelLabel,
                 targetSerial: item.targetSerial,
-                hardwareQCSnapshot: item.hardwareQCSnapshot
+                hardwareQCSnapshot: item.hardwareQCSnapshot,
+                portLabel: item.portLabel
             )
             jobs.append(job)
-            if item.category == .tdmRestore, item.hardwareQCSnapshot == nil, let diskID = item.targetDiskID {
+            if item.category == .tdmRestore,
+               (item.hardwareQCSnapshot == nil || item.hardwareQCSnapshot?.batteryCycleCount == nil),
+               let diskID = item.targetDiskID {
                 scheduleHardwareQCCapture(forJobID: jobID, diskID: diskID)
             }
             if let imgName = item.activeImageFileName {
@@ -2703,7 +3160,8 @@ final class AppController {
         preferredJobID: UUID? = nil,
         targetModelLabel: String? = nil,
         targetSerial: String? = nil,
-        hardwareQCSnapshot: HardwareQCSnapshot? = nil
+        hardwareQCSnapshot: HardwareQCSnapshot? = nil,
+        portLabel: String? = nil
     ) async {
         if !allowConcurrent && hasRunningJob { return }
 
@@ -2732,10 +3190,13 @@ final class AppController {
             ownerUsername: auth.currentUser?.username ?? "",
             targetModelLabel: targetModelLabel,
             targetSerial: targetSerial,
-            hardwareQCSnapshot: hardwareQCSnapshot
+            hardwareQCSnapshot: hardwareQCSnapshot,
+            portLabel: portLabel
         )
         jobs.append(job)
-        if category == .tdmRestore, hardwareQCSnapshot == nil, let diskID = targetDiskID {
+        if category == .tdmRestore,
+           (hardwareQCSnapshot == nil || hardwareQCSnapshot?.batteryCycleCount == nil),
+           let diskID = targetDiskID {
             scheduleHardwareQCCapture(forJobID: jobID, diskID: diskID)
         }
         if let activeImageFileName {
@@ -2770,13 +3231,16 @@ final class AppController {
     private func scheduleHardwareQCCapture(forJobID jobID: UUID, diskID: String) {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         Task { [weak self] in
-            let snapshot = await Task.detached(priority: .utility) {
+            let captured = await Task.detached(priority: .utility) {
                 DiskDiscoveryService.captureHardwareQCSnapshot(forDiskID: diskID)
             }.value
             guard let self,
-                  let snapshot,
-                  let idx = self.jobs.firstIndex(where: { $0.id == jobID }),
-                  self.jobs[idx].hardwareQCSnapshot == nil else { return }
+                  var snapshot = captured,
+                  let idx = self.jobs.firstIndex(where: { $0.id == jobID }) else { return }
+            if let existing = self.jobs[idx].hardwareQCSnapshot,
+               snapshot.intakeScorecard == nil {
+                snapshot.intakeScorecard = existing.intakeScorecard
+            }
             self.jobs[idx].hardwareQCSnapshot = snapshot
         }
     }
@@ -2801,7 +3265,7 @@ final class AppController {
 
         var finalLines: [String] = []
         var jobTitle = "Job"
-        var completionBannerPayload: (deviceLabel: String, modeLabel: String, detail: String, succeeded: Bool)?
+        var completionBannerPayload: (deviceLabel: String, modeLabel: String, detail: String, succeeded: Bool, portLabel: String?)?
         let wasCancelledByUser = cancellingJobIDs.remove(jobID) != nil
         activeRestoreImageByJobID.removeValue(forKey: jobID)
 
@@ -2824,12 +3288,14 @@ final class AppController {
                     jobs[idx].lastResultMessage = "\(jobTitle) completed successfully."
                 }
                 auditSyncService.postNotification(title: AppMetadata.appName, body: "\(jobTitle) completed successfully.")
+                let jobPort = jobs[idx].portLabel ?? jobs[idx].targetDiskID.flatMap { displayPortLabel(forDiskOrECID: $0) }
                 if !isDryRun && (category == .tdmRestore || category == .backup) {
                     completionBannerPayload = (
                         deviceLabel: jobTitle,
                         modeLabel: category == .tdmRestore ? "Intel TDM" : "ASR Backup",
                         detail: jobs[idx].lastResultMessage ?? "Completed successfully.",
-                        succeeded: true
+                        succeeded: true,
+                        portLabel: jobPort
                     )
                 }
             } else {
@@ -2838,12 +3304,14 @@ final class AppController {
                     jobs[idx].lastResultMessage = "\(jobTitle) failed (exit code \(exitCode))."
                 }
                 auditSyncService.postNotification(title: AppMetadata.appName, body: "\(jobTitle) failed (exit code \(exitCode)).")
+                let jobPort = jobs[idx].portLabel ?? jobs[idx].targetDiskID.flatMap { displayPortLabel(forDiskOrECID: $0) }
                 if !isDryRun && (category == .tdmRestore || category == .backup) {
                     completionBannerPayload = (
                         deviceLabel: jobTitle,
                         modeLabel: category == .tdmRestore ? "Intel TDM" : "ASR Backup",
                         detail: jobs[idx].lastResultMessage ?? "Failed (exit code \(exitCode)).",
-                        succeeded: false
+                        succeeded: false,
+                        portLabel: jobPort
                     )
                 }
             }
@@ -2856,7 +3324,8 @@ final class AppController {
                 deviceLabel: payload.deviceLabel,
                 modeLabel: payload.modeLabel,
                 detail: payload.detail,
-                succeeded: payload.succeeded
+                succeeded: payload.succeeded,
+                portLabel: payload.portLabel
             )
         }
 
@@ -2911,13 +3380,20 @@ final class AppController {
             appendConsoleLine("[DONE] \(msg)", toJobIndex: idx)
         case .auditCSVRow(let csvRow):
             let drive = activeDrivePath
-            let operatorName = auth.currentUsername
+            let capturedOwner = jobs[idx].ownerUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            let operatorName = capturedOwner.isEmpty ? auth.currentUsername : capturedOwner
             let qcSnapshot = jobs[idx].hardwareQCSnapshot
-            let enrichedRow: String
+            var enrichedRow = csvRow
             if let summary = qcSnapshot?.compactSummary, !summary.isEmpty {
-                enrichedRow = Self.appendNoteSegment("QC: \(summary)", toCSVRow: csvRow)
-            } else {
-                enrichedRow = csvRow
+                enrichedRow = Self.appendNoteSegment("QC: \(summary)", toCSVRow: enrichedRow)
+            }
+            if let intakeNotes = qcSnapshot?.intakeScorecard?.notes.trimmingCharacters(in: .whitespacesAndNewlines),
+               !intakeNotes.isEmpty {
+                enrichedRow = Self.appendNoteSegment("Intake: \(intakeNotes)", toCSVRow: enrichedRow)
+            }
+            if let port = jobs[idx].portLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !port.isEmpty {
+                enrichedRow = Self.appendNoteSegment("Port=\(port)", toCSVRow: enrichedRow)
             }
             let auditTask = Task { @MainActor in
                 let saved = await self.auditSyncService.appendRawAuditCSVRow(
@@ -3170,6 +3646,7 @@ final class AppController {
     }
 
     func cancelSync() {
+        guard requireAdmin("cancelling library sync") else { return }
         syncCancellationFlag.cancel()
     }
 

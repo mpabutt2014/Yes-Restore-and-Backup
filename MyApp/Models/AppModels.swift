@@ -12,7 +12,7 @@ import os
 nonisolated enum AppMetadata {
     static let appName = "Yes Restore & Backup"
     static let author = "Muhammad Muzammal Ashraf"
-    static let baseVersion = "3.0.0"
+    static let baseVersion = "3.1.0"
     static var version: String {
         if let bundleVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !bundleVer.isEmpty,
@@ -1057,6 +1057,7 @@ nonisolated struct ParallelJobState: Identifiable, Sendable {
     var targetModelLabel: String? = nil
     var targetSerial: String? = nil
     var hardwareQCSnapshot: HardwareQCSnapshot? = nil
+    var portLabel: String? = nil
 
     nonisolated func asActiveJobState() -> ActiveJobState {
         ActiveJobState(
@@ -1092,6 +1093,46 @@ nonisolated struct BarcodeDispatchToken: Equatable, Sendable {
     }
 }
 
+nonisolated enum HardwareGrade: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
+    case ungraded = "Ungraded"
+    case gradeA = "Grade A"
+    case gradeB = "Grade B"
+    case gradeC = "Grade C"
+
+    var id: String { rawValue }
+}
+
+nonisolated struct HardwareIntakeScorecard: Codable, Equatable, Hashable, Sendable {
+    var cosmeticGrade: HardwareGrade = .ungraded
+    var keyboardOK: Bool = true
+    var displayOK: Bool = true
+    var portsOK: Bool = true
+    var mdmStatus: String = "Unchecked"
+    var activationLockStatus: String = "Unchecked"
+    var notes: String = ""
+
+    var compactSummary: String {
+        var parts: [String] = []
+        if cosmeticGrade != .ungraded {
+            parts.append(cosmeticGrade.rawValue)
+        }
+        var hwFlags: [String] = []
+        if !keyboardOK { hwFlags.append("KB:Issue") }
+        if !displayOK { hwFlags.append("Display:Issue") }
+        if !portsOK { hwFlags.append("Ports:Issue") }
+        if !hwFlags.isEmpty {
+            parts.append(hwFlags.joined(separator: "/"))
+        }
+        if !mdmStatus.isEmpty && mdmStatus != "Unchecked" {
+            parts.append("MDM:\(mdmStatus)")
+        }
+        if !activationLockStatus.isEmpty && activationLockStatus != "Unchecked" {
+            parts.append("ActLock:\(activationLockStatus)")
+        }
+        return parts.joined(separator: " • ")
+    }
+}
+
 nonisolated struct HardwareQCSnapshot: Codable, Equatable, Hashable, Sendable {
     let smartStatus: String
     let ssdMediaName: String?
@@ -1100,6 +1141,27 @@ nonisolated struct HardwareQCSnapshot: Codable, Equatable, Hashable, Sendable {
     let batteryMaxCapacityPercent: Int?
     let activationLockSummary: String?
     let capturedAt: Date
+    var intakeScorecard: HardwareIntakeScorecard? = nil
+
+    init(
+        smartStatus: String,
+        ssdMediaName: String?,
+        ssdCapacityBytes: Int64?,
+        batteryCycleCount: Int?,
+        batteryMaxCapacityPercent: Int?,
+        activationLockSummary: String?,
+        capturedAt: Date,
+        intakeScorecard: HardwareIntakeScorecard? = nil
+    ) {
+        self.smartStatus = smartStatus
+        self.ssdMediaName = ssdMediaName
+        self.ssdCapacityBytes = ssdCapacityBytes
+        self.batteryCycleCount = batteryCycleCount
+        self.batteryMaxCapacityPercent = batteryMaxCapacityPercent
+        self.activationLockSummary = activationLockSummary
+        self.capturedAt = capturedAt
+        self.intakeScorecard = intakeScorecard
+    }
 
     var compactSummary: String {
         var parts: [String] = []
@@ -1116,6 +1178,9 @@ nonisolated struct HardwareQCSnapshot: Codable, Equatable, Hashable, Sendable {
         if let lock = activationLockSummary, !lock.isEmpty {
             parts.append("Lock: \(lock)")
         }
+        if let intake = intakeScorecard?.compactSummary, !intake.isEmpty {
+            parts.append(intake)
+        }
         return parts.joined(separator: " • ")
     }
 }
@@ -1126,13 +1191,50 @@ nonisolated struct CompletionWebhookConfig: Codable, Equatable, Sendable {
     var authBearerToken: String
     var includeHardwareQC: Bool
     var autoPrintQRStickerOnSuccess: Bool
+    var preferredThermalPrinterName: String
+
+    init(
+        isEnabled: Bool,
+        endpointURL: String,
+        authBearerToken: String,
+        includeHardwareQC: Bool,
+        autoPrintQRStickerOnSuccess: Bool,
+        preferredThermalPrinterName: String = ""
+    ) {
+        self.isEnabled = isEnabled
+        self.endpointURL = endpointURL
+        self.authBearerToken = authBearerToken
+        self.includeHardwareQC = includeHardwareQC
+        self.autoPrintQRStickerOnSuccess = autoPrintQRStickerOnSuccess
+        self.preferredThermalPrinterName = preferredThermalPrinterName
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case isEnabled
+        case endpointURL
+        case authBearerToken
+        case includeHardwareQC
+        case autoPrintQRStickerOnSuccess
+        case preferredThermalPrinterName
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
+        endpointURL = try c.decodeIfPresent(String.self, forKey: .endpointURL) ?? ""
+        authBearerToken = try c.decodeIfPresent(String.self, forKey: .authBearerToken) ?? ""
+        includeHardwareQC = try c.decodeIfPresent(Bool.self, forKey: .includeHardwareQC) ?? true
+        autoPrintQRStickerOnSuccess = try c.decodeIfPresent(Bool.self, forKey: .autoPrintQRStickerOnSuccess) ?? false
+        preferredThermalPrinterName = try c.decodeIfPresent(String.self, forKey: .preferredThermalPrinterName) ?? ""
+    }
 
     static let `default` = CompletionWebhookConfig(
         isEnabled: false,
         endpointURL: "",
         authBearerToken: "",
         includeHardwareQC: true,
-        autoPrintQRStickerOnSuccess: false
+        autoPrintQRStickerOnSuccess: false,
+        preferredThermalPrinterName: ""
     )
 
     var hasValidHTTPSURL: Bool {
@@ -1145,6 +1247,94 @@ nonisolated struct CompletionWebhookConfig: Codable, Equatable, Sendable {
         }
         return true
     }
+}
+
+// MARK: - v3.1.0 ECID↔Serial Pairing, Port Labels, Webhook Outbox, OOBE Snapshot & Coverage Matrix
+
+nonisolated struct ECIDSerialMapping: Codable, Equatable, Hashable, Sendable {
+    let ecid: String
+    let serial: String
+    let modelID: String
+    let modelName: String
+    let updatedAt: Date
+}
+
+nonisolated struct TwoStageRefurbTicket: Identifiable, Equatable, Sendable {
+    var id: String { serial.isEmpty ? ecid : serial }
+    let serial: String
+    let ecid: String
+    let modelName: String
+    let t2Entry: AuditLogEntry?
+    let tdmEntry: AuditLogEntry?
+
+    var isFullyCompleted: Bool {
+        t2Entry?.isSuccess == true && tdmEntry?.isSuccess == true
+    }
+
+    var stageSummary: String {
+        switch (t2Entry != nil, tdmEntry != nil) {
+        case (true, true): return "BridgeOS DFU + macOS TDM Complete"
+        case (true, false): return "Stage 1 Done (BridgeOS DFU) — Ready for TDM"
+        case (false, true): return "macOS TDM Restored"
+        case (false, false): return "Paired"
+        }
+    }
+}
+
+nonisolated struct WebhookOutboxItem: Codable, Identifiable, Equatable, Sendable {
+    let id: UUID
+    let payload: CompletionWebhookPayload
+    let endpointURL: String
+    let createdAt: Date
+    var attemptCount: Int
+    var lastError: String
+
+    init(
+        id: UUID = UUID(),
+        payload: CompletionWebhookPayload,
+        endpointURL: String,
+        createdAt: Date = Date(),
+        attemptCount: Int = 1,
+        lastError: String = ""
+    ) {
+        self.id = id
+        self.payload = payload
+        self.endpointURL = endpointURL
+        self.createdAt = createdAt
+        self.attemptCount = attemptCount
+        self.lastError = lastError
+    }
+}
+
+nonisolated struct OOBEInspectionSnapshot: Equatable, Sendable {
+    let hostAddress: String
+    let modelName: String
+    let serialNumber: String
+    let macOSVersion: String
+    let fileVaultStatus: String
+    let findMyStatus: String
+    let mdmStatus: String
+    let usersSummary: String
+    let batterySummary: String
+    let capturedAt: Date
+
+    var isCleanForHandoff: Bool {
+        !fileVaultStatus.localizedCaseInsensitiveContains("on")
+            && !findMyStatus.localizedCaseInsensitiveContains("enabled")
+            && !mdmStatus.localizedCaseInsensitiveContains("enrolled")
+    }
+}
+
+nonisolated struct GoldenImageCoverageRow: Identifiable, Equatable, Sendable {
+    var id: String { "\(platform)-\(modelIdentifier)" }
+    let modelIdentifier: String
+    let marketingName: String
+    let platform: String // "Intel TDM", "Intel T2 DFU", "Apple Silicon DFU"
+    let requiredOSLabel: String
+    let coveredOffline: Bool
+    let matchedFileName: String?
+    let signingStatusLabel: String?
+    let isSigningWarning: Bool
 }
 
 nonisolated struct CompletionWebhookPayload: Codable, Equatable, Sendable {
@@ -1176,6 +1366,7 @@ final class TDMRestoreDraftState {
     var perDiskModelIDs: [String: String] = [:]
     var perDiskOverrideImageIDs: [String: String] = [:]
     var perDiskSerialInputs: [String: String] = [:]
+    var perDiskIntakeScorecards: [String: HardwareIntakeScorecard] = [:]
     var manuallyEditedModelDiskIDs: Set<String> = []
     var knownAutoHandledDiskIDs: Set<String> = []
     var serialInput: String = ""
