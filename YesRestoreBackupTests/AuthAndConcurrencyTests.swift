@@ -1466,3 +1466,319 @@ struct V31NoDFUCacheAndBenchTests {
         }
     }
 }
+
+// MARK: - v3.1.1 Adaptive Cache, Panic Log Eraser & Granular RBAC Permissions Tests
+
+@Suite("v3.1.1 Adaptive Cache, Panic Log Eraser & Granular RBAC Permissions")
+struct V311AdaptiveCachePanicAndGranularRBACTests {
+
+    @Test
+    func zeroPromptAssetCacheDeactivatesBeforeAssetCacheUserDefaultsWrites() {
+        let script = ZeroPromptAuthService.runnerScriptContent()
+
+        // Must define ac_defaults running as _assetcache user via /usr/bin/defaults
+        #expect(script.contains("ac_defaults()"))
+        #expect(script.contains("-u _assetcache /usr/bin/defaults"))
+        #expect(script.contains("chown _assetcache:_assetcache"))
+
+        // Locate the --asset-cache handler block (up to --supports-resign) and verify deactivate happens BEFORE ac_defaults writes
+        let assetCacheRange = script.range(of: "--asset-cache)")
+        let nextBranchRange = script.range(of: "--supports-resign)")
+        #expect(assetCacheRange != nil)
+        #expect(nextBranchRange != nil)
+        if let start = assetCacheRange?.lowerBound, let end = nextBranchRange?.lowerBound, start < end {
+            let block = String(script[start..<end])
+            let deactivateRange = block.range(of: "AssetCacheManagerUtil deactivate")
+            let writeRange = block.range(of: "ac_defaults write")
+            let activateRange = block.range(of: "AssetCacheManagerUtil activate")
+            #expect(deactivateRange != nil)
+            #expect(writeRange != nil)
+            #expect(activateRange != nil)
+            if let d = deactivateRange?.lowerBound,
+               let w = writeRange?.lowerBound,
+               let a = activateRange?.lowerBound {
+                #expect(d < w, "AssetCacheManagerUtil deactivate must run before defaults writes to prevent cfprefsd overwrite")
+                #expect(w < a, "defaults writes must complete before AssetCacheManagerUtil activate")
+            }
+            #expect(!block.contains("osascript"), "--asset-cache must never invoke osascript")
+            #expect(!block.contains("PlistBuddy"), "--asset-cache must never invoke PlistBuddy")
+        }
+    }
+
+    @Test
+    func contentCacheAdaptiveModeResolvesAllThreeHostTopologies() {
+        let lanPrimary = HostIPv4InterfaceInfo(
+            interfaceName: "en0",
+            ipAddress: "192.168.1.50",
+            netmask: "255.255.255.0",
+            rangeStart: "192.168.1.1",
+            rangeEnd: "192.168.1.254",
+            isRFC1918Private: true,
+            isCGNAT: false,
+            isThunderboltBridge: false,
+            isVPNTunnel: false,
+            isPrimaryRoute: true,
+            hasActiveLink: true
+        )
+        let publicPrimary = HostIPv4InterfaceInfo(
+            interfaceName: "en0",
+            ipAddress: "198.51.100.42",
+            netmask: "255.255.255.0",
+            rangeStart: "198.51.100.1",
+            rangeEnd: "198.51.100.254",
+            isRFC1918Private: false,
+            isCGNAT: false,
+            isThunderboltBridge: false,
+            isVPNTunnel: false,
+            isPrimaryRoute: true,
+            hasActiveLink: true
+        )
+        let idleBridge100 = HostIPv4InterfaceInfo(
+            interfaceName: "bridge100",
+            ipAddress: "192.168.2.1",
+            netmask: "255.255.255.0",
+            rangeStart: "192.168.2.1",
+            rangeEnd: "192.168.2.254",
+            isRFC1918Private: true,
+            isCGNAT: false,
+            isThunderboltBridge: true,
+            isVPNTunnel: false,
+            isPrimaryRoute: false,
+            hasActiveLink: false
+        )
+        let activeBridge0 = HostIPv4InterfaceInfo(
+            interfaceName: "bridge0",
+            ipAddress: "192.168.3.1",
+            netmask: "255.255.255.0",
+            rangeStart: "192.168.3.1",
+            rangeEnd: "192.168.3.254",
+            isRFC1918Private: true,
+            isCGNAT: false,
+            isThunderboltBridge: true,
+            isVPNTunnel: false,
+            isPrimaryRoute: false,
+            hasActiveLink: true
+        )
+
+        // 1. Standard RFC 1918 host -> .autoDefaultHost
+        let normalPreflight = ContentCacheNetworkPreflight(
+            interfaces: [lanPrimary],
+            primaryInterface: lanPrimary,
+            nonRFC1918Interfaces: [],
+            rfc1918BridgeInterfaces: [],
+            rfc1918LANInterfaces: [lanPrimary],
+            activeVPNInterfaces: []
+        )
+        #expect(normalPreflight.adaptiveMode == .autoDefaultHost(primaryInterface: "en0", ipAddress: "192.168.1.50"))
+
+        // 2. Non-RFC 1918 primary + idle bridge100 + active bridge0 -> prefers active-carrier bridge0!
+        let mixedPreflight = ContentCacheNetworkPreflight(
+            interfaces: [publicPrimary, idleBridge100, activeBridge0],
+            primaryInterface: publicPrimary,
+            nonRFC1918Interfaces: [publicPrimary],
+            rfc1918BridgeInterfaces: [idleBridge100, activeBridge0],
+            rfc1918LANInterfaces: [],
+            activeVPNInterfaces: []
+        )
+        #expect(mixedPreflight.activeRFC1918BindCandidate?.interfaceName == "bridge0")
+        #expect(mixedPreflight.adaptiveMode == .autoBindActiveRFC1918(interfaceName: "bridge0", ipAddress: "192.168.3.1", isBridge: true))
+
+        // 3. Non-RFC 1918 primary + only idle bridge100 -> .needsActiveRFC1918Interface
+        let idleOnlyPreflight = ContentCacheNetworkPreflight(
+            interfaces: [publicPrimary, idleBridge100],
+            primaryInterface: publicPrimary,
+            nonRFC1918Interfaces: [publicPrimary],
+            rfc1918BridgeInterfaces: [idleBridge100],
+            rfc1918LANInterfaces: [],
+            activeVPNInterfaces: []
+        )
+        #expect(idleOnlyPreflight.activeRFC1918BindCandidate == nil)
+        #expect(idleOnlyPreflight.adaptiveMode == .needsActiveRFC1918Interface(badInterface: "en0", badIP: "198.51.100.42"))
+    }
+
+    @Test
+    func panicLogScanAndOOBEInspectionParsersHandleAllFormats() throws {
+        // 1. TDM panic scan with macOS + T2 BridgeOS + staged panics
+        let scanLines = [
+            "PANIC_SCAN_VOLUME=Macintosh HD - Data",
+            "PANIC_SCAN_LOCKED=0",
+            "PANIC_SCAN_COUNT=5",
+            "PANIC_SCAN_BRIDGE=2",
+            "PANIC_SCAN_STAGED=1",
+            "PANIC_SCAN_FILE=Library/Logs/DiagnosticReports/Kernel_2026-12-25.panic",
+            "PANIC_SCAN_FILE=Library/Logs/DiagnosticReports/ProxiedDevice-Bridge/panic-full-2026.ips",
+            "PANIC_SCAN_FILE=private/var/db/PanicReporter/staged.panic"
+        ]
+        let parsed = AppController.parsePanicScanOutput(diskID: "disk4", lines: scanLines, exitCode: 0)
+        #expect(parsed.diskID == "disk4")
+        #expect(parsed.volumeName == "Macintosh HD - Data")
+        #expect(parsed.fileVaultLocked == false)
+        #expect(parsed.totalCount == 5)
+        #expect(parsed.bridgeCount == 2)
+        #expect(parsed.stagedCount == 1)
+        #expect(parsed.files.count == 3)
+        #expect(parsed.errorMessage == nil)
+
+        // 2. FileVault-locked TDM disk
+        let lockedLines = [
+            "PANIC_SCAN_VOLUME=Macintosh HD - Data",
+            "PANIC_SCAN_LOCKED=1",
+            "PANIC_SCAN_COUNT=0"
+        ]
+        let locked = AppController.parsePanicScanOutput(diskID: "disk5", lines: lockedLines, exitCode: 0)
+        #expect(locked.fileVaultLocked == true)
+        #expect(locked.totalCount == 0)
+
+        // 3. OOBE SSH inspection with PANIC_LOGS > 0 vs 0
+        let dirtyOOBE = try #require(AppleSiliconController.parseOOBEInspectionSnapshot(
+            hostAddress: "192.168.50.10",
+            lines: [
+                "OS_VERSION: 15.4",
+                "OS_BUILD: 24E248",
+                "USERS: benchadmin",
+                "HOME_FOLDERS: benchadmin",
+                "ACTIVATION_LOCK: Disabled",
+                "MDM_ENROLLED: No",
+                "FILEVAULT: Off",
+                "PANIC_LOGS: 4"
+            ]
+        ))
+        #expect(dirtyOOBE.panicLogCount == 4)
+        #expect(dirtyOOBE.isCleanForHandoff == false)
+
+        let cleanOOBE = try #require(AppleSiliconController.parseOOBEInspectionSnapshot(
+            hostAddress: "192.168.50.10",
+            lines: [
+                "OS_VERSION: 15.4",
+                "OS_BUILD: 24E248",
+                "USERS: ",
+                "HOME_FOLDERS: ",
+                "ACTIVATION_LOCK: Disabled",
+                "MDM_ENROLLED: No",
+                "FILEVAULT: Off",
+                "PANIC_LOGS: 0"
+            ]
+        ))
+        #expect(cleanOOBE.panicLogCount == 0)
+        #expect(cleanOOBE.isCleanForHandoff == true)
+    }
+
+    @Test
+    @MainActor
+    func granularUserPermissionsDefaultDenyPanicEraserPersistAcrossReloadAndRosterSync() throws {
+        let dirA = FileManager.default.temporaryDirectory.appendingPathComponent("yesrb-perm-a-\(UUID().uuidString)", isDirectory: true)
+        let dirB = FileManager.default.temporaryDirectory.appendingPathComponent("yesrb-perm-b-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+        }
+
+        let secretA = Data("GranularPermA-HMAC-Secret-311001".utf8)
+        let secretB = Data("GranularPermB-HMAC-Secret-311002".utf8)
+        let storeURLA = dirA.appendingPathComponent("users.json")
+
+        let authA = AppAuthController(storageURL: storeURLA, hmacKeyProvider: { secretA })
+        _ = try authA.login(
+            username: AppAuthController.defaultSeedAdminUsername,
+            password: AppAuthController.defaultSeedAdminPassword
+        )
+        try authA.completeForcedPasswordChange(
+            newPassword: "AdminStrong!311",
+            confirmPassword: "AdminStrong!311"
+        )
+
+        // Admin always has Panic Eraser + User Management
+        #expect(authA.canErasePanicLogs == true)
+        #expect(authA.canManageUsers == true)
+        #expect(authA.canAccess(.userManagement) == true)
+
+        // Create a default Standard User -> MUST NOT have .erasePanicLogs or .auditHistory
+        try authA.createUser(
+            username: "std_default",
+            displayName: "Default Tech",
+            password: "UserPass!311",
+            confirmPassword: "UserPass!311",
+            role: .standard,
+            mustChangePassword: false
+        )
+        let stdUser = try #require(authA.users.first(where: { $0.username == "std_default" }))
+        #expect(stdUser.customPermissions == nil)
+        #expect(stdUser.hasPermission(.erasePanicLogs) == false)
+        #expect(stdUser.hasPermission(.auditHistory) == false)
+        #expect(stdUser.hasPermission(.tdmRestore) == true)
+        #expect(stdUser.canAccess(.userManagement) == false)
+
+        // Log in as default Standard User and verify AppAuthController capability properties
+        authA.logout()
+        _ = try authA.login(username: "std_default", password: "UserPass!311")
+        #expect(authA.canErasePanicLogs == false)
+        #expect(authA.hasPermission(.erasePanicLogs) == false)
+        #expect(authA.canAccess(.auditHistory) == false)
+        #expect(authA.canAccess(.userManagement) == false)
+        #expect(authA.canAccess(.tdmRestore) == true)
+
+        // Admin grants .erasePanicLogs + .auditHistory to std_default
+        authA.logout()
+        _ = try authA.login(username: AppAuthController.defaultSeedAdminUsername, password: "AdminStrong!311")
+        let grantedSet = AppFunctionPermission.standardDefaults.union([.erasePanicLogs, .auditHistory])
+        try authA.updateUserPermissions(userID: stdUser.id, permissions: grantedSet)
+
+        // Reload store from disk to verify deterministic sorted HMAC-SHA256 verification succeeds!
+        let reloaded = AppAuthController(storageURL: storeURLA, hmacKeyProvider: { secretA })
+        #expect(reloaded.storeTamperWarning == nil)
+        _ = try reloaded.login(username: "std_default", password: "UserPass!311")
+        #expect(reloaded.canErasePanicLogs == true)
+        #expect(reloaded.canAccess(.auditHistory) == true)
+        #expect(reloaded.canAccess(.userManagement) == false, "User Management must remain strictly Admin-only")
+
+        // Export & import encrypted .yesusers roster -> preserves customPermissions!
+        reloaded.logout()
+        _ = try reloaded.login(username: AppAuthController.defaultSeedAdminUsername, password: "AdminStrong!311")
+        let rosterData = try reloaded.exportEncryptedRoster(passphrase: "RosterPass!311")
+
+        let authB = AppAuthController(storageURL: dirB.appendingPathComponent("users.json"), hmacKeyProvider: { secretB })
+        _ = try authB.login(
+            username: AppAuthController.defaultSeedAdminUsername,
+            password: AppAuthController.defaultSeedAdminPassword
+        )
+        try authB.completeForcedPasswordChange(
+            newPassword: "AdminBenchB!311",
+            confirmPassword: "AdminBenchB!311"
+        )
+        _ = try authB.importEncryptedRoster(from: rosterData, passphrase: "RosterPass!311", replaceExisting: false)
+        authB.logout()
+        _ = try authB.login(username: "std_default", password: "UserPass!311")
+        #expect(authB.canErasePanicLogs == true)
+        #expect(authB.canAccess(.auditHistory) == true)
+
+        // Reset to Standard Defaults (nil) revokes .erasePanicLogs again
+        authB.logout()
+        _ = try authB.login(username: AppAuthController.defaultSeedAdminUsername, password: "AdminBenchB!311")
+        let importedStd = try #require(authB.users.first(where: { $0.username == "std_default" }))
+        try authB.updateUserPermissions(userID: importedStd.id, permissions: nil)
+        authB.logout()
+        _ = try authB.login(username: "std_default", password: "UserPass!311")
+        #expect(authB.canErasePanicLogs == false)
+        #expect(authB.canAccess(.auditHistory) == false)
+    }
+
+    @Test
+    @MainActor
+    func controllerDefenseInDepthBlocksStandardUserPanicEraserUnlessGranted() async {
+        let app = AppController()
+        // Wire an explicit Standard User without .erasePanicLogs
+        app.appleSilicon.permissionProvider = { perm in
+            AppFunctionPermission.standardDefaults.contains(perm)
+        }
+        #expect(app.appleSilicon.hasPermission(.erasePanicLogs) == false)
+
+        await app.appleSilicon.eraseOOBEPanicLogs(
+            host: "192.168.50.10",
+            adminUser: "bench",
+            drivePath: "/tmp"
+        )
+        #expect(app.appleSilicon.statusMessage?.contains("Permission required") == true)
+        #expect(app.appleSilicon.isErasingOOBEPanics == false)
+    }
+}
+

@@ -20,9 +20,46 @@ nonisolated enum AppAuthCrypto {
     static let currentStoreSchemaVersion = 2
     static let currentRosterSchemaVersion = 2
 
+    /// Canonical representation of `AppUserAccount` used exclusively for HMAC-SHA256 signing.
+    /// Serializes `customPermissions` as a deterministically sorted `[String]` so Swift's
+    /// per-process randomized `Set` iteration order never causes false tamper failures across
+    /// app relaunches, while omitting `customPermissions` when `nil` to remain byte-for-byte
+    /// compatible with legacy user store signatures.
+    private struct CanonicalSignedUserAccount: Codable {
+        let id: UUID
+        let username: String
+        let displayName: String
+        let role: AppUserRole
+        let isActive: Bool
+        let mustChangePassword: Bool
+        let passwordSaltBase64: String
+        let passwordHashBase64: String
+        let iterations: Int
+        let createdAt: Date
+        let lastLoginAt: Date?
+        let customPermissions: [String]?
+
+        init(_ user: AppUserAccount) {
+            self.id = user.id
+            self.username = user.username
+            self.displayName = user.displayName
+            self.role = user.role
+            self.isActive = user.isActive
+            self.mustChangePassword = user.mustChangePassword
+            self.passwordSaltBase64 = user.passwordSaltBase64
+            self.passwordHashBase64 = user.passwordHashBase64
+            self.iterations = user.iterations
+            self.createdAt = user.createdAt
+            self.lastLoginAt = user.lastLoginAt
+            self.customPermissions = user.customPermissions.map { perms in
+                perms.map(\.rawValue).sorted()
+            }
+        }
+    }
+
     private struct SignedStorePayloadV2: Codable {
         let schemaVersion: Int
-        let users: [AppUserAccount]
+        let users: [CanonicalSignedUserAccount]
         let failedLoginAttempts: Int?
         let lockoutUntil: Date?
         let inactivityLockMinutes: Int?
@@ -118,7 +155,8 @@ nonisolated enum AppAuthCrypto {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        let payload = try encoder.encode(users)
+        let canonicalUsers = users.map(CanonicalSignedUserAccount.init)
+        let payload = try encoder.encode(canonicalUsers)
         let key = SymmetricKey(data: secret)
         let mac = HMAC<SHA256>.authenticationCode(for: payload, using: key)
         return mac.map { String(format: "%02x", $0) }.joined()
@@ -137,7 +175,7 @@ nonisolated enum AppAuthCrypto {
         }
         let signedPayload = SignedStorePayloadV2(
             schemaVersion: schemaVersion,
-            users: users,
+            users: users.map(CanonicalSignedUserAccount.init),
             failedLoginAttempts: failedLoginAttempts,
             lockoutUntil: lockoutUntil,
             inactivityLockMinutes: inactivityLockMinutes
@@ -479,13 +517,42 @@ final class AppAuthController {
 
     // MARK: - Section & Capability Authorization
 
+    func hasPermission(_ permission: AppFunctionPermission) -> Bool {
+        currentUser?.hasPermission(permission) ?? false
+    }
+
     func canAccess(_ section: AppSection) -> Bool {
-        guard let role = currentUser?.role else { return false }
-        return role.allowedSections.contains(section)
+        currentUser?.canAccess(section) ?? false
+    }
+
+    var allowedSections: [AppSection] {
+        currentUser?.allowedSections ?? []
     }
 
     var visibleSections: [AppSection] {
-        currentUser?.role.allowedSections ?? []
+        allowedSections
+    }
+
+    var canErasePanicLogs: Bool { hasPermission(.erasePanicLogs) }
+    var canRunRestore: Bool { hasPermission(.runRestore) }
+    var canRunClearData: Bool { hasPermission(.clearDataSysprep) }
+    var canUseInternetRecoveryRescue: Bool { hasPermission(.internetRecoveryRescue) }
+    var canUseAppleSiliconVDM: Bool { hasPermission(.appleSiliconVDM) }
+    var canReprintShiftQC: Bool { hasPermission(.shiftQRReprint) }
+    var canManageBackupAndLibrary: Bool { hasPermission(.backupAndImageLibrary) }
+    var canDeployAndSync: Bool { hasPermission(.deploySyncAndMasterDrive) }
+    var canControlHostContentCache: Bool { hasPermission(.hostContentCacheControl) }
+    var canConfigureSettings: Bool { hasPermission(.settingsAndBenchConfig) }
+    var canManagePermissionsAndUpdates: Bool { hasPermission(.permissionsAndUpdates) }
+    var canViewConsole: Bool { hasPermission(.liveConsole) }
+    var canManageUsers: Bool { isAdmin }
+
+    private static func normalizeCustomPermissions(
+        _ permissions: Set<AppFunctionPermission>?,
+        for role: AppUserRole
+    ) -> Set<AppFunctionPermission>? {
+        guard role != .admin, let permissions else { return nil }
+        return permissions == role.defaultPermissions ? nil : permissions
     }
 
     // MARK: - Authentication Lifecycle
@@ -616,7 +683,8 @@ final class AppAuthController {
         password: String,
         confirmPassword: String,
         role: AppUserRole,
-        mustChangePassword: Bool = false
+        mustChangePassword: Bool = false,
+        customPermissions: Set<AppFunctionPermission>? = nil
     ) throws -> AppUserAccount {
         guard isAdmin else { throw AppAuthError.unauthorized }
         let validUsername = try AppAuthCrypto.validateUsername(username)
@@ -628,6 +696,7 @@ final class AppAuthController {
             throw AppAuthError.passwordMismatch
         }
 
+        let normalizedCustomPermissions = Self.normalizeCustomPermissions(customPermissions, for: role)
         let (saltB64, hashB64) = try hashPassword(password)
         let account = AppUserAccount(
             id: UUID(),
@@ -640,7 +709,8 @@ final class AppAuthController {
             passwordHashBase64: hashB64,
             iterations: AppAuthCrypto.defaultIterations,
             createdAt: Date(),
-            lastLoginAt: nil
+            lastLoginAt: nil,
+            customPermissions: normalizedCustomPermissions
         )
         users.append(account)
         try saveUsers()
@@ -656,6 +726,21 @@ final class AppAuthController {
             throw AppAuthError.cannotModifyLastAdmin
         }
         users[idx].role = newRole
+        if newRole == .admin {
+            users[idx].customPermissions = nil
+        }
+        try saveUsers()
+        if currentUser?.id == userID {
+            currentUser = users[idx]
+        }
+    }
+
+    func updateUserPermissions(userID: UUID, permissions: Set<AppFunctionPermission>?) throws {
+        guard isAdmin else { throw AppAuthError.unauthorized }
+        guard let idx = users.firstIndex(where: { $0.id == userID }) else {
+            throw AppAuthError.userNotFound
+        }
+        users[idx].customPermissions = Self.normalizeCustomPermissions(permissions, for: users[idx].role)
         try saveUsers()
         if currentUser?.id == userID {
             currentUser = users[idx]
@@ -785,7 +870,9 @@ final class AppAuthController {
                     continue
                 }
                 seen.insert(key)
-                nextUsers.append(acct)
+                var normalizedAcct = acct
+                normalizedAcct.customPermissions = Self.normalizeCustomPermissions(acct.customPermissions, for: acct.role)
+                nextUsers.append(normalizedAcct)
                 importedCount += 1
             }
             if let cur = currentUser, !seen.contains(cur.normalizedUsername) {
@@ -799,15 +886,17 @@ final class AppAuthController {
                     skippedCount += 1
                     continue
                 }
+                var normalizedAcct = acct
+                normalizedAcct.customPermissions = Self.normalizeCustomPermissions(acct.customPermissions, for: acct.role)
                 if let existingIdx = users.firstIndex(where: { $0.normalizedUsername == key }) {
                     if users[existingIdx].id == currentUser?.id {
                         skippedCount += 1
                         continue
                     }
-                    users[existingIdx] = acct
+                    users[existingIdx] = normalizedAcct
                     updatedCount += 1
                 } else {
-                    users.append(acct)
+                    users.append(normalizedAcct)
                     importedCount += 1
                 }
             }
@@ -852,6 +941,7 @@ final class AppAuthController {
             users[adminIdx].iterations = AppAuthCrypto.defaultIterations
             users[adminIdx].isActive = true
             users[adminIdx].mustChangePassword = false
+            users[adminIdx].customPermissions = nil
         } else {
             users.append(AppUserAccount(
                 id: UUID(),

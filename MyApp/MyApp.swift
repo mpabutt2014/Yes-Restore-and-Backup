@@ -138,18 +138,26 @@ struct YesRestoreBackupApp: App {
             let total = controller.hasAnyActiveOperation ? max(1, controller.totalRunningOperationsCount) : 0
             return (total, progresses)
         } else {
-            let visibleJobs = controller.runningJobs.filter { $0.category == .tdmRestore || $0.ownerRole == .standard }
+            let visibleJobs = controller.runningJobs.filter { job in
+                if controller.auth.canManageBackupAndLibrary {
+                    return true
+                }
+                return (job.category == .tdmRestore && controller.auth.canAccess(.tdmRestore))
+                    || job.ownerRole == .standard
+            }
             let t2Jobs = controller.auth.canAccess(.intelT2DFU) ? controller.intelT2DFU.runningJobs : []
             let mJobs = controller.auth.canAccess(.appleSilicon) ? controller.appleSilicon.runningJobs : []
             let showOOBE = controller.appleSilicon.isRunningOOBE && controller.auth.canAccess(.appleSilicon)
-            let showRescue = controller.internetRecoveryRescue.isActive && controller.auth.canAccess(.tdmRestore)
+            let showRescue = controller.internetRecoveryRescue.isActive && controller.auth.canUseInternetRecoveryRescue
             let showMIPSW = controller.appleSilicon.isDownloadingIPSW && controller.auth.canAccess(.appleSilicon)
             let showT2IPSW = controller.intelT2DFU.isDownloadingFirmware && controller.auth.canAccess(.intelT2DFU)
+            let showSync = controller.isSyncingImages && controller.auth.canDeployAndSync
 
             var progresses = visibleJobs.map(\.progress) + t2Jobs.map(\.progress) + mJobs.map(\.progress)
             if showOOBE { progresses.append(controller.appleSilicon.oobeProgress) }
             if showMIPSW { progresses.append(controller.appleSilicon.ipswDownloadProgress) }
             if showT2IPSW { progresses.append(controller.intelT2DFU.firmwareDownloadProgress) }
+            if showSync, let syncProg = controller.syncProgress { progresses.append(syncProg.fraction) }
 
             let total = visibleJobs.count
                 + t2Jobs.count
@@ -158,6 +166,7 @@ struct YesRestoreBackupApp: App {
                 + (showRescue ? 1 : 0)
                 + (showMIPSW ? 1 : 0)
                 + (showT2IPSW ? 1 : 0)
+                + (showSync ? 1 : 0)
             return (total, progresses)
         }
     }
@@ -218,26 +227,39 @@ struct YesRestoreBackupApp: App {
                     .keyboardShortcut("4", modifiers: .command)
                     .disabled(!controller.auth.isAuthenticated || !controller.auth.canAccess(.appleSilicon))
 
-                if controller.auth.isAuthenticated && !controller.auth.isAdmin {
+                if controller.auth.isAuthenticated && !controller.auth.canAccess(.backupAndImages) && controller.auth.canAccess(.restoreImages) {
                     Button("Restore Images") { navigate(.restoreImages) }
                         .keyboardShortcut("5", modifiers: .command)
                         .disabled(!controller.auth.canAccess(.restoreImages))
                 }
 
-                if controller.auth.isAuthenticated && controller.auth.isAdmin {
+                if controller.auth.isAuthenticated && (
+                    controller.auth.canAccess(.backupAndImages)
+                    || controller.auth.canAccess(.modelRules)
+                    || controller.auth.canAccess(.auditHistory)
+                    || controller.auth.canAccess(.userManagement)
+                ) {
                     Divider()
-                    Button("Backup & Images") { navigate(.backupAndImages) }
-                        .keyboardShortcut("5", modifiers: .command)
-                        .disabled(!controller.auth.canAccess(.backupAndImages))
-                    Button("Model Rules") { navigate(.modelRules) }
-                        .keyboardShortcut("6", modifiers: .command)
-                        .disabled(!controller.auth.canAccess(.modelRules))
-                    Button("Audit History") { navigate(.auditHistory) }
-                        .keyboardShortcut("7", modifiers: .command)
-                        .disabled(!controller.auth.canAccess(.auditHistory))
-                    Button("User Management") { navigate(.userManagement) }
-                        .keyboardShortcut("8", modifiers: .command)
-                        .disabled(!controller.auth.canAccess(.userManagement))
+                    if controller.auth.canAccess(.backupAndImages) {
+                        Button("Backup & Images") { navigate(.backupAndImages) }
+                            .keyboardShortcut("5", modifiers: .command)
+                            .disabled(!controller.auth.canAccess(.backupAndImages))
+                    }
+                    if controller.auth.canAccess(.modelRules) {
+                        Button("Model Rules") { navigate(.modelRules) }
+                            .keyboardShortcut("6", modifiers: .command)
+                            .disabled(!controller.auth.canAccess(.modelRules))
+                    }
+                    if controller.auth.canAccess(.auditHistory) {
+                        Button("Audit History") { navigate(.auditHistory) }
+                            .keyboardShortcut("7", modifiers: .command)
+                            .disabled(!controller.auth.canAccess(.auditHistory))
+                    }
+                    if controller.auth.canAccess(.userManagement) {
+                        Button("User Management") { navigate(.userManagement) }
+                            .keyboardShortcut("8", modifiers: .command)
+                            .disabled(!controller.auth.canAccess(.userManagement))
+                    }
                 }
 
                 Divider()
@@ -254,7 +276,7 @@ struct YesRestoreBackupApp: App {
                 Divider()
 
                 Button("Internet Recovery Rescue…") {
-                    guard controller.auth.isAuthenticated, controller.auth.canAccess(.tdmRestore) else { return }
+                    guard controller.auth.isAuthenticated, controller.auth.canUseInternetRecoveryRescue else { return }
                     openWindow(id: "main")
                     NSApp.activate(ignoringOtherApps: true)
                     controller.internetRecoveryRescue.openWizard(
@@ -263,7 +285,7 @@ struct YesRestoreBackupApp: App {
                     )
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
-                .disabled(!controller.auth.isAuthenticated || !controller.auth.canAccess(.tdmRestore))
+                .disabled(!controller.auth.isAuthenticated || !controller.auth.canUseInternetRecoveryRescue)
 
                 Button("Refresh Disks & Devices") {
                     guard controller.auth.isAuthenticated else { return }
@@ -295,7 +317,7 @@ struct YesRestoreBackupApp: App {
                     return totalCount > 1 ? "\(totalCount)× \(avgPct)%" : "\(avgPct)%"
                 }()
                 Label(labelText, systemImage: "externaldrive.badge.timemachine")
-            } else if controller.auth.isAdmin && controller.availableUpdateRelease != nil {
+            } else if controller.auth.canAccess(.updates) && controller.availableUpdateRelease != nil {
                 Label("Update", systemImage: "arrow.down.app.fill")
             } else {
                 Label(AppMetadata.appName, systemImage: "externaldrive.connected.to.line.below")

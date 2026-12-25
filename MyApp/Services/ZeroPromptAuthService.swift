@@ -92,6 +92,10 @@ nonisolated enum ZeroPromptAuthService {
             /bin/chmod 644 "$plist" 2>/dev/null || true
         }
 
+        ac_defaults() {
+            /usr/bin/sudo -u _assetcache /usr/bin/defaults "$@"
+        }
+
         validate_bundled_resource() {
             local p="$1"
             local expected_name="$2"
@@ -410,12 +414,15 @@ nonisolated enum ZeroPromptAuthService {
                         exec /usr/bin/AssetCacheManagerUtil "$ACTION"
                         ;;
                     enable-tb-bridge)
-                        /usr/bin/defaults write "$AC_PLIST" AllowSharedCaching -bool true
-                        /usr/bin/defaults write "$AC_PLIST" LocalSubnetsOnly -bool false
-                        /usr/bin/defaults write "$AC_PLIST" PeerLocalSubnetsOnly -bool false
+                        (/usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true)
+                        /bin/sleep 1
+                        ac_defaults write "$AC_PLIST" AllowSharedCaching -bool true
+                        ac_defaults write "$AC_PLIST" AllowTetheredCaching -bool true
+                        ac_defaults write "$AC_PLIST" LocalSubnetsOnly -bool false
+                        ac_defaults write "$AC_PLIST" PeerLocalSubnetsOnly -bool false
                         fix_assetcache_plist_perms "$AC_PLIST"
                         /usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true
-                        exit 0
+                        exec /usr/bin/AssetCacheManagerUtil activate
                         ;;
                     bind-interface)
                         IFACE="${1:-}"
@@ -425,22 +432,23 @@ nonisolated enum ZeroPromptAuthService {
                             echo "ERROR: Invalid interface name: $IFACE" >&2
                             exit 126
                         fi
-                        /usr/bin/defaults write "$AC_PLIST" Interface -string "$IFACE"
-                        /usr/bin/defaults write "$AC_PLIST" AllowSharedCaching -bool true
-                        /usr/bin/defaults write "$AC_PLIST" LocalSubnetsOnly -bool false
-                        /usr/bin/defaults write "$AC_PLIST" PeerLocalSubnetsOnly -bool false
-                        /usr/bin/defaults delete "$AC_PLIST" PublicRanges 2>/dev/null || true
+                        (/usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true)
+                        /bin/sleep 1
+                        ac_defaults write "$AC_PLIST" Interface -string "$IFACE"
+                        ac_defaults write "$AC_PLIST" AllowSharedCaching -bool true
+                        ac_defaults write "$AC_PLIST" AllowTetheredCaching -bool true
+                        ac_defaults write "$AC_PLIST" LocalSubnetsOnly -bool false
+                        ac_defaults write "$AC_PLIST" PeerLocalSubnetsOnly -bool false
+                        ac_defaults delete "$AC_PLIST" PublicRanges 2>/dev/null || true
                         if [[ -n "$RANGE_FIRST" && -n "$RANGE_LAST" && "$RANGE_FIRST" =~ ^[0-9.]+$ && "$RANGE_LAST" =~ ^[0-9.]+$ ]]; then
-                            /usr/bin/defaults write "$AC_PLIST" ListenRangesOnly -bool true
-                            /usr/bin/defaults write "$AC_PLIST" ListenRanges -array \
+                            ac_defaults write "$AC_PLIST" ListenRangesOnly -bool true
+                            ac_defaults write "$AC_PLIST" ListenRanges -array \
                                 "<dict><key>type</key><string>IPv4</string><key>first</key><string>${RANGE_FIRST}</string><key>last</key><string>${RANGE_LAST}</string></dict>"
                         else
-                            /usr/bin/defaults delete "$AC_PLIST" ListenRangesOnly 2>/dev/null || true
-                            /usr/bin/defaults delete "$AC_PLIST" ListenRanges 2>/dev/null || true
+                            ac_defaults delete "$AC_PLIST" ListenRangesOnly 2>/dev/null || true
+                            ac_defaults delete "$AC_PLIST" ListenRanges 2>/dev/null || true
                         fi
                         fix_assetcache_plist_perms "$AC_PLIST"
-                        /usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true
-                        /bin/sleep 1
                         /usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true
                         exec /usr/bin/AssetCacheManagerUtil activate
                         ;;
@@ -453,7 +461,7 @@ nonisolated enum ZeroPromptAuthService {
                             echo "ERROR: Invalid interface name: $IFACE" >&2
                             exit 126
                         fi
-                        if [[ -z "$CSV_RANGES" || ! "$CSV_RANGES" =~ $RE_BENCH_RANGES ]]; then
+                        if [[ -z "$CSV_RANGES" || ( "$CSV_RANGES" != "auto" && ! "$CSV_RANGES" =~ $RE_BENCH_RANGES ) ]]; then
                             echo "ERROR: Invalid listen ranges: $CSV_RANGES" >&2
                             exit 126
                         fi
@@ -461,52 +469,69 @@ nonisolated enum ZeroPromptAuthService {
                             echo "ERROR: Invalid reserved bytes: $RESERVED" >&2
                             exit 126
                         fi
-                        RANGE_ENTRIES=("${(@s:,:)CSV_RANGES}")
                         RANGE_DICTS=()
-                        for R_ENTRY in "${RANGE_ENTRIES[@]}"; do
-                            R_FIRST="${R_ENTRY%%-*}"
-                            R_LAST="${R_ENTRY#*-}"
-                            if [[ -z "$R_FIRST" || -z "$R_LAST" || ! "$R_FIRST" =~ ^[0-9.]+$ || ! "$R_LAST" =~ ^[0-9.]+$ ]]; then
-                                echo "ERROR: Invalid IPv4 range entry: $R_ENTRY" >&2
-                                exit 126
-                            fi
-                            RANGE_DICTS+=("<dict><key>type</key><string>IPv4</string><key>first</key><string>${R_FIRST}</string><key>last</key><string>${R_LAST}</string></dict>")
-                        done
-                        /usr/bin/defaults write "$AC_PLIST" AllowSharedCaching -bool true
-                        /usr/bin/defaults write "$AC_PLIST" LocalSubnetsOnly -bool false
-                        /usr/bin/defaults write "$AC_PLIST" PeerLocalSubnetsOnly -bool false
-                        /usr/bin/defaults write "$AC_PLIST" ListenRangesOnly -bool true
-                        /usr/bin/defaults delete "$AC_PLIST" PublicRanges 2>/dev/null || true
-                        /usr/bin/defaults write "$AC_PLIST" ListenRanges -array "${RANGE_DICTS[@]}"
+                        if [[ "$CSV_RANGES" != "auto" ]]; then
+                            RANGE_ENTRIES=("${(@s:,:)CSV_RANGES}")
+                            for R_ENTRY in "${RANGE_ENTRIES[@]}"; do
+                                R_FIRST="${R_ENTRY%%-*}"
+                                R_LAST="${R_ENTRY#*-}"
+                                if [[ -z "$R_FIRST" || -z "$R_LAST" || ! "$R_FIRST" =~ ^[0-9.]+$ || ! "$R_LAST" =~ ^[0-9.]+$ ]]; then
+                                    echo "ERROR: Invalid IPv4 range entry: $R_ENTRY" >&2
+                                    exit 126
+                                fi
+                                RANGE_DICTS+=("<dict><key>type</key><string>IPv4</string><key>first</key><string>${R_FIRST}</string><key>last</key><string>${R_LAST}</string></dict>")
+                            done
+                        fi
+                        (/usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true)
+                        /bin/sleep 1
+                        ac_defaults write "$AC_PLIST" AllowSharedCaching -bool true
+                        ac_defaults write "$AC_PLIST" AllowTetheredCaching -bool true
+                        ac_defaults write "$AC_PLIST" LocalSubnetsOnly -bool false
+                        ac_defaults write "$AC_PLIST" PeerLocalSubnetsOnly -bool false
+                        ac_defaults delete "$AC_PLIST" PublicRanges 2>/dev/null || true
                         if [[ "$IFACE" == "auto" ]]; then
-                            /usr/bin/defaults delete "$AC_PLIST" Interface 2>/dev/null || true
+                            ac_defaults delete "$AC_PLIST" Interface 2>/dev/null || true
                         else
-                            /usr/bin/defaults write "$AC_PLIST" Interface -string "$IFACE"
+                            ac_defaults write "$AC_PLIST" Interface -string "$IFACE"
+                        fi
+                        if [[ "$IFACE" == "auto" || "$CSV_RANGES" == "auto" ]]; then
+                            ac_defaults delete "$AC_PLIST" ListenRangesOnly 2>/dev/null || true
+                            ac_defaults delete "$AC_PLIST" ListenRanges 2>/dev/null || true
+                        else
+                            ac_defaults write "$AC_PLIST" ListenRangesOnly -bool true
+                            ac_defaults write "$AC_PLIST" ListenRanges -array "${RANGE_DICTS[@]}"
                         fi
                         if (( RESERVED > 0 )); then
-                            /usr/bin/defaults write "$AC_PLIST" ReservedVolumeSpace -int "$RESERVED"
+                            ac_defaults write "$AC_PLIST" ReservedVolumeSpace -int "$RESERVED"
                         fi
                         fix_assetcache_plist_perms "$AC_PLIST"
-                        /usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true
-                        /bin/sleep 1
                         /usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true
                         exec /usr/bin/AssetCacheManagerUtil activate
                         ;;
                     reset-datapath)
-                        /usr/bin/defaults write "$AC_PLIST" DataPath -string "/Library/Application Support/Apple/AssetCache/Data"
+                        DEFAULT_DATA="/Library/Application Support/Apple/AssetCache/Data"
+                        (/usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true)
+                        /bin/sleep 1
+                        ac_defaults delete "$AC_PLIST" DataPath 2>/dev/null || true
+                        /bin/mkdir -p "$DEFAULT_DATA"
+                        /usr/sbin/chown _assetcache:_assetcache "$DEFAULT_DATA" 2>/dev/null || true
+                        ac_defaults write "$AC_PLIST" ReservedVolumeSpace -int 60000000000
                         fix_assetcache_plist_perms "$AC_PLIST"
                         /usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true
                         exit 0
                         ;;
                     reset-config)
-                        /usr/bin/defaults delete "$AC_PLIST" Interface 2>/dev/null || true
-                        /usr/bin/defaults delete "$AC_PLIST" ListenRangesOnly 2>/dev/null || true
-                        /usr/bin/defaults delete "$AC_PLIST" ListenRanges 2>/dev/null || true
-                        /usr/bin/defaults delete "$AC_PLIST" PublicRanges 2>/dev/null || true
-                        /usr/bin/defaults write "$AC_PLIST" AllowSharedCaching -bool true
-                        /usr/bin/defaults write "$AC_PLIST" LocalSubnetsOnly -bool false
-                        /usr/bin/defaults write "$AC_PLIST" PeerLocalSubnetsOnly -bool false
-                        CUR_DATAPATH="$(/usr/bin/defaults read "$AC_PLIST" DataPath 2>/dev/null || echo "")"
+                        (/usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true)
+                        /bin/sleep 1
+                        ac_defaults delete "$AC_PLIST" Interface 2>/dev/null || true
+                        ac_defaults delete "$AC_PLIST" ListenRangesOnly 2>/dev/null || true
+                        ac_defaults delete "$AC_PLIST" ListenRanges 2>/dev/null || true
+                        ac_defaults delete "$AC_PLIST" PublicRanges 2>/dev/null || true
+                        ac_defaults write "$AC_PLIST" AllowSharedCaching -bool true
+                        ac_defaults write "$AC_PLIST" AllowTetheredCaching -bool true
+                        ac_defaults write "$AC_PLIST" LocalSubnetsOnly -bool false
+                        ac_defaults write "$AC_PLIST" PeerLocalSubnetsOnly -bool false
+                        CUR_DATAPATH="$(ac_defaults read "$AC_PLIST" DataPath 2>/dev/null || echo "")"
                         if [[ -n "$CUR_DATAPATH" ]]; then
                             CUR_DATAPATH_PARENT="$(/usr/bin/dirname "$CUR_DATAPATH")"
                             SHOULD_RESET_DATAPATH=0
@@ -523,12 +548,10 @@ nonisolated enum ZeroPromptAuthService {
                                 fi
                             fi
                             if [[ "$SHOULD_RESET_DATAPATH" -eq 1 ]]; then
-                                /usr/bin/defaults write "$AC_PLIST" DataPath -string "/Library/Application Support/Apple/AssetCache/Data"
+                                ac_defaults delete "$AC_PLIST" DataPath 2>/dev/null || true
                             fi
                         fi
                         fix_assetcache_plist_perms "$AC_PLIST"
-                        /usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true
-                        /bin/sleep 1
                         /usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true
                         exec /usr/bin/AssetCacheManagerUtil activate
                         ;;

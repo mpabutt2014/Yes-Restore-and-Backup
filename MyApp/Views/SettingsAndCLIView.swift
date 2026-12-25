@@ -253,7 +253,7 @@ struct SettingsAndCLIView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 generalConfigCard
-                if controller.auth.isAdmin {
+                if controller.auth.canConfigureSettings {
                     completionWebhookCard
                     benchPortLabelsCard
                 }

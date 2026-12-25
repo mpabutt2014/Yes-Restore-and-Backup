@@ -164,7 +164,7 @@ struct PermissionsView: View {
     }
 
     private func upgradeZeroPromptRunner() async {
-        guard controller.auth.isAdmin else { return }
+        guard controller.auth.canManagePermissionsAndUpdates else { return }
         guard !controller.isConfiguringZeroPrompt else { return }
         controller.isConfiguringZeroPrompt = true
         defer { controller.isConfiguringZeroPrompt = false }

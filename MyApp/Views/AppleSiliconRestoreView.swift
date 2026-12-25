@@ -39,6 +39,9 @@ struct AppleSiliconRestoreView: View {
     @State private var focusedBarcodeECID: String? = nil
     @State private var barcodePairBanner: String? = nil
     @State private var dismissedSafeToUnplugJobIDs: Set<UUID> = []
+    @State private var oobeSSHPassword: String = ""
+    @State private var oobeClearUnifiedLogs: Bool = false
+    @State private var showEraseOOBEPanicsConfirm: Bool = false
 
     private var selectedDevices: [AppleSiliconDevice] {
         mSeries.devices.filter { draft.selectedECIDs.contains($0.ecid) && !mSeries.runningDeviceECIDs.contains($0.ecid) }
@@ -135,6 +138,29 @@ struct AppleSiliconRestoreView: View {
             } message: {
                 let used = mSeries.contentCacheStatus?.formattedCacheUsed ?? "all cached OS packages"
                 Text("This permanently wipes \(used) from the Host Mac's shared Apple Content Cache. Target Macs reinstalling over Thunderbolt Bridge / LAN will need to download macOS fresh from Apple's servers.")
+            }
+            .alert("Erase Remote Kernel Panic Logs?", isPresented: $showEraseOOBEPanicsConfirm) {
+                Button("Cancel", role: .cancel) {}
+                Button(controller.dryRunMode ? "Dry-Run Panic Erase" : "Erase Panic Logs", role: .destructive) {
+                    let host = draft.remoteSSHHost
+                    let user = draft.remoteSSHUser
+                    let pass = oobeSSHPassword
+                    let clearUnified = oobeClearUnifiedLogs
+                    let dryRun = controller.dryRunMode
+                    Task {
+                        await mSeries.eraseOOBEPanicLogs(
+                            host: host,
+                            adminUser: user,
+                            password: pass,
+                            clearUnifiedLogs: clearUnified,
+                            dryRun: dryRun,
+                            drivePath: controller.activeDrivePath
+                        )
+                        await controller.refreshSavedJobLogs()
+                    }
+                }
+            } message: {
+                Text("Permanently remove macOS kernel panic logs, ResetCounter, ProxiedDevice-Bridge, PanicReporter staging files, and DumpPanic breadcrumbs on \(draft.remoteSSHHost)\(oobeClearUnifiedLogs ? " — plus clear Unified Logs" : "")?")
             }
     }
 
@@ -951,6 +977,8 @@ struct AppleSiliconRestoreView: View {
 
                     Spacer()
 
+                    let canVDM = canUseVDM && controller.auth.hasPermission(.appleSiliconVDM)
+
                     Button {
                         Task { await mSeries.runVDMAction(.enterDFU) }
                     } label: {
@@ -961,7 +989,7 @@ struct AppleSiliconRestoreView: View {
                         }
                     }
                     .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo))
-                    .disabled(!canUseVDM || mSeries.isRunningVDMAction)
+                    .disabled(!canVDM || mSeries.isRunningVDMAction)
 
                     Button {
                         Task { await mSeries.runVDMAction(.rebootTarget) }
@@ -969,7 +997,7 @@ struct AppleSiliconRestoreView: View {
                         Label("Restart Target Mac", systemImage: "restart.circle.fill")
                     }
                     .buttonStyle(BenchSecondaryButtonStyle(tint: .orange))
-                    .disabled(!canUseVDM || mSeries.isRunningVDMAction)
+                    .disabled(!canVDM || mSeries.isRunningVDMAction)
                 }
 
                 if let banner = mSeries.vdmStatusBanner {
@@ -1521,6 +1549,7 @@ struct AppleSiliconRestoreView: View {
                     )
                 }
 
+                let canRunDFU = controller.auth.hasPermission(.runRestore)
                 HStack(spacing: 10) {
                     Button {
                         showingRestoreConfirm = true
@@ -1531,8 +1560,8 @@ struct AppleSiliconRestoreView: View {
                         )
                     }
                     .buttonStyle(BenchPrimaryButtonStyle(tint: controller.dryRunMode ? .orange : .red))
-                    .disabled(selectedDevices.isEmpty || selectedHasIPSWMismatch || dfuExecutionBlockReason != nil)
-                    .help(dfuExecutionBlockReason ?? "Erase all data and install clean macOS to the 'Hello' screen.")
+                    .disabled(!canRunDFU || selectedDevices.isEmpty || selectedHasIPSWMismatch || dfuExecutionBlockReason != nil)
+                    .help(!canRunDFU ? "Restore execution permission is not enabled for your account." : (dfuExecutionBlockReason ?? "Erase all data and install clean macOS to the 'Hello' screen."))
 
                     Button {
                         showingReviveConfirm = true
@@ -1543,8 +1572,8 @@ struct AppleSiliconRestoreView: View {
                         )
                     }
                     .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo))
-                    .disabled(selectedDevices.isEmpty || selectedHasIPSWMismatch || dfuExecutionBlockReason != nil)
-                    .help(dfuExecutionBlockReason ?? "Repair Apple Silicon firmware and RecoveryOS without erasing user data.")
+                    .disabled(!canRunDFU || selectedDevices.isEmpty || selectedHasIPSWMismatch || dfuExecutionBlockReason != nil)
+                    .help(!canRunDFU ? "Restore execution permission is not enabled for your account." : (dfuExecutionBlockReason ?? "Repair Apple Silicon firmware and RecoveryOS without erasing user data."))
 
                     Spacer()
 
@@ -1559,6 +1588,13 @@ struct AppleSiliconRestoreView: View {
                         .buttonStyle(BenchSecondaryButtonStyle(tint: .red, compact: true))
                     }
                 }
+
+                Label(
+                    "Panic Log Behavior: DFU Restore wipes the internal SSD and all kernel panic history. DFU Revive preserves existing macOS disk panic logs (run OOBE Reset or Erase Panic Logs after boot if needed).",
+                    systemImage: "waveform.path.ecg"
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
             }
             .padding(4)
         } label: {
@@ -1572,7 +1608,7 @@ struct AppleSiliconRestoreView: View {
     private var activeJobsAndConsoleCard: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 10) {
-                if controller.auth.isAdmin {
+                if controller.auth.hasPermission(.liveConsole) {
                     ForEach(mSeries.jobs) { job in
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 3) {
@@ -1625,7 +1661,7 @@ struct AppleSiliconRestoreView: View {
 
                 if let activeJob = mSeries.selectedJob ?? mSeries.jobs.first(where: { $0.diagnosis != nil }) {
                     VStack(alignment: .leading, spacing: 10) {
-                        if controller.auth.isAdmin {
+                        if controller.auth.hasPermission(.liveConsole) {
                             let activePort = resolvedPortLabel(for: activeJob)
                             ConsoleTerminalView(
                                 title: "Live DFU Console — \(activeJob.deviceLabel)",
@@ -1916,7 +1952,7 @@ struct AppleSiliconRestoreView: View {
                 oobeInspectionSnapshotCard(snapshot)
             }
 
-            if controller.auth.isAdmin {
+            if controller.auth.hasPermission(.liveConsole) {
                 ConsoleTerminalView(
                     title: "Apple Silicon Clean User Data & OOBE Console",
                     lines: mSeries.oobeConsoleLines,
@@ -1981,7 +2017,7 @@ struct AppleSiliconRestoreView: View {
             completedTitle: "Latest M-Series OOBE Result",
             accentColor: .purple,
             items: [item],
-            onViewConsole: controller.auth.isAdmin ? {
+            onViewConsole: controller.auth.hasPermission(.liveConsole) ? {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     scrollProxy.scrollTo("mSeriesOOBEConsoleAnchor", anchor: .bottom)
                 }
@@ -2019,7 +2055,7 @@ struct AppleSiliconRestoreView: View {
                     .foregroundStyle(.secondary)
 
                 HStack(spacing: 10) {
-                    if controller.auth.isAdmin {
+                    if controller.auth.hasPermission(.deploySyncAndMasterDrive) {
                         Button {
                             Task { await mSeries.deployMOOBEHelpers(toDrive: controller.activeDrivePath) }
                         } label: {
@@ -2030,7 +2066,7 @@ struct AppleSiliconRestoreView: View {
                     } else {
                         InlineNoticeBar(
                             icon: "lock.shield.fill",
-                            message: "Deploying or updating the m-oobe bench helper on the drive requires an Administrator. You can still run the pre-deployed 'M-Series OOBE Reset.command' directly on target Macs.",
+                            message: "Deploying or updating the m-oobe bench helper on the drive requires Deploy/Sync permission. You can still run the pre-deployed 'M-Series OOBE Reset.command' directly on target Macs.",
                             tone: .info
                         )
                     }
@@ -2117,6 +2153,8 @@ struct AppleSiliconRestoreView: View {
 
                 let isSelfTarget = HostMachineProtection.isHostSelfTargetAddress(draft.remoteSSHHost)
                 let sshDisabled = draft.remoteSSHHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSelfTarget
+                let canClearData = controller.auth.hasPermission(.clearDataSysprep)
+                let canErasePanics = controller.auth.hasPermission(.erasePanicLogs)
 
                 HStack(spacing: 10) {
                     Button {
@@ -2129,26 +2167,28 @@ struct AppleSiliconRestoreView: View {
                         Label("Inspect Target via SSH", systemImage: "network")
                     }
                     .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo))
-                    .disabled(sshDisabled || mSeries.isRunningOOBE)
+                    .disabled(sshDisabled || mSeries.isRunningOOBE || (!canClearData && !canErasePanics))
 
-                    Button {
-                        let host = draft.remoteSSHHost
-                        let user = draft.remoteSSHUser
-                        Task {
-                            await mSeries.runRemoteSSHLaunchEraseAssistant(
-                                host: host,
-                                adminUser: user,
-                                drivePath: controller.activeDrivePath
-                            )
-                            await controller.refreshSavedJobLogs()
+                    if canClearData {
+                        Button {
+                            let host = draft.remoteSSHHost
+                            let user = draft.remoteSSHUser
+                            Task {
+                                await mSeries.runRemoteSSHLaunchEraseAssistant(
+                                    host: host,
+                                    adminUser: user,
+                                    drivePath: controller.activeDrivePath
+                                )
+                                await controller.refreshSavedJobLogs()
+                            }
+                        } label: {
+                            Label("Open Erase Assistant on Target", systemImage: "arrow.uturn.backward.circle.fill")
                         }
-                    } label: {
-                        Label("Open Erase Assistant on Target", systemImage: "arrow.uturn.backward.circle.fill")
+                        .buttonStyle(BenchPrimaryButtonStyle(tint: .orange))
+                        .disabled(sshDisabled || mSeries.isRunningOOBE)
                     }
-                    .buttonStyle(BenchPrimaryButtonStyle(tint: .orange))
-                    .disabled(sshDisabled || mSeries.isRunningOOBE)
 
-                    if controller.auth.isAdmin {
+                    if controller.auth.hasPermission(.liveConsole) {
                         Button {
                             AppleSiliconOOBEService.openInteractiveSSHTerminal(
                                 host: draft.remoteSSHHost,
@@ -2170,6 +2210,59 @@ struct AppleSiliconRestoreView: View {
                         Label("Recovery + Host Cache Guide", systemImage: "bolt.shield")
                     }
                     .buttonStyle(BenchSecondaryButtonStyle(tint: .green))
+                }
+
+                // Kernel Panic Log Eraser over SSH — Strictly Admin-only by default (grantable per user in User Management)
+                if canErasePanics {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Label("Kernel Panic Log Eraser (Remote SSH)", systemImage: "waveform.path.ecg")
+                                .font(.subheadline.bold())
+                            StatusPill(text: "Admin / Permitted Tool", tint: .orange)
+                            Spacer()
+                            if let count = mSeries.latestOOBEInspection?.panicLogCount {
+                                StatusPill(
+                                    text: count == 0 ? "0 Panics (Clean)" : "\(count) Panic Artifact(s)",
+                                    icon: count == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                                    tint: count == 0 ? .green : .orange
+                                )
+                            }
+                        }
+                        Text("Removes /Library/Logs/DiagnosticReports (*panic*, ResetCounter, bridge-*), Retired/, ProxiedDevice-Bridge/, PanicReporter staging, DumpPanic breadcrumb, and NVRAM panic info on the remote booted Mac.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+
+                        HStack(spacing: 10) {
+                            SecureField("Remote Admin Password (optional if SSH key works)", text: $oobeSSHPassword)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(maxWidth: 310)
+
+                            Toggle("Also clear Unified Logs", isOn: $oobeClearUnifiedLogs)
+                                .toggleStyle(.checkbox)
+                                .font(.caption)
+
+                            Spacer()
+
+                            Button {
+                                showEraseOOBEPanicsConfirm = true
+                            } label: {
+                                Label(
+                                    mSeries.isErasingOOBEPanics ? "Erasing Panics…" : "Erase Panic Logs",
+                                    systemImage: "trash.slash.fill"
+                                )
+                            }
+                            .buttonStyle(BenchPrimaryButtonStyle(tint: .red, compact: true))
+                            .disabled(sshDisabled || mSeries.isRunningOOBE || mSeries.isErasingOOBEPanics)
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.orange.opacity(0.06))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                            .stroke(Color.orange.opacity(0.25), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
                 }
 
                 Divider()
@@ -2226,6 +2319,11 @@ struct AppleSiliconRestoreView: View {
                     )
                     oobeInspectTile(title: "Local Users", value: snap.usersSummary, tint: .primary)
                     oobeInspectTile(title: "Battery", value: snap.batterySummary, tint: .primary)
+                    oobeInspectTile(
+                        title: "Kernel Panic Logs",
+                        value: snap.panicLogCount.map { $0 == 0 ? "0 (Clean)" : "\($0) found" } ?? "Not scanned",
+                        tint: (snap.panicLogCount ?? 0) > 0 ? .orange : .green
+                    )
                 }
             }
             .padding(6)
@@ -2257,11 +2355,12 @@ struct AppleSiliconRestoreView: View {
     // MARK: - TAB 3: WITHOUT DFU MODE (ZERO USB, ZERO .APP — HOST OS CACHE & RECOVERY)
 
     private var noDFUHostCacheSection: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            if !controller.auth.isAdmin {
+        let canControlCache = controller.auth.hasPermission(.hostContentCacheControl)
+        return VStack(alignment: .leading, spacing: 16) {
+            if !canControlCache {
                 InlineNoticeBar(
                     icon: "lock.shield.fill",
-                    message: "Standard User Read-Only Mode — Live Content Caching status, Active/Idle Bridge & Internet Sharing readiness, Served telemetry, and Guides A & B are visible below. Starting, configuring, warming, moving, or flushing the Host OS Cache requires an Administrator.",
+                    message: "Read-Only Cache Telemetry — Live Content Caching status, Adaptive Network Mode, Active/Idle Bridge & Internet Sharing readiness, Served telemetry, and Guides A & B are visible below. Starting, configuring, warming, moving, or flushing the Host OS Cache requires Host Content Cache permission.",
                     tone: .info
                 )
             }
@@ -2270,7 +2369,7 @@ struct AppleSiliconRestoreView: View {
             withoutDFUWorkflowACard
             withoutDFUWorkflowBCard
 
-            if controller.auth.isAdmin {
+            if controller.auth.hasPermission(.liveConsole) || canControlCache {
                 ConsoleTerminalView(
                     title: "Host OS Content Cache & Thunderbolt Bridge Console",
                     lines: mSeries.cacheConsoleLines,
@@ -2307,7 +2406,7 @@ struct AppleSiliconRestoreView: View {
         let cache = mSeries.contentCacheStatus
         let preflight = mSeries.contentCachePreflight
         let lifecycle = cache?.lifecycleState ?? .inactive
-        let isAdmin = controller.auth.isAdmin
+        let isAdmin = controller.auth.hasPermission(.hostContentCacheControl)
         let cannotActivate = (cache?.canActivate == false)
         let activeBridges = cache?.activeBridgeInterfaces ?? []
         let idleBridges = cache?.configuredIdleBridgeInterfaces ?? []
@@ -2325,13 +2424,15 @@ struct AppleSiliconRestoreView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                // Live Readiness Pills: Lifecycle, Bridge NAT, Active vs Idle Bridge, Internet Sharing (com.apple.nat)
+                // Live Readiness Pills: Lifecycle, Adaptive Network Mode, Bridge NAT, Active vs Idle Bridge, Internet Sharing (com.apple.nat)
                 LazyVGrid(
                     columns: [GridItem(.adaptive(minimum: 220), spacing: 8, alignment: .leading)],
                     alignment: .leading,
                     spacing: 8
                 ) {
                     contentCacheLifecyclePill(lifecycle: lifecycle, port: cache?.port ?? 0, code: cache?.registrationResponseCode)
+
+                    contentCacheAdaptiveModePill(mode: preflight.adaptiveMode)
 
                     statusPill(
                         ok: cache?.localSubnetsOnly == false,
@@ -2415,7 +2516,8 @@ struct AppleSiliconRestoreView: View {
                                     .font(.caption)
                                     .textSelection(.enabled)
                                 if let pub = cache?.publicAddress, !pub.isEmpty {
-                                    Text("Detected Public IP: \(pub)\(cache?.configuredInterface.map { " • Bound Interface: \($0)" } ?? "")")
+                                    let regIPs = (cache?.privateAddresses ?? []).joined(separator: ", ")
+                                    Text("Detected Public IP: \(pub)\(regIPs.isEmpty ? "" : " • Registered IP: \(regIPs)")\(cache?.configuredInterface.map { " • Bound Interface: \($0)" } ?? "")")
                                         .font(.caption2.monospaced())
                                         .foregroundStyle(.secondary)
                                 }
@@ -2510,6 +2612,9 @@ struct AppleSiliconRestoreView: View {
                         }
                         if let iface = cache.configuredInterface, !iface.isEmpty {
                             pill("Interface: \(iface)", color: .blue)
+                        }
+                        if !cache.privateAddresses.isEmpty {
+                            pill("Registered IP: \(cache.privateAddresses.joined(separator: ", "))", color: .teal)
                         }
                         if isAdmin && cache.dataPathIsExternal {
                             Button {
@@ -2656,6 +2761,31 @@ struct AppleSiliconRestoreView: View {
                 }
             }
         }
+    }
+
+    private func contentCacheAdaptiveModePill(mode: ContentCacheAdaptiveMode) -> some View {
+        let (icon, color): (String, Color) = {
+            switch mode {
+            case .autoDefaultHost:
+                return ("checkmark.shield.fill", .green)
+            case .autoBindActiveRFC1918:
+                return ("link.circle.fill", .blue)
+            case .needsActiveRFC1918Interface:
+                return ("exclamationmark.triangle.fill", .orange)
+            }
+        }()
+        return HStack(spacing: 6) {
+            Image(systemName: icon)
+                .foregroundStyle(color)
+            Text(mode.badgeTitle)
+                .font(.caption.bold())
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(color.opacity(0.12))
+        .clipShape(Capsule())
+        .help(mode.detailDescription)
     }
 
     private func contentCacheBridgePill(activeBridges: [String], idleBridges: [String]) -> some View {

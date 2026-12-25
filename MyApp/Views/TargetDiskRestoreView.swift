@@ -27,6 +27,8 @@ struct TargetDiskRestoreView: View {
     @State private var showingEraseConfirmation: Bool = false
     @State private var showingSysprepConfirmation: Bool = false
     @State private var showingRepairBootConfirmation: Bool = false
+    @State private var showingErasePanicsConfirmation: Bool = false
+    @State private var clearUnifiedLogsOnPanicErase: Bool = false
     @State private var showingAddUserSheet: Bool = false
     @State private var pendingCancelTDMJob: ParallelJobState?
     @State private var focusedBarcodeDiskID: String? = nil
@@ -210,6 +212,23 @@ struct TargetDiskRestoreView: View {
             } message: {
                 Text(repairBootConfirmationMessage)
             }
+            .alert("Erase Kernel Panic Logs on Target Disk(s)?", isPresented: $showingErasePanicsConfirmation) {
+                Button("Cancel", role: .cancel) {}
+                Button(controller.dryRunMode ? "Dry-Run Panic Erase" : "Erase Panic Logs", role: .destructive) {
+                    let targets = selectedDisks.isEmpty ? controller.tdmCandidateDisks : selectedDisks
+                    let clearUnified = clearUnifiedLogsOnPanicErase
+                    Task {
+                        await controller.eraseTDMPanicLogs(
+                            for: targets,
+                            clearUnifiedLogs: clearUnified,
+                            autoEject: false
+                        )
+                    }
+                }
+            } message: {
+                let count = (selectedDisks.isEmpty ? controller.tdmCandidateDisks : selectedDisks).filter { !$0.isFileVaultLocked }.count
+                Text("Permanently remove kernel panic logs, ResetCounter, T2 ProxiedDevice-Bridge logs, PanicReporter staging files, and DumpPanic breadcrumbs on \(count) unlocked Target Disk Mode drive(s)\(clearUnifiedLogsOnPanicErase ? " — plus clear Unified Logs" : "")? macOS and user files are preserved.")
+            }
             .alert(
                 "Abort Active Target Disk Mode Restore?",
                 isPresented: Binding(
@@ -315,12 +334,15 @@ struct TargetDiskRestoreView: View {
                         liveRestoreActivityHero(scrollProxy: scrollProxy)
                     }
                     diskSelectionSection
+                    if controller.auth.hasPermission(.erasePanicLogs) {
+                        tdmPanicLogEraserSection
+                    }
                     restoreOptionsAndQCSection
                     if !selectedDisks.isEmpty {
                         preRestoreDiffSummaryTable
                     }
                     modelAndImageSection
-                    if controller.auth.isAdmin {
+                    if controller.auth.hasPermission(.liveConsole) {
                         LiveConsoleView(
                             controller: controller,
                             collapsibleWhenIdle: true,
@@ -348,17 +370,19 @@ struct TargetDiskRestoreView: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItemGroup {
-            Button {
-                controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
-            } label: {
-                Label(
-                    controller.internetRecoveryRescue.isActive ? "Active Rescue…" : "Rescue Stuck Mac",
-                    systemImage: "wand.and.stars.inverse"
-                )
+            if controller.auth.hasPermission(.internetRecoveryRescue) {
+                Button {
+                    controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
+                } label: {
+                    Label(
+                        controller.internetRecoveryRescue.isActive ? "Active Rescue…" : "Rescue Stuck Mac",
+                        systemImage: "wand.and.stars.inverse"
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.pink)
+                .help("Automated DFU → ECID Lock → Target Disk Mode rescue for Macs stuck on Internet Recovery globe / -2003F / -1008F.")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.pink)
-            .help("Automated DFU → ECID Lock → Target Disk Mode rescue for Macs stuck on Internet Recovery globe / -2003F / -1008F.")
 
             Button {
                 showingTDMGuidePopover.toggle()
@@ -2148,6 +2172,102 @@ struct TargetDiskRestoreView: View {
         controller.statusBanner = "Copied QC summary for \(job.targetModelLabel ?? job.title) to clipboard."
     }
 
+    // MARK: - Kernel Panic Log Scanner & Eraser (Admin-only by default, grantable per user)
+
+    private var tdmPanicLogEraserSection: some View {
+        let targetDisks = selectedDisks.isEmpty ? controller.tdmCandidateDisks : selectedDisks
+        let unlockedTargets = targetDisks.filter { !$0.isFileVaultLocked }
+        let totalFound = targetDisks.reduce(0) { partial, disk in
+            partial + (controller.tdmPanicScans[disk.id]?.totalCount ?? 0)
+        }
+        let hasAnyScan = targetDisks.contains { controller.tdmPanicScans[$0.id] != nil }
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Label("Kernel Panic Log Scanner & Eraser (TDM)", systemImage: "waveform.path.ecg")
+                        .font(.subheadline.bold())
+                    StatusPill(text: "Admin / Permitted Tool", tint: .orange)
+                    if hasAnyScan {
+                        StatusPill(
+                            text: totalFound == 0 ? "0 Panics (Clean)" : "\(totalFound) Panic Artifact(s)",
+                            icon: totalFound == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                            tint: totalFound == 0 ? .green : .orange
+                        )
+                    }
+                    Spacer()
+                }
+
+                Text("Scans and erases /Library/Logs/DiagnosticReports (*panic*, ResetCounter, bridge-*), Retired/, T2 ProxiedDevice-Bridge/, PanicReporter staging, and DumpPanic breadcrumbs on unlocked Target Disk Mode drives without touching macOS or user data.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                if !targetDisks.isEmpty {
+                    FlowLayout(spacing: 8, lineSpacing: 6) {
+                        ForEach(targetDisks) { disk in
+                            let scan = controller.tdmPanicScans[disk.id]
+                            HStack(spacing: 6) {
+                                Text(disk.deviceIdentifier)
+                                    .font(.caption.monospaced().bold())
+                                if disk.isFileVaultLocked || scan?.fileVaultLocked == true {
+                                    StatusPill(text: "FileVault Locked", tint: .secondary)
+                                } else if let scan {
+                                    if let err = scan.errorMessage {
+                                        StatusPill(text: "Error", tint: .red)
+                                            .help(err)
+                                    } else if scan.totalCount == 0 {
+                                        StatusPill(text: "0 Panics", icon: "checkmark.circle.fill", tint: .green)
+                                    } else {
+                                        let detail = scan.bridgeCount > 0 ? " (\(scan.bridgeCount) T2)" : ""
+                                        StatusPill(text: "\(scan.totalCount) Panic\(scan.totalCount == 1 ? "" : "s")\(detail)", icon: "exclamationmark.triangle.fill", tint: .orange)
+                                            .help(scan.files.prefix(8).joined(separator: "\n"))
+                                    }
+                                } else {
+                                    StatusPill(text: "Not Scanned", tint: .secondary)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.primary.opacity(0.04))
+                            .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                        }
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await controller.scanTDMPanicLogs(for: targetDisks) }
+                    } label: {
+                        Label(
+                            controller.isScanningTDMPanics ? "Scanning…" : "Scan Panic Logs",
+                            systemImage: "magnifyingglass"
+                        )
+                    }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo, compact: true))
+                    .disabled(targetDisks.isEmpty || controller.isScanningTDMPanics || controller.isErasingTDMPanics)
+
+                    Toggle("Also clear Unified Logs", isOn: $clearUnifiedLogsOnPanicErase)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+
+                    Spacer()
+
+                    Button {
+                        showingErasePanicsConfirmation = true
+                    } label: {
+                        Label(
+                            controller.isErasingTDMPanics ? "Erasing Panics…" : "Erase Panic Logs",
+                            systemImage: "trash.slash.fill"
+                        )
+                    }
+                    .buttonStyle(BenchPrimaryButtonStyle(tint: .red, compact: true))
+                    .disabled(unlockedTargets.isEmpty || controller.isScanningTDMPanics || controller.isErasingTDMPanics)
+                }
+            }
+            .padding(4)
+        }
+    }
+
     // MARK: - Action Row
 
     private var actionRow: some View {
@@ -2207,6 +2327,9 @@ struct TargetDiskRestoreView: View {
 
     @ViewBuilder
     private func actionRowButtons(compact: Bool) -> some View {
+        let canRunRestore = controller.auth.hasPermission(.runRestore)
+        let canClearData = controller.auth.hasPermission(.clearDataSysprep)
+
         if controller.auth.isAdmin {
             Button {
                 showingRepairBootConfirmation = true
@@ -2218,7 +2341,7 @@ struct TargetDiskRestoreView: View {
                 Label(repairLabel, systemImage: "wrench.and.screwdriver.fill")
             }
             .buttonStyle(BenchSecondaryButtonStyle(tint: .teal, compact: compact))
-            .disabled(selectedDisks.isEmpty)
+            .disabled(!canRunRestore || selectedDisks.isEmpty)
             .help("Fixes flashing '?' folder & missing Option (⌥) Boot Picker drive on 2013–2017 Intel Macs in ~5 seconds without erasing macOS.")
 
             Button {
@@ -2231,26 +2354,28 @@ struct TargetDiskRestoreView: View {
                 Label(addUserLabel, systemImage: "person.badge.plus")
             }
             .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo, compact: compact))
-            .disabled(selectedDisks.isEmpty || hasLockedDiskSelected)
+            .disabled(!canClearData || selectedDisks.isEmpty || hasLockedDiskSelected)
             .help(hasLockedDiskSelected
                   ? "Add User requires an unlocked macOS volume and never erases drives. Unlock the drive first or use Erase & Restore."
                   : "Adds a local Administrator account (default: admin / hello) to the selected drive without erasing macOS or any files.")
         }
 
-        Button {
-            showingSysprepConfirmation = true
-        } label: {
-            let count = selectedDisks.count
-            let sysprepLabel = controller.dryRunMode
-                ? (count > 1 ? "Sim Clean Data (\(count))" : "Sim Clean Data")
-                : (count > 1 ? "Clean User Data (\(count) → Hello)" : "Clean User Data (Sysprep → Hello)")
-            Label(sysprepLabel, systemImage: "sparkles")
+        if canClearData {
+            Button {
+                showingSysprepConfirmation = true
+            } label: {
+                let count = selectedDisks.count
+                let sysprepLabel = controller.dryRunMode
+                    ? (count > 1 ? "Sim Clean Data (\(count))" : "Sim Clean Data")
+                    : (count > 1 ? "Clean User Data (\(count) → Hello)" : "Clean User Data (Sysprep → Hello)")
+                Label(sysprepLabel, systemImage: "sparkles")
+            }
+            .buttonStyle(BenchPrimaryButtonStyle(tint: .purple, compact: compact))
+            .disabled(selectedDisks.isEmpty || hasLockedDiskSelected)
+            .help(hasLockedDiskSelected
+                  ? "Clean User Data (Sysprep) requires an unlocked macOS volume. For FileVault-locked SSDs, use Complete Security Erase & Restore."
+                  : "Deletes existing user accounts & home data and resets Setup Assistant to the 'Hello' screen without erasing macOS.")
         }
-        .buttonStyle(BenchPrimaryButtonStyle(tint: .purple, compact: compact))
-        .disabled(selectedDisks.isEmpty || hasLockedDiskSelected)
-        .help(hasLockedDiskSelected
-              ? "Clean User Data (Sysprep) requires an unlocked macOS volume. For FileVault-locked SSDs, use Complete Security Erase & Restore."
-              : "Deletes existing user accounts & home data and resets Setup Assistant to the 'Hello' screen without erasing macOS.")
 
         Button {
             showingEraseConfirmation = true
@@ -2268,7 +2393,7 @@ struct TargetDiskRestoreView: View {
             Label(labelText, systemImage: "bolt.fill")
         }
         .buttonStyle(BenchPrimaryButtonStyle(tint: controller.dryRunMode ? .orange : .red, compact: compact))
-        .disabled(!allSelectedDisksReady)
+        .disabled(!canRunRestore || !allSelectedDisksReady)
     }
 
     // MARK: - Prominent Top-of-Screen Live Restore Activity Tracker (Unified Progress Hero)
@@ -2324,7 +2449,7 @@ struct TargetDiskRestoreView: View {
             completedTitle: "Latest Restore Result",
             accentColor: .blue,
             items: items,
-            onViewConsole: controller.auth.isAdmin ? {
+            onViewConsole: controller.auth.hasPermission(.liveConsole) ? {
                 consoleExpandTrigger += 1
                 withAnimation(.easeInOut(duration: 0.25)) {
                     scrollProxy.scrollTo("tdmLiveConsoleBottom", anchor: .bottom)

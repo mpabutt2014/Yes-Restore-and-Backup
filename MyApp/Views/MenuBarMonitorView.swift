@@ -14,11 +14,11 @@ struct MenuBarMonitorView: View {
     @State private var confirmCancelJobID: UUID?
 
     private var visibleRunningJobs: [ParallelJobState] {
-        if controller.auth.isAdmin {
+        if controller.auth.canManageBackupAndLibrary {
             return controller.runningJobs
         }
         return controller.runningJobs.filter { job in
-            job.category == .tdmRestore || job.ownerRole == .standard
+            (job.category == .tdmRestore && controller.auth.canAccess(.tdmRestore)) || job.ownerRole == .standard
         }
     }
 
@@ -31,7 +31,7 @@ struct MenuBarMonitorView: View {
     }
 
     private var showRescueInMenuBar: Bool {
-        controller.internetRecoveryRescue.isActive && controller.auth.canAccess(.tdmRestore)
+        controller.internetRecoveryRescue.isActive && controller.auth.canUseInternetRecoveryRescue
     }
 
     private var showMSeriesOOBEInMenuBar: Bool {
@@ -47,11 +47,11 @@ struct MenuBarMonitorView: View {
     }
 
     private var showContentCacheUpdateInMenuBar: Bool {
-        controller.auth.isAdmin && controller.appleSilicon.isUpdatingContentCache
+        controller.auth.canControlHostContentCache && controller.appleSilicon.isUpdatingContentCache
     }
 
     private var showSyncInMenuBar: Bool {
-        controller.auth.isAdmin && controller.isSyncingImages && controller.syncProgress != nil
+        controller.auth.canDeployAndSync && controller.isSyncingImages && controller.syncProgress != nil
     }
 
     private var visibleCompletedDevices: [CompletedDeviceBannerItem] {
@@ -167,7 +167,7 @@ struct MenuBarMonitorView: View {
                     }
                 }
 
-                if controller.auth.isAdmin, controller.auth.canAccess(.updates), let release = controller.availableUpdateRelease {
+                if controller.auth.canAccess(.updates), let release = controller.availableUpdateRelease {
                     Button {
                         openMain(section: .updates)
                     } label: {
@@ -402,7 +402,7 @@ struct MenuBarMonitorView: View {
                     MenuBarActionRow(title: "Open \(AppMetadata.appName)", systemImage: "macwindow") {
                         openMain(section: nil)
                     }
-                    if controller.auth.canAccess(.tdmRestore) {
+                    if controller.auth.canUseInternetRecoveryRescue {
                         MenuBarActionRow(
                             title: "Internet Recovery Rescue…",
                             systemImage: "wand.and.stars.inverse",
@@ -415,7 +415,7 @@ struct MenuBarMonitorView: View {
                             )
                         }
                     }
-                    if !controller.auth.isAdmin && controller.auth.canAccess(.restoreImages) {
+                    if !controller.auth.canAccess(.backupAndImages) && controller.auth.canAccess(.restoreImages) {
                         MenuBarActionRow(
                             title: "Restore Images…",
                             systemImage: "opticaldiscdrive.fill",
@@ -431,7 +431,7 @@ struct MenuBarMonitorView: View {
                     ) {
                         Task { await controller.refreshAll() }
                     }
-                    if controller.auth.isAdmin {
+                    if controller.auth.isAdmin || controller.auth.canConfigureSettings {
                         MenuBarActionRow(
                             title: controller.completionVoiceEnabled ? "Voice Alerts: ON" : "Voice Alerts: Off",
                             systemImage: controller.completionVoiceEnabled ? "waveform.circle.fill" : "waveform.circle",
@@ -439,25 +439,25 @@ struct MenuBarMonitorView: View {
                         ) {
                             controller.completionVoiceEnabled.toggle()
                         }
-                        if controller.auth.canAccess(.permissions) {
-                            MenuBarActionRow(
-                                title: "Permission Manager",
-                                systemImage: "lock.shield",
-                                tint: controller.permissionsActionRequiredCount > 0 ? .orange : nil,
-                                badge: controller.permissionsActionRequiredCount > 0 ? "\(controller.permissionsActionRequiredCount)" : nil
-                            ) {
-                                openMain(section: .permissions)
-                            }
+                    }
+                    if controller.auth.canAccess(.permissions) {
+                        MenuBarActionRow(
+                            title: "Permission Manager",
+                            systemImage: "lock.shield",
+                            tint: controller.permissionsActionRequiredCount > 0 ? .orange : nil,
+                            badge: controller.permissionsActionRequiredCount > 0 ? "\(controller.permissionsActionRequiredCount)" : nil
+                        ) {
+                            openMain(section: .permissions)
                         }
-                        if controller.auth.canAccess(.updates) {
-                            MenuBarActionRow(
-                                title: "Check for Updates…",
-                                systemImage: "arrow.down.app",
-                                disabled: controller.isUpdating
-                            ) {
-                                openMain(section: .updates)
-                                Task { await controller.checkForUpdates(userInitiated: true) }
-                            }
+                    }
+                    if controller.auth.canAccess(.updates) {
+                        MenuBarActionRow(
+                            title: "Check for Updates…",
+                            systemImage: "arrow.down.app",
+                            disabled: controller.isUpdating
+                        ) {
+                            openMain(section: .updates)
+                            Task { await controller.checkForUpdates(userInitiated: true) }
                         }
                     }
                     MenuBarActionRow(

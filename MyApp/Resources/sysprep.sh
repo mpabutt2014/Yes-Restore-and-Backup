@@ -117,7 +117,7 @@ if [[ "$AUTO_YES" -eq 0 ]]; then
 fi
 
 # 1. Remove temporary technician user account safely
-echo "[1/5] Removing temporary account '$TEMP_USER' (if present)..."
+echo "[1/6] Removing temporary account '$TEMP_USER' (if present)..."
 if id "$TEMP_USER" >/dev/null 2>&1; then
     run_cmd /usr/sbin/dseditgroup -o edit -d "$TEMP_USER" -t user admin >/dev/null 2>&1 || true
     run_cmd /usr/bin/dscl . -delete "/Users/$TEMP_USER" || true
@@ -132,19 +132,45 @@ elif [[ -L "$TARGET_HOME" ]]; then
 fi
 
 # 2. Remove .AppleSetupDone so macOS boots to the "Hello" Setup Assistant
-echo "[2/5] Resetting Setup Assistant trigger (/var/db/.AppleSetupDone)..."
+echo "[2/6] Resetting Setup Assistant trigger (/var/db/.AppleSetupDone)..."
 run_cmd /bin/rm -f -- /var/db/.AppleSetupDone /private/var/db/.AppleSetupDone
 
-# 3. Clear custom NVRAM boot-args (ignore errors on systems where NVRAM is locked)
-echo "[3/5] Clearing NVRAM boot-args..."
+# 3. Clear custom NVRAM boot-args & stuck panic-info (ignore errors if NVRAM is locked)
+echo "[3/6] Clearing NVRAM boot-args & panic-info..."
 if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[DRY-RUN] /usr/sbin/nvram -d boot-args"
+    echo "[DRY-RUN] /usr/sbin/nvram -d aapl,panic-info"
 else
     /usr/sbin/nvram -d boot-args 2>/dev/null || true
+    /usr/sbin/nvram -d aapl,panic-info 2>/dev/null || true
+fi
+
+# 3b. Scrub macOS & T2 kernel panic logs so master images never ship old panic reports
+echo "[4/6] Scrubbing kernel panic logs & PanicReporter staging files..."
+for panic_dir in /Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports/Retired /Library/Logs/DiagnosticReports/ProxiedDevice-Bridge /Library/Logs/DiagnosticReports/ProxiedDevice-Bridge/Retired; do
+    if [[ -d "$panic_dir" && ! -L "$panic_dir" ]]; then
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            echo "[DRY-RUN] scrub panic logs in $panic_dir"
+        else
+            /usr/bin/find -P "$panic_dir" -maxdepth 1 -type f \( -iname "*panic*" -o -iname "Kernel*.panic" -o -iname "ResetCounter*.ips" -o -iname "bridge-*.ips" \) -delete 2>/dev/null || true
+        fi
+    fi
+done
+for staging_dir in /Library/Logs/PanicReporter /private/var/db/PanicReporter; do
+    if [[ -d "$staging_dir" && ! -L "$staging_dir" ]]; then
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            echo "[DRY-RUN] /usr/bin/find -P $staging_dir -mindepth 1 -delete"
+        else
+            /usr/bin/find -P "$staging_dir" -mindepth 1 -delete 2>/dev/null || true
+        fi
+    fi
+done
+if [[ -e /private/var/db/com.apple.DumpPanic.panicLogPathBreadcrumb ]]; then
+    run_cmd /bin/rm -f -- /private/var/db/com.apple.DumpPanic.panicLogPathBreadcrumb || true
 fi
 
 # 4. Purge local Time Machine snapshots so master images stay minimal
-echo "[4/5] Purging local Time Machine snapshots..."
+echo "[5/6] Purging local Time Machine snapshots..."
 if [[ -x /usr/bin/tmutil ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
         echo "[DRY-RUN] /usr/bin/tmutil deletelocalsnapshots /"
@@ -154,7 +180,7 @@ if [[ -x /usr/bin/tmutil ]]; then
 fi
 
 # 5. Empty Trash folders safely (including dotfiles, zero NOMATCH noise, never follow symlinks)
-echo "[5/5] Emptying Trash folders..."
+echo "[6/6] Emptying Trash folders..."
 for trash_dir in /Users/*/.Trash /private/var/root/.Trash; do
     if [[ -d "$trash_dir" && ! -L "$trash_dir" ]]; then
         if [[ "$DRY_RUN" -eq 1 ]]; then

@@ -153,6 +153,189 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
         ]
     }
 
+    static func buildRemoteSSHArguments(
+        host: String,
+        port: Int,
+        adminUser: String,
+        remoteCommand: String
+    ) -> [String] {
+        let cleanHost = sanitizeSingleLine(host)
+        let cleanUser = sanitizeSingleLine(adminUser)
+        let target = cleanUser.isEmpty ? cleanHost : "\(cleanUser)@\(cleanHost)"
+        return [
+            "-p", "\(port)",
+            "-o", "ConnectTimeout=10",
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "--",
+            target,
+            remoteCommand
+        ]
+    }
+
+    /// Parses `PANIC_ERASE_BEFORE=`, `PANIC_ERASE_DELETED=`, `PANIC_ERASE_AFTER=` lines from remote SSH output.
+    static func parsePanicEraseOutput(_ lines: [String]) -> (before: Int, deleted: Int, after: Int) {
+        var before = 0
+        var deleted = 0
+        var after = 0
+        for raw in lines {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("PANIC_ERASE_BEFORE="),
+               let val = Int(line.dropFirst("PANIC_ERASE_BEFORE=".count).trimmingCharacters(in: .whitespaces)) {
+                before = max(0, val)
+            } else if line.hasPrefix("PANIC_ERASE_DELETED="),
+                      let val = Int(line.dropFirst("PANIC_ERASE_DELETED=".count).trimmingCharacters(in: .whitespaces)) {
+                deleted = max(0, val)
+            } else if line.hasPrefix("PANIC_ERASE_AFTER="),
+                      let val = Int(line.dropFirst("PANIC_ERASE_AFTER=".count).trimmingCharacters(in: .whitespaces)) {
+                after = max(0, val)
+            }
+        }
+        return (before, deleted, after)
+    }
+
+    /// Generates the zsh script executed on the remote target Mac to count & erase kernel panic logs,
+    /// `ProxiedDevice-Bridge`, `PanicReporter`, `DumpPanic` breadcrumb, NVRAM panic-info, and optional unified logs.
+    static func buildRemotePanicEraseScript(
+        hostUUID: String,
+        clearUnifiedLogs: Bool,
+        dryRun: Bool
+    ) -> String {
+        let cleanUUID = sanitizeSingleLine(hostUUID)
+        let clearFlag = clearUnifiedLogs ? "1" : "0"
+        let dryFlag = dryRun ? "1" : "0"
+        return """
+        #!/bin/zsh -f
+        set -u
+        export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+        echo ""
+
+        HOST_UUID=\(shellQuote(cleanUUID))
+        CLEAR_UNIFIED="\(clearFlag)"
+        DRY_RUN="\(dryFlag)"
+
+        REMOTE_UUID="$(/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null | /usr/bin/awk -F'"' '/IOPlatformUUID/{print $4; exit}')"
+        if [[ -n "$HOST_UUID" && "$REMOTE_UUID" == "$HOST_UUID" ]]; then
+            echo "[ERROR] Blocked by Host MacBook Protection: SSH target resolved to this Host MacBook (matching IOPlatformUUID)."
+            exit 99
+        fi
+
+        count_panic_artifacts() {
+            local cnt=0 d c
+            for d in \
+                /Library/Logs/DiagnosticReports \
+                /Library/Logs/DiagnosticReports/Retired \
+                /Library/Logs/DiagnosticReports/ProxiedDevice-Bridge \
+                /Library/Logs/DiagnosticReports/ProxiedDevice-Bridge/Retired; do
+                if [[ -d "$d" && ! -L "$d" ]]; then
+                    c="$(/usr/bin/find -P "$d" -maxdepth 1 -type f \\( -iname "*panic*" -o -iname "Kernel*.panic" -o -iname "ResetCounter*.ips" -o -iname "bridge-*.ips" \\) 2>/dev/null | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
+                    cnt=$(( cnt + ${c:-0} ))
+                fi
+            done
+            for d in /Library/Logs/PanicReporter /private/var/db/PanicReporter; do
+                if [[ -d "$d" && ! -L "$d" ]]; then
+                    c="$(/usr/bin/find -P "$d" -mindepth 1 -maxdepth 2 -type f 2>/dev/null | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
+                    cnt=$(( cnt + ${c:-0} ))
+                fi
+            done
+            if [[ -f /private/var/db/com.apple.DumpPanic.panicLogPathBreadcrumb && ! -L /private/var/db/com.apple.DumpPanic.panicLogPathBreadcrumb ]]; then
+                cnt=$(( cnt + 1 ))
+            fi
+            echo "$cnt"
+        }
+
+        BEFORE_COUNT="$(count_panic_artifacts)"
+        DELETED_COUNT=0
+        echo "[INFO] Target panic artifacts detected before erase: $BEFORE_COUNT"
+
+        for d in \
+            /Library/Logs/DiagnosticReports \
+            /Library/Logs/DiagnosticReports/Retired \
+            /Library/Logs/DiagnosticReports/ProxiedDevice-Bridge \
+            /Library/Logs/DiagnosticReports/ProxiedDevice-Bridge/Retired; do
+            if [[ -d "$d" && ! -L "$d" ]]; then
+                while IFS= read -r f; do
+                    [[ -z "$f" ]] && continue
+                    if [[ "$DRY_RUN" == "1" ]]; then
+                        echo "[DRY-RUN] Would delete panic artifact: $f"
+                        DELETED_COUNT=$(( DELETED_COUNT + 1 ))
+                    else
+                        if /bin/rm -f -- "$f" 2>/dev/null; then
+                            echo "[OK] Deleted: $f"
+                            DELETED_COUNT=$(( DELETED_COUNT + 1 ))
+                        else
+                            echo "[WARN] Could not delete: $f"
+                        fi
+                    fi
+                done < <(/usr/bin/find -P "$d" -maxdepth 1 -type f \\( -iname "*panic*" -o -iname "Kernel*.panic" -o -iname "ResetCounter*.ips" -o -iname "bridge-*.ips" \\) 2>/dev/null | /usr/bin/sort)
+            fi
+        done
+
+        for d in /Library/Logs/PanicReporter /private/var/db/PanicReporter; do
+            if [[ -d "$d" && ! -L "$d" ]]; then
+                while IFS= read -r f; do
+                    [[ -z "$f" ]] && continue
+                    if [[ "$DRY_RUN" == "1" ]]; then
+                        echo "[DRY-RUN] Would delete PanicReporter staging file: $f"
+                        DELETED_COUNT=$(( DELETED_COUNT + 1 ))
+                    else
+                        if /bin/rm -f -- "$f" 2>/dev/null; then
+                            echo "[OK] Deleted: $f"
+                            DELETED_COUNT=$(( DELETED_COUNT + 1 ))
+                        else
+                            echo "[WARN] Could not delete: $f"
+                        fi
+                    fi
+                done < <(/usr/bin/find -P "$d" -mindepth 1 -maxdepth 2 -type f 2>/dev/null | /usr/bin/sort)
+            fi
+        done
+
+        BREADCRUMB="/private/var/db/com.apple.DumpPanic.panicLogPathBreadcrumb"
+        if [[ -f "$BREADCRUMB" && ! -L "$BREADCRUMB" ]]; then
+            if [[ "$DRY_RUN" == "1" ]]; then
+                echo "[DRY-RUN] Would delete DumpPanic breadcrumb: $BREADCRUMB"
+                DELETED_COUNT=$(( DELETED_COUNT + 1 ))
+            else
+                if /bin/rm -f -- "$BREADCRUMB" 2>/dev/null; then
+                    echo "[OK] Deleted: $BREADCRUMB"
+                    DELETED_COUNT=$(( DELETED_COUNT + 1 ))
+                else
+                    echo "[WARN] Could not delete: $BREADCRUMB"
+                fi
+            fi
+        fi
+
+        if [[ "$DRY_RUN" == "1" ]]; then
+            echo "[DRY-RUN] Would clear NVRAM key aapl,panic-info (best-effort)"
+        else
+            /usr/sbin/nvram -d aapl,panic-info >/dev/null 2>&1 || true
+            echo "[INFO] Best-effort NVRAM panic-info clear complete."
+        fi
+
+        if [[ "$CLEAR_UNIFIED" == "1" ]]; then
+            if [[ "$DRY_RUN" == "1" ]]; then
+                echo "[DRY-RUN] Would run: /usr/bin/log erase --all"
+            else
+                if /usr/bin/log erase --all >/dev/null 2>&1; then
+                    echo "[OK] Cleared macOS unified logs (log erase --all)."
+                else
+                    echo "[WARN] Unified log erase returned non-zero (best-effort)."
+                fi
+            fi
+        fi
+
+        if [[ "$DRY_RUN" == "1" ]]; then
+            AFTER_COUNT="$BEFORE_COUNT"
+        else
+            AFTER_COUNT="$(count_panic_artifacts)"
+        fi
+
+        echo "PANIC_ERASE_BEFORE=$BEFORE_COUNT"
+        echo "PANIC_ERASE_DELETED=$DELETED_COUNT"
+        echo "PANIC_ERASE_AFTER=$AFTER_COUNT"
+        """
+    }
+
     /// Validates that an SSH host string does NOT point to this running Host MacBook
     /// and cannot be interpreted as an SSH option flag or shell/AppleScript injection.
     static func validateRemoteTargetHost(_ host: String) -> (allowed: Bool, reason: String?) {
@@ -311,6 +494,22 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
         echo "[INFO] APFS Volume Owners:"
         diskutil apfs listUsers / 2>/dev/null | grep -E "User |Volume Owner|Type:" || true
 
+        echo "[INFO] Scrubbing kernel panic logs & PanicReporter staging files (best-effort)..."
+        for d in /Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports/Retired /Library/Logs/DiagnosticReports/ProxiedDevice-Bridge /Library/Logs/DiagnosticReports/ProxiedDevice-Bridge/Retired; do
+            if [ -d "$d" ] && [ ! -L "$d" ]; then
+                /usr/bin/find -P "$d" -maxdepth 1 -type f \\( -iname "*panic*" -o -iname "Kernel*.panic" -o -iname "ResetCounter*.ips" -o -iname "bridge-*.ips" \\) -delete 2>/dev/null || true
+            fi
+        done
+        for d in /Library/Logs/PanicReporter /private/var/db/PanicReporter; do
+            if [ -d "$d" ] && [ ! -L "$d" ]; then
+                /usr/bin/find -P "$d" -mindepth 1 -maxdepth 2 -type f -delete 2>/dev/null || true
+            fi
+        done
+        if [ -f /private/var/db/com.apple.DumpPanic.panicLogPathBreadcrumb ] && [ ! -L /private/var/db/com.apple.DumpPanic.panicLogPathBreadcrumb ]; then
+            /bin/rm -f -- /private/var/db/com.apple.DumpPanic.panicLogPathBreadcrumb 2>/dev/null || true
+        fi
+        /usr/sbin/nvram -d aapl,panic-info >/dev/null 2>&1 || true
+
         ERASE_APP="/System/Library/CoreServices/Erase Assistant.app"
         if [ ! -d "$ERASE_APP" ]; then
             echo "[ERROR] Erase Assistant.app not found (requires macOS 12 Monterey or newer)."
@@ -359,7 +558,24 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
         echo "[INFO] Local Users (UID >= 500):"; \
         dscl . -list /Users UniqueID | awk '$2 >= 500 && $1 !~ /^_/ {print "  - " $1 " (UID " $2 ")"}'; \
         echo "[INFO] APFS Volume Owners:"; \
-        diskutil apfs listUsers / 2>/dev/null | grep -E "User |Volume Owner|Type:" || true
+        diskutil apfs listUsers / 2>/dev/null | grep -E "User |Volume Owner|Type:" || true; \
+        PANIC_COUNT=0; \
+        for d in /Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports/Retired /Library/Logs/DiagnosticReports/ProxiedDevice-Bridge /Library/Logs/DiagnosticReports/ProxiedDevice-Bridge/Retired; do \
+          if [ -d "$d" ] && [ ! -L "$d" ]; then \
+            c=$(/usr/bin/find -P "$d" -maxdepth 1 -type f \\( -iname "*panic*" -o -iname "Kernel*.panic" -o -iname "ResetCounter*.ips" -o -iname "bridge-*.ips" \\) 2>/dev/null | /usr/bin/wc -l | /usr/bin/tr -d ' '); \
+            PANIC_COUNT=$((PANIC_COUNT + ${c:-0})); \
+          fi; \
+        done; \
+        for d in /Library/Logs/PanicReporter /private/var/db/PanicReporter; do \
+          if [ -d "$d" ] && [ ! -L "$d" ]; then \
+            c=$(/usr/bin/find -P "$d" -mindepth 1 -maxdepth 2 -type f 2>/dev/null | /usr/bin/wc -l | /usr/bin/tr -d ' '); \
+            PANIC_COUNT=$((PANIC_COUNT + ${c:-0})); \
+          fi; \
+        done; \
+        if [ -f /private/var/db/com.apple.DumpPanic.panicLogPathBreadcrumb ] && [ ! -L /private/var/db/com.apple.DumpPanic.panicLogPathBreadcrumb ]; then \
+          PANIC_COUNT=$((PANIC_COUNT + 1)); \
+        fi; \
+        echo "PANIC_LOGS: $PANIC_COUNT"
         """
 
         return await runRemoteSSHCommand(
@@ -389,6 +605,9 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
         REMOTE_UUID="$(ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null | awk -F'"' '/IOPlatformUUID/{print $4; exit}')"; \
         if [ -n "\(hostUUID)" ] && [ "$REMOTE_UUID" = "\(hostUUID)" ]; then echo "[ERROR] Blocked by Host MacBook Protection: SSH target resolved to this Host MacBook (matching IOPlatformUUID). Refusing to launch Erase Assistant."; exit 99; fi; \
         if [ "$(uname -m)" != "arm64" ]; then echo "[ERROR] Target is not Apple Silicon ($(uname -m))."; exit 1; fi; \
+        SCRUB_CMD='for d in /Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports/Retired /Library/Logs/DiagnosticReports/ProxiedDevice-Bridge /Library/Logs/DiagnosticReports/ProxiedDevice-Bridge/Retired; do [ -d "$d" ] && [ ! -L "$d" ] && /usr/bin/find -P "$d" -maxdepth 1 -type f \\( -iname "*panic*" -o -iname "Kernel*.panic" -o -iname "ResetCounter*.ips" -o -iname "bridge-*.ips" \\) -delete 2>/dev/null || true; done; for d in /Library/Logs/PanicReporter /private/var/db/PanicReporter; do [ -d "$d" ] && [ ! -L "$d" ] && /usr/bin/find -P "$d" -mindepth 1 -maxdepth 2 -type f -delete 2>/dev/null || true; done; [ -f /private/var/db/com.apple.DumpPanic.panicLogPathBreadcrumb ] && [ ! -L /private/var/db/com.apple.DumpPanic.panicLogPathBreadcrumb ] && /bin/rm -f -- /private/var/db/com.apple.DumpPanic.panicLogPathBreadcrumb 2>/dev/null || true; /usr/sbin/nvram -d aapl,panic-info >/dev/null 2>&1 || true'; \
+        if [ "$(/usr/bin/id -u)" -eq 0 ]; then /bin/sh -c "$SCRUB_CMD" || true; else /usr/bin/sudo -n /bin/sh -c "$SCRUB_CMD" 2>/dev/null || /bin/sh -c "$SCRUB_CMD" || true; fi; \
+        echo "[INFO] Best-effort kernel panic log scrub completed before Erase Assistant launch."; \
         open "/System/Library/CoreServices/Erase Assistant.app" || open -b com.apple.Erase-Assistant; \
         echo "[DONE] Erase Assistant opened on target M-Series Mac display — click Continue & authenticate on the target screen to finish clean 'Hello' wipe (~2 min)."
         """
@@ -400,6 +619,202 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
             remoteCommand: remoteCmd,
             onLine: onLine
         )
+    }
+
+    /// Connects to a remote booted Mac over SSH (Thunderbolt Bridge or LAN) with Host MacBook Protection,
+    /// counts panic artifacts before, erases panic logs (`DiagnosticReports`, `Retired`, `ProxiedDevice-Bridge`,
+    /// `PanicReporter`, `DumpPanic` breadcrumb, best-effort `nvram -d aapl,panic-info`, and optional `log erase --all`),
+    /// counts after, and returns parsed counts.
+    nonisolated func erasePanicLogsOverSSH(
+        host: String,
+        port: Int = 22,
+        username: String,
+        password: String,
+        clearUnifiedLogs: Bool = false,
+        dryRun: Bool = false,
+        onLine: @escaping @Sendable (String) -> Void
+    ) async -> (exitCode: Int32, summary: String, erasedCount: Int, remainingCount: Int) {
+        let check = Self.validateRemoteTargetHost(host)
+        guard check.allowed else {
+            let msg = check.reason ?? "Invalid target host."
+            onLine("[ERROR] \(msg)")
+            return (1, msg, 0, 0)
+        }
+        guard (1...65535).contains(port) else {
+            let msg = "Invalid SSH port: \(port). Port must be between 1 and 65535."
+            onLine("[ERROR] \(msg)")
+            return (1, msg, 0, 0)
+        }
+
+        let cleanHost = Self.sanitizeSingleLine(host)
+        let cleanUser = Self.sanitizeSingleLine(username)
+        if cleanUser.hasPrefix("-") || cleanUser.rangeOfCharacter(from: .whitespaces) != nil {
+            let msg = "Invalid SSH username: cannot begin with '-' or contain spaces."
+            onLine("[ERROR] \(msg)")
+            return (1, msg, 0, 0)
+        }
+
+        let hostUUID = HostMachineProtection.hostPlatformUUID
+        let payloadScript = Self.buildRemotePanicEraseScript(
+            hostUUID: hostUUID,
+            clearUnifiedLogs: clearUnifiedLogs,
+            dryRun: dryRun
+        )
+        let payloadB64 = Data(payloadScript.utf8).base64EncodedString()
+        let target = cleanUser.isEmpty ? cleanHost : "\(cleanUser)@\(cleanHost)"
+
+        return await Task.detached(priority: .userInitiated) {
+            onLine("======================================================================")
+            onLine("  Remote Panic Log Eraser over SSH (\(cleanHost):\(port))\(dryRun ? " [DRY-RUN]" : "")")
+            onLine("======================================================================")
+            onLine("[INFO] Connecting via SSH to \(target) (port \(port))...")
+
+            let res: (exitCode: Int32, stdout: String, stderr: String)
+
+            if password.isEmpty {
+                let remoteCmd = """
+                if [ "$(/usr/bin/id -u)" -eq 0 ]; then printf '%s' '\(payloadB64)' | /usr/bin/base64 -D | /bin/zsh -f; else printf '%s' '\(payloadB64)' | /usr/bin/base64 -D | /usr/bin/sudo -n /bin/zsh -f; fi
+                """
+                let args = Self.buildRemoteSSHArguments(
+                    host: cleanHost,
+                    port: port,
+                    adminUser: cleanUser,
+                    remoteCommand: remoteCmd
+                )
+                res = Self.runCommand("/usr/bin/ssh", args, timeout: 45)
+            } else {
+                let remoteCmd = """
+                if [ "$(/usr/bin/id -u)" -eq 0 ]; then printf '%s' '\(payloadB64)' | /usr/bin/base64 -D | /bin/zsh -f; else /usr/bin/sudo -k -p 'YES_SUDO_PROMPT:' /bin/sh -c "printf '%s' '\(payloadB64)' | /usr/bin/base64 -D | /bin/zsh -f"; fi
+                """
+                let fm = FileManager.default
+                let tempDir = fm.temporaryDirectory.appendingPathComponent("YesRestoreSSHExpect-\(UUID().uuidString)", isDirectory: true)
+                let expectFile = tempDir.appendingPathComponent("ssh_panic_erase.exp")
+                defer { try? fm.removeItem(at: tempDir) }
+
+                let expectScript = #"""
+                set timeout 45
+                log_user 1
+                set ssh_pass $env(YES_SSH_PASS)
+                set ssh_pw_sent 0
+                set sudo_pw_sent 0
+
+                spawn -noecho /usr/bin/ssh -tt -p $env(YES_SSH_PORT) -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o NumberOfPasswordPrompts=1 -- $env(YES_SSH_TARGET) $env(YES_SSH_CMD)
+
+                expect {
+                    -re {(?i)are you sure you want to continue connecting} {
+                        send -- "yes\r"
+                        exp_continue
+                    }
+                    -re {YES_SUDO_PROMPT:} {
+                        if {$sudo_pw_sent >= 1} {
+                            send_user "\n\[ERROR\] Remote sudo password rejected.\n"
+                            catch {close}
+                            catch {wait}
+                            exit 2
+                        }
+                        incr sudo_pw_sent
+                        send -- "$ssh_pass\r"
+                        exp_continue
+                    }
+                    -re {(?i)(password|passphrase).*?:} {
+                        if {$ssh_pw_sent >= 1} {
+                            send_user "\n\[ERROR\] Remote SSH password rejected.\n"
+                            catch {close}
+                            catch {wait}
+                            exit 2
+                        }
+                        incr ssh_pw_sent
+                        send -- "$ssh_pass\r"
+                        exp_continue
+                    }
+                    eof
+                }
+
+                lassign [wait] pid spawnid os_error_flag value
+                if {$os_error_flag == 0} {
+                    exit $value
+                }
+                exit 1
+                """#
+
+                do {
+                    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tempDir.path)
+                    try expectScript.write(to: expectFile, atomically: true, encoding: .utf8)
+                    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: expectFile.path)
+                } catch {
+                    let msg = "Failed preparing secure SSH session script: \(error.localizedDescription)"
+                    onLine("[ERROR] \(msg)")
+                    return (1, msg, 0, 0)
+                }
+
+                var env = ProcessInfo.processInfo.environment
+                env["YES_SSH_PASS"] = password
+                env["YES_SSH_PORT"] = "\(port)"
+                env["YES_SSH_TARGET"] = target
+                env["YES_SSH_CMD"] = remoteCmd
+
+                res = Self.runCommand("/usr/bin/expect", ["-f", expectFile.path], timeout: 55, environment: env)
+            }
+
+            var collectedLines: [String] = []
+            for raw in res.stdout.components(separatedBy: .newlines) {
+                var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if t.contains("YES_SUDO_PROMPT:") {
+                    t = t.replacingOccurrences(of: "YES_SUDO_PROMPT:", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if !password.isEmpty && t == password {
+                    continue
+                }
+                guard !t.isEmpty else { continue }
+                if t.lowercased().hasPrefix("connection to ") && t.lowercased().hasSuffix(" closed.") {
+                    continue
+                }
+                collectedLines.append(t)
+                onLine(t)
+            }
+            for raw in res.stderr.components(separatedBy: .newlines) {
+                let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !t.isEmpty else { continue }
+                if !password.isEmpty && t.contains(password) { continue }
+                collectedLines.append(t)
+                onLine("[WARN] \(t)")
+            }
+
+            if res.exitCode == 99 {
+                let msg = "Blocked by Host MacBook Protection: remote target matched this Host MacBook's hardware UUID."
+                onLine("[ERROR] \(msg)")
+                return (99, msg, 0, 0)
+            }
+
+            let parsed = Self.parsePanicEraseOutput(collectedLines)
+            if res.exitCode == 0 {
+                let summary: String
+                if dryRun {
+                    summary = "Dry-run complete on \(cleanHost): found \(parsed.before) panic artifact(s) that would be erased (no files modified)."
+                } else if parsed.before == 0 && parsed.after == 0 {
+                    summary = "Target \(cleanHost) is already clean (0 panic artifacts found)."
+                } else {
+                    summary = "Erased \(parsed.deleted) of \(parsed.before) panic artifact(s) on \(cleanHost) (\(parsed.after) remaining)."
+                }
+                onLine("[DONE] \(summary)")
+                return (0, summary, parsed.deleted, parsed.after)
+            }
+
+            let combinedLower = (res.stdout + "\n" + res.stderr).lowercased()
+            let hint: String
+            if combinedLower.contains("a password is required") || combinedLower.contains("remote sudo password rejected") {
+                hint = "Remote sudo authentication required or password rejected on \(cleanHost). Verify the target Mac's administrator password."
+            } else if combinedLower.contains("permission denied") || combinedLower.contains("publickey") || combinedLower.contains("remote ssh password rejected") {
+                hint = "SSH authentication failed on \(cleanHost). Verify the username, password, and Remote Login permissions on the target Mac."
+            } else if res.exitCode == -15 {
+                hint = "SSH panic log erase timed out connecting to \(cleanHost):\(port). Verify Thunderbolt Bridge / LAN connectivity."
+            } else {
+                hint = "Remote panic log erase failed on \(cleanHost) (exit \(res.exitCode)). Verify target Mac has Remote Login ON and admin credentials are valid."
+            }
+            onLine("[ERROR] \(hint)")
+            return (res.exitCode, hint, parsed.deleted, parsed.after)
+        }.value
     }
 
     nonisolated private func runRemoteSSHCommand(
@@ -485,11 +900,15 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
     private nonisolated static func runCommand(
         _ executable: String,
         _ arguments: [String],
-        timeout: TimeInterval = 12
+        timeout: TimeInterval = 12,
+        environment: [String: String]? = nil
     ) -> (exitCode: Int32, stdout: String, stderr: String) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
+        if let environment {
+            proc.environment = environment
+        }
         proc.standardInput = FileHandle.nullDevice
         let outPipe = Pipe()
         let errPipe = Pipe()

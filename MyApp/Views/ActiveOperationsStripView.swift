@@ -14,16 +14,16 @@ struct ActiveOperationsStripView: View {
     @Bindable var controller: AppController
 
     private var visibleRunningJobs: [ParallelJobState] {
-        if controller.auth.isAdmin {
+        if controller.auth.canManageBackupAndLibrary {
             return controller.runningJobs
         }
         return controller.runningJobs.filter { job in
-            job.category == .tdmRestore || job.ownerRole == .standard
+            (job.category == .tdmRestore && controller.auth.canAccess(.tdmRestore)) || job.ownerRole == .standard
         }
     }
 
     private var showRescue: Bool {
-        controller.internetRecoveryRescue.isActive && controller.auth.canAccess(.tdmRestore)
+        controller.internetRecoveryRescue.isActive && controller.auth.canUseInternetRecoveryRescue
     }
 
     private var showMSeriesOOBE: Bool {
@@ -39,7 +39,7 @@ struct ActiveOperationsStripView: View {
     }
 
     private var showContentCacheUpdate: Bool {
-        controller.auth.isAdmin && controller.appleSilicon.isUpdatingContentCache
+        controller.auth.canControlHostContentCache && controller.appleSilicon.isUpdatingContentCache
     }
 
     private var visibleT2Jobs: [IntelT2JobState] {
@@ -51,7 +51,7 @@ struct ActiveOperationsStripView: View {
     }
 
     private var showSync: Bool {
-        controller.auth.isAdmin && controller.isSyncingImages && controller.syncProgress != nil
+        controller.auth.canDeployAndSync && controller.isSyncingImages && controller.syncProgress != nil
     }
 
     private var visibleCompletedDevices: [CompletedDeviceBannerItem] {
@@ -168,7 +168,7 @@ struct ActiveOperationsStripView: View {
                                 speedText: nil,
                                 portLabel: nil,
                                 tint: .blue,
-                                interactive: controller.auth.isAdmin
+                                interactive: controller.auth.canAccess(.appleSilicon)
                             ) {
                                 controller.appleSilicon.selectedTab = .noDFUHostCache
                                 controller.selectedSection = .appleSilicon
@@ -232,9 +232,9 @@ struct ActiveOperationsStripView: View {
                                 speedText: speedStr,
                                 portLabel: nil,
                                 tint: .teal,
-                                interactive: controller.auth.isAdmin
+                                interactive: controller.auth.canDeployAndSync
                             ) {
-                                if controller.auth.isAdmin {
+                                if controller.auth.canDeployAndSync {
                                     controller.selectedSection = .dashboard
                                 }
                             }
@@ -314,7 +314,7 @@ struct ActiveOperationsStripView: View {
                 }
             }
 
-            if controller.auth.isAdmin {
+            if controller.auth.isAdmin || controller.auth.canConfigureSettings {
                 Button {
                     controller.completionVoiceEnabled.toggle()
                 } label: {

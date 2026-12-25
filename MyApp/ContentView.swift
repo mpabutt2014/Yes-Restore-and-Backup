@@ -35,7 +35,7 @@ struct ContentView: View {
         }
         .task(id: runnerDiagnosticsTaskKey) {
             guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
-            guard controller.auth.isAuthenticated && controller.auth.isAdmin else {
+            guard controller.auth.isAuthenticated && controller.auth.canManagePermissionsAndUpdates else {
                 isRunnerUpgradeAvailable = false
                 isZeroPromptMisconfigured = false
                 return
@@ -68,7 +68,7 @@ struct ContentView: View {
         }
         .onChange(of: controller.auth.currentUser?.id) { _, _ in
             controller.enforceRoleNavigation()
-            if controller.auth.isAdmin,
+            if controller.auth.canManagePermissionsAndUpdates,
                ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                 Task { await controller.checkForUpdatesIfScheduled() }
             }
@@ -80,31 +80,66 @@ struct ContentView: View {
         }
     }
 
+    private var hasLibraryAndBenchSections: Bool {
+        controller.auth.canAccess(.backupAndImages)
+            || controller.auth.canAccess(.modelRules)
+            || controller.auth.canAccess(.auditHistory)
+    }
+
+    private var hasSystemSections: Bool {
+        controller.auth.canAccess(.userManagement)
+            || controller.auth.canAccess(.permissions)
+            || controller.auth.canAccess(.updates)
+            || controller.auth.canAccess(.settings)
+    }
+
     private var authenticatedWorkbench: some View {
         NavigationSplitView {
             List(selection: $controller.selectedSection) {
                 Section("Restore & Deploy") {
                     sidebarRow(.dashboard)
-                    sidebarRow(.tdmRestore)
-                    sidebarRow(.intelT2DFU)
-                    sidebarRow(.appleSilicon)
-                    if !controller.auth.isAdmin {
+                    if controller.auth.canAccess(.tdmRestore) {
+                        sidebarRow(.tdmRestore)
+                    }
+                    if controller.auth.canAccess(.intelT2DFU) {
+                        sidebarRow(.intelT2DFU)
+                    }
+                    if controller.auth.canAccess(.appleSilicon) {
+                        sidebarRow(.appleSilicon)
+                    }
+                    if !controller.auth.canAccess(.backupAndImages) && controller.auth.canAccess(.restoreImages) {
                         sidebarRow(.restoreImages)
                     }
                 }
 
-                if controller.auth.isAdmin {
+                if hasLibraryAndBenchSections {
                     Section("Library & Bench Tools") {
-                        sidebarRow(.backupAndImages)
-                        sidebarRow(.modelRules)
-                        sidebarRow(.auditHistory)
+                        if controller.auth.canAccess(.backupAndImages) {
+                            sidebarRow(.backupAndImages)
+                        }
+                        if controller.auth.canAccess(.modelRules) {
+                            sidebarRow(.modelRules)
+                        }
+                        if controller.auth.canAccess(.auditHistory) {
+                            sidebarRow(.auditHistory)
+                        }
                     }
+                }
 
+                if hasSystemSections {
                     Section("System") {
-                        sidebarRow(.userManagement)
-                        sidebarRow(.permissions)
-                        sidebarRow(.updates)
-                        sidebarRow(.settings)
+                        if controller.auth.canAccess(.userManagement) {
+                            sidebarRow(.userManagement)
+                        }
+                        if controller.auth.canAccess(.permissions) {
+                            sidebarRow(.permissions)
+                        }
+                        if controller.auth.canAccess(.updates) {
+                            sidebarRow(.updates)
+                        }
+                        if controller.auth.canAccess(.settings) {
+                            sidebarRow(.settings)
+                        }
                     }
                 }
             }
@@ -218,51 +253,67 @@ struct ContentView: View {
                 case .dashboard:
                     DashboardView(controller: controller)
                 case .tdmRestore:
-                    TargetDiskRestoreView(controller: controller)
+                    if controller.auth.canAccess(.tdmRestore) {
+                        TargetDiskRestoreView(controller: controller)
+                    } else {
+                        DashboardView(controller: controller)
+                    }
                 case .intelT2DFU:
-                    IntelT2DFURestoreView(controller: controller)
+                    if controller.auth.canAccess(.intelT2DFU) {
+                        IntelT2DFURestoreView(controller: controller)
+                    } else {
+                        DashboardView(controller: controller)
+                    }
                 case .appleSilicon:
-                    AppleSiliconRestoreView(controller: controller)
+                    if controller.auth.canAccess(.appleSilicon) {
+                        AppleSiliconRestoreView(controller: controller)
+                    } else {
+                        DashboardView(controller: controller)
+                    }
                 case .restoreImages:
-                    RestoreImagesLibraryView(controller: controller)
+                    if controller.auth.canAccess(.restoreImages) {
+                        RestoreImagesLibraryView(controller: controller)
+                    } else {
+                        DashboardView(controller: controller)
+                    }
                 case .backupAndImages:
-                    if controller.auth.isAdmin {
+                    if controller.auth.canAccess(.backupAndImages) {
                         BackupAndImagesView(controller: controller)
                     } else {
                         DashboardView(controller: controller)
                     }
                 case .modelRules:
-                    if controller.auth.isAdmin {
+                    if controller.auth.canAccess(.modelRules) {
                         ModelRulesView(controller: controller)
                     } else {
                         DashboardView(controller: controller)
                     }
                 case .auditHistory:
-                    if controller.auth.isAdmin {
+                    if controller.auth.canAccess(.auditHistory) {
                         AuditHistoryView(controller: controller)
                     } else {
                         DashboardView(controller: controller)
                     }
                 case .userManagement:
-                    if controller.auth.isAdmin {
+                    if controller.auth.canAccess(.userManagement) {
                         UserManagementView(controller: controller)
                     } else {
                         DashboardView(controller: controller)
                     }
                 case .permissions:
-                    if controller.auth.isAdmin {
+                    if controller.auth.canAccess(.permissions) {
                         PermissionsView(controller: controller)
                     } else {
                         DashboardView(controller: controller)
                     }
                 case .updates:
-                    if controller.auth.isAdmin {
+                    if controller.auth.canAccess(.updates) {
                         AppUpdaterView(controller: controller)
                     } else {
                         DashboardView(controller: controller)
                     }
                 case .settings:
-                    if controller.auth.isAdmin {
+                    if controller.auth.canAccess(.settings) {
                         SettingsAndCLIView(controller: controller)
                     } else {
                         DashboardView(controller: controller)
@@ -437,7 +488,7 @@ struct ContentView: View {
                 label: "\(totalImages) Images",
                 dotColor: totalImages > 0 ? .teal : .orange,
                 tooltip: "\(controller.images.count) macOS DMG(s) and \(controller.intelT2DFU.localIPSWs.count + controller.appleSilicon.localIPSWs.count) DFU IPSW(s) ready.",
-                destination: .restoreImages
+                destination: controller.auth.canAccess(.backupAndImages) ? .backupAndImages : .restoreImages
             )
         }
     }
@@ -703,12 +754,18 @@ private struct BarcodeSerialScannerSheet: View {
 
     private var defaultTargetSection: AppSection {
         switch controller.selectedSection {
-        case .auditHistory where controller.auth.isAdmin:
+        case .auditHistory where controller.auth.canAccess(.auditHistory):
             return .auditHistory
-        case .tdmRestore, .appleSilicon, .intelT2DFU:
+        case .tdmRestore where controller.auth.canAccess(.tdmRestore),
+             .appleSilicon where controller.auth.canAccess(.appleSilicon),
+             .intelT2DFU where controller.auth.canAccess(.intelT2DFU):
             return controller.selectedSection
         default:
-            return .tdmRestore
+            if controller.auth.canAccess(.tdmRestore) { return .tdmRestore }
+            if controller.auth.canAccess(.appleSilicon) { return .appleSilicon }
+            if controller.auth.canAccess(.intelT2DFU) { return .intelT2DFU }
+            if controller.auth.canAccess(.auditHistory) { return .auditHistory }
+            return .dashboard
         }
     }
 
@@ -754,7 +811,7 @@ private struct BarcodeSerialScannerSheet: View {
             }
 
             HStack {
-                if controller.auth.isAdmin {
+                if controller.auth.canAccess(.auditHistory) {
                     Button {
                         let sn = controller.applyScannedSerial(rawInput, targetSection: .auditHistory)
                         if !sn.isEmpty {

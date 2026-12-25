@@ -12,7 +12,7 @@ import os
 nonisolated enum AppMetadata {
     static let appName = "Yes Restore & Backup"
     static let author = "Muhammad Muzammal Ashraf"
-    static let baseVersion = "3.1.0"
+    static let baseVersion = "3.1.1"
     static var version: String {
         if let bundleVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !bundleVer.isEmpty,
@@ -1306,6 +1306,21 @@ nonisolated struct WebhookOutboxItem: Codable, Identifiable, Equatable, Sendable
     }
 }
 
+nonisolated struct PanicLogScanResult: Identifiable, Equatable, Sendable {
+    let diskID: String
+    let volumeName: String
+    let totalCount: Int
+    let bridgeCount: Int
+    let stagedCount: Int
+    let files: [String]
+    let fileVaultLocked: Bool
+    let errorMessage: String?
+    let scannedAt: Date
+
+    var id: String { diskID }
+    var isClean: Bool { !fileVaultLocked && errorMessage == nil && totalCount == 0 }
+}
+
 nonisolated struct OOBEInspectionSnapshot: Equatable, Sendable {
     let hostAddress: String
     let modelName: String
@@ -1316,12 +1331,40 @@ nonisolated struct OOBEInspectionSnapshot: Equatable, Sendable {
     let mdmStatus: String
     let usersSummary: String
     let batterySummary: String
+    let panicLogCount: Int?
     let capturedAt: Date
+
+    init(
+        hostAddress: String,
+        modelName: String,
+        serialNumber: String,
+        macOSVersion: String,
+        fileVaultStatus: String,
+        findMyStatus: String,
+        mdmStatus: String,
+        usersSummary: String,
+        batterySummary: String,
+        panicLogCount: Int? = nil,
+        capturedAt: Date
+    ) {
+        self.hostAddress = hostAddress
+        self.modelName = modelName
+        self.serialNumber = serialNumber
+        self.macOSVersion = macOSVersion
+        self.fileVaultStatus = fileVaultStatus
+        self.findMyStatus = findMyStatus
+        self.mdmStatus = mdmStatus
+        self.usersSummary = usersSummary
+        self.batterySummary = batterySummary
+        self.panicLogCount = panicLogCount
+        self.capturedAt = capturedAt
+    }
 
     var isCleanForHandoff: Bool {
         !fileVaultStatus.localizedCaseInsensitiveContains("on")
             && !findMyStatus.localizedCaseInsensitiveContains("enabled")
             && !mdmStatus.localizedCaseInsensitiveContains("enrolled")
+            && (panicLogCount ?? 0) == 0
     }
 }
 

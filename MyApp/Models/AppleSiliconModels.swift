@@ -203,6 +203,38 @@ nonisolated struct HostIPv4InterfaceInfo: Identifiable, Hashable, Sendable {
     }
 }
 
+nonisolated enum ContentCacheAdaptiveMode: Equatable, Sendable {
+    /// Host primary network already uses RFC 1918 private addressing — Apple's default auto interface works for LAN + USB-C/Thunderbolt.
+    case autoDefaultHost(primaryInterface: String, ipAddress: String)
+    /// Host primary network has a non-RFC 1918 IP behind NAT, so Content Caching must bind an active RFC 1918 interface (e.g. bridge0 / bridge100 / Ethernet).
+    case autoBindActiveRFC1918(interfaceName: String, ipAddress: String, isBridge: Bool)
+    /// Host primary network is non-RFC 1918 and NO active-carrier RFC 1918 interface is available yet.
+    case needsActiveRFC1918Interface(badInterface: String, badIP: String)
+
+    var badgeTitle: String {
+        switch self {
+        case .autoDefaultHost(let iface, _):
+            return "Adaptive: Default Host (\(iface))"
+        case .autoBindActiveRFC1918(let iface, let ip, _):
+            return "Adaptive: Bind \(iface) (\(ip))"
+        case .needsActiveRFC1918Interface:
+            return "Needs Active RFC 1918 Link"
+        }
+    }
+
+    var detailDescription: String {
+        switch self {
+        case .autoDefaultHost(let iface, let ip):
+            return "Your Host network (\(iface) = \(ip)) is already RFC 1918 compliant. Adaptive setup leaves Interface on macOS Auto and enables AllowSharedCaching + cross-subnet Thunderbolt/USB-C Internet Sharing."
+        case .autoBindActiveRFC1918(let iface, let ip, let isBridge):
+            let kind = isBridge ? "active Thunderbolt/USB-C bridge" : "active RFC 1918 interface"
+            return "Primary Wi-Fi/LAN uses a non-RFC 1918 IP behind NAT. Adaptive setup binds Content Caching to \(kind) \(iface) (\(ip)) as _assetcache with multi-bridge ListenRanges so Apple CDN accepts registration."
+        case .needsActiveRFC1918Interface(let badIface, let badIP):
+            return "Primary interface \(badIface) (\(badIP)) is non-RFC 1918 and no active RFC 1918 bridge or Ethernet link is currently up. Connect a target Mac via Thunderbolt/USB-C with Internet Sharing enabled, or connect an RFC 1918 router (192.168.x / 10.x)."
+        }
+    }
+}
+
 nonisolated struct ContentCacheNetworkPreflight: Sendable {
     let interfaces: [HostIPv4InterfaceInfo]
     let primaryInterface: HostIPv4InterfaceInfo?
@@ -224,12 +256,43 @@ nonisolated struct ContentCacheNetworkPreflight: Sendable {
         !nonRFC1918Interfaces.isEmpty
     }
 
-    var recommendedBindInterface: HostIPv4InterfaceInfo? {
+    /// Active-carrier RFC 1918 interface best suited to bind when primary egress is non-RFC 1918.
+    var activeRFC1918BindCandidate: HostIPv4InterfaceInfo? {
         if let activeLAN = rfc1918LANInterfaces.first(where: { $0.hasActiveLink }) {
             return activeLAN
         }
+        if let activeBridge100 = rfc1918BridgeInterfaces.first(where: { $0.hasActiveLink && $0.interfaceName == "bridge100" }) {
+            return activeBridge100
+        }
         if let activeBridge = rfc1918BridgeInterfaces.first(where: { $0.hasActiveLink }) {
             return activeBridge
+        }
+        return nil
+    }
+
+    var adaptiveMode: ContentCacheAdaptiveMode {
+        if let bad = nonRFC1918Interfaces.first {
+            if let candidate = activeRFC1918BindCandidate {
+                return .autoBindActiveRFC1918(
+                    interfaceName: candidate.interfaceName,
+                    ipAddress: candidate.ipAddress,
+                    isBridge: candidate.isThunderboltBridge
+                )
+            }
+            return .needsActiveRFC1918Interface(badInterface: bad.interfaceName, badIP: bad.ipAddress)
+        }
+        if let primary = primaryInterface {
+            return .autoDefaultHost(primaryInterface: primary.interfaceName, ipAddress: primary.ipAddress)
+        }
+        if let candidate = activeRFC1918BindCandidate {
+            return .autoDefaultHost(primaryInterface: candidate.interfaceName, ipAddress: candidate.ipAddress)
+        }
+        return .autoDefaultHost(primaryInterface: "auto", ipAddress: "RFC 1918")
+    }
+
+    var recommendedBindInterface: HostIPv4InterfaceInfo? {
+        if let activeCandidate = activeRFC1918BindCandidate {
+            return activeCandidate
         }
         if let natBridge = rfc1918BridgeInterfaces.first(where: { $0.interfaceName == "bridge100" }) {
             return natBridge

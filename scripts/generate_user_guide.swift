@@ -1,7 +1,7 @@
 #!/usr/bin/env swift
 //
 //  generate_user_guide.swift
-//  Yes Restore & Backup — Official User & Technician Guide PDF Generator (v3.1.0)
+//  Yes Restore & Backup — Official User & Technician Guide PDF Generator (v3.1.1)
 //  Developed by Muhammad Muzammal Ashraf
 //
 
@@ -78,7 +78,7 @@ final class GuideBuilder {
                 )
             }
             drawText(
-                "Yes Restore & Backup • v3.1.0",
+                "Yes Restore & Backup • v3.1.1",
                 in: CGRect(x: pageWidth - marginX - 150, y: 26, width: 150, height: 14),
                 font: .systemFont(ofSize: 8.2, weight: .medium),
                 color: inkMuted,
@@ -307,7 +307,7 @@ final class GuideBuilder {
     }
 }
 
-// MARK: - Build 8-Page Guide (v3.1.0)
+// MARK: - Build 8-Page Guide (v3.1.1)
 
 let guide = GuideBuilder()
 
@@ -319,7 +319,7 @@ guide.fillRoundedRect(CGRect(x: 0, y: 308, width: pageWidth, height: 7), radius:
 
 guide.fillRoundedRect(CGRect(x: marginX, y: 50, width: 326, height: 24), radius: 12, fill: blueAccent.withAlphaComponent(0.28), stroke: blueAccent, lineWidth: 0.8)
 guide.drawText(
-    "OFFICIAL BENCH & TECHNICIAN MANUAL  •  VERSION 3.1.0",
+    "OFFICIAL BENCH & TECHNICIAN MANUAL  •  VERSION 3.1.1",
     in: CGRect(x: marginX + 12, y: 56, width: 304, height: 14),
     font: .systemFont(ofSize: 9, weight: .bold),
     color: .white
@@ -360,13 +360,13 @@ for (idx, item) in coverBadges.enumerated() {
 }
 
 guide.cursorY = 334
-guide.subHeading("What's New in v3.1.0", color: blueAccent)
+guide.subHeading("What's New in v3.1.1", color: blueAccent)
 guide.bulletList([
-    ("No-DFU Host OS Content Cache Bench Preset:", "Full canActivate + com.apple.nat Internet Sharing diagnostics, 1-click USB-C/Bench Preset (defaults + _assetcache), active vs. idle bridge detection, external APFS validation, locator reachability + Warm Cache, live Served MB/s + Bandwidth Saved %, and read-only Standard User visibility."),
-    ("Zero-Prompt Root Runner V3 & Hardening:", "Upgraded V3 runner with tick-count whitelist fix (eliminating exit-126 failures), quote-safe backtick checks, 1-click Runner Upgrade, bundle compatibility check, exit-126 interactive fallback, and bounded command timeouts."),
-    ("My Shift Today & Silent Direct Thermal QR Printing (F1):", "Standard Users can review their own shift completions and reprint QC Certificates or 2.25\" × 1.25\" QR stickers directly to a configured thermal printer with zero print dialogs."),
-    ("Two-Stage T2→TDM Unified Tickets & Bench Port Labels (F2–F3):", "Pairs ECID↔Serial across Stage 1 Intel T2 DFU and Stage 2 Intel TDM restores into unified tickets with a 1-page Combined QC PDF, plus custom physical bench port/cable naming."),
-    ("Resilient Webhook Outbox, Intake Scorecard & Coverage Matrix (F4–F6):", "Offline-resilient JSONL webhook retry outbox, Grade A/B/C Hardware Intake Scorecard (KB/Display/Ports/MDM/ActLock), and 3-platform Golden Image Coverage & IPSW Signing Matrix.")
+    ("Adaptive No-DFU Content Cache (_assetcache Fix):", "Runs AssetCacheManagerUtil deactivate before writing preferences via sudo -u _assetcache defaults + chown + read-back check, eliminating HTTP 403 MISMATCHED_PUBLIC_ADDRESSES_NOT_SUPPORTED with auto-adaptive RFC 1918 vs. active bridge binding."),
+    ("Kernel Panic Log Scanner & Eraser (Admin-Only Default):", "Scans and erases all macOS & Intel T2 BridgeOS panic logs across Intel TDM (macdeploy scan-panics / erase-panics), Apple Silicon OOBE SSH, and sysprep. Hidden from Standard Users by default unless granted in User Management."),
+    ("Per-User Granular Function Permissions (⌘8):", "Configure 18 per-function toggles or 4 instant presets per Standard User (Workbenches, Restore/QC Actions, Delegated Admin Tools) with deterministic HMAC-SHA256 signing & .yesusers roster sync. User Management stays Admin-only."),
+    ("Zero-Prompt Runner V3, My Shift Today & Two-Stage T2→TDM Tickets (F1–F3):", "Tick-count hardened V3 runner, silent direct thermal QR printing, ECID↔Serial pairing into Combined QC PDFs, and custom physical bench port labels."),
+    ("Resilient Webhook Outbox, Intake Scorecard & Coverage Matrix (F4–F6):", "Offline-resilient JSONL webhook retry outbox, Grade A/B/C Hardware Intake Scorecard, and 3-platform Golden Image Coverage & IPSW Signing Matrix.")
 ], bulletColor: blueAccent, spacingAfter: 8)
 
 guide.fillRoundedRect(CGRect(x: marginX, y: 696, width: contentWidth, height: 60), radius: 8, fill: cardBG, stroke: cardBorder, lineWidth: 1)
@@ -396,7 +396,7 @@ guide.table(
 )
 
 guide.subHeading("1.2 Live Bench Health Strip & Permanent Full Disk Access")
-guide.paragraph("The persistent Bench Health Strip summarizes Host SSD free space (>= 60 GB recommended for IPSW extraction), Permanent Full Disk Access, Zero-Prompt status, and active restore slots at a glance. Ad-hoc signed macOS apps change their CDHash on every update, causing macOS TCC to revoke Full Disk Access — Yes Restore & Backup v3.1.0 solves this permanently at zero cost:")
+guide.paragraph("The persistent Bench Health Strip summarizes Host SSD free space (>= 60 GB recommended for IPSW extraction), Permanent Full Disk Access, Zero-Prompt status, and active restore slots at a glance. Ad-hoc signed macOS apps change their CDHash on every update, causing macOS TCC to revoke Full Disk Access — Yes Restore & Backup v3.1.1 solves this permanently at zero cost:")
 guide.bulletList([
     ("1-Click Auto-Fix & Lock Across Updates:", "Open Permissions -> Permanent Full Disk Access and click Auto-Fix & Lock Across Updates. The app creates a trusted local signing certificate ('Yes Restore & Backup Bench Signer') in /Library/Keychains/System.keychain, signs the bundle with a CDHash-free Designated Requirement anchored to that certificate's SHA-1 fingerprint, and clears stale TCC rows."),
     ("Automatic Update Re-Signing:", "Whenever the built-in Auto Updater downloads a new GitHub release, it automatically re-signs the incoming .app with your local Bench Signer (passwordless if Zero-Prompt Access is enabled, or inside the updater's single elevated swap) so macOS preserves Full Disk Access forever."),
@@ -427,7 +427,9 @@ guide.table(
         ["Audit History, Technician Analytics, PDF QC & QR Stickers", "Full Access", "Locked (Admin Only)"],
         ["Live Console Output & Host OS Content Cache", "Full Access", "Locked (Admin Only)"],
         ["Backup & Images Hub, Master Drive Builder, Model Rules, Settings", "Full Access", "Locked (Admin Only)"],
-        ["Permissions, Zero-Prompt Setup, App Updates, User Management", "Full Access + .yesusers", "Locked (Admin Only)"]
+        ["Kernel Panic Log Eraser (TDM + OOBE SSH)", "Full Access", "Off by Default (Grantable)"],
+        ["Granular Custom Functions (18 Toggles / 4 Presets)", "Configures in ⌘8", "Per-User Delegatable"],
+        ["User Management & Encrypted .yesusers Roster Sync", "Full Access (Admin Only)", "Strictly Admin Only"]
     ],
     colRatios: [0.54, 0.22, 0.24]
 )

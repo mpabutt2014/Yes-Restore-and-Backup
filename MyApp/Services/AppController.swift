@@ -180,6 +180,11 @@ final class AppController {
     let intelT2DFU = IntelT2DFUController()
     var isProbingBlankT2Model = false
 
+    // Kernel Panic Log Scanner & Eraser State (TDM Intel Macs — v3.1.1, Admin-only by default)
+    var tdmPanicScans: [String: PanicLogScanResult] = [:]
+    var isScanningTDMPanics = false
+    var isErasingTDMPanics = false
+
     // Automated Internet Recovery Stuck Device Rescue Controller (v2.7.0)
     let internetRecoveryRescue = InternetRecoveryRescueController()
     var rescuePreselectedDiskID: String?
@@ -263,6 +268,9 @@ final class AppController {
         self.appleSilicon.isAdminProvider = { [weak self] in
             self?.auth.isAdmin ?? false
         }
+        self.appleSilicon.permissionProvider = { [weak self] permission in
+            self?.auth.hasPermission(permission) ?? false
+        }
         self.completionWebhookConfig = Self.loadPersistedWebhookConfig(isUnitTest: isRunningUnitTests)
 
         self.appleSilicon.onDeviceCompleted = { [weak self] deviceLabel, modeLabel, detail, succeeded in
@@ -281,6 +289,9 @@ final class AppController {
         }
         self.intelT2DFU.isAdminProvider = { [weak self] in
             self?.auth.isAdmin ?? false
+        }
+        self.intelT2DFU.permissionProvider = { [weak self] permission in
+            self?.auth.hasPermission(permission) ?? false
         }
         self.intelT2DFU.onECIDSerialPaired = { [weak self] ecid, serial, modelID, modelName in
             self?.pairSerial(serial, toECID: ecid, modelID: modelID, modelName: modelName)
@@ -306,7 +317,7 @@ final class AppController {
         }
     }
 
-    /// Ensures the active navigation section and mode match the currently signed-in user's role.
+    /// Ensures the active navigation section and mode match the currently signed-in user's role & permissions.
     func enforceRoleNavigation() {
         guard auth.isAuthenticated else { return }
         loginScreenNotice = nil
@@ -315,18 +326,33 @@ final class AppController {
         }
         if !auth.isAdmin {
             dryRunMode = false
-            if appleSilicon.selectedTab == .noDFUHostCache {
-                appleSilicon.selectedTab = .dfuRestore
-            }
+        }
+        if !auth.hasPermission(.hostContentCacheControl), appleSilicon.selectedTab == .noDFUHostCache {
+            appleSilicon.selectedTab = .dfuRestore
+        }
+        if !auth.hasPermission(.deploySyncAndMasterDrive) {
             showExternalPickerSheet = false
             showDeploySyncSheet = false
             showMasterDriveBuilderSheet = false
+        }
+        if !auth.hasPermission(.backupAndImageLibrary) {
             showBatchInstallersSheet = false
         }
     }
 
-    /// Defense-in-depth RBAC guard at the controller layer.
-    /// Blocks any authenticated Standard User from invoking Admin-only operations directly.
+    /// Defense-in-depth RBAC guard for granular function permissions at the controller layer.
+    @discardableResult
+    func requirePermission(_ permission: AppFunctionPermission, action actionName: String) -> Bool {
+        if auth.isAuthenticated && !auth.hasPermission(permission) {
+            let msg = "Permission required: your account does not have access to \(actionName). Ask an Administrator in User Management."
+            statusBanner = msg
+            permissionStatusMessage = msg
+            return false
+        }
+        return true
+    }
+
+    /// Defense-in-depth RBAC guard for strictly Administrator-only actions (such as User Management).
     @discardableResult
     private func requireAdmin(_ actionName: String) -> Bool {
         if auth.isAuthenticated && !auth.isAdmin {
@@ -350,6 +376,8 @@ final class AppController {
 
     /// Navigates directly into Intel TDM Restore with Clean Data Erase mode armed.
     func openTDMClearDataMode() {
+        guard requirePermission(.tdmRestore, action: "opening Intel Target Disk Mode"),
+              requirePermission(.clearDataSysprep, action: "running Clear Data / Sysprep") else { return }
         tdmDraft.cleanDataEraseMode = true
         selectedSection = .tdmRestore
     }
@@ -426,9 +454,11 @@ final class AppController {
         hasRunningJob
             || appleSilicon.hasRunningJob
             || appleSilicon.isRunningOOBE
+            || appleSilicon.isErasingOOBEPanics
             || appleSilicon.isUpdatingContentCache
             || intelT2DFU.hasRunningJob
             || internetRecoveryRescue.isActive
+            || isErasingTDMPanics
             || isSyncingImages
             || isDeploying
             || isSettingUpHost
@@ -440,11 +470,12 @@ final class AppController {
         var count = runningJobsCount
         count += appleSilicon.runningJobs.count
         if appleSilicon.isDownloadingIPSW { count += 1 }
-        if appleSilicon.isRunningOOBE { count += 1 }
+        if appleSilicon.isRunningOOBE || appleSilicon.isErasingOOBEPanics { count += 1 }
         if appleSilicon.isUpdatingContentCache { count += 1 }
         count += intelT2DFU.runningJobs.count
         if intelT2DFU.isDownloadingFirmware { count += 1 }
         if internetRecoveryRescue.isActive { count += 1 }
+        if isErasingTDMPanics { count += 1 }
         if isSyncingImages { count += 1 }
         if isDeploying { count += 1 }
         if isSettingUpHost { count += 1 }
@@ -623,7 +654,7 @@ final class AppController {
     }
 
     func configurePermanentFullDiskAccess() async {
-        guard requireAdmin("configuring Full Disk Access") else { return }
+        guard requirePermission(.permissionsAndUpdates, action: "configuring Full Disk Access") else { return }
         guard !isConfiguringPermanentFDA else { return }
         guard !hasAnyActiveOperation else {
             permissionStatusMessage = "Wait for active imaging, DFU, Rescue, or Sync operations to complete before re-signing the app."
@@ -651,7 +682,7 @@ final class AppController {
     }
 
     func relaunchApplication() {
-        guard requireAdmin("relaunching the application") else { return }
+        guard requirePermission(.permissionsAndUpdates, action: "relaunching the application") else { return }
         guard !hasAnyActiveOperation else {
             permissionStatusMessage = "Wait for active operations to complete before relaunching."
             return
@@ -675,7 +706,7 @@ final class AppController {
     }
 
     func exportFDAMobileConfig() {
-        guard requireAdmin("exporting MDM Full Disk Access profiles") else { return }
+        guard requirePermission(.permissionsAndUpdates, action: "exporting MDM Full Disk Access profiles") else { return }
         let req = benchSigningStatus?.effectivePPPCRequirement ?? BenchCodeSigningService.fallbackCommonNameRequirement
         let xml = BenchCodeSigningService.generatePPPCMobileConfig(designatedRequirement: req)
 
@@ -698,7 +729,7 @@ final class AppController {
     }
 
     func enableZeroPromptAccess() async {
-        guard requireAdmin("enabling Zero-Prompt access") else { return }
+        guard requirePermission(.permissionsAndUpdates, action: "enabling Zero-Prompt access") else { return }
         guard !isConfiguringZeroPrompt else { return }
         isConfiguringZeroPrompt = true
         defer { isConfiguringZeroPrompt = false }
@@ -708,7 +739,7 @@ final class AppController {
     }
 
     func revokeZeroPromptAccess() async {
-        guard requireAdmin("revoking Zero-Prompt access") else { return }
+        guard requirePermission(.permissionsAndUpdates, action: "revoking Zero-Prompt access") else { return }
         guard !isConfiguringZeroPrompt else { return }
         guard !hasAnyActiveOperation else {
             permissionStatusMessage = "Cannot revoke Zero-Prompt access while imaging, DFU, Rescue, or Sync operations are running."
@@ -733,7 +764,7 @@ final class AppController {
     }
 
     func testAdministratorElevation() async {
-        guard requireAdmin("testing administrator elevation") else { return }
+        guard requirePermission(.permissionsAndUpdates, action: "testing administrator elevation") else { return }
         guard !isTestingAdminAuth else { return }
         isTestingAdminAuth = true
         defer { isTestingAdminAuth = false }
@@ -743,7 +774,7 @@ final class AppController {
     }
 
     func repairCLIExecutablePermissions() async {
-        guard requireAdmin("repairing CLI permissions") else { return }
+        guard requirePermission(.permissionsAndUpdates, action: "repairing CLI permissions") else { return }
         guard !isRepairingCLI else { return }
         isRepairingCLI = true
         defer { isRepairingCLI = false }
@@ -769,16 +800,16 @@ final class AppController {
     // MARK: - Auto App Updater Actions
 
     func checkForUpdatesIfScheduled() async {
-        guard auth.isAuthenticated && auth.isAdmin else { return }
+        guard auth.isAuthenticated && auth.hasPermission(.permissionsAndUpdates) else { return }
         guard updateService.shouldAutoCheckNow() else { return }
         await checkForUpdates(userInitiated: false)
     }
 
     func checkForUpdates(userInitiated: Bool) async {
         if userInitiated {
-            guard requireAdmin("checking for updates") else { return }
+            guard requirePermission(.permissionsAndUpdates, action: "checking for updates") else { return }
         } else {
-            guard auth.isAuthenticated && auth.isAdmin else { return }
+            guard auth.isAuthenticated && auth.hasPermission(.permissionsAndUpdates) else { return }
         }
         guard !isUpdating else { return }
         if case .checking = updateStatus { return }
@@ -818,7 +849,7 @@ final class AppController {
     }
 
     func installUpdate(_ release: AppUpdateRelease) async {
-        guard requireAdmin("installing application updates") else { return }
+        guard requirePermission(.permissionsAndUpdates, action: "installing application updates") else { return }
         guard !isUpdating else { return }
         guard !hasAnyActiveOperation else {
             let msg = "Wait for all active TDM, M-Series DFU, Intel T2 DFU, Rescue, or Sync jobs to finish before installing an update."
@@ -852,14 +883,14 @@ final class AppController {
     }
 
     func skipUpdateVersion(_ version: String) {
-        guard requireAdmin("managing application updates") else { return }
+        guard requirePermission(.permissionsAndUpdates, action: "managing application updates") else { return }
         skippedUpdateVersion = version
         updateService.saveSkippedVersion(version)
         updateStatus = .upToDate(checkedAt: Date())
     }
 
     func installOfflineUpdatePackage() {
-        guard requireAdmin("installing offline updates") else { return }
+        guard requirePermission(.permissionsAndUpdates, action: "installing offline updates") else { return }
         guard !isUpdating else { return }
         guard !hasAnyActiveOperation else {
             statusBanner = "Wait for all active TDM, M-Series DFU, Intel T2 DFU, Rescue, or Sync jobs to finish before installing an offline update."
@@ -887,7 +918,7 @@ final class AppController {
     }
 
     func exportSampleUpdateManifest() {
-        guard requireAdmin("exporting update manifests") else { return }
+        guard requirePermission(.permissionsAndUpdates, action: "exporting update manifests") else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "update.json"
         panel.allowedContentTypes = [.json]
@@ -970,7 +1001,7 @@ final class AppController {
     }
 
     func cleanStaleStagingFiles() async {
-        guard requireAdmin("cleaning stale staging files") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "cleaning stale staging files") else { return }
         guard !isCleaningStaging else { return }
         guard !hasRunningLibraryWriterJob else {
             statusBanner = "Wait for active backup or download jobs to finish before cleaning staging files."
@@ -1079,7 +1110,7 @@ final class AppController {
     }
 
     func downloadMasterImages(_ items: [MasterImageFeedItem]) async {
-        guard requireAdmin("downloading master images") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "downloading master images") else { return }
         let eligible = items.filter { !runningMasterDownloadIDs.contains($0.id) }
         guard !eligible.isEmpty else { return }
 
@@ -1125,7 +1156,7 @@ final class AppController {
         expectedSHA256: String? = nil,
         osName: String? = nil
     ) async {
-        guard requireAdmin("downloading master images") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "downloading master images") else { return }
         let trimmedURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedURL.isEmpty else {
             statusBanner = "Enter a direct Master .dmg URL (https://..., http://..., or local file path)."
@@ -1162,7 +1193,7 @@ final class AppController {
     }
 
     func importLocalMasterDMGs() {
-        guard requireAdmin("importing master DMG images") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "importing master DMG images") else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -1174,7 +1205,7 @@ final class AppController {
     }
 
     func exportMasterFeedJSON(baseURL: String) {
-        guard requireAdmin("exporting the master image feed") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "exporting the master image feed") else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "images.json"
         panel.allowedContentTypes = [.json]
@@ -1193,7 +1224,7 @@ final class AppController {
     // MARK: - Local Installer Storage (.app / .pkg / .dmg) & Apple Installer Workbench
 
     func pickLocalInstallerFiles() {
-        guard requireAdmin("managing local installers") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "managing local installers") else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -1210,7 +1241,7 @@ final class AppController {
     }
 
     func addLocalInstallerURLs(_ urls: [URL]) async {
-        guard requireAdmin("managing local installers") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "managing local installers") else { return }
         var addedCount = 0
         var rejectedNames: [String] = []
         var updatedPaths = savedLocalInstallerPaths
@@ -1243,7 +1274,7 @@ final class AppController {
     }
 
     func removeLocalInstaller(_ item: OfficialInstallerItem) async {
-        guard requireAdmin("managing local installers") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "managing local installers") else { return }
         guard let path = item.localAppPath else { return }
         let std = URL(fileURLWithPath: path).standardizedFileURL.path
         savedLocalInstallerPaths.removeAll { URL(fileURLWithPath: $0).standardizedFileURL.path == std }
@@ -1253,7 +1284,7 @@ final class AppController {
     }
 
     func fetchAppleInstallerApp(_ installer: OfficialInstallerItem) async {
-        guard requireAdmin("downloading macOS installers") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "downloading macOS installers") else { return }
         guard !runningDownloadInstallerIDs.contains(installer.id) else {
             statusBanner = "macOS \(installer.version) installer is already downloading."
             return
@@ -1282,7 +1313,7 @@ final class AppController {
         volumeName: String = "Macintosh HD",
         ownerUser: String? = nil
     ) async {
-        guard requireAdmin("installing macOS to external drives") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "installing macOS to external drives") else { return }
         guard let localPath = installer.localAppPath, installer.isInstalledLocally else {
             statusBanner = "Select a local .app, .pkg, or .dmg installer (or download from Apple first)."
             return
@@ -1356,7 +1387,7 @@ final class AppController {
     }
 
     func flashInstallerToExternalVolume(installer: OfficialInstallerItem, targetVolume: MountedVolumeInfo) async {
-        guard requireAdmin("flashing bootable installers") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "flashing bootable installers") else { return }
         let normalizedDrive = URL(fileURLWithPath: activeDrivePath).standardizedFileURL.path
         let normalizedVol = URL(fileURLWithPath: targetVolume.mountPoint).resolvingSymlinksInPath().standardizedFileURL.path
         guard normalizedVol != "/",
@@ -1416,7 +1447,7 @@ final class AppController {
     }
 
     func setOverride(imageName: String?, forModelID modelID: String) async {
-        guard requireAdmin("modifying model image overrides") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "modifying model image overrides") else { return }
         if let imageName, !imageName.isEmpty {
             modelOverrides[modelID] = imageName
         } else {
@@ -1433,7 +1464,7 @@ final class AppController {
     }
 
     func deleteImage(_ image: OSImageItem) async {
-        guard requireAdmin("deleting OS images") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "deleting OS images") else { return }
         guard !runningMaintenanceKeys.contains(image.id) && !activeRestoreImageFileNames.contains(image.fileName) else {
             statusBanner = "Cannot delete \(image.fileName) while a restore or maintenance job is using it."
             return
@@ -1457,7 +1488,7 @@ final class AppController {
     }
 
     func renameImage(_ image: OSImageItem, to newName: String) async {
-        guard requireAdmin("renaming OS images") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "renaming OS images") else { return }
         guard !runningMaintenanceKeys.contains(image.id) && !activeRestoreImageFileNames.contains(image.fileName) else {
             statusBanner = "Cannot rename \(image.fileName) while a restore or maintenance job is using it."
             return
@@ -1480,7 +1511,7 @@ final class AppController {
     }
 
     func recompressImage(_ image: OSImageItem, to format: DMGCompressionFormat) async {
-        guard requireAdmin("re-compressing OS images") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "re-compressing OS images") else { return }
         guard !runningMaintenanceKeys.contains(image.id) && !activeRestoreImageFileNames.contains(image.fileName) else {
             statusBanner = "Cannot re-compress \(image.fileName) while a restore or maintenance job is using it."
             return
@@ -1510,6 +1541,7 @@ final class AppController {
         preferredJobIDs: [String: UUID] = [:],
         hardwareQCSnapshots: [String: HardwareQCSnapshot] = [:]
     ) async {
+        guard requirePermission(.runRestore, action: "running Intel Target Disk Mode restores") else { return }
         let eligible = assignments.filter {
             $0.disk.isTDMTargetAllowed && !runningTargetDiskIDs.contains($0.disk.id)
         }
@@ -1667,7 +1699,7 @@ final class AppController {
         format: DMGCompressionFormat,
         cleanOOBEInImage: Bool = false
     ) async {
-        guard requireAdmin("creating macOS backups") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "creating macOS backups") else { return }
         guard !runningBackupVolumeIDs.contains(sourceVolume.id) else {
             statusBanner = "A backup capture is already running for '\(sourceVolume.volumeName)'."
             return
@@ -1686,7 +1718,7 @@ final class AppController {
         singleCustomFileName: String? = nil,
         cleanOOBEInImage: Bool = false
     ) async {
-        guard requireAdmin("creating macOS backups") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "creating macOS backups") else { return }
         let eligible = volumes.filter { vol in
             guard vol.isIntelSystemVolume && !runningBackupVolumeIDs.contains(vol.id) else { return false }
             if let parentDisk = connectedDisks.first(where: { $0.volumes.contains(where: { $0.id == vol.id }) }),
@@ -1794,6 +1826,7 @@ final class AppController {
     }
 
     func resetVolumeOOBE(volume: MountedVolumeInfo) async {
+        guard requirePermission(.clearDataSysprep, action: "resetting macOS OOBE on a volume") else { return }
         let resolvedMount = URL(fileURLWithPath: volume.mountPoint).resolvingSymlinksInPath().standardizedFileURL.path
         let resolvedActiveDrive = URL(fileURLWithPath: activeDrivePath).resolvingSymlinksInPath().standardizedFileURL.path
         guard resolvedMount != "/",
@@ -1832,6 +1865,7 @@ final class AppController {
         disks: [ConnectedDiskInfo],
         autoEject: Bool = true
     ) async {
+        guard requirePermission(.clearDataSysprep, action: "running Clean Data / Sysprep") else { return }
         let eligible = disks.filter { $0.isTDMTargetAllowed && !runningTargetDiskIDs.contains($0.id) }
         guard !eligible.isEmpty else {
             statusBanner = "Select at least one eligible restored target disk before running Clean Sysprep."
@@ -1874,6 +1908,7 @@ final class AppController {
         disks: [ConnectedDiskInfo],
         config: TargetUserProvisioningConfig
     ) async {
+        guard requirePermission(.clearDataSysprep, action: "provisioning local users on TDM disks") else { return }
         if let validationError = OfflineUserHashGenerator.validate(config: config) {
             statusBanner = validationError
             return
@@ -1956,7 +1991,7 @@ final class AppController {
     // MARK: - Multi-Version Parallel Official Apple macOS Downloader (Single Admin Prompt)
 
     func downloadAndBuildOfficialDMG(installer: OfficialInstallerItem, format: DMGCompressionFormat) async {
-        guard requireAdmin("packaging official macOS DMGs") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "packaging official macOS DMGs") else { return }
         guard !runningDownloadInstallerIDs.contains(installer.id) else {
             statusBanner = "macOS \(installer.version) is already downloading/packaging."
             return
@@ -1968,7 +2003,7 @@ final class AppController {
         installers: [OfficialInstallerItem],
         format: DMGCompressionFormat
     ) async {
-        guard requireAdmin("packaging official macOS DMGs") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "packaging official macOS DMGs") else { return }
         let eligible = installers.filter { !runningDownloadInstallerIDs.contains($0.id) }
         guard !eligible.isEmpty else { return }
 
@@ -2008,7 +2043,7 @@ final class AppController {
         targetDisk: ConnectedDiskInfo,
         volumeName: String? = nil
     ) async {
-        guard requireAdmin("flashing bootable USB installers") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "flashing bootable USB installers") else { return }
         guard targetDisk.isTDMTargetAllowed else {
             statusBanner = targetDisk.safetyBlockReason ?? "Selected disk is protected."
             return
@@ -2049,7 +2084,7 @@ final class AppController {
     }
 
     func generateMissingManifests() async {
-        guard requireAdmin("generating image manifests") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "generating image manifests") else { return }
         guard !runningMaintenanceKeys.contains("verify-all") else {
             statusBanner = "Manifest generation is already running."
             return
@@ -2154,7 +2189,7 @@ final class AppController {
     }
 
     func importDroppedDMGs(_ urls: [URL]) async {
-        guard requireAdmin("importing OS images") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "importing OS images") else { return }
         let dmgURLs = urls.filter { $0.pathExtension.lowercased() == "dmg" }
         guard !dmgURLs.isEmpty else { return }
         sleepManager.beginActivity(reason: "\(AppMetadata.appName): Importing \(dmgURLs.count) DMG Image(s)")
@@ -2176,7 +2211,7 @@ final class AppController {
     }
 
     func deployEngineToDrive() async {
-        guard requireAdmin("deploying to the imaging drive") else { return }
+        guard requirePermission(.deploySyncAndMasterDrive, action: "deploying to the imaging drive") else { return }
         guard !isDeploying && !isSyncingImages else { return }
         guard !hasRunningLibraryWriterJob else {
             statusBanner = "Wait for active backup or download jobs to finish before deploying to \(activeDrivePath)."
@@ -2196,7 +2231,7 @@ final class AppController {
     }
 
     func runQuickHardwareInfoCLI() async {
-        guard requireAdmin("running CLI diagnostics") else { return }
+        guard requirePermission(.liveConsole, action: "running CLI diagnostics") else { return }
         await executeEngineJob(
             title: "Hardware & Catalog Diagnostics",
             arguments: ["info", "--drive", activeDrivePath],
@@ -2280,7 +2315,7 @@ final class AppController {
     }
 
     func pickDriveFolder() {
-        guard requireAdmin("changing the imaging drive") else { return }
+        guard requirePermission(.deploySyncAndMasterDrive, action: "changing the imaging drive") else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -2525,7 +2560,7 @@ final class AppController {
     }
 
     func saveCompletionWebhookConfig(_ config: CompletionWebhookConfig) {
-        guard requireAdmin("configuring completion webhooks") else { return }
+        guard requirePermission(.settingsAndBenchConfig, action: "configuring completion webhooks") else { return }
         var normalized = config
         normalized.endpointURL = config.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
         normalized.authBearerToken = config.authBearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2555,7 +2590,7 @@ final class AppController {
     }
 
     func testCompletionWebhook() async {
-        guard requireAdmin("testing completion webhooks") else { return }
+        guard requirePermission(.settingsAndBenchConfig, action: "testing completion webhooks") else { return }
         guard completionWebhookConfig.hasValidHTTPSURL else {
             lastWebhookStatus = "Enter a valid https:// (or localhost) webhook URL first."
             statusBanner = lastWebhookStatus
@@ -2832,7 +2867,7 @@ final class AppController {
     }
 
     func clearWebhookOutbox() {
-        guard requireAdmin("clearing the webhook outbox") else { return }
+        guard requirePermission(.settingsAndBenchConfig, action: "clearing the webhook outbox") else { return }
         pendingWebhookOutbox = []
         AuditAndSyncService.saveWebhookOutbox([], drivePath: activeDrivePath)
         lastWebhookStatus = "Cleared webhook retry outbox."
@@ -3505,7 +3540,7 @@ final class AppController {
     }
 
     func switchActiveWorkspace(to mode: WorkspaceMode) async {
-        guard requireAdmin("switching workspaces") else { return }
+        guard requirePermission(.deploySyncAndMasterDrive, action: "switching workspaces") else { return }
         guard !hasRunningJob && !isSyncingImages else { return }
         switch mode {
         case .hostMac:
@@ -3530,7 +3565,7 @@ final class AppController {
     }
 
     func pickHostWorkspaceFolder() {
-        guard requireAdmin("changing the host workspace folder") else { return }
+        guard requirePermission(.deploySyncAndMasterDrive, action: "changing the host workspace folder") else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -3560,7 +3595,7 @@ final class AppController {
     }
 
     func setupOnHostMac(installToApplications: Bool = true, switchToHost: Bool = true) async {
-        guard requireAdmin("setting up the host workspace") else { return }
+        guard requirePermission(.deploySyncAndMasterDrive, action: "setting up the host workspace") else { return }
         guard !isSettingUpHost else { return }
         isSettingUpHost = true
         defer { isSettingUpHost = false }
@@ -3581,7 +3616,7 @@ final class AppController {
     }
 
     func pickExternalDriveFolderForSync() {
-        guard requireAdmin("syncing external drives") else { return }
+        guard requirePermission(.deploySyncAndMasterDrive, action: "syncing external drives") else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -3600,7 +3635,7 @@ final class AppController {
     ///   prompts the user to pick a mounted external volume, specific folder, or Whole-Disk Master Builder.
     /// - Otherwise builds the live Two-Way Sync Plan and opens the Deploy & Sync Preview Sheet.
     func beginDeployAndSyncFlow() async {
-        guard requireAdmin("deploying and syncing libraries") else { return }
+        guard requirePermission(.deploySyncAndMasterDrive, action: "deploying and syncing libraries") else { return }
         guard !hasRunningLibraryWriterJob && !isSyncingImages else {
             statusBanner = "Wait for active backup, download, or sync jobs to finish before deploying or syncing."
             return
@@ -3625,7 +3660,7 @@ final class AppController {
     }
 
     func selectExternalDestinationAndOpenSync(path: String) async {
-        guard requireAdmin("syncing external drives") else { return }
+        guard requirePermission(.deploySyncAndMasterDrive, action: "syncing external drives") else { return }
         externalDrivePath = path
         showExternalPickerSheet = false
         showDeploySyncSheet = true
@@ -3646,12 +3681,12 @@ final class AppController {
     }
 
     func cancelSync() {
-        guard requireAdmin("cancelling library sync") else { return }
+        guard requirePermission(.deploySyncAndMasterDrive, action: "cancelling library sync") else { return }
         syncCancellationFlag.cancel()
     }
 
     func runDeployAndSync(deployAppAndCLI: Bool, runImageSync: Bool) async {
-        guard requireAdmin("deploying and syncing libraries") else { return }
+        guard requirePermission(.deploySyncAndMasterDrive, action: "deploying and syncing libraries") else { return }
         guard !isSyncingImages && !isDeploying && !hasRunningLibraryWriterJob else { return }
         isSyncingImages = true
         syncStartedAt = Date()
@@ -3731,7 +3766,7 @@ final class AppController {
     // MARK: - Master Bench Drive Builder & Batch Existing-Partition Installers
 
     func prepareMasterDriveBuilder() async {
-        guard requireAdmin("building a Master Bench Drive") else { return }
+        guard requirePermission(.deploySyncAndMasterDrive, action: "building a Master Bench Drive") else { return }
         isScanningMasterSources = true
         defer { isScanningMasterSources = false }
         if !(hostWorkspaceStatus?.isInitialized ?? false) {
@@ -3754,7 +3789,7 @@ final class AppController {
     }
 
     func addCustomInstallerToMasterBuilder() {
-        guard requireAdmin("building a Master Bench Drive") else { return }
+        guard requirePermission(.deploySyncAndMasterDrive, action: "building a Master Bench Drive") else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -3783,7 +3818,7 @@ final class AppController {
         syncAppleSiliconIPSWs: Bool,
         syncLocalInstallers: Bool
     ) async {
-        guard requireAdmin("building a Master Bench Drive") else { return }
+        guard requirePermission(.deploySyncAndMasterDrive, action: "building a Master Bench Drive") else { return }
         guard targetDisk.isTDMTargetAllowed else {
             statusBanner = targetDisk.safetyBlockReason ?? "Refusing to erase protected disk \(targetDisk.deviceIdentifier)."
             return
@@ -3851,7 +3886,7 @@ final class AppController {
     }
 
     func runBatchExistingPartitionInstallers(pairs: [(installerPath: String, volumePath: String, label: String)]) async {
-        guard requireAdmin("flashing batch installers") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "flashing batch installers") else { return }
         guard !pairs.isEmpty else { return }
         let resolvedActiveDrive = URL(fileURLWithPath: activeDrivePath).resolvingSymlinksInPath().standardizedFileURL.path
         let safePairs = pairs.filter { pair in
@@ -3895,7 +3930,7 @@ final class AppController {
     /// 5-second standalone Intel APFS EFI Jumpstart (apfs.efi) embed + Preboot bless repair
     /// Fixes 2013-2017 Non-T2 Intel Macs (e.g. MacBookPro14,2) showing '?' folder / empty Option boot menu.
     func repairIntelBoot(disk: ConnectedDiskInfo, label: String = "Macintosh HD", autoEject: Bool = true) async {
-        guard requireAdmin("repairing Intel boot partitions") else { return }
+        guard requirePermission(.runRestore, action: "repairing Intel boot partitions") else { return }
         guard disk.isTDMTargetAllowed else {
             statusBanner = disk.safetyBlockReason ?? "Refusing to repair boot on protected disk \(disk.deviceIdentifier)."
             return
@@ -3920,6 +3955,161 @@ final class AppController {
             targetDiskID: disk.id,
             allowConcurrent: true
         )
+    }
+
+    // MARK: - Kernel Panic Log Scanner & Eraser (Intel TDM — Admin-only by default, grantable per user)
+
+    nonisolated static func parsePanicScanOutput(
+        diskID: String,
+        lines: [String],
+        exitCode: Int32 = 0,
+        scannedAt: Date = Date()
+    ) -> PanicLogScanResult {
+        var volumeName = diskID
+        var fileVaultLocked = false
+        var totalCount = 0
+        var bridgeCount = 0
+        var stagedCount = 0
+        var files: [String] = []
+        var firstError: String? = nil
+
+        for raw in lines {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            if line.hasPrefix("PANIC_SCAN_VOLUME=") {
+                volumeName = String(line.dropFirst("PANIC_SCAN_VOLUME=".count))
+            } else if line.hasPrefix("PANIC_SCAN_LOCKED=") {
+                fileVaultLocked = String(line.dropFirst("PANIC_SCAN_LOCKED=".count)) == "1"
+            } else if line.hasPrefix("PANIC_SCAN_COUNT=") {
+                totalCount = Int(line.dropFirst("PANIC_SCAN_COUNT=".count)) ?? 0
+            } else if line.hasPrefix("PANIC_SCAN_BRIDGE=") {
+                bridgeCount = Int(line.dropFirst("PANIC_SCAN_BRIDGE=".count)) ?? 0
+            } else if line.hasPrefix("PANIC_SCAN_STAGED=") {
+                stagedCount = Int(line.dropFirst("PANIC_SCAN_STAGED=".count)) ?? 0
+            } else if line.hasPrefix("PANIC_SCAN_FILE=") {
+                let rel = String(line.dropFirst("PANIC_SCAN_FILE=".count))
+                if !rel.isEmpty { files.append(rel) }
+            } else if line.hasPrefix("@@ERROR|") && firstError == nil {
+                firstError = String(line.dropFirst("@@ERROR|".count))
+            }
+        }
+
+        if exitCode != 0 && !fileVaultLocked && firstError == nil {
+            firstError = "Panic scan failed (exit \(exitCode))."
+        }
+
+        return PanicLogScanResult(
+            diskID: diskID,
+            volumeName: volumeName,
+            totalCount: totalCount,
+            bridgeCount: bridgeCount,
+            stagedCount: stagedCount,
+            files: files,
+            fileVaultLocked: fileVaultLocked,
+            errorMessage: firstError,
+            scannedAt: scannedAt
+        )
+    }
+
+    func scanTDMPanicLogs(for disks: [ConnectedDiskInfo]) async {
+        guard requirePermission(.erasePanicLogs, action: "scanning target Macs for kernel panic logs") else { return }
+        guard !isScanningTDMPanics else { return }
+        let eligible = disks.filter { $0.isTDMTargetAllowed && !runningTargetDiskIDs.contains($0.id) }
+        guard !eligible.isEmpty else {
+            statusBanner = "Connect or select at least one eligible Target Disk Mode drive to scan for panic logs."
+            return
+        }
+
+        isScanningTDMPanics = true
+        defer { isScanningTDMPanics = false }
+
+        var totalFound = 0
+        var lockedCount = 0
+        for disk in eligible {
+            let captured = OSAllocatedUnfairLock(initialState: [String]())
+            let exitCode = await executor.runBundledEngine(
+                arguments: ["scan-panics", "--disk", disk.deviceNode],
+                requiresAdmin: false
+            ) { event in
+                switch event {
+                case .rawLine(let text):
+                    captured.withLock { $0.append(text) }
+                case .error(let msg):
+                    captured.withLock { $0.append("@@ERROR|\(msg)") }
+                default:
+                    break
+                }
+            }
+            let lines = captured.withLock { $0 }
+            let result = Self.parsePanicScanOutput(diskID: disk.id, lines: lines, exitCode: exitCode)
+            tdmPanicScans[disk.id] = result
+            totalFound += result.totalCount
+            if result.fileVaultLocked { lockedCount += 1 }
+        }
+
+        if lockedCount > 0 && totalFound == 0 {
+            statusBanner = "Panic scan finished: \(lockedCount) disk(s) FileVault-locked (use Erase & Restore to wipe encrypted volumes)."
+        } else if totalFound > 0 {
+            statusBanner = "Panic scan found \(totalFound) kernel panic artifact(s) across \(eligible.count) target disk(s)."
+        } else {
+            statusBanner = "Panic scan clean: 0 kernel panic logs found across \(eligible.count) target disk(s)."
+        }
+    }
+
+    func eraseTDMPanicLogs(
+        for disks: [ConnectedDiskInfo],
+        clearUnifiedLogs: Bool = false,
+        autoEject: Bool = false
+    ) async {
+        guard requirePermission(.erasePanicLogs, action: "erasing kernel panic logs on Target Disk Mode drives") else { return }
+        guard !isErasingTDMPanics else { return }
+        let eligible = disks.filter {
+            $0.isTDMTargetAllowed && !$0.isFileVaultLocked && !runningTargetDiskIDs.contains($0.id)
+        }
+        guard !eligible.isEmpty else {
+            statusBanner = "Select at least one unlocked Target Disk Mode drive before erasing panic logs."
+            return
+        }
+
+        isErasingTDMPanics = true
+        defer { isErasingTDMPanics = false }
+
+        var batchItems: [BatchJobRequest] = []
+        for disk in eligible {
+            var args = [
+                "erase-panics",
+                "--disk", disk.deviceNode,
+                "--drive", activeDrivePath,
+                "--yes"
+            ]
+            if let sn = disk.detectedSerialHint?.trimmingCharacters(in: .whitespacesAndNewlines), !sn.isEmpty {
+                args += ["--serial", sn]
+            }
+            if clearUnifiedLogs {
+                args.append("--clear-unified-logs")
+            }
+            if !autoEject {
+                args.append("--no-eject")
+            }
+            if dryRunMode {
+                args.append("--dry-run")
+            }
+            batchItems.append(
+                BatchJobRequest(
+                    title: "Erase Panic Logs -> \(disk.deviceIdentifier)",
+                    arguments: args,
+                    category: .maintenance,
+                    resourceKey: "panic:\(disk.id)",
+                    targetDiskID: disk.id
+                )
+            )
+        }
+
+        await executeEngineBatch(items: batchItems, requiresAdmin: !dryRunMode)
+        await refreshAuditLogs()
+        if !autoEject && !dryRunMode {
+            await scanTDMPanicLogs(for: eligible)
+        }
     }
 
     /// Read-only USB CPID:8012 / BDID hardware probe for blank / DFU-wiped Intel T2 Macs.

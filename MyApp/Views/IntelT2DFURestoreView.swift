@@ -261,7 +261,7 @@ struct IntelT2DFURestoreView: View {
                     }
                     connectedDevicesCard
                     dfuEntryToolsCard
-                    if controller.auth.isAdmin {
+                    if controller.auth.hasPermission(.backupAndImageLibrary) {
                         autoFirmwareEngineCard
                     } else {
                         standardUserBridgeOSImageCard
@@ -538,7 +538,7 @@ struct IntelT2DFURestoreView: View {
             completedTitle: "Latest Intel T2 DFU Result",
             accentColor: .orange,
             items: items,
-            onViewConsole: (controller.auth.isAdmin && !t2.jobs.isEmpty) ? {
+            onViewConsole: (controller.auth.hasPermission(.liveConsole) && !t2.jobs.isEmpty) ? {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     scrollProxy.scrollTo("t2LiveConsoleAnchor", anchor: .top)
                 }
@@ -966,6 +966,8 @@ struct IntelT2DFURestoreView: View {
             .frame(maxWidth: 240)
         }
 
+        let canVDM = controller.auth.hasPermission(.appleSiliconVDM)
+
         Button {
             Task { await t2.runVDMAction(.enterDFU) }
         } label: {
@@ -975,7 +977,7 @@ struct IntelT2DFURestoreView: View {
             )
         }
         .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
-        .disabled(t2.isRunningVDMAction || t2.readiness?.vdmHelperPath == nil)
+        .disabled(!canVDM || t2.isRunningVDMAction || t2.readiness?.vdmHelperPath == nil)
 
         Button {
             Task { await t2.runVDMAction(.rebootTarget) }
@@ -983,7 +985,7 @@ struct IntelT2DFURestoreView: View {
             Label("Restart", systemImage: "restart.circle")
         }
         .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
-        .disabled(t2.isRunningVDMAction || t2.readiness?.vdmHelperPath == nil)
+        .disabled(!canVDM || t2.isRunningVDMAction || t2.readiness?.vdmHelperPath == nil)
     }
 
     @ViewBuilder
@@ -1288,12 +1290,13 @@ struct IntelT2DFURestoreView: View {
             ProgressView().controlSize(.small)
             Text("Running...").font(.caption).foregroundStyle(.secondary)
         } else {
-            let canExecuteDFU = controller.dryRunMode || (
+            let canRunDFU = controller.auth.hasPermission(.runRestore)
+            let canExecuteDFU = canRunDFU && (controller.dryRunMode || (
                 t2.readiness?.cfgutilPath != nil
                 && t2.readiness?.appleConfiguratorAppRunning != true
                 && t2.readiness?.tssReachable != false
                 && !device.detectedViaNativeUSBOnly
-            )
+            ))
             Button {
                 confirmReviveDevice = device
             } label: {
@@ -1303,6 +1306,7 @@ struct IntelT2DFURestoreView: View {
             .disabled(!canExecuteDFU)
 
             let disableHint: String = {
+                if !canRunDFU { return "Restore execution permission is not enabled for your account." }
                 if t2.readiness?.cfgutilPath == nil { return "Install Apple Configurator (cfgutil) to run DFU Restore." }
                 if t2.readiness?.appleConfiguratorAppRunning == true { return "Quit Apple Configurator GUI above before flashing." }
                 if t2.readiness?.tssReachable == false { return "Apple TSS signing server is unreachable (internet required)." }
@@ -1350,7 +1354,7 @@ struct IntelT2DFURestoreView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("BridgeOS Restored for \(model.marketingName) (\(model.macModelIdentifier) • \(model.aNumber))")
                     .font(.subheadline.bold())
-                Text("Next step: Hold 'T' while powering on this T2 Mac to enter Target Disk Mode. Its exact model & macOS \(model.latestMacOSName) DMG are already queued in Intel TDM Restore!")
+                Text("Next step: Hold 'T' while powering on this T2 Mac to enter Target Disk Mode. Its exact model & macOS \(model.latestMacOSName) DMG are already queued in Intel TDM Restore! (2-Step Panic Wipe: T2 DFU Restore cleared bridgeOS panic state; TDM Restore or TDM Panic Eraser clears Intel SSD panic logs.)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -1454,7 +1458,7 @@ struct IntelT2DFURestoreView: View {
                 .background(Color.secondary.opacity(0.06))
                 .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
 
-                if controller.auth.isAdmin {
+                if controller.auth.hasPermission(.liveConsole) {
                     ConsoleTerminalView(
                         title: "Intel T2 DFU Console — \(job.deviceDisplayName)",
                         subtitle: jobMetaSubtitle,

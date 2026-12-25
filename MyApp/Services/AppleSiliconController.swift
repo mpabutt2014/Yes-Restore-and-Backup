@@ -15,6 +15,7 @@ import os
 final class AppleSiliconController {
     @ObservationIgnored var operatorUsernameProvider: (@MainActor () -> String)?
     @ObservationIgnored var isAdminProvider: (@MainActor () -> Bool)?
+    @ObservationIgnored var permissionProvider: (@MainActor (AppFunctionPermission) -> Bool)?
     @ObservationIgnored var onDeviceCompleted: (@MainActor (_ deviceLabel: String, _ modeLabel: String, _ detail: String, _ succeeded: Bool) -> Void)?
     @ObservationIgnored var onAuditEntryRecorded: (@MainActor (_ csvRow: String, _ operatorUsername: String?) -> Void)?
     var selectedTab: AppleSiliconTab = .dfuRestore
@@ -59,6 +60,7 @@ final class AppleSiliconController {
     var oobePreflight: AppleSiliconOOBEPreflight?
     var latestOOBEInspection: OOBEInspectionSnapshot? = nil
     var isRunningOOBE: Bool = false
+    var isErasingOOBEPanics: Bool = false
     var oobeConsoleLines: [ConsoleLine] = []
     var oobeProgress: Double = 0
     var oobeCurrentStep: String = ""
@@ -223,6 +225,11 @@ final class AppleSiliconController {
     // MARK: - Built-In 1-Click Put Mac into DFU & Restart Target Mac (VDM)
 
     func runVDMAction(_ action: VDMActionKind) async {
+        guard requirePermission(.appleSiliconVDM, action: "send USB-PD VDM DFU/Restart triggers") else {
+            vdmStatusIsError = true
+            vdmStatusBanner = statusMessage
+            return
+        }
         guard !isRunningVDMAction else { return }
         guard !hasRunningJob else {
             vdmStatusIsError = true
@@ -345,11 +352,23 @@ final class AppleSiliconController {
         dfuCountdownSeconds = 10
     }
 
-    // MARK: - Admin Role Guard
+    // MARK: - Granular Permission & Role Guard
 
-    private func requireAdmin(_ action: String, logToCacheConsole: Bool = true) -> Bool {
-        if let provider = isAdminProvider, !provider() {
-            let msg = "Administrator role required to \(action)."
+    func hasPermission(_ permission: AppFunctionPermission) -> Bool {
+        if let provider = permissionProvider {
+            return provider(permission)
+        }
+        return isAdminProvider?() ?? true
+    }
+
+    @discardableResult
+    private func requirePermission(
+        _ permission: AppFunctionPermission,
+        action: String,
+        logToCacheConsole: Bool = false
+    ) -> Bool {
+        guard hasPermission(permission) else {
+            let msg = "Permission required: your account does not have access to \(action). Ask an Administrator in User Management."
             statusMessage = msg
             if logToCacheConsole {
                 cacheDidFail = true
@@ -505,14 +524,22 @@ final class AppleSiliconController {
     }
 
     func configureBenchContentCache() async {
-        guard requireAdmin("configure and activate the USB-C / Bench Content Cache preset") else { return }
+        guard requirePermission(.hostContentCacheControl, action: "configure and activate the USB-C / Bench Content Cache preset", logToCacheConsole: true) else { return }
         guard !isUpdatingContentCache else { return }
         isUpdatingContentCache = true
         cacheDidFail = false
         contentCachePreflight = await Task.detached(priority: .utility) {
             AppleSiliconService.inspectContentCacheNetworkPreflight()
         }.value
-        cacheCurrentStep = "Applying USB-C / Bench Content Cache preset (RFC 1918 multi-bridge ListenRanges) & activating..."
+        switch contentCachePreflight.adaptiveMode {
+        case .autoDefaultHost:
+            cacheCurrentStep = "Applying Auto Host LAN Content Cache preset & activating..."
+        case .autoBindActiveRFC1918:
+            let ifaceName = contentCachePreflight.activeRFC1918BindCandidate?.interfaceName ?? "RFC 1918 bridge"
+            cacheCurrentStep = "Binding Content Cache to active RFC 1918 interface (\(ifaceName)) & activating..."
+        case .needsActiveRFC1918Interface:
+            cacheCurrentStep = "Validating active RFC 1918 interface for Host Content Cache..."
+        }
         appendCacheLine("=== \(cacheCurrentStep) ===")
         let res = await service.configureBenchContentCache(preflight: contentCachePreflight)
         appendCacheLine(res.success ? "[DONE] \(res.message)" : "[ERROR] \(res.message)")
@@ -525,7 +552,7 @@ final class AppleSiliconController {
     }
 
     func bindContentCacheToInterface(_ iface: HostIPv4InterfaceInfo) async {
-        guard requireAdmin("bind Content Caching to \(iface.interfaceName)") else { return }
+        guard requirePermission(.hostContentCacheControl, action: "bind Content Caching to \(iface.interfaceName)", logToCacheConsole: true) else { return }
         guard !isUpdatingContentCache else { return }
         isUpdatingContentCache = true
         cacheDidFail = false
@@ -542,7 +569,7 @@ final class AppleSiliconController {
     }
 
     func resetContentCacheConfigAndRetry() async {
-        guard requireAdmin("reset Content Caching configuration") else { return }
+        guard requirePermission(.hostContentCacheControl, action: "reset Content Caching configuration", logToCacheConsole: true) else { return }
         guard !isUpdatingContentCache else { return }
         isUpdatingContentCache = true
         cacheDidFail = false
@@ -559,7 +586,7 @@ final class AppleSiliconController {
     }
 
     func toggleContentCache() async {
-        guard requireAdmin("start or stop Host Content Caching") else { return }
+        guard requirePermission(.hostContentCacheControl, action: "start or stop Host Content Caching", logToCacheConsole: true) else { return }
         guard !isUpdatingContentCache else { return }
         let currentlyActivated = contentCacheStatus?.activated ?? false
         if !currentlyActivated {
@@ -571,7 +598,7 @@ final class AppleSiliconController {
                 let badIPs = freshPreflight.nonRFC1918Interfaces
                     .map { "\($0.interfaceName)=\($0.ipAddress)" }
                     .joined(separator: ", ")
-                appendCacheLine("[PREFLIGHT AUTO-PRESET] Host has non-RFC 1918 IP (\(badIPs)). Automatically applying USB-C / Bench Preset (RFC 1918 ListenRanges) instead of plain activate to prevent Apple CDN HTTP 403 / 60s timeout.")
+                appendCacheLine("[PREFLIGHT AUTO-PRESET] Host has non-RFC 1918 IP (\(badIPs)). Automatically applying Adaptive Bench Preset (\(freshPreflight.adaptiveMode.badgeTitle)) instead of plain activate to prevent Apple CDN HTTP 403 / 60s timeout.")
                 await configureBenchContentCache()
                 return
             }
@@ -597,7 +624,7 @@ final class AppleSiliconController {
     }
 
     func fixThunderboltBridgeCaching() async {
-        guard requireAdmin("configure Thunderbolt Bridge Content Caching settings") else { return }
+        guard requirePermission(.hostContentCacheControl, action: "configure Thunderbolt Bridge Content Caching settings", logToCacheConsole: true) else { return }
         guard !isUpdatingContentCache else { return }
         isUpdatingContentCache = true
         cacheDidFail = false
@@ -614,7 +641,7 @@ final class AppleSiliconController {
     }
 
     func moveContentCacheToDrive(_ drivePath: String) async {
-        guard requireAdmin("move Host Content Cache to external drive") else { return }
+        guard requirePermission(.hostContentCacheControl, action: "move Host Content Cache to external drive", logToCacheConsole: true) else { return }
         guard !isUpdatingContentCache else { return }
         isUpdatingContentCache = true
         cacheDidFail = false
@@ -631,7 +658,7 @@ final class AppleSiliconController {
     }
 
     func moveContentCacheToInternalSSD() async {
-        guard requireAdmin("move Host Content Cache back to the internal SSD") else { return }
+        guard requirePermission(.hostContentCacheControl, action: "move Host Content Cache back to the internal SSD", logToCacheConsole: true) else { return }
         guard !isUpdatingContentCache else { return }
         isUpdatingContentCache = true
         cacheDidFail = false
@@ -648,7 +675,7 @@ final class AppleSiliconController {
     }
 
     func resetContentCacheDataPath() async {
-        guard requireAdmin("reset the Content Cache DataPath to the internal SSD") else { return }
+        guard requirePermission(.hostContentCacheControl, action: "reset the Content Cache DataPath to the internal SSD", logToCacheConsole: true) else { return }
         guard !isUpdatingContentCache else { return }
         isUpdatingContentCache = true
         cacheDidFail = false
@@ -665,7 +692,7 @@ final class AppleSiliconController {
     }
 
     func flushSharedContentCache() async {
-        guard requireAdmin("flush the shared Host Content Cache") else { return }
+        guard requirePermission(.hostContentCacheControl, action: "flush the shared Host Content Cache", logToCacheConsole: true) else { return }
         guard !isUpdatingContentCache else { return }
         isUpdatingContentCache = true
         cacheDidFail = false
@@ -697,6 +724,7 @@ final class AppleSiliconController {
     }
 
     func warmContentCache() async {
+        guard requirePermission(.hostContentCacheControl, action: "warm the Host Content Cache", logToCacheConsole: true) else { return }
         guard !isWarmingContentCache && !isUpdatingContentCache else { return }
         isWarmingContentCache = true
         defer { isWarmingContentCache = false }
@@ -733,6 +761,7 @@ final class AppleSiliconController {
         var findMy = ""
         var mdm = ""
         var battery = ""
+        var panicLogCount: Int? = nil
         var users: [String] = []
         var sawAnyMetadata = false
 
@@ -781,6 +810,13 @@ final class AppleSiliconController {
             } else if lower.contains("battery") && line.contains(":") {
                 battery = valueAfterColon(in: line)
                 sawAnyMetadata = true
+            } else if (lower.hasPrefix("panic_logs:") || lower.contains("panic logs:")) && line.contains(":") {
+                let rawVal = valueAfterColon(in: line)
+                let digits = rawVal.split(whereSeparator: { !$0.isNumber }).first.map(String.init) ?? ""
+                if let parsed = Int(digits) {
+                    panicLogCount = parsed
+                    sawAnyMetadata = true
+                }
             } else if line.hasPrefix("- ") && line.contains("(UID") {
                 users.append(String(line.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines))
                 sawAnyMetadata = true
@@ -809,6 +845,7 @@ final class AppleSiliconController {
             mdmStatus: mdm.isEmpty ? "Not checked" : mdm,
             usersSummary: usersSummary,
             batterySummary: battery.isEmpty ? "N/A" : battery,
+            panicLogCount: panicLogCount,
             capturedAt: capturedAt
         )
     }
@@ -816,8 +853,9 @@ final class AppleSiliconController {
     func cancelOOBEOperation() {
         activeOOBETask?.cancel()
         activeOOBETask = nil
-        guard isRunningOOBE else { return }
+        guard isRunningOOBE || isErasingOOBEPanics else { return }
         isRunningOOBE = false
+        isErasingOOBEPanics = false
         oobeDidFail = true
         oobeCompletedAt = Date()
         oobeCurrentStep = "Cancelled by operator"
@@ -827,7 +865,8 @@ final class AppleSiliconController {
     }
 
     func runLocalOOBEPreflight() async {
-        guard !isRunningOOBE else { return }
+        guard requirePermission(.clearDataSysprep, action: "run local Apple Silicon OOBE pre-flight") else { return }
+        guard !isRunningOOBE && !isErasingOOBEPanics else { return }
         isRunningOOBE = true
         sleepManager.beginActivity(reason: "Apple Silicon OOBE pre-flight inspection")
         oobeDidFail = false
@@ -863,7 +902,8 @@ final class AppleSiliconController {
     }
 
     func launchLocalEraseAssistant(drivePath: String) async {
-        guard !isRunningOOBE else { return }
+        guard requirePermission(.clearDataSysprep, action: "launch Erase All Content & Settings") else { return }
+        guard !isRunningOOBE && !isErasingOOBEPanics else { return }
         isRunningOOBE = true
         sleepManager.beginActivity(reason: "Apple Silicon Erase All Content & Settings")
         oobeDidFail = false
@@ -902,7 +942,8 @@ final class AppleSiliconController {
     }
 
     func deleteExtraLocalUser(_ user: AppleSiliconLocalUserInfo, drivePath: String) async {
-        guard !isRunningOOBE else { return }
+        guard requirePermission(.clearDataSysprep, action: "delete secondary local accounts") else { return }
+        guard !isRunningOOBE && !isErasingOOBEPanics else { return }
         let allUsers = oobePreflight?.localUsers ?? []
         isRunningOOBE = true
         sleepManager.beginActivity(reason: "Apple Silicon secondary account cleanup")
@@ -946,7 +987,8 @@ final class AppleSiliconController {
     }
 
     func deployMOOBEHelpers(toDrive drivePath: String) async {
-        guard !isRunningOOBE else { return }
+        guard requirePermission(.deploySyncAndMasterDrive, action: "deploy M-Series OOBE drive helpers") else { return }
+        guard !isRunningOOBE && !isErasingOOBEPanics else { return }
         isRunningOOBE = true
         sleepManager.beginActivity(reason: "Deploying Apple Silicon OOBE helpers")
         oobeDidFail = false
@@ -979,7 +1021,10 @@ final class AppleSiliconController {
     }
 
     func runRemoteSSHInspect(host: String, adminUser: String) async {
-        guard !isRunningOOBE else { return }
+        if !hasPermission(.clearDataSysprep) && !hasPermission(.erasePanicLogs) {
+            guard requirePermission(.clearDataSysprep, action: "inspect a remote Apple Silicon Mac via SSH") else { return }
+        }
+        guard !isRunningOOBE && !isErasingOOBEPanics else { return }
         isRunningOOBE = true
         sleepManager.beginActivity(reason: "Apple Silicon remote SSH inspection")
         oobeDidFail = false
@@ -1019,7 +1064,8 @@ final class AppleSiliconController {
     }
 
     func runRemoteSSHLaunchEraseAssistant(host: String, adminUser: String, drivePath: String) async {
-        guard !isRunningOOBE else { return }
+        guard requirePermission(.clearDataSysprep, action: "launch remote Erase Assistant") else { return }
+        guard !isRunningOOBE && !isErasingOOBEPanics else { return }
         isRunningOOBE = true
         sleepManager.beginActivity(reason: "Apple Silicon remote Erase Assistant")
         oobeDidFail = false
@@ -1057,6 +1103,131 @@ final class AppleSiliconController {
         await task.value
     }
 
+    func eraseOOBEPanicLogs(
+        host: String,
+        port: Int = 22,
+        adminUser: String,
+        password: String = "",
+        clearUnifiedLogs: Bool = false,
+        dryRun: Bool = false,
+        drivePath: String
+    ) async {
+        guard requirePermission(.erasePanicLogs, action: "erase kernel panic logs on remote Apple Silicon Macs") else { return }
+        guard !isRunningOOBE && !isErasingOOBEPanics else { return }
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty else {
+            let msg = "Enter the target Mac's Thunderbolt Bridge IP or .local hostname first."
+            oobeDidFail = true
+            oobeLastResult = msg
+            statusMessage = msg
+            return
+        }
+
+        isRunningOOBE = true
+        isErasingOOBEPanics = true
+        sleepManager.beginActivity(reason: "Apple Silicon remote panic log eraser")
+        oobeDidFail = false
+        oobeProgress = 0.35
+        oobeCurrentStep = dryRun
+            ? "[Dry-Run] Previewing panic log erase on \(trimmedHost)..."
+            : "Erasing kernel panic logs on remote Mac (\(trimmedHost))..."
+        oobeStartedAt = Date()
+        oobeCompletedAt = nil
+        oobeLastResult = nil
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.sleepManager.endActivity() }
+            let res = await self.oobeService.erasePanicLogsOverSSH(
+                host: trimmedHost,
+                port: port,
+                username: adminUser,
+                password: password,
+                clearUnifiedLogs: clearUnifiedLogs,
+                dryRun: dryRun
+            ) { [weak self] line in
+                Task { @MainActor [weak self] in
+                    self?.appendOOBELine(line)
+                }
+            }
+            guard !Task.isCancelled else { return }
+            let succeeded = (res.exitCode == 0)
+            self.oobeDidFail = !succeeded
+            self.oobeProgress = succeeded ? 1.0 : self.oobeProgress
+            self.oobeCompletedAt = Date()
+            self.oobeCurrentStep = succeeded
+                ? (dryRun ? "Dry-run panic scan complete" : "Panic logs erased (\(res.erasedCount) removed, \(res.remainingCount) remaining)")
+                : "Panic log erase failed (exit \(res.exitCode))"
+            self.oobeLastResult = res.summary
+            self.statusMessage = res.summary
+
+            if succeeded, !dryRun, let snap = self.latestOOBEInspection {
+                self.latestOOBEInspection = OOBEInspectionSnapshot(
+                    hostAddress: snap.hostAddress,
+                    modelName: snap.modelName,
+                    serialNumber: snap.serialNumber,
+                    macOSVersion: snap.macOSVersion,
+                    fileVaultStatus: snap.fileVaultStatus,
+                    findMyStatus: snap.findMyStatus,
+                    mdmStatus: snap.mdmStatus,
+                    usersSummary: snap.usersSummary,
+                    batterySummary: snap.batterySummary,
+                    panicLogCount: res.remainingCount,
+                    capturedAt: Date()
+                )
+            }
+
+            self.isRunningOOBE = false
+            self.isErasingOOBEPanics = false
+            self.activeOOBETask = nil
+
+            _ = await self.auditService.saveJobLog(
+                title: "MSeries_OOBE_PanicErase_\(trimmedHost)",
+                lines: self.oobeConsoleLines.map(\.text),
+                toDrive: drivePath
+            )
+
+            if succeeded, !dryRun {
+                let df = ISO8601DateFormatter()
+                df.formatOptions = [.withInternetDateTime]
+                let ts = df.string(from: Date())
+                let serial = self.latestOOBEInspection?.serialNumber ?? trimmedHost
+                let modelName = self.latestOOBEInspection?.modelName ?? "Apple Silicon (OOBE SSH)"
+                let osLabel = self.latestOOBEInspection?.macOSVersion ?? "macOS"
+                let notes = "Host=\(trimmedHost); Erased=\(res.erasedCount); Remaining=\(res.remainingCount); UnifiedLogs=\(clearUnifiedLogs ? "Yes" : "No")"
+                let csvFields = [
+                    ts,
+                    "OOBE Panic Erase",
+                    serial,
+                    "AppleSilicon",
+                    modelName,
+                    "Apple Silicon",
+                    "Unified",
+                    "Internal Apple SSD",
+                    "N/A",
+                    "N/A",
+                    "N/A",
+                    osLabel,
+                    "1",
+                    "SUCCESS",
+                    notes
+                ]
+                let csvRow = csvFields.map(Self.escapeCSV).joined(separator: ",")
+                let op = self.operatorUsernameProvider?()
+                let saved = await self.auditService.appendRawAuditCSVRow(
+                    csvRow,
+                    toDrive: drivePath,
+                    operatorUsername: (op?.isEmpty == false) ? op : nil
+                )
+                if saved {
+                    self.onAuditEntryRecorded?(csvRow, (op?.isEmpty == false) ? op : nil)
+                }
+            }
+        }
+        activeOOBETask = task
+        await task.value
+    }
+
     func clearOOBEConsole() {
         oobeConsoleLines.removeAll()
         oobeLastResult = nil
@@ -1066,6 +1237,7 @@ final class AppleSiliconController {
     }
 
     func moveConfiguratorMacIPSWsToDrive(drivePath: String) async {
+        guard requirePermission(.backupAndImageLibrary, action: "move cached Apple Configurator IPSWs to the library") else { return }
         guard !isManagingConfiguratorCache else { return }
         isManagingConfiguratorCache = true
         statusMessage = "Moving cached UniversalMac IPSW(s) to \(drivePath)/ipsw..."
@@ -1076,7 +1248,7 @@ final class AppleSiliconController {
     }
 
     func clearConfiguratorFirmwareCache(drivePath: String) async {
-        guard requireAdmin("clear Apple Configurator Firmware cache", logToCacheConsole: false) else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "clear Apple Configurator Firmware cache") else { return }
         guard !isManagingConfiguratorCache else { return }
         isManagingConfiguratorCache = true
         statusMessage = "Clearing Apple Configurator Firmware cache..."
@@ -1131,6 +1303,7 @@ final class AppleSiliconController {
     }
 
     func downloadLatestMacOSAndAutoSelect(drivePath: String) async {
+        guard requirePermission(.backupAndImageLibrary, action: "download official Apple Silicon macOS IPSWs") else { return }
         guard !isDownloadingIPSW else { return }
         if officialFeedEntries.isEmpty {
             await checkForLatestMacOSFirmware(drivePath: drivePath)
@@ -1173,6 +1346,7 @@ final class AppleSiliconController {
     }
 
     func downloadOfficialIPSW(entry: OfficialIPSWFeedEntry, toDrive drivePath: String) async {
+        guard requirePermission(.backupAndImageLibrary, action: "download official Apple Silicon macOS IPSWs") else { return }
         guard !isDownloadingIPSW else { return }
         let jobID = UUID()
         activeDownloadJobID = jobID
@@ -1232,6 +1406,7 @@ final class AppleSiliconController {
     }
 
     func importIPSWs(urls: [URL], toDrive drivePath: String) async {
+        guard requirePermission(.backupAndImageLibrary, action: "import IPSW files into the library") else { return }
         guard !urls.isEmpty else { return }
         sleepManager.beginActivity(reason: "Importing Apple Silicon IPSW(s)")
         defer { sleepManager.endActivity() }
@@ -1254,7 +1429,7 @@ final class AppleSiliconController {
     }
 
     func deleteIPSW(_ ipsw: IPSWImageInfo, drivePath: String) async {
-        guard requireAdmin("delete cached IPSW images", logToCacheConsole: false) else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "delete cached IPSW images") else { return }
         do {
             try await service.deleteLocalIPSW(ipsw, drivePath: drivePath)
             statusMessage = "Deleted \(ipsw.fileName)."
@@ -1294,6 +1469,7 @@ final class AppleSiliconController {
         perECIDPortLabels: [String: String] = [:],
         onAuditUpdated: @escaping @MainActor () async -> Void
     ) async {
+        guard requirePermission(.runRestore, action: "run Apple Silicon DFU \(operation.displayTitle)") else { return }
         let eligible = targetDevices.filter { !runningDeviceECIDs.contains($0.ecid) }
         guard !eligible.isEmpty else {
             statusMessage = "Select at least one connected Apple Silicon Mac in DFU/Recovery mode first."
@@ -1419,7 +1595,7 @@ final class AppleSiliconController {
         postVDMPollTask?.cancel()
         dfuCountdownTask?.cancel()
         stopContentCacheAutoPolling()
-        if isRunningOOBE {
+        if isRunningOOBE || isErasingOOBEPanics {
             cancelOOBEOperation()
         } else {
             activeOOBETask?.cancel()

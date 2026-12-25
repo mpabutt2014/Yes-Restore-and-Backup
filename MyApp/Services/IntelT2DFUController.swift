@@ -14,6 +14,7 @@ import Observation
 final class IntelT2DFUController {
     @ObservationIgnored var operatorUsernameProvider: (@MainActor () -> String)?
     @ObservationIgnored var isAdminProvider: (@MainActor () -> Bool)?
+    @ObservationIgnored var permissionProvider: (@MainActor (AppFunctionPermission) -> Bool)?
     @ObservationIgnored var portLabelProvider: (@MainActor (_ key: String) -> String?)?
     @ObservationIgnored var onECIDSerialPaired: (@MainActor (_ ecid: String, _ serial: String, _ modelID: String, _ modelName: String) -> Void)?
     @ObservationIgnored var onDeviceCompleted: (@MainActor (_ deviceLabel: String, _ modeLabel: String, _ detail: String, _ succeeded: Bool) -> Void)?
@@ -78,11 +79,19 @@ final class IntelT2DFUController {
         self.models = t2Service.loadCatalog()
     }
 
-    /// Defense-in-depth RBAC guard for Admin-only BridgeOS firmware library mutations.
+    /// Granular permission lookup wired from `AppController.auth`.
+    func hasPermission(_ permission: AppFunctionPermission) -> Bool {
+        if let provider = permissionProvider {
+            return provider(permission)
+        }
+        return isAdminProvider?() ?? true
+    }
+
+    /// Defense-in-depth RBAC guard for granular T2 DFU, VDM, and BridgeOS firmware library actions.
     @discardableResult
-    private func requireAdmin(_ actionName: String) -> Bool {
-        if let provider = isAdminProvider, !provider() {
-            statusMessage = "Administrator privileges are required for \(actionName)."
+    private func requirePermission(_ permission: AppFunctionPermission, action: String) -> Bool {
+        guard hasPermission(permission) else {
+            statusMessage = "Permission required: your account does not have access to \(action). Ask an Administrator in User Management."
             return false
         }
         return true
@@ -259,7 +268,7 @@ final class IntelT2DFUController {
     }
 
     func downloadLatestAndAutoSelect(drivePath: String) async {
-        guard requireAdmin("downloading BridgeOS IPSW firmware") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "downloading BridgeOS IPSW firmware") else { return }
         guard !isDownloadingFirmware else { return }
         if officialFeedEntries.isEmpty {
             await checkForLatestBridgeOSFirmware(drivePath: drivePath)
@@ -272,7 +281,7 @@ final class IntelT2DFUController {
     }
 
     func downloadFirmwareEntry(_ entry: OfficialIPSWFeedEntry, drivePath: String) async {
-        guard requireAdmin("downloading BridgeOS IPSW firmware") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "downloading BridgeOS IPSW firmware") else { return }
         guard !isDownloadingFirmware else { return }
         let jobID = UUID()
         activeDownloadJobID = jobID
@@ -347,7 +356,7 @@ final class IntelT2DFUController {
     }
 
     func importLocalIPSW(from url: URL, drivePath: String) async {
-        guard requireAdmin("importing BridgeOS IPSW firmware") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "importing BridgeOS IPSW firmware") else { return }
         sleepManager.beginActivity(reason: "Importing BridgeOS IPSW")
         defer { sleepManager.endActivity() }
         do {
@@ -364,7 +373,7 @@ final class IntelT2DFUController {
     }
 
     func deleteLocalIPSW(_ ipsw: IPSWImageInfo, drivePath: String) async {
-        guard requireAdmin("deleting BridgeOS IPSW firmware") else { return }
+        guard requirePermission(.backupAndImageLibrary, action: "deleting BridgeOS IPSW firmware") else { return }
         do {
             try await firmwareEngine.deleteLocalIPSW(ipsw, track: .intelT2BridgeOS, drivePath: drivePath)
             self.localIPSWs = await firmwareEngine.scanLocalIPSWLibrary(for: .intelT2BridgeOS, drivePath: drivePath)
@@ -381,6 +390,11 @@ final class IntelT2DFUController {
     // MARK: - 1-Click VDM DFU & Restart + 3-Second T2 Keyboard Countdown
 
     func runVDMAction(_ action: VDMActionKind, suppressPostVDMPoll: Bool = false) async {
+        guard requirePermission(.appleSiliconVDM, action: "sending USB-PD VDM DFU/Restart triggers") else {
+            vdmStatusIsError = true
+            vdmStatusBanner = statusMessage
+            return
+        }
         guard !isRunningVDMAction else { return }
         guard !hasRunningJob else {
             vdmStatusIsError = true
@@ -513,6 +527,7 @@ final class IntelT2DFUController {
         portLabel: String? = nil,
         onAuditRecorded: @escaping () async -> Void
     ) {
+        guard requirePermission(.runRestore, action: "running Intel T2 \(operation.displayTitle)") else { return }
         guard !runningDeviceECIDs.contains(device.ecid) else {
             statusMessage = "A T2 DFU job is already running for \(device.displayName)."
             return
@@ -723,6 +738,7 @@ final class IntelT2DFUController {
         dryRun: Bool,
         onAuditRecorded: @escaping () async -> Void
     ) {
+        guard requirePermission(.runRestore, action: "running Intel T2 batch \(operation.displayTitle)") else { return }
         let targets = devices.filter { !runningDeviceECIDs.contains($0.ecid) && !$0.detectedViaNativeUSBOnly }
         guard !targets.isEmpty else {
             statusMessage = "No cfgutil-ready Intel T2 Macs available for batch \(operation.cfgutilSubcommand)."

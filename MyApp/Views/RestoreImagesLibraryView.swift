@@ -104,10 +104,10 @@ struct RestoreImagesLibraryView: View {
                     }
                 }
 
-                if !controller.auth.isAdmin {
+                if !controller.auth.canManageBackupAndLibrary {
                     InlineNoticeBar(
                         icon: "lock.shield.fill",
-                        message: "Standard User Read-Only Library — You can inspect, search, review Golden Image Coverage, and select cached images for restore. Downloading 15 GB IPSWs, importing, or deleting images requires an Administrator.",
+                        message: "Standard User Read-Only Library — You can inspect, search, review Golden Image Coverage, and select cached images for restore. Downloading 15 GB IPSWs, importing, or deleting images requires Backup & Image Library permission.",
                         tone: .info
                     )
                 }
@@ -133,17 +133,19 @@ struct RestoreImagesLibraryView: View {
         .navigationTitle("Restore Images (TDM & DFU)")
         .toolbar {
             ToolbarItemGroup {
-                Button {
-                    controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
-                } label: {
-                    Label(
-                        controller.internetRecoveryRescue.isActive ? "Active Rescue…" : "Rescue Stuck Mac",
-                        systemImage: "wand.and.stars.inverse"
-                    )
+                if controller.auth.canUseInternetRecoveryRescue {
+                    Button {
+                        controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
+                    } label: {
+                        Label(
+                            controller.internetRecoveryRescue.isActive ? "Active Rescue…" : "Rescue Stuck Mac",
+                            systemImage: "wand.and.stars.inverse"
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.pink)
+                    .help("Automated Internet Recovery Rescue Wizard (DFU → ECID Lock → TDM Restore)")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.pink)
-                .help("Automated Internet Recovery Rescue Wizard (DFU → ECID Lock → TDM Restore)")
 
                 Button {
                     Task { await rescanAllImages() }
@@ -363,13 +365,15 @@ struct RestoreImagesLibraryView: View {
                             }
                             .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
 
-                            Button {
-                                controller.preferredTDMOverrideImageID = img.id
-                                controller.selectedSection = .tdmRestore
-                            } label: {
-                                Label(isPinned ? "Open in TDM" : "Use in Intel TDM", systemImage: "bolt.horizontal.circle.fill")
+                            if controller.auth.canAccess(.tdmRestore) {
+                                Button {
+                                    controller.preferredTDMOverrideImageID = img.id
+                                    controller.selectedSection = .tdmRestore
+                                } label: {
+                                    Label(isPinned ? "Open in TDM" : "Use in Intel TDM", systemImage: "bolt.horizontal.circle.fill")
+                                }
+                                .buttonStyle(BenchPrimaryButtonStyle(tint: isPinned ? .green : .blue, compact: true))
                             }
-                            .buttonStyle(BenchPrimaryButtonStyle(tint: isPinned ? .green : .blue, compact: true))
                         }
                         .padding(10)
                         .background(isPinned ? Color.green.opacity(0.08) : Color.secondary.opacity(0.06))
@@ -408,7 +412,7 @@ struct RestoreImagesLibraryView: View {
 
                     Spacer()
 
-                    if controller.auth.isAdmin && t2.localIPSWs.isEmpty {
+                    if controller.auth.canManageBackupAndLibrary && t2.localIPSWs.isEmpty {
                         Button {
                             Task { await t2.downloadLatestAndAutoSelect(drivePath: controller.activeDrivePath) }
                         } label: {
@@ -421,12 +425,14 @@ struct RestoreImagesLibraryView: View {
                         .disabled(t2.isDownloadingFirmware || t2.isCheckingFirmware)
                     }
 
-                    Button {
-                        controller.selectedSection = .intelT2DFU
-                    } label: {
-                        Label("Open Intel T2 DFU →", systemImage: "arrow.right.circle.fill")
+                    if controller.auth.canAccess(.intelT2DFU) {
+                        Button {
+                            controller.selectedSection = .intelT2DFU
+                        } label: {
+                            Label("Open Intel T2 DFU →", systemImage: "arrow.right.circle.fill")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
                     }
-                    .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
                 }
 
                 if t2.isDownloadingFirmware {
@@ -554,7 +560,7 @@ struct RestoreImagesLibraryView: View {
 
                     Spacer()
 
-                    if controller.auth.isAdmin && mSeries.localIPSWs.isEmpty {
+                    if controller.auth.canManageBackupAndLibrary && mSeries.localIPSWs.isEmpty {
                         Button {
                             Task { await mSeries.downloadLatestMacOSAndAutoSelect(drivePath: controller.activeDrivePath) }
                         } label: {
@@ -567,13 +573,15 @@ struct RestoreImagesLibraryView: View {
                         .disabled(mSeries.isDownloadingIPSW || mSeries.isCheckingFirmware)
                     }
 
-                    Button {
-                        mSeries.selectedTab = .dfuRestore
-                        controller.selectedSection = .appleSilicon
-                    } label: {
-                        Label("Open Apple Silicon DFU →", systemImage: "arrow.right.circle.fill")
+                    if controller.auth.canAccess(.appleSilicon) {
+                        Button {
+                            mSeries.selectedTab = .dfuRestore
+                            controller.selectedSection = .appleSilicon
+                        } label: {
+                            Label("Open Apple Silicon DFU →", systemImage: "arrow.right.circle.fill")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo, compact: true))
                     }
-                    .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo, compact: true))
                 }
 
                 if mSeries.isDownloadingIPSW {

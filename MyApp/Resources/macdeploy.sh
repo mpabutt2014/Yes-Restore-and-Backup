@@ -15,7 +15,7 @@ SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="3.1.0"
+ENGINE_VERSION="3.1.1"
 
 # Resolve bundled data & helper paths
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
@@ -2518,6 +2518,28 @@ cmd_tdm() {
     [[ "$verify_checksum" -eq 1 ]] && log_notes="$log_notes | VERIFIED=1"
     [[ -n "$custom_notes" ]] && log_notes="$log_notes | $custom_notes"
     if perform_asr_restore "$target_disk" "$dmg_path" "Target Disk Mode" "$has_t2" "$force_erase_locked" "$verify_checksum" "$rename_to_machd" "$snapshot_uuid" "$model_id"; then
+        # Post-restore safeguard: scrub any leftover panic reports that may have existed in the Golden Master DMG
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+            local post_res post_tag post_rest post_vol post_mnt post_mh
+            post_res="$(resolve_tdm_data_volume_for_panics "$target_disk" "rw" || true)"
+            post_tag="${post_res%%|*}"
+            post_rest="${post_res#*|}"
+            post_vol="${post_rest%%|*}"
+            post_rest="${post_rest#*|}"
+            post_mnt="${post_rest%%|*}"
+            post_mh="${post_rest#*|}"
+            if [[ "$post_tag" == "OK" ]] && is_safe_panic_target_volume "$post_mnt"; then
+                local gm_panics=0
+                gm_panics="$(scrub_panic_logs_on_volume "$post_mnt" 0 || echo 0)"
+                if [[ "$gm_panics" -gt 0 ]]; then
+                    emit_info "Post-restore scrub removed ${gm_panics} leftover panic report(s) from Golden Master."
+                    /bin/sync
+                fi
+                if [[ "$post_mh" -eq 1 && -n "$post_vol" ]]; then
+                    /usr/sbin/diskutil unmount "/dev/$post_vol" >/dev/null 2>&1 || true
+                fi
+            fi
+        fi
         if [[ "$auto_eject" -eq 1 ]]; then
             emit_info "Ejecting TDM disk $target_disk..."
             run_cmd /usr/sbin/diskutil eject "$target_disk" || true
@@ -4121,6 +4143,327 @@ plist_remove_array_entry() {
     done
 }
 
+
+# ------------------------------------------------------------------------------
+# Panic Log Scanner & Eraser (Intel TDM + T2 ProxiedDevice-Bridge + Recovery)
+# ------------------------------------------------------------------------------
+
+is_safe_panic_target_volume() {
+    local vol="$1"
+    [[ -n "$vol" && -d "$vol" && ! -L "$vol" ]] || return 1
+    local canon="${vol:A}"
+    [[ -n "$canon" && "$canon" != "/" && "$canon" != /System* && "$canon" != "/Volumes" ]] || return 1
+    return 0
+}
+
+collect_panic_log_files_on_volume() {
+    local vol="${1%/}"
+    is_safe_panic_target_volume "$vol" || return 1
+    local dir f
+    for dir in \
+        "$vol/Library/Logs/DiagnosticReports" \
+        "$vol/Library/Logs/DiagnosticReports/Retired" \
+        "$vol/Library/Logs/DiagnosticReports/ProxiedDevice-Bridge" \
+        "$vol/Library/Logs/DiagnosticReports/ProxiedDevice-Bridge/Retired"; do
+        if [[ -d "$dir" && ! -L "$dir" ]]; then
+            while IFS= read -r f; do
+                [[ -n "$f" ]] && print -r -- "$f"
+            done < <(/usr/bin/find -P "$dir" -maxdepth 1 -type f \( -iname "*panic*" -o -iname "Kernel*.panic" -o -iname "ResetCounter*.ips" -o -iname "bridge-*.ips" \) 2>/dev/null | /usr/bin/sort)
+        fi
+    done
+    for dir in "$vol/Library/Logs/PanicReporter" "$vol/private/var/db/PanicReporter"; do
+        if [[ -d "$dir" && ! -L "$dir" ]]; then
+            while IFS= read -r f; do
+                [[ -n "$f" ]] && print -r -- "$f"
+            done < <(/usr/bin/find -P "$dir" -mindepth 1 -maxdepth 2 -type f 2>/dev/null | /usr/bin/sort)
+        fi
+    done
+    if [[ -f "$vol/private/var/db/com.apple.DumpPanic.panicLogPathBreadcrumb" && ! -L "$vol/private/var/db/com.apple.DumpPanic.panicLogPathBreadcrumb" ]]; then
+        print -r -- "$vol/private/var/db/com.apple.DumpPanic.panicLogPathBreadcrumb"
+    fi
+}
+
+scrub_panic_logs_on_volume() {
+    local vol="${1%/}"
+    local clear_unified="${2:-0}"
+    is_safe_panic_target_volume "$vol" || return 1
+
+    local deleted=0
+    local f
+    while IFS= read -r f; do
+        [[ -z "$f" ]] && continue
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            emit_info "[DRY-RUN] Would delete panic artifact: ${f#$vol/}"
+            deleted=$(( deleted + 1 ))
+        else
+            if /bin/rm -f -- "$f" 2>/dev/null; then
+                deleted=$(( deleted + 1 ))
+            fi
+        fi
+    done < <(collect_panic_log_files_on_volume "$vol")
+
+    if [[ "$clear_unified" -eq 1 ]]; then
+        local udir
+        for udir in \
+            "$vol/private/var/db/diagnostics/Persist" \
+            "$vol/private/var/db/diagnostics/Special" \
+            "$vol/private/var/db/diagnostics/Signpost"; do
+            if [[ -d "$udir" && ! -L "$udir" ]]; then
+                if [[ "$DRY_RUN" -eq 1 ]]; then
+                    emit_info "[DRY-RUN] Would clear unified logs in ${udir#$vol/}"
+                else
+                    /usr/bin/find -P "$udir" -mindepth 1 -type f -delete 2>/dev/null || true
+                fi
+            fi
+        done
+    fi
+
+    print -r -- "$deleted"
+}
+
+resolve_tdm_data_volume_for_panics() {
+    local target_disk="$1"
+    local mode="${2:-rw}" # ro | rw
+    local synth_dev data_vol data_mnt locked=0 mounted_here=0
+
+    synth_dev="$(resolve_synthesized_apfs_container "$target_disk" || true)"
+    if [[ -n "$synth_dev" ]]; then
+        data_vol="$(resolve_apfs_data_volume_in_container "$synth_dev" || true)"
+        if [[ -z "$data_vol" ]]; then
+            data_vol="$(resolve_apfs_system_volume_in_container "$synth_dev" || true)"
+        fi
+    else
+        data_vol="$(/usr/sbin/diskutil list "$target_disk" 2>/dev/null | /usr/bin/awk '/Apple_HFS|Apple_CoreStorage/{print $NF; exit}' || true)"
+    fi
+
+    if [[ -z "$data_vol" ]]; then
+        print -r -- "ERR|No macOS Data volume found on $target_disk."
+        return 1
+    fi
+
+    local fv_info
+    fv_info="$(/usr/sbin/diskutil info "/dev/$data_vol" 2>/dev/null || true)"
+    if print -r -- "$fv_info" | /usr/bin/grep -qiE "FileVault:[[:space:]]*Yes|Locked:[[:space:]]*Yes"; then
+        local mnt_check
+        mnt_check="$(print -r -- "$fv_info" | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        if [[ -z "$mnt_check" ]]; then
+            locked=1
+            print -r -- "LOCKED|$data_vol||0"
+            return 0
+        fi
+    fi
+
+    data_mnt="$(print -r -- "$fv_info" | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+    if [[ -z "$data_mnt" ]]; then
+        if [[ "$mode" == "ro" ]]; then
+            /usr/sbin/diskutil mount readOnly "/dev/$data_vol" >/dev/null 2>&1 || /usr/sbin/diskutil mount "/dev/$data_vol" >/dev/null 2>&1 || true
+        else
+            /usr/sbin/diskutil mount "/dev/$data_vol" >/dev/null 2>&1 || true
+        fi
+        mounted_here=1
+        /bin/sleep 1
+        data_mnt="$(/usr/sbin/diskutil info "/dev/$data_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+    elif [[ "$mode" == "rw" && "$DRY_RUN" -eq 0 ]]; then
+        local is_ro
+        is_ro="$(print -r -- "$fv_info" | /usr/bin/awk -F': *' '!f && /Volume Read-Only:/{print $2; f=1}' || true)"
+        if [[ "${is_ro:l}" == yes* ]]; then
+            /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+            /usr/sbin/diskutil mount "/dev/$data_vol" >/dev/null 2>&1 || true
+            mounted_here=1
+            /bin/sleep 1
+            data_mnt="$(/usr/sbin/diskutil info "/dev/$data_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+        fi
+    fi
+
+    if [[ -z "$data_mnt" || ! -d "$data_mnt" ]]; then
+        print -r -- "LOCKED|$data_vol||0"
+        return 0
+    fi
+    print -r -- "OK|$data_vol|$data_mnt|$mounted_here"
+    return 0
+}
+
+cmd_scan_panics() {
+    local target_disk=""
+    local target_volume=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --disk) require_opt_arg "$1" "$#"; target_disk="$2"; shift 2 ;;
+            --volume) require_opt_arg "$1" "$#"; target_volume="$2"; shift 2 ;;
+            --drive) require_opt_arg "$1" "$#"; shift 2 ;;
+            *) emit_error "Unknown option for scan-panics: $1"; exit 1 ;;
+        esac
+    done
+
+    if [[ -z "$target_disk" && -z "$target_volume" ]]; then
+        emit_error "scan-panics requires --disk </dev/diskN> or --volume </Volumes/Target>."
+        exit 1
+    fi
+
+    local data_vol="" data_mnt="" mounted_here=0
+    if [[ -n "$target_disk" ]]; then
+        [[ "$target_disk" != /dev/* ]] && target_disk="/dev/$target_disk"
+        validate_safe_external_disk "$target_disk"
+        local resolved
+        resolved="$(resolve_tdm_data_volume_for_panics "$target_disk" "ro" || true)"
+        local status_tag="${resolved%%|*}"
+        local rest="${resolved#*|}"
+        data_vol="${rest%%|*}"
+        rest="${rest#*|}"
+        data_mnt="${rest%%|*}"
+        mounted_here="${rest#*|}"
+        if [[ "$status_tag" == "LOCKED" ]]; then
+            print -r -- "PANIC_SCAN_VOLUME=${data_vol:-Locked}"
+            print -r -- "PANIC_SCAN_LOCKED=1"
+            print -r -- "PANIC_SCAN_COUNT=0"
+            print -r -- "PANIC_SCAN_BRIDGE=0"
+            print -r -- "PANIC_SCAN_STAGED=0"
+            return 0
+        elif [[ "$status_tag" != "OK" ]]; then
+            emit_error "${rest:-Could not locate macOS Data volume on $target_disk.}"
+            exit 1
+        fi
+    else
+        data_mnt="${target_volume%/}"
+    fi
+
+    if ! is_safe_panic_target_volume "$data_mnt"; then
+        emit_error "SAFETY BLOCK: Refusing to scan protected path ($data_mnt)."
+        exit 1
+    fi
+
+    local total=0 bridge=0 staged=0 shown=0 f rel
+    local -a found_rel=()
+    while IFS= read -r f; do
+        [[ -z "$f" ]] && continue
+        rel="${f#$data_mnt/}"
+        total=$(( total + 1 ))
+        [[ "$rel" == *ProxiedDevice-Bridge* ]] && bridge=$(( bridge + 1 ))
+        [[ "$rel" == *PanicReporter* || "$rel" == *DumpPanic* ]] && staged=$(( staged + 1 ))
+        if [[ "$shown" -lt 100 ]]; then
+            found_rel+=("$rel")
+            shown=$(( shown + 1 ))
+        fi
+    done < <(collect_panic_log_files_on_volume "$data_mnt")
+
+    local vol_label="${data_mnt:t}"
+    print -r -- "PANIC_SCAN_VOLUME=$vol_label"
+    print -r -- "PANIC_SCAN_LOCKED=0"
+    print -r -- "PANIC_SCAN_COUNT=$total"
+    print -r -- "PANIC_SCAN_BRIDGE=$bridge"
+    print -r -- "PANIC_SCAN_STAGED=$staged"
+    for rel in "${found_rel[@]}"; do
+        print -r -- "PANIC_SCAN_FILE=$rel"
+    done
+
+    if [[ "$mounted_here" -eq 1 && -n "$data_vol" ]]; then
+        /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+    fi
+}
+
+cmd_erase_panics() {
+    local target_disk=""
+    local target_volume=""
+    local drive="$DRIVE_ROOT"
+    local serial_override=""
+    local clear_unified=0
+    local auto_eject=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --disk) require_opt_arg "$1" "$#"; target_disk="$2"; shift 2 ;;
+            --volume) require_opt_arg "$1" "$#"; target_volume="$2"; shift 2 ;;
+            --drive) require_opt_arg "$1" "$#"; drive="$2"; shift 2 ;;
+            --serial) require_opt_arg "$1" "$#"; serial_override="$2"; shift 2 ;;
+            --clear-unified-logs) clear_unified=1; shift ;;
+            --eject) auto_eject=1; shift ;;
+            --no-eject) auto_eject=0; shift ;;
+            --yes|-y) AUTO_YES=1; shift ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            *) emit_error "Unknown option for erase-panics: $1"; exit 1 ;;
+        esac
+    done
+
+    if [[ -z "$target_disk" && -z "$target_volume" ]]; then
+        emit_error "erase-panics requires --disk </dev/diskN> or --volume </Volumes/Target>."
+        exit 1
+    fi
+
+    if [[ -n "$target_disk" && "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
+        emit_error "erase-panics on a TDM disk requires root privileges."
+        exit 1
+    fi
+
+    local start_sec=$SECONDS
+    local data_vol="" data_mnt="" mounted_here=0
+    if [[ -n "$target_disk" ]]; then
+        [[ "$target_disk" != /dev/* ]] && target_disk="/dev/$target_disk"
+        validate_safe_external_disk "$target_disk"
+        local resolved
+        resolved="$(resolve_tdm_data_volume_for_panics "$target_disk" "rw" || true)"
+        local status_tag="${resolved%%|*}"
+        local rest="${resolved#*|}"
+        data_vol="${rest%%|*}"
+        rest="${rest#*|}"
+        data_mnt="${rest%%|*}"
+        mounted_here="${rest#*|}"
+        if [[ "$status_tag" == "LOCKED" ]]; then
+            emit_error "Target volume /dev/$data_vol is FileVault-locked. Unlock it in Disk Utility or run Erase & Restore."
+            exit 1
+        elif [[ "$status_tag" != "OK" ]]; then
+            emit_error "${rest:-Could not mount macOS Data volume on $target_disk.}"
+            exit 1
+        fi
+    else
+        data_mnt="${target_volume%/}"
+    fi
+
+    if ! is_safe_panic_target_volume "$data_mnt"; then
+        emit_error "SAFETY BLOCK: Refusing to erase panic logs on protected path ($data_mnt)."
+        exit 1
+    fi
+
+    emit_step "1/3" "Scanning kernel panic logs on ${data_mnt:t}..."
+    emit_progress "20" "Scanning DiagnosticReports, ProxiedDevice-Bridge & PanicReporter..."
+    local before_count=0
+    before_count="$(collect_panic_log_files_on_volume "$data_mnt" | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
+
+    emit_step "2/3" "Erasing ${before_count} panic log artifact(s)..."
+    emit_progress "60" "Deleting panic reports & staging files..."
+    local deleted_count=0
+    deleted_count="$(scrub_panic_logs_on_volume "$data_mnt" "$clear_unified")"
+
+    emit_step "3/3" "Verifying 0 remaining panic logs..."
+    emit_progress "90" "Verifying clean DiagnosticReports..."
+    local after_count=0
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        /bin/sync
+        after_count="$(collect_panic_log_files_on_volume "$data_mnt" | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
+    fi
+
+    print -r -- "PANIC_ERASE_BEFORE=$before_count"
+    print -r -- "PANIC_ERASE_DELETED=$deleted_count"
+    print -r -- "PANIC_ERASE_AFTER=$after_count"
+
+    if [[ -n "$target_disk" && "$DRY_RUN" -eq 0 ]]; then
+        if [[ "$auto_eject" -eq 1 ]]; then
+            /usr/sbin/diskutil eject "$target_disk" >/dev/null 2>&1 || true
+        elif [[ "$mounted_here" -eq 1 && -n "$data_vol" ]]; then
+            /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    local elapsed=$(( SECONDS - start_sec ))
+    local notes="Erased=${deleted_count} | Before=${before_count} | Remaining=${after_count}"
+    [[ "$clear_unified" -eq 1 ]] && notes="$notes | UnifiedLogs=Cleared"
+    if [[ -n "$drive" && -d "$drive" && "$DRY_RUN" -eq 0 ]]; then
+        append_audit_log "$drive" "TDM Panic Erase" "${serial_override:-TDM-Target}" "Intel-TDM" "${data_mnt:t}" "Intel" "0" "${target_disk:-$data_mnt}" "N/A" "N/A" "Panic-Scrub" "Clean" "$elapsed" "SUCCESS" "$notes"
+    fi
+
+    emit_progress "100" "Panic log erase complete (${after_count} remaining)."
+    emit_done "Erased ${deleted_count} panic log artifact(s) on ${data_mnt:t} (${after_count} remaining)."
+}
+
 cmd_sysprep_target() {
     local target_disk=""
     local target_volume=""
@@ -4379,6 +4722,15 @@ cmd_sysprep_target() {
         if /usr/libexec/PlistBuddy -c "Print :lastUserName" "$loginwindow_plist" >/dev/null 2>&1; then
             emit_info "Clearing lastUserName from $loginwindow_plist"
             run_cmd /usr/libexec/PlistBuddy -c "Delete :lastUserName" "$loginwindow_plist" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    # Step 3b: Scrub macOS & T2 kernel panic logs on target Data volume so Yes Check QC sees 0 old panics
+    if is_safe_panic_target_volume "$data_mnt"; then
+        local scrubbed_panics=0
+        scrubbed_panics="$(scrub_panic_logs_on_volume "$data_mnt" 0 || echo 0)"
+        if [[ "$scrubbed_panics" -gt 0 ]]; then
+            emit_info "Scrubbed ${scrubbed_panics} old kernel panic log artifact(s) from target Data volume."
         fi
     fi
 
@@ -5698,6 +6050,8 @@ Usage:
   macdeploy repair-intel-boot --disk </dev/diskN> [--label <name>] [--no-eject] [--yes] [--dry-run]
   macdeploy build-master-drive --disk </dev/diskN> --plan <plan.tsv> [--yes] [--dry-run]
   macdeploy m-oobe [--preflight-only] [--dry-run]
+  macdeploy scan-panics (--disk </dev/diskN> | --volume </Volumes/Target>)
+  macdeploy erase-panics (--disk </dev/diskN> | --volume </Volumes/Target>) [--drive <path>] [--clear-unified-logs] [--eject|--no-eject] [--yes] [--dry-run]
 EOF
 }
 
@@ -5741,6 +6095,8 @@ case "$SUBCMD" in
     repair-intel-boot) cmd_repair_intel_boot "$@" ;;
     build-master-drive) cmd_build_master_drive "$@" ;;
     m-oobe) cmd_m_oobe "$@" ;;
+    scan-panics) cmd_scan_panics "$@" ;;
+    erase-panics) cmd_erase_panics "$@" ;;
     -h|--help|help) usage ;;
     *) emit_error "Unknown command: $SUBCMD"; usage; exit 1 ;;
 esac

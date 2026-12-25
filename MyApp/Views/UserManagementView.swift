@@ -14,6 +14,7 @@ struct UserManagementView: View {
 
     @State private var searchText: String = ""
     @State private var showCreateSheet: Bool = false
+    @State private var permissionsTargetUser: AppUserAccount? = nil
     @State private var resetTargetUser: AppUserAccount? = nil
     @State private var deleteTargetUser: AppUserAccount? = nil
     @State private var showChangeOwnPasswordSheet: Bool = false
@@ -78,6 +79,12 @@ struct UserManagementView: View {
             CreateUserAccountSheet(controller: controller) { created in
                 inlineError = nil
                 inlineSuccess = "Created \(created.role.displayName) account '@\(created.username)'."
+            }
+        }
+        .sheet(item: $permissionsTargetUser) { user in
+            EditUserPermissionsSheet(controller: controller, user: user) { summary in
+                inlineError = nil
+                inlineSuccess = summary
             }
         }
         .sheet(item: $resetTargetUser) { user in
@@ -354,6 +361,15 @@ struct UserManagementView: View {
                     if user.mustChangePassword {
                         StatusPill(text: "Password Change Required", tint: .orange)
                     }
+                    if user.role == .standard && user.hasCustomPermissions {
+                        StatusPill(
+                            text: "Custom (\(user.effectivePermissions.count)/\(AppFunctionPermission.allCases.count))",
+                            tint: .purple
+                        )
+                    }
+                    if user.role == .standard && user.hasPermission(.erasePanicLogs) {
+                        StatusPill(text: "Panic Eraser", tint: .orange)
+                    }
                 }
 
                 HStack(spacing: 12) {
@@ -362,6 +378,16 @@ struct UserManagementView: View {
                         Text("Last sign-in: \(lastLogin.formatted(date: .abbreviated, time: .shortened))")
                     } else {
                         Text("Last sign-in: Never")
+                    }
+                    if user.role == .admin {
+                        Text("• Full Access (All Functions)")
+                    } else if user.hasCustomPermissions {
+                        let delegatedCount = user.effectivePermissions.filter { $0.category == .delegatedAdmin }.count
+                        Text(delegatedCount > 0
+                            ? "• Custom Access (+\(delegatedCount) delegated admin)"
+                            : "• Custom Function Access")
+                    } else {
+                        Text("• Standard Restore Defaults")
                     }
                 }
                 .font(.caption2)
@@ -373,6 +399,16 @@ struct UserManagementView: View {
 
     private func userActionsBlock(_ user: AppUserAccount, isSelf: Bool, isLastActiveAdmin: Bool) -> some View {
         HStack(spacing: 8) {
+            if user.role == .standard {
+                Button {
+                    permissionsTargetUser = user
+                } label: {
+                    Label("Permissions", systemImage: "slider.horizontal.3")
+                }
+                .controlSize(.small)
+                .help("Configure which workbenches, actions, and delegated admin tools @\(user.username) can access")
+            }
+
             Menu {
                 ForEach(AppUserRole.allCases) { role in
                     Button {
@@ -495,6 +531,8 @@ private struct CreateUserAccountSheet: View {
     @State private var password: String = ""
     @State private var confirmPassword: String = ""
     @State private var forceChangeOnFirstLogin: Bool = true
+    @State private var customizePermissions: Bool = false
+    @State private var selectedPermissions: Set<AppFunctionPermission> = AppFunctionPermission.standardDefaults
     @State private var errorText: String? = nil
 
     var body: some View {
@@ -516,18 +554,30 @@ private struct CreateUserAccountSheet: View {
                 InlineNoticeBar(icon: "exclamationmark.triangle.fill", message: errorText, tone: .error)
             }
 
-            Form {
-                TextField("Username (e.g. tech01)", text: $username)
-                TextField("Display Name (optional)", text: $displayName)
-                Picker("Role", selection: $role) {
-                    Text("Standard User (Simplified Restore Only)").tag(AppUserRole.standard)
-                    Text("Administrator (Full Access)").tag(AppUserRole.admin)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Form {
+                        TextField("Username (e.g. tech01)", text: $username)
+                        TextField("Display Name (optional)", text: $displayName)
+                        Picker("Role", selection: $role) {
+                            Text("Standard User (Customizable Functions)").tag(AppUserRole.standard)
+                            Text("Administrator (Full Access)").tag(AppUserRole.admin)
+                        }
+                        SecureField("Temporary / Initial Password (min 6 chars)", text: $password)
+                        SecureField("Confirm Password", text: $confirmPassword)
+                        Toggle("Require user to set a new password on first login", isOn: $forceChangeOnFirstLogin)
+                        if role == .standard {
+                            Toggle("Customize allowed functions for this technician", isOn: $customizePermissions)
+                        }
+                    }
+                    .formStyle(.grouped)
+
+                    if role == .standard && customizePermissions {
+                        FunctionPermissionPickerView(selectedPermissions: $selectedPermissions)
+                    }
                 }
-                SecureField("Temporary / Initial Password (min 6 chars)", text: $password)
-                SecureField("Confirm Password", text: $confirmPassword)
-                Toggle("Require user to set a new password on first login", isOn: $forceChangeOnFirstLogin)
             }
-            .formStyle(.grouped)
+            .frame(maxHeight: customizePermissions && role == .standard ? 460 : 280)
 
             HStack {
                 Spacer()
@@ -535,13 +585,18 @@ private struct CreateUserAccountSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button("Create Account") {
                     do {
+                        let customSet: Set<AppFunctionPermission>? = {
+                            guard role == .standard && customizePermissions else { return nil }
+                            return selectedPermissions == AppFunctionPermission.standardDefaults ? nil : selectedPermissions
+                        }()
                         let created = try controller.auth.createUser(
                             username: username,
                             displayName: displayName,
                             password: password,
                             confirmPassword: confirmPassword,
                             role: role,
-                            mustChangePassword: forceChangeOnFirstLogin
+                            mustChangePassword: forceChangeOnFirstLogin,
+                            customPermissions: customSet
                         )
                         onCreated(created)
                         dismiss()
@@ -555,7 +610,208 @@ private struct CreateUserAccountSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 470)
+        .frame(width: customizePermissions && role == .standard ? 600 : 480)
+    }
+}
+
+private struct EditUserPermissionsSheet: View {
+    @Bindable var controller: AppController
+    let user: AppUserAccount
+    let onSaved: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedPermissions: Set<AppFunctionPermission>
+    @State private var errorText: String? = nil
+
+    init(
+        controller: AppController,
+        user: AppUserAccount,
+        onSaved: @escaping (String) -> Void
+    ) {
+        self.controller = controller
+        self.user = user
+        self.onSaved = onSaved
+        _selectedPermissions = State(initialValue: user.effectivePermissions)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.title2)
+                    .foregroundStyle(.purple)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Function Permissions — @\(user.username)")
+                        .font(.headline)
+                    Text("Choose exactly which workbenches, actions, and delegated admin tools \(user.effectiveDisplayName) can access. User Management remains Administrator-only.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let errorText {
+                InlineNoticeBar(icon: "exclamationmark.triangle.fill", message: errorText, tone: .error)
+            }
+
+            ScrollView {
+                FunctionPermissionPickerView(selectedPermissions: $selectedPermissions)
+            }
+            .frame(maxHeight: 460)
+
+            HStack {
+                Button("Reset to Standard Defaults") {
+                    selectedPermissions = AppFunctionPermission.standardDefaults
+                }
+                .disabled(selectedPermissions == AppFunctionPermission.standardDefaults)
+
+                Spacer()
+
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+
+                Button("Save Permissions") {
+                    do {
+                        let stored: Set<AppFunctionPermission>? =
+                            (selectedPermissions == AppFunctionPermission.standardDefaults) ? nil : selectedPermissions
+                        try controller.auth.updateUserPermissions(userID: user.id, permissions: stored)
+                        controller.enforceRoleNavigation()
+                        let msg = stored == nil
+                            ? "Reset '@\(user.username)' to Standard Bench Tech defaults."
+                            : "Updated custom permissions for '@\(user.username)' (\(selectedPermissions.count)/\(AppFunctionPermission.allCases.count) functions enabled)."
+                        onSaved(msg)
+                        dismiss()
+                    } catch {
+                        errorText = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 620)
+    }
+}
+
+private struct FunctionPermissionPickerView: View {
+    @Binding var selectedPermissions: Set<AppFunctionPermission>
+
+    private func toggleBinding(for permission: AppFunctionPermission) -> Binding<Bool> {
+        Binding(
+            get: { selectedPermissions.contains(permission) },
+            set: { isOn in
+                if isOn {
+                    selectedPermissions.insert(permission)
+                } else {
+                    selectedPermissions.remove(permission)
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            GroupBox {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label("Quick Presets", systemImage: "sparkles")
+                            .font(.subheadline.bold())
+                        Spacer()
+                        Text("\(selectedPermissions.count) / \(AppFunctionPermission.allCases.count) enabled")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 8)], spacing: 8) {
+                        ForEach(AppUserPermissionPreset.allCases) { preset in
+                            let isActive = selectedPermissions == preset.permissions
+                            Button {
+                                selectedPermissions = preset.permissions
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 4) {
+                                        Text(preset.displayName)
+                                            .font(.caption.bold())
+                                            .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        if isActive {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundStyle(.green)
+                                                .font(.caption)
+                                        }
+                                    }
+                                    Text(preset.subtitle)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(8)
+                                .background(
+                                    RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                                        .fill(isActive ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.03))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                                        .stroke(isActive ? Color.accentColor.opacity(0.6) : Color.primary.opacity(0.1), lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(4)
+            }
+
+            ForEach(AppPermissionCategory.allCases) { category in
+                let items = AppFunctionPermission.permissions(in: category)
+                let enabledInCat = items.filter { selectedPermissions.contains($0) }.count
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Label(category.rawValue, systemImage: category.systemImage)
+                                .font(.subheadline.bold())
+                            Spacer()
+                            Text("\(enabledInCat)/\(items.count)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Button("All") {
+                                selectedPermissions.formUnion(items)
+                            }
+                            .controlSize(.mini)
+                            Button("None") {
+                                selectedPermissions.subtract(items)
+                            }
+                            .controlSize(.mini)
+                        }
+
+                        Divider()
+
+                        ForEach(items) { permission in
+                            Toggle(isOn: toggleBinding(for: permission)) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(permission.displayName)
+                                            .font(.callout.weight(.medium))
+                                        if permission == .erasePanicLogs {
+                                            StatusPill(text: "Admin-Only Default", tint: .orange)
+                                        } else if permission.category == .delegatedAdmin {
+                                            StatusPill(text: "Delegated Admin", tint: .indigo)
+                                        }
+                                    }
+                                    Text(permission.detailDescription)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .toggleStyle(.checkbox)
+                        }
+                    }
+                    .padding(4)
+                }
+            }
+        }
     }
 }
 

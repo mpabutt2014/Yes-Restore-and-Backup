@@ -2594,6 +2594,55 @@ nonisolated struct AppleSiliconService: Sendable {
         }
     }
 
+    private static let assetCachePlistPath = "/Library/Preferences/com.apple.AssetCache.plist"
+    private static let assetCacheDefaultsCmd = "/usr/bin/sudo -u _assetcache /usr/bin/defaults"
+
+    private static var assetCacheDeactivatePrefix: [String] {
+        [
+            "(/usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true)",
+            "/bin/sleep 1"
+        ]
+    }
+
+    private static var assetCachePlistPermsSuffix: [String] {
+        [
+            "(/usr/sbin/chown _assetcache:_assetcache \(assetCachePlistPath) 2>/dev/null || true)",
+            "(/bin/chmod 644 \(assetCachePlistPath) 2>/dev/null || true)"
+        ]
+    }
+
+    /// Post-write verification against `AssetCacheManagerUtil settings --json` / `status --json`
+    /// to catch stale daemon preferences or mismatched bound interface addresses immediately.
+    nonisolated static func verifyContentCacheBinding(
+        postStatus: ContentCacheStatus,
+        expectedInterface: String?,
+        expectedIP: String? = nil
+    ) -> String? {
+        if let expected = expectedInterface, !expected.isEmpty {
+            let actual = postStatus.configuredInterface?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if actual != expected {
+                let actualLabel = actual.isEmpty ? "Auto/unset" : actual
+                let privLabel = postStatus.privateAddresses.isEmpty
+                    ? "none"
+                    : postStatus.privateAddresses.joined(separator: ", ")
+                return "Warning: AssetCache settings --json reports Interface=\(actualLabel) instead of expected '\(expected)' (PrivateAddresses: \(privLabel)). Ensure preferences were written as _assetcache and upgrade the Zero-Prompt runner if installed."
+            }
+            if let ip = expectedIP, !ip.isEmpty,
+               !postStatus.privateAddresses.isEmpty,
+               !postStatus.privateAddresses.contains(ip) {
+                let privLabel = postStatus.privateAddresses.joined(separator: ", ")
+                return "Warning: AssetCache bound Interface=\(expected), but PrivateAddresses reports [\(privLabel)] instead of \(ip)."
+            }
+            return nil
+        } else {
+            if let stale = postStatus.configuredInterface?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !stale.isEmpty {
+                return "Warning: AssetCache settings --json still reports Interface=\(stale) instead of Auto."
+            }
+            return nil
+        }
+    }
+
     nonisolated private static func runAssetCacheAction(
         zeroPromptArgs: [String],
         fallbackShell: String,
@@ -2612,8 +2661,10 @@ nonisolated struct AppleSiliconService: Sendable {
                 )
             }.value
             let combinedOut = zpRes.stdout + "\n" + zpRes.stderr
-            let unsupportedSubcommand = (zpRes.exitCode == 126)
-                && combinedOut.localizedCaseInsensitiveContains("Disallowed AssetCacheManagerUtil action")
+            let unsupportedSubcommand = (zpRes.exitCode == 126) && (
+                combinedOut.localizedCaseInsensitiveContains("Disallowed AssetCacheManagerUtil action")
+                || combinedOut.localizedCaseInsensitiveContains("Invalid listen ranges: auto")
+            )
             if !unsupportedSubcommand {
                 return zpRes
             }
@@ -2652,139 +2703,226 @@ nonisolated struct AppleSiliconService: Sendable {
         return (false, Self.formatPrivilegedError(res, fallback: "Failed to deactivate Content Caching."))
     }
 
-    /// 1-click USB-C / Bench Preset: binds multi-bridge RFC 1918 ListenRanges (`bridge100`, `bridge0`,
-    /// plus any active RFC 1918 LAN), enables shared & cross-subnet caching, enforces safe reserved volume space
-    /// (60 GB on internal SSD, 20 GB on external SSD), repairs `_assetcache` ownership, and activates cleanly.
+    /// 1-click Adaptive USB-C / Bench Preset:
+    /// - `.needsActiveRFC1918Interface`: fails fast with actionable guidance (never waits 60s for HTTP 403).
+    /// - `.autoDefaultHost`: clears `Interface`/`ListenRanges*`/`PublicRanges`, enables shared + tethered + cross-subnet caching as `_assetcache`, and activates on Auto.
+    /// - `.autoBindActiveRFC1918`: deactivates first, binds the active-carrier RFC 1918 interface + multi-bridge ListenRanges as `_assetcache`, enforces safe volume reserve (60 GB internal / 20 GB external), and activates cleanly.
     nonisolated func configureBenchContentCache(preflight: ContentCacheNetworkPreflight) async -> (success: Bool, message: String) {
-        var ranges: [ContentCacheIPRange] = []
-        var seen = Set<String>()
-        func addRange(_ first: String, _ last: String) {
-            guard Self.isValidIPv4String(first), Self.isValidIPv4String(last) else { return }
-            let key = "\(first)-\(last)"
-            if seen.insert(key).inserted {
-                ranges.append(ContentCacheIPRange(first: first, last: last))
-            }
+        let mode = preflight.adaptiveMode
+        if case .needsActiveRFC1918Interface = mode {
+            return (false, mode.detailDescription)
         }
-        // Always include standard macOS Internet Sharing (bridge100) + Thunderbolt Bridge (bridge0) RFC 1918 subnets
-        addRange("192.168.2.1", "192.168.2.254")
-        addRange("192.168.3.1", "192.168.3.254")
-        for iface in preflight.rfc1918LANInterfaces where iface.hasActiveLink {
-            addRange(iface.rangeStart, iface.rangeEnd)
-        }
-        for iface in preflight.rfc1918BridgeInterfaces {
-            addRange(iface.rangeStart, iface.rangeEnd)
-        }
-        for r in preflight.recommendedListenRanges {
-            addRange(r.first, r.last)
-        }
-
-        let csvRanges = ranges.map { "\($0.first)-\($0.last)" }.joined(separator: ",")
-        let preferredIface = preflight.recommendedBindInterface?.interfaceName ?? "auto"
 
         let preStatus = await fetchContentCacheStatus()
         let currentDataPath = preStatus.cachePath.isEmpty ? Self.defaultInternalAssetCacheDataPath : preStatus.cachePath
         let isInternalSSD = !currentDataPath.hasPrefix("/Volumes/")
         let reservedBytes: Int64 = isInternalSSD ? 60_000_000_000 : 20_000_000_000
+        let reserveGB = reservedBytes / 1_000_000_000
+        let plist = Self.assetCachePlistPath
+        let acDef = Self.assetCacheDefaultsCmd
 
-        let plist = "/Library/Preferences/com.apple.AssetCache.plist"
-        let xmlArgs = Self.buildListenRangesDefaultsArrayArgs(ranges).joined(separator: " ")
+        switch mode {
+        case .needsActiveRFC1918Interface:
+            return (false, mode.detailDescription)
 
-        var cmds: [String] = [
-            "/usr/bin/defaults write \(plist) AllowSharedCaching -bool true",
-            "/usr/bin/defaults write \(plist) LocalSubnetsOnly -bool false",
-            "/usr/bin/defaults write \(plist) PeerLocalSubnetsOnly -bool false",
-            "(/usr/bin/defaults delete \(plist) PublicRanges 2>/dev/null || true)",
-            "/usr/bin/defaults write \(plist) ReservedVolumeSpace -int \(reservedBytes)"
-        ]
-        if preferredIface != "auto" && preferredIface.range(of: #"^[a-zA-Z0-9]+$"#, options: .regularExpression) != nil {
-            cmds.append("/usr/bin/defaults write \(plist) Interface -string \(Self.shellQuote(preferredIface))")
-        } else {
-            cmds.append("(/usr/bin/defaults delete \(plist) Interface 2>/dev/null || true)")
+        case .autoDefaultHost(let primaryIface, let primaryIP):
+            var cmds: [String] = Self.assetCacheDeactivatePrefix
+            cmds.append(contentsOf: [
+                "(\(acDef) delete \(plist) Interface 2>/dev/null || true)",
+                "(\(acDef) delete \(plist) ListenRangesOnly 2>/dev/null || true)",
+                "(\(acDef) delete \(plist) ListenRanges 2>/dev/null || true)",
+                "(\(acDef) delete \(plist) PublicRanges 2>/dev/null || true)",
+                "\(acDef) write \(plist) AllowSharedCaching -bool true",
+                "\(acDef) write \(plist) AllowTetheredCaching -bool true",
+                "\(acDef) write \(plist) LocalSubnetsOnly -bool false",
+                "\(acDef) write \(plist) PeerLocalSubnetsOnly -bool false",
+                "\(acDef) write \(plist) ReservedVolumeSpace -int \(reservedBytes)"
+            ])
+            cmds.append(contentsOf: Self.assetCachePlistPermsSuffix)
+            cmds.append(contentsOf: [
+                "(/bin/mkdir -p \(Self.shellQuote(currentDataPath)) 2>/dev/null || true)",
+                "(/usr/sbin/chown _assetcache:_assetcache \(Self.shellQuote(currentDataPath)) 2>/dev/null || true)",
+                "(/usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true)",
+                "/usr/bin/AssetCacheManagerUtil activate"
+            ])
+
+            let fallbackCmd = cmds.joined(separator: " && ")
+            let res = await Self.runAssetCacheAction(
+                zeroPromptArgs: ["configure-bench", "auto", "auto", "\(reservedBytes)"],
+                fallbackShell: fallbackCmd,
+                prompt: "Yes Restore & Backup needs administrator permission to apply the Adaptive Default Host Content Cache preset (\(primaryIface) = \(primaryIP)) and activate.",
+                timeout: 90
+            )
+
+            let postStatus = await fetchContentCacheStatus()
+            let verifyWarning = Self.verifyContentCacheBinding(postStatus: postStatus, expectedInterface: nil)
+            let warnSuffix = verifyWarning.map { " \($0)" } ?? ""
+
+            if res.exitCode == 0 {
+                if postStatus.active {
+                    return (true, "Adaptive Default Host Content Cache active on port \(postStatus.port) (Auto via \(primaryIface) / \(primaryIP), \(reserveGB) GB volume reserve).\(warnSuffix)")
+                }
+                if postStatus.lifecycleState == .registrationFailed, let diag = postStatus.humanReadableDiagnosis {
+                    return (false, "\(diag)\(warnSuffix)")
+                }
+                return (true, "Applied Adaptive Default Host Content Cache preset (Auto via \(primaryIface) / \(primaryIP), \(reserveGB) GB reserve) — daemon starting.\(warnSuffix)")
+            }
+
+            let rawErr = Self.formatPrivilegedError(res, fallback: "Failed configuring Adaptive Default Host Content Cache preset.")
+            if let diagnosis = postStatus.humanReadableDiagnosis, !diagnosis.isEmpty {
+                return (false, "\(diagnosis)\(warnSuffix) [Raw: \(rawErr)]")
+            }
+            return (false, "\(rawErr)\(warnSuffix)")
+
+        case .autoBindActiveRFC1918(let iface, let ifaceIP, _):
+            guard iface.range(of: #"^[a-zA-Z0-9]+$"#, options: .regularExpression) != nil else {
+                return (false, "Invalid RFC 1918 interface name: \(iface)")
+            }
+
+            var ranges: [ContentCacheIPRange] = []
+            var seen = Set<String>()
+            func addRange(_ first: String, _ last: String) {
+                guard Self.isValidIPv4String(first), Self.isValidIPv4String(last) else { return }
+                let key = "\(first)-\(last)"
+                if seen.insert(key).inserted {
+                    ranges.append(ContentCacheIPRange(first: first, last: last))
+                }
+            }
+            // Always include standard macOS Internet Sharing (bridge100) + Thunderbolt Bridge (bridge0) RFC 1918 subnets
+            addRange("192.168.2.1", "192.168.2.254")
+            addRange("192.168.3.1", "192.168.3.254")
+            for lan in preflight.rfc1918LANInterfaces where lan.hasActiveLink {
+                addRange(lan.rangeStart, lan.rangeEnd)
+            }
+            for br in preflight.rfc1918BridgeInterfaces {
+                addRange(br.rangeStart, br.rangeEnd)
+            }
+            for r in preflight.recommendedListenRanges {
+                addRange(r.first, r.last)
+            }
+
+            let csvRanges = ranges.map { "\($0.first)-\($0.last)" }.joined(separator: ",")
+            let xmlArgs = Self.buildListenRangesDefaultsArrayArgs(ranges).joined(separator: " ")
+
+            var cmds: [String] = Self.assetCacheDeactivatePrefix
+            cmds.append(contentsOf: [
+                "\(acDef) write \(plist) Interface -string \(Self.shellQuote(iface))",
+                "\(acDef) write \(plist) AllowSharedCaching -bool true",
+                "\(acDef) write \(plist) AllowTetheredCaching -bool true",
+                "\(acDef) write \(plist) LocalSubnetsOnly -bool false",
+                "\(acDef) write \(plist) PeerLocalSubnetsOnly -bool false",
+                "(\(acDef) delete \(plist) PublicRanges 2>/dev/null || true)",
+                "\(acDef) write \(plist) ReservedVolumeSpace -int \(reservedBytes)"
+            ])
+            if !xmlArgs.isEmpty {
+                cmds.append("\(acDef) write \(plist) ListenRangesOnly -bool true")
+                cmds.append("\(acDef) write \(plist) ListenRanges -array \(xmlArgs)")
+            }
+            cmds.append(contentsOf: Self.assetCachePlistPermsSuffix)
+            cmds.append(contentsOf: [
+                "(/bin/mkdir -p \(Self.shellQuote(currentDataPath)) 2>/dev/null || true)",
+                "(/usr/sbin/chown _assetcache:_assetcache \(Self.shellQuote(currentDataPath)) 2>/dev/null || true)",
+                "(/usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true)",
+                "/usr/bin/AssetCacheManagerUtil activate"
+            ])
+
+            let fallbackCmd = cmds.joined(separator: " && ")
+            let res = await Self.runAssetCacheAction(
+                zeroPromptArgs: ["configure-bench", iface, csvRanges, "\(reservedBytes)"],
+                fallbackShell: fallbackCmd,
+                prompt: "Yes Restore & Backup needs administrator permission to apply the USB-C / Bench Content Cache preset (\(iface) = \(ifaceIP), \(ranges.count) RFC 1918 subnet(s)) and activate.",
+                timeout: 90
+            )
+
+            let postStatus = await fetchContentCacheStatus()
+            let verifyWarning = Self.verifyContentCacheBinding(
+                postStatus: postStatus,
+                expectedInterface: iface,
+                expectedIP: ifaceIP
+            )
+            let warnSuffix = verifyWarning.map { " \($0)" } ?? ""
+
+            if res.exitCode == 0 {
+                if postStatus.active {
+                    return (true, "USB-C / Bench Content Cache preset active on port \(postStatus.port) (interface: \(iface) / \(ifaceIP), \(ranges.count) RFC 1918 range(s), \(reserveGB) GB volume reserve).\(warnSuffix)")
+                }
+                if postStatus.lifecycleState == .registrationFailed, let diag = postStatus.humanReadableDiagnosis {
+                    return (false, "\(diag)\(warnSuffix)")
+                }
+                return (true, "Applied USB-C / Bench Content Cache preset (interface: \(iface) / \(ifaceIP), \(ranges.count) RFC 1918 range(s), \(reserveGB) GB reserve) — daemon starting.\(warnSuffix)")
+            }
+
+            let rawErr = Self.formatPrivilegedError(res, fallback: "Failed configuring USB-C / Bench Content Cache preset.")
+            if let diagnosis = postStatus.humanReadableDiagnosis, !diagnosis.isEmpty {
+                return (false, "\(diagnosis)\(warnSuffix) [Raw: \(rawErr)]")
+            }
+            return (false, "\(rawErr)\(warnSuffix)")
         }
-        if !xmlArgs.isEmpty {
-            cmds.append("/usr/bin/defaults write \(plist) ListenRangesOnly -bool true")
-            cmds.append("/usr/bin/defaults write \(plist) ListenRanges -array \(xmlArgs)")
-        }
-        cmds.append("(/bin/mkdir -p \(Self.shellQuote(currentDataPath)) 2>/dev/null || true)")
-        cmds.append("(/usr/sbin/chown _assetcache:_assetcache \(Self.shellQuote(currentDataPath)) 2>/dev/null || true)")
-        cmds.append("(/usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true)")
-        cmds.append("/bin/sleep 1")
-        cmds.append("(/usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true)")
-        cmds.append("/usr/bin/AssetCacheManagerUtil activate")
+    }
 
-        let fallbackCmd = cmds.joined(separator: " && ")
+    nonisolated func configureThunderboltBridgeCaching() async -> (success: Bool, message: String) {
+        let plist = Self.assetCachePlistPath
+        let acDef = Self.assetCacheDefaultsCmd
+        var cmds: [String] = Self.assetCacheDeactivatePrefix
+        cmds.append(contentsOf: [
+            "\(acDef) write \(plist) AllowSharedCaching -bool true",
+            "\(acDef) write \(plist) AllowTetheredCaching -bool true",
+            "\(acDef) write \(plist) LocalSubnetsOnly -bool false",
+            "\(acDef) write \(plist) PeerLocalSubnetsOnly -bool false"
+        ])
+        cmds.append(contentsOf: Self.assetCachePlistPermsSuffix)
+        cmds.append(contentsOf: [
+            "(/usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true)",
+            "/usr/bin/AssetCacheManagerUtil activate"
+        ])
+        let cmd = cmds.joined(separator: " && ")
         let res = await Self.runAssetCacheAction(
-            zeroPromptArgs: ["configure-bench", preferredIface, csvRanges, "\(reservedBytes)"],
-            fallbackShell: fallbackCmd,
-            prompt: "Yes Restore & Backup needs administrator permission to apply the USB-C / Bench Content Cache preset (\(preferredIface), \(ranges.count) RFC 1918 subnet(s)) and activate.",
+            zeroPromptArgs: ["enable-tb-bridge"],
+            fallbackShell: cmd,
+            prompt: "Yes Restore & Backup needs administrator permission to enable Content Caching over Thunderbolt Bridge / Internet Sharing (AllowSharedCaching = true, AllowTetheredCaching = true, LocalSubnetsOnly = false).",
             timeout: 90
         )
-
-        let postStatus = await fetchContentCacheStatus()
         if res.exitCode == 0 {
-            let reserveGB = reservedBytes / 1_000_000_000
-            if postStatus.active {
-                return (true, "USB-C / Bench Content Cache preset active on port \(postStatus.port) (interface: \(preferredIface), \(ranges.count) RFC 1918 range(s), \(reserveGB) GB volume reserve).")
-            }
-            if postStatus.lifecycleState == .registrationFailed, let diag = postStatus.humanReadableDiagnosis {
-                return (false, diag)
-            }
-            return (true, "Applied USB-C / Bench Content Cache preset (interface: \(preferredIface), \(ranges.count) RFC 1918 range(s), \(reserveGB) GB reserve) — daemon starting.")
+            return (true, "Enabled Thunderbolt Bridge / NAT caching (AllowSharedCaching = true, AllowTetheredCaching = true, LocalSubnetsOnly = false, PeerLocalSubnetsOnly = false) and activated cleanly.")
         }
-
-        let rawErr = Self.formatPrivilegedError(res, fallback: "Failed configuring USB-C / Bench Content Cache preset.")
-        if let diagnosis = postStatus.humanReadableDiagnosis, !diagnosis.isEmpty {
+        let rawErr = Self.formatPrivilegedError(res, fallback: "Failed updating AssetCache Thunderbolt Bridge settings.")
+        let diagStatus = await fetchContentCacheStatus()
+        if let diagnosis = diagStatus.humanReadableDiagnosis, !diagnosis.isEmpty {
             return (false, "\(diagnosis) [Raw: \(rawErr)]")
         }
         return (false, rawErr)
     }
 
-    nonisolated func configureThunderboltBridgeCaching() async -> (success: Bool, message: String) {
-        let plist = "/Library/Preferences/com.apple.AssetCache.plist"
-        let cmd = [
-            "/usr/bin/defaults write \(plist) AllowSharedCaching -bool true",
-            "/usr/bin/defaults write \(plist) LocalSubnetsOnly -bool false",
-            "/usr/bin/defaults write \(plist) PeerLocalSubnetsOnly -bool false",
-            "(/usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true)"
-        ].joined(separator: " && ")
-        let res = await Self.runAssetCacheAction(
-            zeroPromptArgs: ["enable-tb-bridge"],
-            fallbackShell: cmd,
-            prompt: "Yes Restore & Backup needs administrator permission to enable Content Caching over Thunderbolt Bridge / Internet Sharing (AllowSharedCaching = true, LocalSubnetsOnly = false).",
-            timeout: 90
-        )
-        if res.exitCode == 0 {
-            return (true, "Enabled Thunderbolt Bridge / NAT caching (AllowSharedCaching = true, LocalSubnetsOnly = false, PeerLocalSubnetsOnly = false).")
-        }
-        return (false, Self.formatPrivilegedError(res, fallback: "Failed updating AssetCache Thunderbolt Bridge settings."))
-    }
-
     nonisolated func bindContentCacheToInterface(_ iface: HostIPv4InterfaceInfo) async -> (success: Bool, message: String) {
-        let plist = "/Library/Preferences/com.apple.AssetCache.plist"
+        let plist = Self.assetCachePlistPath
+        let acDef = Self.assetCacheDefaultsCmd
         let preStatus = await fetchContentCacheStatus()
         let currentDataPath = preStatus.cachePath.isEmpty ? Self.defaultInternalAssetCacheDataPath : preStatus.cachePath
         let range = ContentCacheIPRange(first: iface.rangeStart, last: iface.rangeEnd)
         let xmlArgs = Self.buildListenRangesDefaultsArrayArgs([range]).joined(separator: " ")
 
-        var cmds: [String] = [
-            "/usr/bin/defaults write \(plist) Interface -string \(Self.shellQuote(iface.interfaceName))",
-            "/usr/bin/defaults write \(plist) AllowSharedCaching -bool true",
-            "/usr/bin/defaults write \(plist) LocalSubnetsOnly -bool false",
-            "/usr/bin/defaults write \(plist) PeerLocalSubnetsOnly -bool false",
-            "(/usr/bin/defaults delete \(plist) PublicRanges 2>/dev/null || true)"
-        ]
+        var cmds: [String] = Self.assetCacheDeactivatePrefix
+        cmds.append(contentsOf: [
+            "\(acDef) write \(plist) Interface -string \(Self.shellQuote(iface.interfaceName))",
+            "\(acDef) write \(plist) AllowSharedCaching -bool true",
+            "\(acDef) write \(plist) AllowTetheredCaching -bool true",
+            "\(acDef) write \(plist) LocalSubnetsOnly -bool false",
+            "\(acDef) write \(plist) PeerLocalSubnetsOnly -bool false",
+            "(\(acDef) delete \(plist) PublicRanges 2>/dev/null || true)"
+        ])
         if !xmlArgs.isEmpty {
-            cmds.append("/usr/bin/defaults write \(plist) ListenRangesOnly -bool true")
-            cmds.append("/usr/bin/defaults write \(plist) ListenRanges -array \(xmlArgs)")
+            cmds.append("\(acDef) write \(plist) ListenRangesOnly -bool true")
+            cmds.append("\(acDef) write \(plist) ListenRanges -array \(xmlArgs)")
         } else {
-            cmds.append("(/usr/bin/defaults delete \(plist) ListenRangesOnly 2>/dev/null || true)")
-            cmds.append("(/usr/bin/defaults delete \(plist) ListenRanges 2>/dev/null || true)")
+            cmds.append("(\(acDef) delete \(plist) ListenRangesOnly 2>/dev/null || true)")
+            cmds.append("(\(acDef) delete \(plist) ListenRanges 2>/dev/null || true)")
         }
-        cmds.append("(/usr/sbin/chown _assetcache:_assetcache \(Self.shellQuote(currentDataPath)) 2>/dev/null || true)")
-        cmds.append("(/usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true)")
-        cmds.append("/bin/sleep 1")
-        cmds.append("(/usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true)")
-        cmds.append("/usr/bin/AssetCacheManagerUtil activate")
+        cmds.append(contentsOf: Self.assetCachePlistPermsSuffix)
+        cmds.append(contentsOf: [
+            "(/usr/sbin/chown _assetcache:_assetcache \(Self.shellQuote(currentDataPath)) 2>/dev/null || true)",
+            "(/usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true)",
+            "/usr/bin/AssetCacheManagerUtil activate"
+        ])
 
         let fallbackCmd = cmds.joined(separator: " && ")
 
@@ -2794,32 +2932,48 @@ nonisolated struct AppleSiliconService: Sendable {
             prompt: "Yes Restore & Backup needs administrator permission to bind macOS Content Caching to \(iface.interfaceName) (\(iface.ipAddress)) and activate.",
             timeout: 90
         )
+
+        let postStatus = await fetchContentCacheStatus()
+        let verifyWarning = Self.verifyContentCacheBinding(
+            postStatus: postStatus,
+            expectedInterface: iface.interfaceName,
+            expectedIP: iface.ipAddress
+        )
+        let warnSuffix = verifyWarning.map { " \($0)" } ?? ""
+
         if res.exitCode == 0 {
-            return (true, "Bound Content Caching to \(iface.interfaceName) (\(iface.rangeStart)–\(iface.rangeEnd)) and activated cleanly.")
+            if postStatus.lifecycleState == .registrationFailed, let diag = postStatus.humanReadableDiagnosis {
+                return (false, "\(diag)\(warnSuffix)")
+            }
+            return (true, "Bound Content Caching to \(iface.interfaceName) (\(iface.rangeStart)–\(iface.rangeEnd)) and activated cleanly.\(warnSuffix)")
         }
         let rawErr = Self.formatPrivilegedError(res, fallback: "Failed binding Content Caching to \(iface.interfaceName).")
-        let diagStatus = await fetchContentCacheStatus()
-        if let diagnosis = diagStatus.humanReadableDiagnosis, !diagnosis.isEmpty {
-            return (false, "\(diagnosis) [Raw: \(rawErr)]")
+        if let diagnosis = postStatus.humanReadableDiagnosis, !diagnosis.isEmpty {
+            return (false, "\(diagnosis)\(warnSuffix) [Raw: \(rawErr)]")
         }
-        return (false, rawErr)
+        return (false, "\(rawErr)\(warnSuffix)")
     }
 
     nonisolated func resetContentCacheConfigAndRetry() async -> (success: Bool, message: String) {
-        let plist = "/Library/Preferences/com.apple.AssetCache.plist"
-        let fallbackCmd = [
-            "(/usr/bin/defaults delete \(plist) Interface 2>/dev/null || true)",
-            "(/usr/bin/defaults delete \(plist) ListenRangesOnly 2>/dev/null || true)",
-            "(/usr/bin/defaults delete \(plist) ListenRanges 2>/dev/null || true)",
-            "(/usr/bin/defaults delete \(plist) PublicRanges 2>/dev/null || true)",
-            "/usr/bin/defaults write \(plist) AllowSharedCaching -bool true",
-            "/usr/bin/defaults write \(plist) LocalSubnetsOnly -bool false",
-            "/usr/bin/defaults write \(plist) PeerLocalSubnetsOnly -bool false",
-            "(/usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true)",
-            "/bin/sleep 1",
+        let plist = Self.assetCachePlistPath
+        let acDef = Self.assetCacheDefaultsCmd
+        var cmds: [String] = Self.assetCacheDeactivatePrefix
+        cmds.append(contentsOf: [
+            "(\(acDef) delete \(plist) Interface 2>/dev/null || true)",
+            "(\(acDef) delete \(plist) ListenRangesOnly 2>/dev/null || true)",
+            "(\(acDef) delete \(plist) ListenRanges 2>/dev/null || true)",
+            "(\(acDef) delete \(plist) PublicRanges 2>/dev/null || true)",
+            "\(acDef) write \(plist) AllowSharedCaching -bool true",
+            "\(acDef) write \(plist) AllowTetheredCaching -bool true",
+            "\(acDef) write \(plist) LocalSubnetsOnly -bool false",
+            "\(acDef) write \(plist) PeerLocalSubnetsOnly -bool false"
+        ])
+        cmds.append(contentsOf: Self.assetCachePlistPermsSuffix)
+        cmds.append(contentsOf: [
             "(/usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true)",
             "/usr/bin/AssetCacheManagerUtil activate"
-        ].joined(separator: " && ")
+        ])
+        let fallbackCmd = cmds.joined(separator: " && ")
 
         let res = await Self.runAssetCacheAction(
             zeroPromptArgs: ["reset-config"],
@@ -2888,17 +3042,19 @@ nonisolated struct AppleSiliconService: Sendable {
     /// Resets a broken or unmounted external `DataPath` back to macOS's default internal SSD path
     /// without invoking `moveCacheTo` (which fails when the old external drive is disconnected).
     nonisolated func resetContentCacheDataPath() async -> (success: Bool, message: String) {
-        let plist = "/Library/Preferences/com.apple.AssetCache.plist"
+        let plist = Self.assetCachePlistPath
+        let acDef = Self.assetCacheDefaultsCmd
         let defaultDir = Self.defaultInternalAssetCacheDataPath
-        let cmd = [
-            "(/usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true)",
-            "/bin/sleep 1",
-            "(/usr/bin/defaults delete \(plist) DataPath 2>/dev/null || true)",
+        var cmds: [String] = Self.assetCacheDeactivatePrefix
+        cmds.append(contentsOf: [
+            "(\(acDef) delete \(plist) DataPath 2>/dev/null || true)",
             "/bin/mkdir -p \(Self.shellQuote(defaultDir))",
             "(/usr/sbin/chown _assetcache:_assetcache \(Self.shellQuote(defaultDir)) 2>/dev/null || true)",
-            "/usr/bin/defaults write \(plist) ReservedVolumeSpace -int 60000000000",
-            "(/usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true)"
-        ].joined(separator: " && ")
+            "\(acDef) write \(plist) ReservedVolumeSpace -int 60000000000"
+        ])
+        cmds.append(contentsOf: Self.assetCachePlistPermsSuffix)
+        cmds.append("(/usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true)")
+        let cmd = cmds.joined(separator: " && ")
         let res = await Self.runAssetCacheAction(
             zeroPromptArgs: ["reset-datapath"],
             fallbackShell: cmd,
