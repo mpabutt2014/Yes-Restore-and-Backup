@@ -47,6 +47,7 @@ final class AppleSiliconController {
     var isUpdatingContentCache: Bool = false
     var isTestingCacheReachability: Bool = false
     var isWarmingContentCache: Bool = false
+    var isAutoActivateOnLinkArmed: Bool = false
     var isManagingConfiguratorCache: Bool = false
     var cacheConsoleLines: [ConsoleLine] = []
     var cacheCurrentStep: String = ""
@@ -478,12 +479,13 @@ final class AppleSiliconController {
             while !Task.isCancelled {
                 guard let self else { return }
                 let intervalSeconds: Int
-                switch self.contentCacheStatus?.lifecycleState {
-                case .starting:
+                if self.contentCacheStatus?.lifecycleState == .starting {
                     intervalSeconds = 2
-                case .active:
+                } else if self.isAutoActivateOnLinkArmed {
+                    intervalSeconds = 4
+                } else if self.contentCacheStatus?.lifecycleState == .active {
                     intervalSeconds = 5
-                default:
+                } else {
                     intervalSeconds = 15
                 }
                 try? await Task.sleep(for: .seconds(intervalSeconds))
@@ -495,12 +497,30 @@ final class AppleSiliconController {
                 let st = await self.service.fetchContentCacheStatus()
                 if Task.isCancelled { break }
                 self.updateContentCacheTelemetry(with: st)
-                if tickCount % 3 == 0 {
+                if self.isAutoActivateOnLinkArmed && st.active {
+                    self.isAutoActivateOnLinkArmed = false
+                    self.appendCacheLine("[AUTO-ACTIVATE] Host Content Cache is already active on port \(st.port) — watcher disarmed.")
+                }
+                if self.isAutoActivateOnLinkArmed || tickCount % 3 == 0 {
                     let pf = await Task.detached(priority: .utility) {
                         AppleSiliconService.inspectContentCacheNetworkPreflight()
                     }.value
                     if !Task.isCancelled {
                         self.contentCachePreflight = pf
+                        if self.isAutoActivateOnLinkArmed {
+                            switch pf.adaptiveMode {
+                            case .autoBindActiveRFC1918(let iface, let ip, _):
+                                self.isAutoActivateOnLinkArmed = false
+                                self.appendCacheLine("[AUTO-ACTIVATE] Detected active RFC 1918 interface \(iface) (\(ip)) — automatically binding & activating Host Content Cache!")
+                                await self.configureBenchContentCache()
+                            case .autoDefaultHost(let iface, let ip):
+                                self.isAutoActivateOnLinkArmed = false
+                                self.appendCacheLine("[AUTO-ACTIVATE] Host primary network switched to RFC 1918 (\(iface) = \(ip)) — automatically activating Host Content Cache!")
+                                await self.configureBenchContentCache()
+                            case .needsActiveRFC1918Interface:
+                                break
+                            }
+                        }
                     }
                 }
             }
@@ -511,6 +531,37 @@ final class AppleSiliconController {
         cachePollingTask?.cancel()
         cachePollingTask = nil
         contentCacheServedRateMBps = 0
+    }
+
+    func armAutoActivateOnRFC1918Link() async {
+        guard requirePermission(.hostContentCacheControl, action: "arm Auto-Activate on USB-C / RFC 1918 link", logToCacheConsole: true) else { return }
+        guard !isUpdatingContentCache else { return }
+        let freshPreflight = await Task.detached(priority: .utility) {
+            AppleSiliconService.inspectContentCacheNetworkPreflight()
+        }.value
+        contentCachePreflight = freshPreflight
+        switch freshPreflight.adaptiveMode {
+        case .autoBindActiveRFC1918, .autoDefaultHost:
+            isAutoActivateOnLinkArmed = false
+            await configureBenchContentCache()
+        case .needsActiveRFC1918Interface(let badIface, let badIP):
+            isAutoActivateOnLinkArmed = true
+            cacheDidFail = false
+            cacheCurrentStep = "Waiting for USB-C / Thunderbolt Mac or RFC 1918 network..."
+            cacheLastResult = "Auto-Activate armed — plug in a target Mac via USB-C/Thunderbolt (activates bridge0/bridge100) or switch from \(badIface) (\(badIP)) to a 192.168.x / 10.x network."
+            statusMessage = cacheLastResult ?? ""
+            appendCacheLine("[AUTO-ACTIVATE ARMED] Watching every 4s for an active RFC 1918 link (USB-C/Thunderbolt target Mac on bridge0/bridge100, or 192.168.x / 10.x Wi-Fi/Ethernet)...")
+            // Restart polling so the 4s cadence takes effect immediately
+            stopContentCacheAutoPolling()
+            startContentCacheAutoPolling()
+        }
+    }
+
+    func disarmAutoActivateOnRFC1918Link() {
+        guard isAutoActivateOnLinkArmed else { return }
+        isAutoActivateOnLinkArmed = false
+        cacheCurrentStep = ""
+        appendCacheLine("[AUTO-ACTIVATE] Link watcher cancelled.")
     }
 
     func refreshContentCacheStatus() async {
@@ -573,9 +624,16 @@ final class AppleSiliconController {
         guard !isUpdatingContentCache else { return }
         isUpdatingContentCache = true
         cacheDidFail = false
-        cacheCurrentStep = "Resetting Content Caching network config & retrying activation..."
+        contentCachePreflight = await Task.detached(priority: .utility) {
+            AppleSiliconService.inspectContentCacheNetworkPreflight()
+        }.value
+        if case .needsActiveRFC1918Interface = contentCachePreflight.adaptiveMode {
+            cacheCurrentStep = "Clearing stale Content Caching network bindings (without activating)..."
+        } else {
+            cacheCurrentStep = "Resetting Content Caching network config & retrying activation..."
+        }
         appendCacheLine("=== \(cacheCurrentStep) ===")
-        let res = await service.resetContentCacheConfigAndRetry()
+        let res = await service.resetContentCacheConfigAndRetry(preflight: contentCachePreflight)
         appendCacheLine(res.success ? "[DONE] \(res.message)" : "[ERROR] \(res.message)")
         cacheDidFail = !res.success
         cacheLastResult = res.message
@@ -628,9 +686,16 @@ final class AppleSiliconController {
         guard !isUpdatingContentCache else { return }
         isUpdatingContentCache = true
         cacheDidFail = false
-        cacheCurrentStep = "Configuring AllowSharedCaching = true & LocalSubnetsOnly = false for Thunderbolt Bridge NAT..."
+        contentCachePreflight = await Task.detached(priority: .utility) {
+            AppleSiliconService.inspectContentCacheNetworkPreflight()
+        }.value
+        if case .needsActiveRFC1918Interface = contentCachePreflight.adaptiveMode {
+            cacheCurrentStep = "Saving AllowSharedCaching = true & LocalSubnetsOnly = false (activation deferred until active RFC 1918 link)..."
+        } else {
+            cacheCurrentStep = "Configuring AllowSharedCaching = true & LocalSubnetsOnly = false for Thunderbolt Bridge NAT..."
+        }
         appendCacheLine("=== \(cacheCurrentStep) ===")
-        let res = await service.configureThunderboltBridgeCaching()
+        let res = await service.configureThunderboltBridgeCaching(preflight: contentCachePreflight)
         appendCacheLine(res.success ? "[DONE] \(res.message)" : "[ERROR] \(res.message)")
         cacheDidFail = !res.success
         cacheLastResult = res.message
@@ -1266,6 +1331,12 @@ final class AppleSiliconController {
 
     func openInternetSharingSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.Sharing-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openNetworkSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Network-Settings.extension") {
             NSWorkspace.shared.open(url)
         }
     }

@@ -1594,6 +1594,84 @@ struct V311AdaptiveCachePanicAndGranularRBACTests {
         )
         #expect(idleOnlyPreflight.activeRFC1918BindCandidate == nil)
         #expect(idleOnlyPreflight.adaptiveMode == .needsActiveRFC1918Interface(badInterface: "en0", badIP: "198.51.100.42"))
+        #expect(idleOnlyPreflight.summaryWarning?.contains("idle") == true)
+        #expect(idleOnlyPreflight.summaryWarning?.contains("Configure USB-C / Bench Preset & Activate") == false)
+        #expect(mixedPreflight.summaryWarning?.contains("Bind bridge0 Bench Preset & Activate") == true)
+    }
+
+    @Test
+    func stoppedCacheWithStale403NotActivatedDoesNotTriggerFalseMismatchError() throws {
+        // Real macOS AssetCacheManagerUtil status --json payload when cache is deactivated after a prior 403
+        let stale403JSON = #"""
+        {
+          "result": {
+            "Activated": false,
+            "Active": false,
+            "RegistrationError": "NOT_ACTIVATED",
+            "RegistrationResponseCode": 403,
+            "RegistrationStatus": -1,
+            "StartupStatus": "FAILED"
+          }
+        }
+        """#.data(using: .utf8)!
+
+        let stopped = AppleSiliconService.parseAssetCacheStatusJSON(stale403JSON)
+        #expect(stopped.activated == false)
+        #expect(stopped.active == false)
+        #expect(stopped.lifecycleState == .inactive)
+        #expect(stopped.hasStalePrior403Error == true)
+        #expect(stopped.isPublicAddressMismatchError == false)
+        #expect(stopped.humanReadableDiagnosis == nil)
+        #expect(stopped.humanReadableDiagnosis(preflight: nil) == nil)
+
+        // Active failed registration (Activated == true, Active == false, HTTP 403) MUST still diagnose cleanly without empty "[]" or "unknown"
+        let active403JSON = #"""
+        {
+          "result": {
+            "Activated": true,
+            "Active": false,
+            "RegistrationError": "HTTP_ERROR 403 MISMATCHED_PUBLIC_ADDRESSES_NOT_SUPPORTED",
+            "RegistrationResponseCode": 403,
+            "RegistrationStatus": -1,
+            "StartupStatus": "FAILED"
+          }
+        }
+        """#.data(using: .utf8)!
+
+        let failed = AppleSiliconService.parseAssetCacheStatusJSON(active403JSON)
+        #expect(failed.lifecycleState == .registrationFailed)
+        #expect(failed.isPublicAddressMismatchError == true)
+        let badPrimary = HostIPv4InterfaceInfo(
+            interfaceName: "en0",
+            ipAddress: "128.0.136.106",
+            netmask: "255.255.240.0",
+            rangeStart: "128.0.128.1",
+            rangeEnd: "128.0.143.254",
+            isRFC1918Private: false,
+            isCGNAT: false,
+            isThunderboltBridge: false,
+            isVPNTunnel: false,
+            isPrimaryRoute: true,
+            hasActiveLink: true
+        )
+        let pf = ContentCacheNetworkPreflight(
+            interfaces: [badPrimary],
+            primaryInterface: badPrimary,
+            nonRFC1918Interfaces: [badPrimary],
+            rfc1918BridgeInterfaces: [],
+            rfc1918LANInterfaces: [],
+            activeVPNInterfaces: []
+        )
+        let diag = try #require(failed.humanReadableDiagnosis(preflight: pf))
+        #expect(diag.contains("HTTP 403"))
+        #expect(diag.contains("en0 (128.0.136.106)"))
+        #expect(!diag.contains("[]"))
+        #expect(!diag.contains("behind public IP unknown"))
+
+        // ZeroPromptAuthService runner includes non-activating stage-tb-bridge & reset-config-only subcommands
+        let runner = ZeroPromptAuthService.runnerScriptContent()
+        #expect(runner.contains("stage-tb-bridge)"))
+        #expect(runner.contains("reset-config-only)"))
     }
 
     @Test

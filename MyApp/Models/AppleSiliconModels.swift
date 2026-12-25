@@ -325,11 +325,20 @@ nonisolated struct ContentCacheNetworkPreflight: Sendable {
     }
 
     var summaryWarning: String? {
-        if let bad = nonRFC1918Interfaces.first {
-            if let preferred = recommendedBindInterface {
-                return "Host interface \(bad.interfaceName) has non-private IP \(bad.ipAddress) (outside 10.x / 172.16–31.x / 192.168.x). Apple CDN registration strictly rejects mismatched public IPs (HTTP 403 / 60s timeout). Click 'Configure USB-C / Bench Preset & Activate' to bind \(preferred.interfaceName) (\(preferred.ipAddress)) + multi-bridge RFC 1918 ranges."
+        switch adaptiveMode {
+        case .autoBindActiveRFC1918(let iface, let ip, _):
+            if let bad = nonRFC1918Interfaces.first {
+                return "Host interface \(bad.interfaceName) has non-private IP \(bad.ipAddress) (outside 10.x / 172.16–31.x / 192.168.x). Apple CDN strictly rejects mismatched public IPs (HTTP 403 / 60s timeout). Click 'Bind \(iface) Bench Preset & Activate' to bind active RFC 1918 interface \(iface) (\(ip)) + multi-bridge ranges."
             }
-            return "Host interface \(bad.interfaceName) has non-private IP \(bad.ipAddress) (not 10.x / 172.16–31.x / 192.168.x). Apple Content Caching requires a private RFC 1918 LAN or Internet Sharing / Thunderbolt Bridge (bridge100/bridge0) to register without HTTP 403."
+        case .needsActiveRFC1918Interface(let badIface, let badIP):
+            let idleBridges = rfc1918BridgeInterfaces.filter { !$0.hasActiveLink }
+            if !idleBridges.isEmpty {
+                let idleSummary = idleBridges.map { "\($0.interfaceName) (\($0.ipAddress))" }.joined(separator: ", ")
+                return "Host interface \(badIface) has non-RFC 1918 IP \(badIP) behind NAT (Apple CDN blocks this with HTTP 403). Configured bridges [\(idleSummary)] are currently idle with no connected cable. Plug a target Mac into USB-C/Thunderbolt (or arm 'Auto-Activate on USB-C Link'), or switch this Host's Wi-Fi/Ethernet to a 192.168.x / 10.x router."
+            }
+            return "Host interface \(badIface) has non-RFC 1918 IP \(badIP) behind NAT (outside 10.x / 172.16–31.x / 192.168.x). Apple Content Caching requires an active RFC 1918 interface — enable Internet Sharing + connect a target Mac via USB-C/Thunderbolt, or switch this Host's Wi-Fi/Ethernet to a 192.168.x / 10.x router."
+        case .autoDefaultHost:
+            break
         }
         if let vpn = activeVPNInterfaces.first {
             return "Active VPN tunnel detected on \(vpn.interfaceName) (\(vpn.ipAddress)). Split/corporate VPN routing can cause Apple Content Caching registration to time out."
@@ -490,8 +499,17 @@ nonisolated struct ContentCacheStatus: Sendable {
         localSubnetsOnly != false || !allowSharedCaching
     }
 
-    var isPublicAddressMismatchError: Bool {
+    var hasStalePrior403Error: Bool {
         let regErr = (registrationError ?? "").uppercased()
+        return !activated && (registrationResponseCode == 403 || regErr.contains("MISMATCHED_PUBLIC_ADDRESSES"))
+    }
+
+    var isPublicAddressMismatchError: Bool {
+        guard activated, !active else { return false }
+        let regErr = (registrationError ?? "").uppercased()
+        if regErr == "NOT_ACTIVATED" {
+            return false
+        }
         return regErr.contains("MISMATCHED_PUBLIC_ADDRESSES") || registrationResponseCode == 403
     }
 
@@ -512,6 +530,10 @@ nonisolated struct ContentCacheStatus: Sendable {
     }
 
     var humanReadableDiagnosis: String? {
+        humanReadableDiagnosis(preflight: nil)
+    }
+
+    func humanReadableDiagnosis(preflight: ContentCacheNetworkPreflight?) -> String? {
         if !canActivate, let reason = canActivateReason, !reason.isEmpty {
             return "Content Caching cannot activate on this Host: \(reason)"
         }
@@ -519,11 +541,45 @@ nonisolated struct ContentCacheStatus: Sendable {
             return dpErr
         }
         if isPublicAddressMismatchError {
-            let priv = privateAddresses.joined(separator: ", ")
-            let pub = publicAddress ?? "unknown"
-            return "Apple CDN rejected registration (HTTP \(registrationResponseCode ?? 403) • \(registrationError ?? "MISMATCHED_PUBLIC_ADDRESSES_NOT_SUPPORTED")). This Host reports non-RFC 1918 local IP [\(priv)] behind public IP \(pub). Use 'Configure USB-C / Bench Preset & Activate' to bind RFC 1918 bridge subnets (bridge100/bridge0) or switch to a 192.168.x / 10.x router."
+            let code = registrationResponseCode ?? 403
+            let errText: String = {
+                let raw = (registrationError ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if raw.isEmpty || raw.uppercased() == "NOT_ACTIVATED" {
+                    return "MISMATCHED_PUBLIC_ADDRESSES_NOT_SUPPORTED"
+                }
+                return raw
+            }()
+            let localDetail: String = {
+                if !privateAddresses.isEmpty {
+                    return "local IP [\(privateAddresses.joined(separator: ", "))]"
+                }
+                if let bad = preflight?.nonRFC1918Interfaces.first {
+                    return "non-RFC 1918 interface \(bad.interfaceName) (\(bad.ipAddress))"
+                }
+                return "a non-RFC 1918 local IP"
+            }()
+            let publicClause: String = {
+                if let pub = publicAddress?.trimmingCharacters(in: .whitespacesAndNewlines), !pub.isEmpty {
+                    return " behind public IP \(pub)"
+                }
+                return " behind NAT"
+            }()
+            let actionGuidance: String = {
+                if let pf = preflight {
+                    switch pf.adaptiveMode {
+                    case .autoBindActiveRFC1918(let iface, let ip, _):
+                        return "Click 'Bind \(iface) Bench Preset & Activate' to bind active RFC 1918 interface \(iface) (\(ip))."
+                    case .needsActiveRFC1918Interface:
+                        return "Connect a target Mac via USB-C/Thunderbolt (or arm 'Auto-Activate on USB-C Link'), or switch this Host's Wi-Fi/Ethernet to a 192.168.x / 10.x router."
+                    case .autoDefaultHost:
+                        return "Click 'Configure Host LAN Preset & Activate' or 'Reset Config & Retry' to clear stale network bindings."
+                    }
+                }
+                return "Bind an active RFC 1918 interface (192.168.x / 10.x) or connect a target Mac via USB-C/Thunderbolt with Internet Sharing enabled."
+            }()
+            return "Apple CDN rejected registration (HTTP \(code) • \(errText)). This Host reported \(localDetail)\(publicClause). \(actionGuidance)"
         }
-        if activated, let regErr = registrationError, !regErr.isEmpty, regErr != "NOT_ACTIVATED" {
+        if activated, let regErr = registrationError, !regErr.isEmpty, regErr.uppercased() != "NOT_ACTIVATED" {
             let codeText = registrationResponseCode.map { "HTTP \($0) • " } ?? ""
             return "Apple Content Caching registration failed (\(codeText)\(regErr)). Check internet access to lcdn-registration.apple.com, disable VPN/proxy, or Reset & Retry."
         }

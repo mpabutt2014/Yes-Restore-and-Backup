@@ -424,6 +424,17 @@ nonisolated enum ZeroPromptAuthService {
                         /usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true
                         exec /usr/bin/AssetCacheManagerUtil activate
                         ;;
+                    stage-tb-bridge)
+                        (/usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true)
+                        /bin/sleep 1
+                        ac_defaults write "$AC_PLIST" AllowSharedCaching -bool true
+                        ac_defaults write "$AC_PLIST" AllowTetheredCaching -bool true
+                        ac_defaults write "$AC_PLIST" LocalSubnetsOnly -bool false
+                        ac_defaults write "$AC_PLIST" PeerLocalSubnetsOnly -bool false
+                        fix_assetcache_plist_perms "$AC_PLIST"
+                        /usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true
+                        exit 0
+                        ;;
                     bind-interface)
                         IFACE="${1:-}"
                         RANGE_FIRST="${2:-}"
@@ -516,6 +527,21 @@ nonisolated enum ZeroPromptAuthService {
                         /bin/mkdir -p "$DEFAULT_DATA"
                         /usr/sbin/chown _assetcache:_assetcache "$DEFAULT_DATA" 2>/dev/null || true
                         ac_defaults write "$AC_PLIST" ReservedVolumeSpace -int 60000000000
+                        fix_assetcache_plist_perms "$AC_PLIST"
+                        /usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true
+                        exit 0
+                        ;;
+                    reset-config-only)
+                        (/usr/bin/AssetCacheManagerUtil deactivate >/dev/null 2>&1 || true)
+                        /bin/sleep 1
+                        ac_defaults delete "$AC_PLIST" Interface 2>/dev/null || true
+                        ac_defaults delete "$AC_PLIST" ListenRangesOnly 2>/dev/null || true
+                        ac_defaults delete "$AC_PLIST" ListenRanges 2>/dev/null || true
+                        ac_defaults delete "$AC_PLIST" PublicRanges 2>/dev/null || true
+                        ac_defaults write "$AC_PLIST" AllowSharedCaching -bool true
+                        ac_defaults write "$AC_PLIST" AllowTetheredCaching -bool true
+                        ac_defaults write "$AC_PLIST" LocalSubnetsOnly -bool false
+                        ac_defaults write "$AC_PLIST" PeerLocalSubnetsOnly -bool false
                         fix_assetcache_plist_perms "$AC_PLIST"
                         /usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true
                         exit 0

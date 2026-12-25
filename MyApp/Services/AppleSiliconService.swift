@@ -2860,40 +2860,72 @@ nonisolated struct AppleSiliconService: Sendable {
         }
     }
 
-    nonisolated func configureThunderboltBridgeCaching() async -> (success: Bool, message: String) {
-        let plist = Self.assetCachePlistPath
-        let acDef = Self.assetCacheDefaultsCmd
-        var cmds: [String] = Self.assetCacheDeactivatePrefix
-        cmds.append(contentsOf: [
-            "\(acDef) write \(plist) AllowSharedCaching -bool true",
-            "\(acDef) write \(plist) AllowTetheredCaching -bool true",
-            "\(acDef) write \(plist) LocalSubnetsOnly -bool false",
-            "\(acDef) write \(plist) PeerLocalSubnetsOnly -bool false"
-        ])
-        cmds.append(contentsOf: Self.assetCachePlistPermsSuffix)
-        cmds.append(contentsOf: [
-            "(/usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true)",
-            "/usr/bin/AssetCacheManagerUtil activate"
-        ])
-        let cmd = cmds.joined(separator: " && ")
-        let res = await Self.runAssetCacheAction(
-            zeroPromptArgs: ["enable-tb-bridge"],
-            fallbackShell: cmd,
-            prompt: "Yes Restore & Backup needs administrator permission to enable Content Caching over Thunderbolt Bridge / Internet Sharing (AllowSharedCaching = true, AllowTetheredCaching = true, LocalSubnetsOnly = false).",
-            timeout: 90
-        )
-        if res.exitCode == 0 {
-            return (true, "Enabled Thunderbolt Bridge / NAT caching (AllowSharedCaching = true, AllowTetheredCaching = true, LocalSubnetsOnly = false, PeerLocalSubnetsOnly = false) and activated cleanly.")
+    nonisolated func configureThunderboltBridgeCaching(preflight: ContentCacheNetworkPreflight? = nil) async -> (success: Bool, message: String) {
+        let effectivePreflight = preflight ?? Self.inspectContentCacheNetworkPreflight()
+        switch effectivePreflight.adaptiveMode {
+        case .autoBindActiveRFC1918:
+            return await configureBenchContentCache(preflight: effectivePreflight)
+        case .needsActiveRFC1918Interface(let badIface, let badIP):
+            let plist = Self.assetCachePlistPath
+            let acDef = Self.assetCacheDefaultsCmd
+            var cmds: [String] = Self.assetCacheDeactivatePrefix
+            cmds.append(contentsOf: [
+                "\(acDef) write \(plist) AllowSharedCaching -bool true",
+                "\(acDef) write \(plist) AllowTetheredCaching -bool true",
+                "\(acDef) write \(plist) LocalSubnetsOnly -bool false",
+                "\(acDef) write \(plist) PeerLocalSubnetsOnly -bool false"
+            ])
+            cmds.append(contentsOf: Self.assetCachePlistPermsSuffix)
+            cmds.append("(/usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true)")
+            let cmd = cmds.joined(separator: " && ")
+            let res = await Self.runAssetCacheAction(
+                zeroPromptArgs: ["stage-tb-bridge"],
+                fallbackShell: cmd,
+                prompt: "Yes Restore & Backup needs administrator permission to save Thunderbolt Bridge NAT settings (LocalSubnetsOnly = false, AllowSharedCaching = true).",
+                timeout: 45
+            )
+            if res.exitCode == 0 {
+                return (true, "Saved Thunderbolt Bridge NAT settings (LocalSubnetsOnly = false, AllowSharedCaching = true). Activation deferred because \(badIface) (\(badIP)) is non-RFC 1918 with no active RFC 1918 link — plug in a target Mac via USB-C/Thunderbolt (or arm Auto-Activate) to start cleanly.")
+            }
+            return (false, Self.formatPrivilegedError(res, fallback: "Failed saving AssetCache Thunderbolt Bridge settings."))
+        case .autoDefaultHost:
+            let plist = Self.assetCachePlistPath
+            let acDef = Self.assetCacheDefaultsCmd
+            var cmds: [String] = Self.assetCacheDeactivatePrefix
+            cmds.append(contentsOf: [
+                "\(acDef) write \(plist) AllowSharedCaching -bool true",
+                "\(acDef) write \(plist) AllowTetheredCaching -bool true",
+                "\(acDef) write \(plist) LocalSubnetsOnly -bool false",
+                "\(acDef) write \(plist) PeerLocalSubnetsOnly -bool false"
+            ])
+            cmds.append(contentsOf: Self.assetCachePlistPermsSuffix)
+            cmds.append(contentsOf: [
+                "(/usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true)",
+                "/usr/bin/AssetCacheManagerUtil activate"
+            ])
+            let cmd = cmds.joined(separator: " && ")
+            let res = await Self.runAssetCacheAction(
+                zeroPromptArgs: ["enable-tb-bridge"],
+                fallbackShell: cmd,
+                prompt: "Yes Restore & Backup needs administrator permission to enable Content Caching over Thunderbolt Bridge / Internet Sharing (AllowSharedCaching = true, AllowTetheredCaching = true, LocalSubnetsOnly = false).",
+                timeout: 90
+            )
+            if res.exitCode == 0 {
+                return (true, "Enabled Thunderbolt Bridge / NAT caching (AllowSharedCaching = true, AllowTetheredCaching = true, LocalSubnetsOnly = false, PeerLocalSubnetsOnly = false) and activated cleanly.")
+            }
+            let rawErr = Self.formatPrivilegedError(res, fallback: "Failed updating AssetCache Thunderbolt Bridge settings.")
+            let diagStatus = await fetchContentCacheStatus()
+            if let diagnosis = diagStatus.humanReadableDiagnosis(preflight: effectivePreflight), !diagnosis.isEmpty {
+                return (false, "\(diagnosis) [Raw: \(rawErr)]")
+            }
+            return (false, rawErr)
         }
-        let rawErr = Self.formatPrivilegedError(res, fallback: "Failed updating AssetCache Thunderbolt Bridge settings.")
-        let diagStatus = await fetchContentCacheStatus()
-        if let diagnosis = diagStatus.humanReadableDiagnosis, !diagnosis.isEmpty {
-            return (false, "\(diagnosis) [Raw: \(rawErr)]")
-        }
-        return (false, rawErr)
     }
 
     nonisolated func bindContentCacheToInterface(_ iface: HostIPv4InterfaceInfo) async -> (success: Bool, message: String) {
+        guard iface.hasActiveLink else {
+            return (false, "\(iface.interfaceName) (\(iface.ipAddress)) is currently idle with no active cable/carrier. Connect a target Mac via USB-C/Thunderbolt first (or arm 'Auto-Activate on USB-C Link'), or switch this Host to a 192.168.x / 10.x router.")
+        }
         let plist = Self.assetCachePlistPath
         let acDef = Self.assetCacheDefaultsCmd
         let preStatus = await fetchContentCacheStatus()
@@ -2954,42 +2986,76 @@ nonisolated struct AppleSiliconService: Sendable {
         return (false, "\(rawErr)\(warnSuffix)")
     }
 
-    nonisolated func resetContentCacheConfigAndRetry() async -> (success: Bool, message: String) {
-        let plist = Self.assetCachePlistPath
-        let acDef = Self.assetCacheDefaultsCmd
-        var cmds: [String] = Self.assetCacheDeactivatePrefix
-        cmds.append(contentsOf: [
-            "(\(acDef) delete \(plist) Interface 2>/dev/null || true)",
-            "(\(acDef) delete \(plist) ListenRangesOnly 2>/dev/null || true)",
-            "(\(acDef) delete \(plist) ListenRanges 2>/dev/null || true)",
-            "(\(acDef) delete \(plist) PublicRanges 2>/dev/null || true)",
-            "\(acDef) write \(plist) AllowSharedCaching -bool true",
-            "\(acDef) write \(plist) AllowTetheredCaching -bool true",
-            "\(acDef) write \(plist) LocalSubnetsOnly -bool false",
-            "\(acDef) write \(plist) PeerLocalSubnetsOnly -bool false"
-        ])
-        cmds.append(contentsOf: Self.assetCachePlistPermsSuffix)
-        cmds.append(contentsOf: [
-            "(/usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true)",
-            "/usr/bin/AssetCacheManagerUtil activate"
-        ])
-        let fallbackCmd = cmds.joined(separator: " && ")
+    nonisolated func resetContentCacheConfigAndRetry(preflight: ContentCacheNetworkPreflight? = nil) async -> (success: Bool, message: String) {
+        let effectivePreflight = preflight ?? Self.inspectContentCacheNetworkPreflight()
+        switch effectivePreflight.adaptiveMode {
+        case .autoBindActiveRFC1918:
+            return await configureBenchContentCache(preflight: effectivePreflight)
+        case .needsActiveRFC1918Interface(let badIface, let badIP):
+            let plist = Self.assetCachePlistPath
+            let acDef = Self.assetCacheDefaultsCmd
+            var cmds: [String] = Self.assetCacheDeactivatePrefix
+            cmds.append(contentsOf: [
+                "(\(acDef) delete \(plist) Interface 2>/dev/null || true)",
+                "(\(acDef) delete \(plist) ListenRangesOnly 2>/dev/null || true)",
+                "(\(acDef) delete \(plist) ListenRanges 2>/dev/null || true)",
+                "(\(acDef) delete \(plist) PublicRanges 2>/dev/null || true)",
+                "\(acDef) write \(plist) AllowSharedCaching -bool true",
+                "\(acDef) write \(plist) AllowTetheredCaching -bool true",
+                "\(acDef) write \(plist) LocalSubnetsOnly -bool false",
+                "\(acDef) write \(plist) PeerLocalSubnetsOnly -bool false"
+            ])
+            cmds.append(contentsOf: Self.assetCachePlistPermsSuffix)
+            cmds.append("(/usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true)")
+            let fallbackCmd = cmds.joined(separator: " && ")
 
-        let res = await Self.runAssetCacheAction(
-            zeroPromptArgs: ["reset-config"],
-            fallbackShell: fallbackCmd,
-            prompt: "Yes Restore & Backup needs administrator permission to reset macOS Content Caching configuration and retry activation.",
-            timeout: 90
-        )
-        if res.exitCode == 0 {
-            return (true, "Reset Content Caching network settings and activated cleanly.")
+            let res = await Self.runAssetCacheAction(
+                zeroPromptArgs: ["reset-config-only"],
+                fallbackShell: fallbackCmd,
+                prompt: "Yes Restore & Backup needs administrator permission to clear stale macOS Content Caching network bindings.",
+                timeout: 45
+            )
+            if res.exitCode == 0 {
+                return (true, "Cleared stale Content Caching bindings and saved Bridge NAT defaults. Activation deferred because \(badIface) (\(badIP)) is non-RFC 1918 with no active RFC 1918 link.")
+            }
+            return (false, Self.formatPrivilegedError(res, fallback: "Failed clearing stale Content Caching configuration."))
+        case .autoDefaultHost:
+            let plist = Self.assetCachePlistPath
+            let acDef = Self.assetCacheDefaultsCmd
+            var cmds: [String] = Self.assetCacheDeactivatePrefix
+            cmds.append(contentsOf: [
+                "(\(acDef) delete \(plist) Interface 2>/dev/null || true)",
+                "(\(acDef) delete \(plist) ListenRangesOnly 2>/dev/null || true)",
+                "(\(acDef) delete \(plist) ListenRanges 2>/dev/null || true)",
+                "(\(acDef) delete \(plist) PublicRanges 2>/dev/null || true)",
+                "\(acDef) write \(plist) AllowSharedCaching -bool true",
+                "\(acDef) write \(plist) AllowTetheredCaching -bool true",
+                "\(acDef) write \(plist) LocalSubnetsOnly -bool false",
+                "\(acDef) write \(plist) PeerLocalSubnetsOnly -bool false"
+            ])
+            cmds.append(contentsOf: Self.assetCachePlistPermsSuffix)
+            cmds.append(contentsOf: [
+                "(/usr/bin/AssetCacheManagerUtil reloadSettings >/dev/null 2>&1 || true)",
+                "/usr/bin/AssetCacheManagerUtil activate"
+            ])
+            let fallbackCmd = cmds.joined(separator: " && ")
+
+            let res = await Self.runAssetCacheAction(
+                zeroPromptArgs: ["reset-config"],
+                fallbackShell: fallbackCmd,
+                prompt: "Yes Restore & Backup needs administrator permission to reset macOS Content Caching configuration and retry activation.",
+                timeout: 90
+            )
+            if res.exitCode == 0 {
+                return (true, "Reset Content Caching network settings and activated cleanly.")
+            }
+            let rawErr = Self.formatPrivilegedError(res, fallback: "Failed resetting Content Caching.")
+            let diagStatus = await fetchContentCacheStatus()
+            if let diagnosis = diagStatus.humanReadableDiagnosis(preflight: effectivePreflight), !diagnosis.isEmpty {
+                return (false, "\(diagnosis) [Raw: \(rawErr)]")
+            }
+            return (false, rawErr)
         }
-        let rawErr = Self.formatPrivilegedError(res, fallback: "Failed resetting Content Caching.")
-        let diagStatus = await fetchContentCacheStatus()
-        if let diagnosis = diagStatus.humanReadableDiagnosis, !diagnosis.isEmpty {
-            return (false, "\(diagnosis) [Raw: \(rawErr)]")
-        }
-        return (false, rawErr)
     }
 
     nonisolated func moveContentCache(toDrive drivePath: String) async -> (success: Bool, message: String) {

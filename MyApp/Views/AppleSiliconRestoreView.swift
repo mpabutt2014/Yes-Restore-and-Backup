@@ -2500,18 +2500,35 @@ struct AppleSiliconRestoreView: View {
                 }
 
                 // Live Registration / Network Preflight Diagnostic Callout + Admin 1-Click Recovery
-                if let diag = cache?.humanReadableDiagnosis ?? preflight.summaryWarning {
-                    let isFailure = (lifecycle == .registrationFailed) || preflight.hasPublicAddressMismatchRisk
+                if let diag = cache?.humanReadableDiagnosis(preflight: preflight) ?? preflight.summaryWarning {
+                    let isFailure = (lifecycle == .registrationFailed)
+                    let isNeedsActiveLink: Bool = {
+                        if case .needsActiveRFC1918Interface = preflight.adaptiveMode { return true }
+                        return false
+                    }()
+                    let calloutColor: Color = isFailure ? .red : (mSeries.isAutoActivateOnLinkArmed ? .indigo : .orange)
+                    let calloutTitle: String = {
+                        if lifecycle == .registrationFailed {
+                            return "Apple Content Caching Registration Failed (Fixes Code=60 Timeout)"
+                        }
+                        if mSeries.isAutoActivateOnLinkArmed {
+                            return "Auto-Activate Armed — Waiting for Active RFC 1918 Link (USB-C / Thunderbolt or LAN)"
+                        }
+                        return "Network Preflight Notice (Apple Content Caching)"
+                    }()
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: isFailure ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
-                                .foregroundStyle(isFailure ? .red : .orange)
+                            if mSeries.isAutoActivateOnLinkArmed && !isFailure {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: isFailure ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
+                                    .foregroundStyle(calloutColor)
+                            }
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(lifecycle == .registrationFailed
-                                     ? "Apple Content Caching Registration Failed (Fixes Code=60 Timeout)"
-                                     : "Network Preflight Notice (Apple Content Caching)")
+                                Text(calloutTitle)
                                     .font(.caption.bold())
-                                    .foregroundStyle(isFailure ? .red : .orange)
+                                    .foregroundStyle(calloutColor)
                                 Text(diag)
                                     .font(.caption)
                                     .textSelection(.enabled)
@@ -2525,13 +2542,13 @@ struct AppleSiliconRestoreView: View {
                         }
 
                         if isAdmin {
-                            HStack(spacing: 8) {
-                                if let recIface = preflight.recommendedBindInterface {
+                            FlowLayout(spacing: 8, lineSpacing: 6) {
+                                if let activeIface = preflight.activeRFC1918BindCandidate {
                                     Button {
-                                        Task { await mSeries.bindContentCacheToInterface(recIface) }
+                                        Task { await mSeries.bindContentCacheToInterface(activeIface) }
                                     } label: {
                                         Label(
-                                            "Bind to \(recIface.interfaceName) (\(recIface.ipAddress)) & Retry",
+                                            "Bind to \(activeIface.interfaceName) (\(activeIface.ipAddress)) & Activate",
                                             systemImage: "link.circle.fill"
                                         )
                                     }
@@ -2539,36 +2556,70 @@ struct AppleSiliconRestoreView: View {
                                     .tint(.green)
                                     .controlSize(.small)
                                     .disabled(mSeries.isUpdatingContentCache)
+                                } else if isNeedsActiveLink {
+                                    Button {
+                                        if mSeries.isAutoActivateOnLinkArmed {
+                                            mSeries.disarmAutoActivateOnRFC1918Link()
+                                        } else {
+                                            Task { await mSeries.armAutoActivateOnRFC1918Link() }
+                                        }
+                                    } label: {
+                                        Label(
+                                            mSeries.isAutoActivateOnLinkArmed
+                                                ? "Cancel Auto-Activate Watch"
+                                                : "Arm Auto-Activate on USB-C Link",
+                                            systemImage: mSeries.isAutoActivateOnLinkArmed
+                                                ? "xmark.circle.fill"
+                                                : "bolt.badge.clock.fill"
+                                        )
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(mSeries.isAutoActivateOnLinkArmed ? .orange : .indigo)
+                                    .controlSize(.small)
+                                    .disabled(mSeries.isUpdatingContentCache || cannotActivate)
                                 }
 
                                 Button {
                                     Task { await mSeries.resetContentCacheConfigAndRetry() }
                                 } label: {
-                                    Label("Reset Config & Retry", systemImage: "arrow.counterclockwise.circle")
+                                    Label(
+                                        isNeedsActiveLink ? "Reset Stale Config" : "Reset Config & Retry",
+                                        systemImage: "arrow.counterclockwise.circle"
+                                    )
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 .disabled(mSeries.isUpdatingContentCache)
 
-                                if preflight.recommendedBindInterface == nil {
-                                    Button {
-                                        mSeries.openInternetSharingSettings()
-                                    } label: {
-                                        Label("Enable Internet Sharing (Creates bridge100)", systemImage: "network.badge.shield.half.filled")
+                                if preflight.activeRFC1918BindCandidate == nil {
+                                    if cache?.internetSharingEnabled == true {
+                                        Button {
+                                            mSeries.openNetworkSettings()
+                                        } label: {
+                                            Label("Open Network Settings…", systemImage: "network")
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    } else {
+                                        Button {
+                                            mSeries.openInternetSharingSettings()
+                                        } label: {
+                                            Label("Enable Internet Sharing (Creates bridge100)", systemImage: "network.badge.shield.half.filled")
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(.indigo)
+                                        .controlSize(.small)
                                     }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(.indigo)
-                                    .controlSize(.small)
                                 }
                             }
                         }
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background((isFailure ? Color.red : Color.orange).opacity(0.09))
+                    .background(calloutColor.opacity(0.09))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8)
-                            .stroke((isFailure ? Color.red : Color.orange).opacity(0.3), lineWidth: 1)
+                            .stroke(calloutColor.opacity(0.3), lineWidth: 1)
                     )
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                 } else if let err = cache?.errorMessage {
@@ -2631,14 +2682,48 @@ struct AppleSiliconRestoreView: View {
                 // Action Bar (Admin full controls vs Standard User read-only refresh)
                 if isAdmin {
                     FlowLayout(spacing: 8, lineSpacing: 8) {
-                        Button {
-                            Task { await mSeries.configureBenchContentCache() }
-                        } label: {
-                            Label("Configure USB-C / Bench Preset & Activate", systemImage: "wand.and.stars")
+                        switch preflight.adaptiveMode {
+                        case .needsActiveRFC1918Interface:
+                            Button {
+                                if mSeries.isAutoActivateOnLinkArmed {
+                                    mSeries.disarmAutoActivateOnRFC1918Link()
+                                } else {
+                                    Task { await mSeries.armAutoActivateOnRFC1918Link() }
+                                }
+                            } label: {
+                                Label(
+                                    mSeries.isAutoActivateOnLinkArmed
+                                        ? "Watching for USB-C Link… (Cancel)"
+                                        : "Arm Auto-Activate on USB-C Link",
+                                    systemImage: mSeries.isAutoActivateOnLinkArmed
+                                        ? "xmark.circle.fill"
+                                        : "bolt.badge.clock.fill"
+                                )
+                            }
+                            .buttonStyle(BenchPrimaryButtonStyle(tint: mSeries.isAutoActivateOnLinkArmed ? .orange : .indigo, compact: true))
+                            .disabled(mSeries.isUpdatingContentCache || cannotActivate)
+                            .help("Watches every 4s and automatically binds & activates Host Content Caching the instant a target Mac connects via USB-C/Thunderbolt (bridge0/bridge100) or the Host switches to a 192.168.x / 10.x network.")
+
+                        case .autoBindActiveRFC1918(let iface, _, _):
+                            Button {
+                                Task { await mSeries.configureBenchContentCache() }
+                            } label: {
+                                Label("Bind \(iface) Bench Preset & Activate", systemImage: "wand.and.stars")
+                            }
+                            .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
+                            .disabled(mSeries.isUpdatingContentCache || cannotActivate)
+                            .help(cannotActivate ? (cache?.canActivateReason ?? "Cannot activate Content Caching on this Host.") : "Bind active RFC 1918 interface \(iface) + multi-bridge ListenRanges and activate Apple Content Caching.")
+
+                        case .autoDefaultHost:
+                            Button {
+                                Task { await mSeries.configureBenchContentCache() }
+                            } label: {
+                                Label("Configure Host LAN Preset & Activate", systemImage: "wand.and.stars")
+                            }
+                            .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
+                            .disabled(mSeries.isUpdatingContentCache || cannotActivate)
+                            .help(cannotActivate ? (cache?.canActivateReason ?? "Cannot activate Content Caching on this Host.") : "Configure LocalSubnetsOnly=false, shared caching, and activate Apple Content Caching for LAN + USB-C / Thunderbolt Bridge restores.")
                         }
-                        .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
-                        .disabled(mSeries.isUpdatingContentCache || cannotActivate)
-                        .help(cannotActivate ? (cache?.canActivateReason ?? "Cannot activate Content Caching on this Host.") : "Configure LocalSubnetsOnly=false, shared caching, and activate Apple Content Caching for USB-C / Thunderbolt Bridge bench restores.")
 
                         Button {
                             Task { await mSeries.toggleContentCache() }
@@ -2718,6 +2803,12 @@ struct AppleSiliconRestoreView: View {
                                 mSeries.openInternetSharingSettings()
                             } label: {
                                 Label("Open Internet Sharing Settings…", systemImage: "gear")
+                            }
+
+                            Button {
+                                mSeries.openNetworkSettings()
+                            } label: {
+                                Label("Open Network Settings…", systemImage: "network")
                             }
                         } label: {
                             Label("Cache Tools", systemImage: "ellipsis.circle")

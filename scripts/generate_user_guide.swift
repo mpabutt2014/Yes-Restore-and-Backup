@@ -1,7 +1,7 @@
 #!/usr/bin/env swift
 //
 //  generate_user_guide.swift
-//  Yes Restore & Backup — Official User & Technician Guide PDF Generator (v3.1.1)
+//  Yes Restore & Backup — Official User & Technician Guide PDF Generator (v3.1.2)
 //  Developed by Muhammad Muzammal Ashraf
 //
 
@@ -78,7 +78,7 @@ final class GuideBuilder {
                 )
             }
             drawText(
-                "Yes Restore & Backup • v3.1.1",
+                "Yes Restore & Backup • v3.1.2",
                 in: CGRect(x: pageWidth - marginX - 150, y: 26, width: 150, height: 14),
                 font: .systemFont(ofSize: 8.2, weight: .medium),
                 color: inkMuted,
@@ -307,7 +307,7 @@ final class GuideBuilder {
     }
 }
 
-// MARK: - Build 8-Page Guide (v3.1.1)
+// MARK: - Build 8-Page Guide (v3.1.2)
 
 let guide = GuideBuilder()
 
@@ -319,7 +319,7 @@ guide.fillRoundedRect(CGRect(x: 0, y: 308, width: pageWidth, height: 7), radius:
 
 guide.fillRoundedRect(CGRect(x: marginX, y: 50, width: 326, height: 24), radius: 12, fill: blueAccent.withAlphaComponent(0.28), stroke: blueAccent, lineWidth: 0.8)
 guide.drawText(
-    "OFFICIAL BENCH & TECHNICIAN MANUAL  •  VERSION 3.1.1",
+    "OFFICIAL BENCH & TECHNICIAN MANUAL  •  VERSION 3.1.2",
     in: CGRect(x: marginX + 12, y: 56, width: 304, height: 14),
     font: .systemFont(ofSize: 9, weight: .bold),
     color: .white
@@ -360,7 +360,7 @@ for (idx, item) in coverBadges.enumerated() {
 }
 
 guide.cursorY = 334
-guide.subHeading("What's New in v3.1.1", color: blueAccent)
+guide.subHeading("What's New in v3.1.2", color: blueAccent)
 guide.bulletList([
     ("Adaptive No-DFU Content Cache (_assetcache Fix):", "Runs AssetCacheManagerUtil deactivate before writing preferences via sudo -u _assetcache defaults + chown + read-back check, eliminating HTTP 403 MISMATCHED_PUBLIC_ADDRESSES_NOT_SUPPORTED with auto-adaptive RFC 1918 vs. active bridge binding."),
     ("Kernel Panic Log Scanner & Eraser (Admin-Only Default):", "Scans and erases all macOS & Intel T2 BridgeOS panic logs across Intel TDM (macdeploy scan-panics / erase-panics), Apple Silicon OOBE SSH, and sysprep. Hidden from Standard Users by default unless granted in User Management."),
@@ -396,7 +396,7 @@ guide.table(
 )
 
 guide.subHeading("1.2 Live Bench Health Strip & Permanent Full Disk Access")
-guide.paragraph("The persistent Bench Health Strip summarizes Host SSD free space (>= 60 GB recommended for IPSW extraction), Permanent Full Disk Access, Zero-Prompt status, and active restore slots at a glance. Ad-hoc signed macOS apps change their CDHash on every update, causing macOS TCC to revoke Full Disk Access — Yes Restore & Backup v3.1.1 solves this permanently at zero cost:")
+guide.paragraph("The persistent Bench Health Strip summarizes Host SSD free space (>= 60 GB recommended for IPSW extraction), Permanent Full Disk Access, Zero-Prompt status, and active restore slots at a glance. Ad-hoc signed macOS apps change their CDHash on every update, causing macOS TCC to revoke Full Disk Access — Yes Restore & Backup v3.1.2 solves this permanently at zero cost:")
 guide.bulletList([
     ("1-Click Auto-Fix & Lock Across Updates:", "Open Permissions -> Permanent Full Disk Access and click Auto-Fix & Lock Across Updates. The app creates a trusted local signing certificate ('Yes Restore & Backup Bench Signer') in /Library/Keychains/System.keychain, signs the bundle with a CDHash-free Designated Requirement anchored to that certificate's SHA-1 fingerprint, and clears stale TCC rows."),
     ("Automatic Update Re-Signing:", "Whenever the built-in Auto Updater downloads a new GitHub release, it automatically re-signs the incoming .app with your local Bench Signer (passwordless if Zero-Prompt Access is enabled, or inside the updater's single elevated swap) so macOS preserves Full Disk Access forever."),
