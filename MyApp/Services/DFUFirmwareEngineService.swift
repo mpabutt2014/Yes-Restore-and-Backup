@@ -11,9 +11,10 @@ import os
 
 /// Built-In Auto-Firmware Engine for both Apple Silicon (M-Series macOS IPSW)
 /// and Intel T2 (BridgeOS IPSW). Fetches official Apple MESU feeds with signed
-/// `updates.cdn-apple.com` fallback, verifies SHA-1 & BuildManifest.plist, stores
-/// cleanly inside `<ActiveLibrary>/ipsw/` and `<ActiveLibrary>/ipsw/intel-t2/`,
-/// and automatically selects the latest verified local firmware for DFU Restore/Revive.
+/// `updates.cdn-apple.com` fallback, verifies SHA-1 & BuildManifest.plist (including
+/// hardware `ApChipID`/`ApBoardID` build identities), stores cleanly inside
+/// `<ActiveLibrary>/ipsw/` and `<ActiveLibrary>/ipsw/intel-t2/`, and automatically
+/// selects the latest verified local or remote firmware matching the target Mac.
 nonisolated final class DFUFirmwareEngineService: Sendable {
     static let officialMacOSIPSWFeedURL = "https://mesu.apple.com/assets/macos/com_apple_macOSIPSW/com_apple_macOSIPSW.xml"
     static let officialBridgeOSIPSWFeedURL = "https://mesu.apple.com/assets/bridgeos/com_apple_bridgeOSIPSW/com_apple_bridgeOSIPSW.xml"
@@ -21,6 +22,7 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
     static let fallbackBridgeOSFeedURL = "https://api.ipsw.me/v4/device/iBridge2,1?type=ipsw"
 
     private let processRegistry = AppleSiliconProcessRegistry()
+    private static let buildIdentityCache = OSAllocatedUnfairLock(initialState: [String: [IPSWBuildIdentity]]())
 
     init() {}
 
@@ -52,6 +54,7 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
                 guard vals?.isRegularFile == true else { continue }
                 let size = Int64(vals?.fileSize ?? 0)
                 let manifest = AppleSiliconService.inspectIPSWBuildManifest(at: url)
+                let buildIdentities = (manifest != nil) ? Self.inspectBuildIdentities(at: url) : []
                 let inferred = Self.inferVersionFromFilename(url.lastPathComponent)
 
                 // Guard track separation: never mix BridgeOS IPSW into M-Series or vice versa
@@ -73,7 +76,8 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
                         productVersion: manifest?.productVersion.isEmpty == false ? manifest!.productVersion : inferred.version,
                         buildVersion: manifest?.buildVersion.isEmpty == false ? manifest!.buildVersion : inferred.build,
                         supportedProductTypes: manifest?.supportedProductTypes ?? [],
-                        isValidManifest: manifest != nil
+                        isValidManifest: manifest != nil,
+                        supportedBuildIdentities: buildIdentities
                     )
                 )
             }
@@ -90,6 +94,100 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
                 return lhs.fileName.localizedCaseInsensitiveCompare(rhs.fileName) == .orderedAscending
             }
         }.value
+    }
+
+    /// Extracts hardware `IPSWBuildIdentity` entries (`ApChipID`, `ApBoardID`, `DeviceClass`/`ProductType`)
+    /// from an IPSW's `BuildManifest.plist`, cached by standardized path + file size + mtime.
+    nonisolated static func inspectBuildIdentities(at ipswURL: URL) -> [IPSWBuildIdentity] {
+        let vals = try? ipswURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let size = vals?.fileSize ?? 0
+        let mtime = Int64(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0)
+        let cacheKey = "\(ipswURL.standardizedFileURL.path)|\(size)|\(mtime)"
+        if size > 0, let cached = buildIdentityCache.withLock({ $0[cacheKey] }) {
+            return cached
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        proc.arguments = ["-p", ipswURL.path, "BuildManifest.plist"]
+        proc.standardInput = FileHandle.nullDevice
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+
+        let outBox = OSAllocatedUnfairLock(initialState: Data())
+        let readGroup = DispatchGroup()
+        let exitSem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exitSem.signal() }
+
+        do {
+            try proc.run()
+            try? outPipe.fileHandleForWriting.close()
+        } catch {
+            try? outPipe.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            return []
+        }
+
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let d = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+            try? outPipe.fileHandleForReading.close()
+            outBox.withLock { $0 = d }
+            readGroup.leave()
+        }
+
+        if exitSem.wait(timeout: .now() + 12.0) == .timedOut && proc.isRunning {
+            proc.terminate()
+            if exitSem.wait(timeout: .now() + 0.5) == .timedOut && proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+                _ = exitSem.wait(timeout: .now() + 0.5)
+            }
+        }
+        _ = readGroup.wait(timeout: .now() + 1.0)
+        guard proc.terminationStatus == 0 else { return [] }
+        let data = outBox.withLock { $0 }
+        let parsed = parseBuildIdentities(fromBuildManifestData: data)
+        if size > 0 {
+            buildIdentityCache.withLock { cache in
+                if cache.count > 64 { cache.removeAll() }
+                cache[cacheKey] = parsed
+            }
+        }
+        return parsed
+    }
+
+    nonisolated static func parseBuildIdentities(fromBuildManifestData data: Data) -> [IPSWBuildIdentity] {
+        guard !data.isEmpty,
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let rawIdentities = plist["BuildIdentities"] as? [[String: Any]] else {
+            return []
+        }
+
+        var seen = Set<IPSWBuildIdentity>()
+        var result: [IPSWBuildIdentity] = []
+        for entry in rawIdentities {
+            let chipRaw = (entry["ApChipID"] as? String) ?? ""
+            let boardRaw = (entry["ApBoardID"] as? String) ?? ""
+            let info = entry["Info"] as? [String: Any]
+            let productType = (info?["ProductType"] as? String
+                ?? info?["DeviceClass"] as? String
+                ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let normChip = IPSWBuildIdentity.normalizeHexID(chipRaw)
+            let normBoard = IPSWBuildIdentity.normalizeHexID(boardRaw)
+            guard !normChip.isEmpty || !normBoard.isEmpty || !productType.isEmpty else { continue }
+
+            let ident = IPSWBuildIdentity(
+                productType: productType,
+                apChipID: normChip,
+                apBoardID: normBoard
+            )
+            if seen.insert(ident).inserted {
+                result.append(ident)
+            }
+        }
+        return result
     }
 
     nonisolated static func looksLikeBridgeOSIPSW(
@@ -131,7 +229,122 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
         forModelIdentifier modelID: String? = nil
     ) -> IPSWImageInfo? {
         guard !localIPSWs.isEmpty else { return nil }
-        let sorted = localIPSWs.sorted { lhs, rhs in
+        let sorted = sortLocalIPSWsNewestFirst(localIPSWs)
+
+        if let modelID, !modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let exact = sorted.first(where: { $0.supports(deviceType: modelID) == true }) {
+                return exact
+            }
+            if let compatibleOrUnknown = sorted.first(where: { $0.supports(deviceType: modelID) != false }) {
+                return compatibleOrUnknown
+            }
+        }
+        return sorted.first
+    }
+
+    /// Smart `(!)` Recovery exact-model & hardware-identity selector:
+    /// matches `deviceType`, `matchedModel.modelIdentifier`, `usbCPID`, and `usbBDID`
+    /// against `IPSWImageInfo.supportedProductTypes` + `supportedBuildIdentities`.
+    /// Returns `nil` if every local IPSW explicitly rejects this target hardware.
+    nonisolated static func selectBestLocalIPSW(
+        from localIPSWs: [IPSWImageInfo],
+        forDevice device: AppleSiliconDevice
+    ) -> IPSWImageInfo? {
+        guard !localIPSWs.isEmpty else { return nil }
+        let sorted = sortLocalIPSWsNewestFirst(localIPSWs)
+
+        let modelID: String? = {
+            let direct = device.deviceType.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !direct.isEmpty { return direct }
+            let matched = device.matchedModel?.modelIdentifier.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return matched.isEmpty ? nil : matched
+        }()
+        let cpid = device.usbCPID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bdid = device.usbBDID.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let hasHardwareOrModelCriteria = (modelID != nil) || !cpid.isEmpty || !bdid.isEmpty
+        guard hasHardwareOrModelCriteria else {
+            return sorted.first
+        }
+
+        if let exact = sorted.first(where: {
+            $0.supports(deviceType: modelID, cpid: cpid.isEmpty ? nil : cpid, bdid: bdid.isEmpty ? nil : bdid) == true
+        }) {
+            return exact
+        }
+        if let unknownManifest = sorted.first(where: {
+            $0.supports(deviceType: modelID, cpid: cpid.isEmpty ? nil : cpid, bdid: bdid.isEmpty ? nil : bdid) == nil
+        }) {
+            return unknownManifest
+        }
+        return nil
+    }
+
+    /// Smart `(!)` Recovery exact-model remote feed selector with `productVersion` + `buildVersion` sorting.
+    nonisolated static func selectBestRemoteIPSW(
+        from remoteEntries: [OfficialIPSWFeedEntry],
+        forDevice device: AppleSiliconDevice
+    ) -> OfficialIPSWFeedEntry? {
+        guard !remoteEntries.isEmpty else { return nil }
+        let sorted = sortRemoteEntriesNewestFirst(remoteEntries)
+
+        let modelID: String = {
+            let direct = device.deviceType.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !direct.isEmpty { return direct }
+            return device.matchedModel?.modelIdentifier.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }()
+
+        if !modelID.isEmpty {
+            if let exact = sorted.first(where: { entry in
+                entry.supportedModels.contains { $0.caseInsensitiveCompare(modelID) == .orderedSame }
+            }) {
+                return exact
+            }
+            if let universal = sorted.first(where: { $0.supportedModels.isEmpty }) {
+                return universal
+            }
+        }
+        return sorted.first
+    }
+
+    /// Checks whether this Host Mac's running macOS version is new enough to personalize & restore
+    /// the target IPSW `productVersion` (preventing Apple MobileDevice / Error 4010 host-version rejections).
+    nonisolated static func isHostOSCompatible(
+        withIPSWProductVersion ipswProductVersion: String?
+    ) -> (compatible: Bool, hostVersion: String, message: String?) {
+        let osVer = ProcessInfo.processInfo.operatingSystemVersion
+        let hostVersion = osVer.patchVersion > 0
+            ? "\(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)"
+            : "\(osVer.majorVersion).\(osVer.minorVersion)"
+        return isHostOSCompatible(hostVersion: hostVersion, ipswProductVersion: ipswProductVersion)
+    }
+
+    /// Pure testable overload comparing explicit `hostVersion` vs `ipswProductVersion`.
+    nonisolated static func isHostOSCompatible(
+        hostVersion: String,
+        ipswProductVersion: String?
+    ) -> (compatible: Bool, hostVersion: String, message: String?) {
+        let trimmedIPSW = (ipswProductVersion ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedIPSW.isEmpty else {
+            return (true, hostVersion, nil)
+        }
+        let hostParts = hostVersion.split(separator: ".").compactMap { Int($0) }
+        let ipswParts = trimmedIPSW.split(separator: ".").compactMap { Int($0) }
+        guard let hostMajor = hostParts.first, let ipswMajor = ipswParts.first else {
+            return (true, hostVersion, nil)
+        }
+        if hostMajor < ipswMajor {
+            return (
+                false,
+                hostVersion,
+                "Host macOS \(hostVersion) is older than target IPSW macOS \(trimmedIPSW). Apple Configurator / MobileDevice may reject this restore — update Host macOS to \(ipswMajor)+ or pick an IPSW <= macOS \(hostMajor)."
+            )
+        }
+        return (true, hostVersion, nil)
+    }
+
+    private nonisolated static func sortLocalIPSWsNewestFirst(_ items: [IPSWImageInfo]) -> [IPSWImageInfo] {
+        items.sorted { lhs, rhs in
             if lhs.isValidManifest != rhs.isValidManifest {
                 return lhs.isValidManifest
             }
@@ -145,16 +358,20 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
             }
             return (lhs.modifiedDate ?? .distantPast) > (rhs.modifiedDate ?? .distantPast)
         }
+    }
 
-        if let modelID, !modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            if let exact = sorted.first(where: { $0.supports(deviceType: modelID) == true }) {
-                return exact
+    private nonisolated static func sortRemoteEntriesNewestFirst(_ entries: [OfficialIPSWFeedEntry]) -> [OfficialIPSWFeedEntry] {
+        entries.sorted { lhs, rhs in
+            let verCmp = lhs.productVersion.compare(rhs.productVersion, options: .numeric)
+            if verCmp != .orderedSame {
+                return verCmp == .orderedDescending
             }
-            if let compatibleOrUnknown = sorted.first(where: { $0.supports(deviceType: modelID) != false }) {
-                return compatibleOrUnknown
+            let buildCmp = lhs.buildVersion.compare(rhs.buildVersion, options: .numeric)
+            if buildCmp != .orderedSame {
+                return buildCmp == .orderedDescending
             }
+            return lhs.firmwareURL < rhs.firmwareURL
         }
-        return sorted.first
     }
 
     // MARK: - Official Apple Feeds (MESU XML + Signed Apple CDN Fallback)
@@ -165,7 +382,7 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
         preferredModelID: String? = nil
     ) async -> FirmwareCheckResult {
         async let localTask = scanLocalIPSWLibrary(for: track, drivePath: drivePath)
-        async let remoteTask = fetchOfficialCatalogWithFallback(for: track)
+        async let remoteTask = fetchOfficialCatalogWithFallback(for: track, preferredModelID: preferredModelID)
 
         let local = await localTask
         let remoteOutcome = await remoteTask
@@ -207,19 +424,42 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
         return false
     }
 
+    nonisolated static func fallbackFeedURL(
+        for track: DFUPlatformTrack,
+        preferredModelID: String? = nil
+    ) -> String {
+        if let raw = preferredModelID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           raw.range(of: #"^[A-Za-z0-9,]+$"#, options: .regularExpression) != nil {
+            let lower = raw.lowercased()
+            switch track {
+            case .appleSiliconMacOS:
+                if !lower.hasPrefix("ibridge") {
+                    return "https://api.ipsw.me/v4/device/\(raw)?type=ipsw"
+                }
+            case .intelT2BridgeOS:
+                if lower.hasPrefix("ibridge") {
+                    return "https://api.ipsw.me/v4/device/\(raw)?type=ipsw"
+                }
+            }
+        }
+        return (track == .appleSiliconMacOS) ? Self.fallbackMacOSFeedURL : Self.fallbackBridgeOSFeedURL
+    }
+
     nonisolated func fetchOfficialCatalogWithFallback(
-        for track: DFUPlatformTrack
+        for track: DFUPlatformTrack,
+        preferredModelID: String? = nil
     ) async -> (entries: [OfficialIPSWFeedEntry], sourceLabel: String, errorMessage: String?) {
         let primaryURL = (track == .appleSiliconMacOS) ? Self.officialMacOSIPSWFeedURL : Self.officialBridgeOSIPSWFeedURL
-        let fallbackURL = (track == .appleSiliconMacOS) ? Self.fallbackMacOSFeedURL : Self.fallbackBridgeOSFeedURL
+        let fallbackURL = Self.fallbackFeedURL(for: track, preferredModelID: preferredModelID)
 
         do {
             let data = try await fetchData(from: primaryURL)
-            let parsed = (track == .appleSiliconMacOS)
-                ? AppleSiliconService.parseOfficialIPSWFeedXML(data)
+            let rawParsed: [OfficialIPSWFeedEntry] = (track == .appleSiliconMacOS)
+                ? Self.normalizeAndSortFeedEntries(AppleSiliconService.parseOfficialIPSWFeedXML(data))
                 : Self.parseOfficialBridgeOSFeedXML(data)
-            if !parsed.isEmpty {
-                return (parsed, "Apple MESU Official Feed", nil)
+            if !rawParsed.isEmpty {
+                return (rawParsed, "Apple MESU Official Feed", nil)
             }
         } catch {
             // Try signed Apple CDN fallback feed
@@ -249,6 +489,30 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
         return ([], "Apple MESU", "No signed IPSWs found in feed.")
     }
 
+    /// Normalizes Apple CDN URLs (upgrading `http://updates-http.cdn-apple.com` to HTTPS)
+    /// and sorts entries with `productVersion` + `buildVersion` numeric tie-breaking (H-24).
+    nonisolated static func normalizeAndSortFeedEntries(_ entries: [OfficialIPSWFeedEntry]) -> [OfficialIPSWFeedEntry] {
+        var seen = Set<String>()
+        var normalized: [OfficialIPSWFeedEntry] = []
+        for entry in entries {
+            guard let httpsURL = Self.normalizedAppleCDNURL(entry.firmwareURL),
+                  seen.insert(httpsURL).inserted else {
+                continue
+            }
+            normalized.append(
+                OfficialIPSWFeedEntry(
+                    id: httpsURL,
+                    productVersion: entry.productVersion,
+                    buildVersion: entry.buildVersion,
+                    firmwareURL: httpsURL,
+                    firmwareSHA1: entry.firmwareSHA1,
+                    supportedModels: entry.supportedModels
+                )
+            )
+        }
+        return sortRemoteEntriesNewestFirst(normalized)
+    }
+
     nonisolated private func fetchData(from urlString: String) async throws -> Data {
         guard let url = URL(string: urlString) else {
             throw NSError(domain: "DFUFirmwareEngineService", code: 1, userInfo: [
@@ -267,7 +531,7 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
     }
 
     /// Parses Apple's official `com_apple_bridgeOSIPSW.xml` MESU catalog and deduplicates
-    /// Universal Intel T2 (`iBridge2,*`) BridgeOS Restore IPSWs, sorted newest first.
+    /// Universal Intel T2 (`iBridge2,*`) BridgeOS Restore IPSWs, sorted newest first with `buildVersion` tie-breaker.
     nonisolated static func parseOfficialBridgeOSFeedXML(_ data: Data) -> [OfficialIPSWFeedEntry] {
         guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               let versionMap = plist["MobileDeviceSoftwareVersionsByVersion"] as? [String: Any] else {
@@ -285,10 +549,10 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
         var byURL: [String: Accumulator] = [:]
 
         func collectRestoreDict(_ dict: [String: Any], modelKey: String) {
-            guard let fwURL = dict["FirmwareURL"] as? String,
-                  fwURL.hasSuffix(".ipsw"),
-                  !fwURL.contains("protected"),
-                  Self.isVerifiedAppleCDNURL(fwURL) else {
+            guard let rawURL = dict["FirmwareURL"] as? String,
+                  rawURL.hasSuffix(".ipsw"),
+                  !rawURL.contains("protected"),
+                  let fwURL = Self.normalizedAppleCDNURL(rawURL) else {
                 return
             }
             let lowerURL = fwURL.lowercased()
@@ -332,7 +596,7 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
 
         walkNode(versionMap, currentModel: "")
 
-        return byURL.values.map { acc in
+        let entries = byURL.values.map { acc in
             OfficialIPSWFeedEntry(
                 id: acc.firmwareURL,
                 productVersion: acc.productVersion,
@@ -341,17 +605,12 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
                 firmwareSHA1: acc.firmwareSHA1,
                 supportedModels: acc.models.sorted()
             )
-        }.sorted { lhs, rhs in
-            let verCmp = lhs.productVersion.compare(rhs.productVersion, options: .numeric)
-            if verCmp != .orderedSame {
-                return verCmp == .orderedDescending
-            }
-            return lhs.buildVersion.compare(rhs.buildVersion, options: .numeric) == .orderedDescending
         }
+        return sortRemoteEntriesNewestFirst(entries)
     }
 
     /// Parses fallback `api.ipsw.me/v4/device/<id>?type=ipsw` JSON strictly verifying
-    /// `signed == true` AND official `updates.cdn-apple.com` HTTPS download host.
+    /// `signed == true` AND official Apple CDN host (upgrading `http://updates-http.cdn-apple.com` to HTTPS).
     nonisolated static func parseFallbackIPSWMeJSON(
         _ data: Data,
         track: DFUPlatformTrack
@@ -366,9 +625,9 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
 
         for item in firmwares {
             guard (item["signed"] as? Bool) == true,
-                  let fwURL = item["url"] as? String,
-                  fwURL.hasSuffix(".ipsw"),
-                  Self.isVerifiedAppleCDNURL(fwURL),
+                  let rawURL = item["url"] as? String,
+                  rawURL.hasSuffix(".ipsw"),
+                  let fwURL = Self.normalizedAppleCDNURL(rawURL),
                   !seen.contains(fwURL) else {
                 continue
             }
@@ -398,22 +657,53 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
             )
         }
 
-        return entries.sorted { lhs, rhs in
-            let verCmp = lhs.productVersion.compare(rhs.productVersion, options: .numeric)
-            if verCmp != .orderedSame {
-                return verCmp == .orderedDescending
-            }
-            return lhs.buildVersion.compare(rhs.buildVersion, options: .numeric) == .orderedDescending
+        return sortRemoteEntriesNewestFirst(entries)
+    }
+
+    /// H-24: Accepts official Apple CDN URLs including `http://updates-http.cdn-apple.com` (which Apple's
+    /// MESU XML frequently emits) and upgrades them cleanly to `https://updates.cdn-apple.com`.
+    nonisolated static func normalizedAppleCDNURL(_ rawURL: String) -> String? {
+        guard var components = URLComponents(string: rawURL),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              host == "updates.cdn-apple.com" || host == "updates-http.cdn-apple.com" || host.hasSuffix(".cdn-apple.com") else {
+            return nil
         }
+        guard scheme == "https" || scheme == "http" else {
+            return nil
+        }
+        if scheme == "http" {
+            components.scheme = "https"
+            if host == "updates-http.cdn-apple.com" {
+                components.host = "updates.cdn-apple.com"
+            }
+        }
+        return components.string
     }
 
     nonisolated static func isVerifiedAppleCDNURL(_ rawURL: String) -> Bool {
-        guard let url = URL(string: rawURL),
-              url.scheme?.lowercased() == "https",
-              let host = url.host?.lowercased() else {
-            return false
+        normalizedAppleCDNURL(rawURL) != nil
+    }
+
+    // MARK: - Throwing SHA-1 Streaming Checksum (H-24: Never Swallows Disk I/O Errors)
+
+    /// Computes SHA-1 hex digest of a file without swallowing I/O read errors via `try?`.
+    /// Callers MUST distinguish a thrown I/O error (transient USB disconnect / disk read error — DO NOT DELETE!)
+    /// from a genuine SHA-1 checksum mismatch.
+    nonisolated static func computeSHA1Hex(of fileURL: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        var hasher = Insecure.SHA1()
+        let chunkSize = 1_048_576
+        while true {
+            let chunk = try handle.read(upToCount: chunkSize)
+            guard let chunk, !chunk.isEmpty else {
+                break
+            }
+            hasher.update(data: chunk)
         }
-        return host == "updates.cdn-apple.com" || host.hasSuffix(".cdn-apple.com") || host == "updates-http.cdn-apple.com"
+        let digest = hasher.finalize()
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: - Resumable Download + SHA-1 + BuildManifest Verification
@@ -426,7 +716,7 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
         onLine: @escaping @Sendable (String) -> Void,
         onProgress: @escaping @Sendable (Double, String) -> Void
     ) async -> (success: Bool, finalURL: URL?, message: String) {
-        guard Self.isVerifiedAppleCDNURL(entry.firmwareURL) else {
+        guard let downloadURLString = Self.normalizedAppleCDNURL(entry.firmwareURL) else {
             let msg = "Blocked untrusted download host: \(entry.firmwareURL). Only official Apple CDN URLs are allowed."
             onLine("[ERROR] \(msg)")
             return (false, nil, msg)
@@ -455,12 +745,19 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
                 var isValid = true
                 if !entry.firmwareSHA1.isEmpty {
                     onProgress(0.05, "Verifying existing firmware SHA-1...")
-                    if let existingSHA1 = AppleSiliconService.streamSHA1Hex(of: finalURL),
-                       existingSHA1.lowercased() == entry.firmwareSHA1.lowercased() {
-                        onLine("[OK] Existing \(entry.fileName) matched Apple FirmwareSHA1.")
-                    } else {
-                        onLine("[WARN] Existing \(entry.fileName) failed SHA-1 verification — removing and re-downloading...")
-                        isValid = false
+                    do {
+                        let existingSHA1 = try Self.computeSHA1Hex(of: finalURL)
+                        if existingSHA1.lowercased() == entry.firmwareSHA1.lowercased() {
+                            onLine("[OK] Existing \(entry.fileName) matched Apple FirmwareSHA1.")
+                        } else {
+                            onLine("[WARN] Existing \(entry.fileName) failed SHA-1 verification — removing and re-downloading...")
+                            isValid = false
+                        }
+                    } catch {
+                        // H-24: NEVER delete a valid 16 GB IPSW on a transient disk read error!
+                        let msg = "Disk I/O error while verifying existing \(entry.fileName) (file preserved): \(error.localizedDescription)"
+                        onLine("[ERROR] \(msg)")
+                        return .failed(msg)
                     }
                 }
                 if isValid {
@@ -478,13 +775,23 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
                 }
             }
 
-            // Free-space pre-flight guard
+            // H-24: Free-space pre-flight guard accounting for existing `.part` file size on resume
+            let existingPartBytes: Int64 = {
+                guard fm.fileExists(atPath: partURL.path),
+                      let partVals = try? partURL.resourceValues(forKeys: [.fileSizeKey]),
+                      let sz = partVals.fileSize else {
+                    return 0
+                }
+                return Int64(max(0, sz))
+            }()
+            let remainingRequiredBytes = max(Int64(0), track.minimumDownloadFreeBytes - existingPartBytes)
+
             if let vals = try? destDir.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
                let free = vals.volumeAvailableCapacity,
-               Int64(free) < track.minimumDownloadFreeBytes {
+               Int64(free) < remainingRequiredBytes {
                 let freeStr = ByteCountFormatter.string(fromByteCount: Int64(free), countStyle: .file)
-                let reqStr = ByteCountFormatter.string(fromByteCount: track.minimumDownloadFreeBytes, countStyle: .file)
-                let msg = "Insufficient free space at \(destDir.path): \(freeStr) available, need at least \(reqStr)."
+                let reqStr = ByteCountFormatter.string(fromByteCount: remainingRequiredBytes, countStyle: .file)
+                let msg = "Insufficient free space at \(destDir.path): \(freeStr) available, need at least \(reqStr) remaining."
                 onLine("[ERROR] \(msg)")
                 return .failed(msg)
             }
@@ -505,7 +812,7 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
         onLine("  Yes Restore & Backup — Auto-Firmware Engine (\(track.shortLabel))")
         onLine("======================================================================")
         onLine("[INFO] Firmware : \(entry.displayLabel)")
-        onLine("[INFO] Source   : \(entry.firmwareURL)")
+        onLine("[INFO] Source   : \(downloadURLString)")
         onLine("[INFO] Target   : \(finalURL.path)")
         onProgress(0.02, "Starting resumable Apple CDN download...")
 
@@ -525,7 +832,7 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
                 "--retry-delay", "3",
                 "--progress-bar",
                 "-o", partURL.path,
-                entry.firmwareURL
+                downloadURLString
             ])
             proc.arguments = args
             proc.standardInput = FileHandle.nullDevice
@@ -611,12 +918,25 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
         }
 
         var curlOutcome = await runCurlAttempt(resumeExistingPart: true)
+
+        // H-24: Guard against cancel race — if cancelled, NEVER wipe `.part` or spawn a retry!
+        if Task.isCancelled {
+            return (false, nil, "Download cancelled. Partial file kept for resume.")
+        }
+
         // HTTP 416 Range Not Satisfiable (curl exit 33): corrupt/oversized .part file — wipe and retry once from byte 0
         if case .success(let code) = curlOutcome, code == 33 {
             onLine("[WARN] Resumed download hit HTTP 416 range error (curl exit 33) — removing stale .part file and retrying from byte 0...")
             try? FileManager.default.removeItem(at: partURL)
+            if Task.isCancelled {
+                return (false, nil, "Download cancelled.")
+            }
             onProgress(0.02, "Retrying download from byte 0...")
             curlOutcome = await runCurlAttempt(resumeExistingPart: false)
+        }
+
+        if Task.isCancelled {
+            return (false, nil, "Download cancelled. Partial file kept for resume.")
         }
 
         let exitCode: Int32
@@ -637,8 +957,12 @@ nonisolated final class DFUFirmwareEngineService: Sendable {
             if !entry.firmwareSHA1.isEmpty {
                 onProgress(0.90, "Verifying Apple SHA-1 checksum...")
                 onLine("[INFO] Verifying FirmwareSHA1 (\(entry.firmwareSHA1))...")
-                guard let computed = AppleSiliconService.streamSHA1Hex(of: partURL) else {
-                    return (false, nil, "Failed computing SHA-1 checksum of downloaded firmware.")
+                let computed: String
+                do {
+                    computed = try Self.computeSHA1Hex(of: partURL)
+                } catch {
+                    // H-24: Preserve `.part` on transient disk read error!
+                    return (false, nil, "Disk read error computing SHA-1 checksum (partial file preserved): \(error.localizedDescription)")
                 }
                 if computed.lowercased() != entry.firmwareSHA1.lowercased() {
                     try? fm.removeItem(at: partURL)

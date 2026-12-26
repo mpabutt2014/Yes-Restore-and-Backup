@@ -148,7 +148,7 @@ nonisolated struct PermissionManagerService: Sendable {
                     state: cliStatus.allExecutable ? .granted : .actionRequired,
                     systemSettingsURL: nil,
                     canRequestDirectly: false,
-                    canAutoFix: !cliStatus.allExecutable
+                    canAutoFix: cliStatus.canAutoFix
                 )
             )
 
@@ -317,7 +317,7 @@ nonisolated struct PermissionManagerService: Sendable {
         }.value
     }
 
-    /// Sets `0o755` executable permissions on bundled `macdeploy.sh`, `recovery_restore.sh`, `sysprep.sh`, and any deployed root launcher.
+    /// Sets `0o755` executable permissions on deployed external/workspace drive CLI scripts and root launcher.
     nonisolated func repairCLIExecutablePermissions(activeDrivePath: String) async -> String {
         await Task.detached(priority: .userInitiated) {
             var fixed: [String] = []
@@ -344,7 +344,7 @@ nonisolated struct PermissionManagerService: Sendable {
 
             if failures.isEmpty {
                 if fixed.isEmpty {
-                    return "No bundled or deployed CLI scripts were found to repair."
+                    return "No deployed CLI scripts were found to repair."
                 }
                 return "Repaired executable permissions (+x) on: \(fixed.joined(separator: ", "))."
             }
@@ -386,17 +386,20 @@ nonisolated struct PermissionManagerService: Sendable {
         }
     }
 
-    private nonisolated static func checkCLIExecutableBits(activeDrivePath: String) -> (allExecutable: Bool, detail: String) {
+    nonisolated static func checkCLIExecutableBits(
+        activeDrivePath: String
+    ) -> (allExecutable: Bool, canAutoFix: Bool, detail: String) {
         let fm = FileManager.default
-        var missingExec: [String] = []
+        var bundleIssues: [String] = []
+        var deployedIssues: [String] = []
 
         for (name, ext) in [("macdeploy", "sh"), ("recovery_restore", "sh"), ("sysprep", "sh")] {
             if let url = Bundle.main.url(forResource: name, withExtension: ext) {
                 if !fm.isExecutableFile(atPath: url.path) {
-                    missingExec.append(url.lastPathComponent)
+                    bundleIssues.append(url.lastPathComponent)
                 }
             } else {
-                missingExec.append("\(name).\(ext) (missing)")
+                bundleIssues.append("\(name).\(ext) (missing)")
             }
         }
 
@@ -404,14 +407,30 @@ nonisolated struct PermissionManagerService: Sendable {
         for deployedName in ["macdeploy", "macdeploy.sh", "recovery_restore.sh", "sysprep.sh"] {
             let deployedURL = driveURL.appendingPathComponent(deployedName)
             if fm.fileExists(atPath: deployedURL.path) && !fm.isExecutableFile(atPath: deployedURL.path) {
-                missingExec.append("deployed \(deployedName)")
+                deployedIssues.append("deployed \(deployedName)")
             }
         }
 
-        if missingExec.isEmpty {
-            return (true, "All bundled & deployed CLI scripts have +x executable permissions.")
+        if bundleIssues.isEmpty && deployedIssues.isEmpty {
+            return (true, false, "All bundled & deployed CLI scripts have +x executable permissions.")
         }
-        return (false, "Needs +x permission on: \(missingExec.joined(separator: ", ")). Click Repair to fix automatically.")
+
+        if !bundleIssues.isEmpty {
+            let deployedNote = deployedIssues.isEmpty
+                ? ""
+                : " Deployed drive scripts also need +x: \(deployedIssues.joined(separator: ", "))."
+            return (
+                false,
+                false,
+                "App bundle CLI script issue (\(bundleIssues.joined(separator: ", "))). Auto-repair cannot modify signed app bundle resources without breaking code signing — please reinstall Yes Restore & Backup.app.\(deployedNote)"
+            )
+        }
+
+        return (
+            false,
+            true,
+            "Needs +x permission on: \(deployedIssues.joined(separator: ", ")). Click Repair to fix automatically."
+        )
     }
 
     private nonisolated static func checkImagingDriveWritable(activeDrivePath: String) -> (PermissionGrantState, String) {

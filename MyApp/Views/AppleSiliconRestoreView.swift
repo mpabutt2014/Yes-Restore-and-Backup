@@ -9,6 +9,38 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+private enum AppleSiliconAlert {
+    case confirmRestore
+    case confirmRevive
+    case cancelJob(AppleSiliconJobState)
+    case cancelAllJobs
+    case deleteIPSW(IPSWImageInfo)
+    case clearConfiguratorCache
+    case flushSharedCache
+    case eraseOOBEPanics
+
+    var title: String {
+        switch self {
+        case .confirmRestore:
+            return "DFU Restore — Erase & Install Clean macOS ('Hello' Screen)"
+        case .confirmRevive:
+            return "DFU Revive — Repair Firmware & RecoveryOS"
+        case .cancelJob:
+            return "Abort Active M-Series DFU Restore?"
+        case .cancelAllJobs:
+            return "Abort All Active M-Series DFU Restores?"
+        case .deleteIPSW:
+            return "Delete Local IPSW?"
+        case .clearConfiguratorCache:
+            return "Clear Apple Configurator Firmware Cache?"
+        case .flushSharedCache:
+            return "Flush Shared Apple Content Cache?"
+        case .eraseOOBEPanics:
+            return "Erase Remote Kernel Panic Logs?"
+        }
+    }
+}
+
 struct AppleSiliconRestoreView: View {
     @Bindable var controller: AppController
 
@@ -26,25 +58,28 @@ struct AppleSiliconRestoreView: View {
     @State private var showWorkflowA: Bool = false
     @State private var showWorkflowB: Bool = false
     @State private var guideSearchText: String = ""
-    @State private var showingRestoreConfirm: Bool = false
-    @State private var showingReviveConfirm: Bool = false
-    @State private var pendingDeleteIPSW: IPSWImageInfo?
+    @State private var activeAlert: AppleSiliconAlert? = nil
     @State private var isDropTargeted: Bool = false
     @State private var showingSavedLogsSheet: Bool = false
     @State private var liveHeroScrollTrigger: Int = 0
-    @State private var pendingCancelJob: AppleSiliconJobState?
-    @State private var showingCancelAllConfirm: Bool = false
-    @State private var showingClearConfiguratorCacheConfirm: Bool = false
-    @State private var showingFlushSharedCacheConfirm: Bool = false
     @State private var focusedBarcodeECID: String? = nil
     @State private var barcodePairBanner: String? = nil
     @State private var dismissedSafeToUnplugJobIDs: Set<UUID> = []
     @State private var oobeSSHPassword: String = ""
     @State private var oobeClearUnifiedLogs: Bool = false
-    @State private var showEraseOOBEPanicsConfirm: Bool = false
+    @State private var useForensicConsoleStream: Bool = false
+    @State private var forensicFilterMode: DFUConsoleFilterMode = .all
+    @State private var forensicSearchText: String = ""
+    @State private var viewingPassiveForensicStream: Bool = false
+    @State private var showDiagnosisEvidence: Bool = false
+    @State private var showRescueFaultEvidence: Bool = false
+    @State private var selectedExclamationTargetECID: String? = nil
 
     private var selectedDevices: [AppleSiliconDevice] {
-        mSeries.devices.filter { draft.selectedECIDs.contains($0.ecid) && !mSeries.runningDeviceECIDs.contains($0.ecid) }
+        mSeries.devices.filter {
+            draft.selectedECIDs.contains($0.ecid)
+                && !mSeries.runningDeviceECIDs.contains(ECIDNormalizer.canonicalKey($0.ecid))
+        }
     }
 
     private var completedSafeToUnplugJobs: [AppleSiliconJobState] {
@@ -73,7 +108,12 @@ struct AppleSiliconRestoreView: View {
 
     private var selectedHasIPSWMismatch: Bool {
         guard let ipsw = selectedLocalIPSW else { return false }
-        return selectedDevices.contains { ipsw.supports(deviceType: $0.deviceType) == false }
+        return selectedDevices.contains { dev in
+            let modelID = dev.deviceType.isEmpty ? dev.matchedModel?.modelIdentifier : dev.deviceType
+            let cpid = dev.usbCPID.isEmpty ? nil : dev.usbCPID
+            let bdid = dev.usbBDID.isEmpty ? nil : dev.usbBDID
+            return ipsw.supports(deviceType: modelID, cpid: cpid, bdid: bdid) == false
+        }
     }
 
     private var filteredGuideModels: [AppleSiliconMacModel] {
@@ -102,66 +142,174 @@ struct AppleSiliconRestoreView: View {
         mSeries.models.first(where: { $0.id == effectiveGuideModelID }) ?? mSeries.models.first
     }
 
+    // C-16: Single consolidated enum-backed alert presenter (prevents macOS SwiftUI from dropping chained alerts).
     var body: some View {
-        contentWithJobAlerts
-            .alert("Delete Local IPSW?", isPresented: Binding(
-                get: { pendingDeleteIPSW != nil },
-                set: { if !$0 { pendingDeleteIPSW = nil } }
-            )) {
-                Button("Cancel", role: .cancel) { pendingDeleteIPSW = nil }
-                Button("Delete", role: .destructive) {
-                    if let ipsw = pendingDeleteIPSW {
-                        if mSeries.selectedIPSWID == ipsw.id {
-                            mSeries.selectedIPSWID = AppleSiliconController.appleLatestIPSWToken
-                        }
-                        pendingDeleteIPSW = nil
-                        Task { await mSeries.deleteIPSW(ipsw, drivePath: controller.activeDrivePath) }
-                    }
-                }
-            } message: {
-                Text("Permanently delete \(pendingDeleteIPSW?.fileName ?? "this IPSW") from \(controller.activeDrivePath)/ipsw?")
+        contentWithLifecycle
+            .alert(
+                activeAlert?.title ?? "",
+                isPresented: Binding(
+                    get: { activeAlert != nil },
+                    set: { if !$0 { activeAlert = nil } }
+                ),
+                presenting: activeAlert
+            ) { alert in
+                alertButtons(for: alert)
+            } message: { alert in
+                alertMessage(for: alert)
             }
-            .alert("Clear Apple Configurator Firmware Cache?", isPresented: $showingClearConfiguratorCacheConfirm) {
-                Button("Cancel", role: .cancel) {}
-                Button("Clear Cache", role: .destructive) {
-                    Task { await mSeries.clearConfiguratorFirmwareCache(drivePath: controller.activeDrivePath) }
+    }
+
+    @ViewBuilder
+    private func alertButtons(for alert: AppleSiliconAlert) -> some View {
+        switch alert {
+        case .confirmRestore:
+            Button("Cancel", role: .cancel) { activeAlert = nil }
+            Button(
+                "Erase & DFU Restore (\(selectedDevices.count) Mac\(selectedDevices.count == 1 ? "" : "s"))",
+                role: .destructive
+            ) {
+                activeAlert = nil
+                let targets = selectedDevices
+                let ipsw = selectedLocalIPSW
+                let serialOverrides = draft.perECIDSerialInputs
+                let portLabels = Dictionary(uniqueKeysWithValues: targets.compactMap { dev -> (String, String)? in
+                    guard let label = controller.displayPortLabel(forDiskOrECID: dev.ecid), !label.isEmpty else { return nil }
+                    return (dev.ecid, label)
+                })
+                liveHeroScrollTrigger += 1
+                Task {
+                    await mSeries.runDFUBatch(
+                        devices: targets,
+                        operation: .dfuRestore,
+                        ipsw: ipsw,
+                        drivePath: controller.activeDrivePath,
+                        dryRun: controller.dryRunMode,
+                        perECIDSerialOverrides: serialOverrides,
+                        perECIDPortLabels: portLabels,
+                        onAuditUpdated: { await controller.refreshAuditLogs() }
+                    )
                 }
-            } message: {
-                let sizeLabel = mSeries.readiness?.configuratorCache.formattedTotalSize ?? "cached firmware"
-                Text("This permanently deletes \(sizeLabel) of downloaded firmware files from Apple Configurator's Host SSD cache (typically 15–40 GB). Future restores without a local IPSW will need to re-download from Apple.")
             }
-            .alert("Flush Shared Apple Content Cache?", isPresented: $showingFlushSharedCacheConfirm) {
-                Button("Cancel", role: .cancel) {}
-                Button("Flush Shared Cache", role: .destructive) {
-                    Task { await mSeries.flushSharedContentCache() }
+
+        case .confirmRevive:
+            Button("Cancel", role: .cancel) { activeAlert = nil }
+            Button("Start DFU Revive (\(selectedDevices.count) Mac\(selectedDevices.count == 1 ? "" : "s"))") {
+                activeAlert = nil
+                let targets = selectedDevices
+                let ipsw = selectedLocalIPSW
+                let serialOverrides = draft.perECIDSerialInputs
+                let portLabels = Dictionary(uniqueKeysWithValues: targets.compactMap { dev -> (String, String)? in
+                    guard let label = controller.displayPortLabel(forDiskOrECID: dev.ecid), !label.isEmpty else { return nil }
+                    return (dev.ecid, label)
+                })
+                liveHeroScrollTrigger += 1
+                Task {
+                    await mSeries.runDFUBatch(
+                        devices: targets,
+                        operation: .dfuRevive,
+                        ipsw: ipsw,
+                        drivePath: controller.activeDrivePath,
+                        dryRun: controller.dryRunMode,
+                        perECIDSerialOverrides: serialOverrides,
+                        perECIDPortLabels: portLabels,
+                        onAuditUpdated: { await controller.refreshAuditLogs() }
+                    )
                 }
-            } message: {
-                let used = mSeries.contentCacheStatus?.formattedCacheUsed ?? "all cached OS packages"
-                Text("This permanently wipes \(used) from the Host Mac's shared Apple Content Cache. Target Macs reinstalling over Thunderbolt Bridge / LAN will need to download macOS fresh from Apple's servers.")
             }
-            .alert("Erase Remote Kernel Panic Logs?", isPresented: $showEraseOOBEPanicsConfirm) {
-                Button("Cancel", role: .cancel) {}
-                Button(controller.dryRunMode ? "Dry-Run Panic Erase" : "Erase Panic Logs", role: .destructive) {
-                    let host = draft.remoteSSHHost
-                    let user = draft.remoteSSHUser
-                    let pass = oobeSSHPassword
-                    let clearUnified = oobeClearUnifiedLogs
-                    let dryRun = controller.dryRunMode
-                    Task {
-                        await mSeries.eraseOOBEPanicLogs(
-                            host: host,
-                            adminUser: user,
-                            password: pass,
-                            clearUnifiedLogs: clearUnified,
-                            dryRun: dryRun,
-                            drivePath: controller.activeDrivePath
-                        )
-                        await controller.refreshSavedJobLogs()
-                    }
+
+        case .cancelJob(let job):
+            Button("Keep Running (Recommended)", role: .cancel) { activeAlert = nil }
+            Button("Force Cancel Restore", role: .destructive) {
+                let id = job.id
+                activeAlert = nil
+                mSeries.cancelJob(id: id)
+            }
+
+        case .cancelAllJobs:
+            Button("Keep Running (Recommended)", role: .cancel) { activeAlert = nil }
+            Button("Force Cancel All", role: .destructive) {
+                activeAlert = nil
+                mSeries.cancelAllActive()
+            }
+
+        case .deleteIPSW(let ipsw):
+            Button("Cancel", role: .cancel) { activeAlert = nil }
+            Button("Delete", role: .destructive) {
+                activeAlert = nil
+                guard !mSeries.hasRunningJob && !mSeries.isDownloadingIPSW else { return }
+                if mSeries.selectedIPSWID == ipsw.id {
+                    mSeries.selectedIPSWID = AppleSiliconController.appleLatestIPSWToken
                 }
-            } message: {
-                Text("Permanently remove macOS kernel panic logs, ResetCounter, ProxiedDevice-Bridge, PanicReporter staging files, and DumpPanic breadcrumbs on \(draft.remoteSSHHost)\(oobeClearUnifiedLogs ? " — plus clear Unified Logs" : "")?")
+                Task { await mSeries.deleteIPSW(ipsw, drivePath: controller.activeDrivePath) }
             }
+
+        case .clearConfiguratorCache:
+            Button("Cancel", role: .cancel) { activeAlert = nil }
+            Button("Clear Cache", role: .destructive) {
+                activeAlert = nil
+                Task { await mSeries.clearConfiguratorFirmwareCache(drivePath: controller.activeDrivePath) }
+            }
+
+        case .flushSharedCache:
+            Button("Cancel", role: .cancel) { activeAlert = nil }
+            Button("Flush Shared Cache", role: .destructive) {
+                activeAlert = nil
+                Task { await mSeries.flushSharedContentCache() }
+            }
+
+        case .eraseOOBEPanics:
+            Button("Cancel", role: .cancel) {
+                activeAlert = nil
+                oobeSSHPassword = "" // L-13: Clear plaintext SSH password on cancel
+            }
+            Button(controller.dryRunMode ? "Dry-Run Panic Erase" : "Erase Panic Logs", role: .destructive) {
+                activeAlert = nil
+                let host = draft.remoteSSHHost
+                let user = draft.remoteSSHUser
+                let pass = oobeSSHPassword
+                let clearUnified = oobeClearUnifiedLogs
+                let dryRun = controller.dryRunMode
+                oobeSSHPassword = "" // L-13: Clear plaintext SSH password immediately after capture
+                Task {
+                    await mSeries.eraseOOBEPanicLogs(
+                        host: host,
+                        adminUser: user,
+                        password: pass,
+                        clearUnifiedLogs: clearUnified,
+                        dryRun: dryRun,
+                        drivePath: controller.activeDrivePath
+                    )
+                    oobeSSHPassword = "" // L-13: Guarantee cleared on completion
+                    await controller.refreshSavedJobLogs()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func alertMessage(for alert: AppleSiliconAlert) -> some View {
+        switch alert {
+        case .confirmRestore:
+            Text(restoreConfirmMessage)
+        case .confirmRevive:
+            let names = selectedDevices.map { "\($0.displayName) (ECID \($0.ecid))" }.joined(separator: "\n")
+            Text("Revive repairs Apple Silicon firmware and RecoveryOS while attempting to preserve existing user data on:\n\n\(names)\n\n(Note: Revive does NOT wipe user data to the 'Hello' screen.)")
+        case .cancelJob(let job):
+            let elapsed = OperationStageMapper.formatElapsed(startedAt: job.startedAt, completedAt: nil, now: Date()) ?? "running"
+            Text("Restore for \(job.deviceLabel) is actively running (\(Int(job.progress * 100))% • Elapsed: \(elapsed)). Cancelling mid-flash can leave the target Mac at the ! Recovery screen until you re-run DFU Restore.")
+        case .cancelAllJobs:
+            Text("This will immediately terminate all active cfgutil DFU restore processes. Interrupted Macs may boot to the ! Recovery screen until restored again.")
+        case .deleteIPSW(let ipsw):
+            Text("Permanently delete \(ipsw.fileName) from \(controller.activeDrivePath)/ipsw?")
+        case .clearConfiguratorCache:
+            let sizeLabel = mSeries.readiness?.configuratorCache.formattedTotalSize ?? "cached firmware"
+            Text("This permanently deletes \(sizeLabel) of downloaded firmware files from Apple Configurator's Host SSD cache (typically 15–40 GB). Future restores without a local IPSW will need to re-download from Apple.")
+        case .flushSharedCache:
+            let used = mSeries.contentCacheStatus?.formattedCacheUsed ?? "all cached OS packages"
+            Text("This permanently wipes \(used) from the Host Mac's shared Apple Content Cache. Target Macs reinstalling over Thunderbolt Bridge / LAN will need to download macOS fresh from Apple's servers.")
+        case .eraseOOBEPanics:
+            Text("Permanently remove macOS kernel panic logs, ResetCounter, ProxiedDevice-Bridge, PanicReporter staging files, and DumpPanic breadcrumbs on \(draft.remoteSSHHost)\(oobeClearUnifiedLogs ? " — plus clear Unified Logs" : "")?")
+        }
     }
 
     private var pinnedTabHeader: some View {
@@ -236,7 +384,7 @@ struct AppleSiliconRestoreView: View {
         .navigationTitle("Apple Silicon (M-Series)")
         .toolbar {
             ToolbarItemGroup {
-                if controller.auth.isAdmin {
+                if controller.auth.hasPermission(.settingsAndBenchConfig) {
                     Button {
                         controller.dryRunMode.toggle()
                     } label: {
@@ -266,13 +414,21 @@ struct AppleSiliconRestoreView: View {
             .onAppear {
                 consumePendingBarcodeIfNeeded()
             }
+            .onDisappear {
+                oobeSSHPassword = "" // L-13: Clear plaintext SSH password when leaving view
+            }
+            .onChange(of: mSeries.selectedTab) { _, newTab in
+                if newTab != .oobeDataClear {
+                    oobeSSHPassword = "" // L-13: Clear plaintext SSH password on tab switch
+                }
+            }
             .onChange(of: controller.pendingBarcodeDispatch) { _, _ in
                 consumePendingBarcodeIfNeeded()
             }
             .task {
                 if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
                     await mSeries.refreshAll(drivePath: controller.activeDrivePath)
-                    if controller.auth.isAdmin && mSeries.lastFirmwareCheck == nil {
+                    if controller.auth.hasPermission(.backupAndImageLibrary) && mSeries.lastFirmwareCheck == nil {
                         await mSeries.checkForLatestMacOSFirmware(drivePath: controller.activeDrivePath)
                     }
                     if mSeries.hasAnyDeviceInIBootRecovery {
@@ -288,6 +444,9 @@ struct AppleSiliconRestoreView: View {
                 }
                 if let focused = focusedBarcodeECID, !validECIDs.contains(focused) {
                     focusedBarcodeECID = nil
+                }
+                if let target = selectedExclamationTargetECID, !validECIDs.contains(target) {
+                    selectedExclamationTargetECID = nil
                 }
                 if newDevices.contains(where: \.isStuckInIBootRecovery) {
                     isRescueGuideExpanded = true
@@ -322,119 +481,29 @@ struct AppleSiliconRestoreView: View {
             ? "Typical duration: ~10–15 min (Local IPSW). Live progress tracks every Apple AMRestore step (DFU → ASR macOS Stream → Cryptex1 → RecoveryOS → Seal)."
             : "Typical duration: ~20–40 min (downloads ~15 GB from Apple before flashing). Live progress tracks every Apple AMRestore step."
         let recoveryWarning = selectedHasIBootRecovery
-            ? "\n\n⚠️ WARNING: One or more selected Macs are in ! iBoot Recovery (Not True DFU). If Restore fails with Error 4042, use 'Put Mac into DFU (1-Click)' first!"
+            ? "\n\n⚠️ WARNING: One or more selected Macs are in ! iBoot Recovery (Not True DFU). If Restore fails with Error 4042, use 'Put Mac into DFU (1-Click)' or Smart (!) Rescue first!"
             : ""
         let lowSpaceWarning: String = {
             guard let r = mSeries.readiness, !r.hasRecommendedHostFreeSpace else { return "" }
-            let actionHint = controller.auth.isAdmin
+            let actionHint = controller.auth.hasPermission(.backupAndImageLibrary)
                 ? "Free space or click 'Move Mac IPSW to Drive' first to avoid slowdowns or stalls."
-                : "Free space on the Host Mac, select an available IPSW in Restore Images, or ask an Administrator to import/move IPSWs to the bench drive."
+                : "Free space on the Host Mac, select an available IPSW in Restore Images, or ask an operator with Backup & Image Library permission to import/move IPSWs to the bench drive."
             return "\n\n⚠️ LOW HOST SSD SPACE: Only \(r.formattedHostFreeSpace) free on this Host Mac (< 60 GB recommended). \(actionHint)"
         }()
         return "This will COMPLETELY ERASE all data and reflash firmware + clean macOS ('Hello' screen) on:\n\n\(names)\n\nImage: \(ipswDesc)\n\(etaNote)\(recoveryWarning)\(lowSpaceWarning)\n\nDo NOT unplug the USB-C cable during restore."
     }
 
-    private var contentWithDFUAlerts: some View {
-        contentWithLifecycle
-            .alert("DFU Restore — Erase & Install Clean macOS ('Hello' Screen)", isPresented: $showingRestoreConfirm) {
-                Button("Cancel", role: .cancel) {}
-                Button(
-                    "Erase & DFU Restore (\(selectedDevices.count) Mac\(selectedDevices.count == 1 ? "" : "s"))",
-                    role: .destructive
-                ) {
-                    let targets = selectedDevices
-                    let ipsw = selectedLocalIPSW
-                    let serialOverrides = draft.perECIDSerialInputs
-                    let portLabels = Dictionary(uniqueKeysWithValues: targets.compactMap { dev -> (String, String)? in
-                        guard let label = controller.displayPortLabel(forDiskOrECID: dev.ecid), !label.isEmpty else { return nil }
-                        return (dev.ecid, label)
-                    })
-                    liveHeroScrollTrigger += 1
-                    Task {
-                        await mSeries.runDFUBatch(
-                            devices: targets,
-                            operation: .dfuRestore,
-                            ipsw: ipsw,
-                            drivePath: controller.activeDrivePath,
-                            dryRun: controller.dryRunMode,
-                            perECIDSerialOverrides: serialOverrides,
-                            perECIDPortLabels: portLabels,
-                            onAuditUpdated: { await controller.refreshAuditLogs() }
-                        )
-                    }
-                }
-            } message: {
-                Text(restoreConfirmMessage)
-            }
-            .alert("DFU Revive — Repair Firmware & RecoveryOS", isPresented: $showingReviveConfirm) {
-                Button("Cancel", role: .cancel) {}
-                Button("Start DFU Revive (\(selectedDevices.count) Mac\(selectedDevices.count == 1 ? "" : "s"))") {
-                    let targets = selectedDevices
-                    let ipsw = selectedLocalIPSW
-                    let serialOverrides = draft.perECIDSerialInputs
-                    let portLabels = Dictionary(uniqueKeysWithValues: targets.compactMap { dev -> (String, String)? in
-                        guard let label = controller.displayPortLabel(forDiskOrECID: dev.ecid), !label.isEmpty else { return nil }
-                        return (dev.ecid, label)
-                    })
-                    liveHeroScrollTrigger += 1
-                    Task {
-                        await mSeries.runDFUBatch(
-                            devices: targets,
-                            operation: .dfuRevive,
-                            ipsw: ipsw,
-                            drivePath: controller.activeDrivePath,
-                            dryRun: controller.dryRunMode,
-                            perECIDSerialOverrides: serialOverrides,
-                            perECIDPortLabels: portLabels,
-                            onAuditUpdated: { await controller.refreshAuditLogs() }
-                        )
-                    }
-                }
-            } message: {
-                let names = selectedDevices.map { "\($0.displayName) (ECID \($0.ecid))" }.joined(separator: "\n")
-                Text("Revive repairs Apple Silicon firmware and RecoveryOS while attempting to preserve existing user data on:\n\n\(names)\n\n(Note: Revive does NOT wipe user data to the 'Hello' screen.)")
-            }
-    }
-
-    private var contentWithJobAlerts: some View {
-        contentWithDFUAlerts
-            .alert(
-                "Abort Active M-Series DFU Restore?",
-                isPresented: Binding(
-                    get: { pendingCancelJob != nil },
-                    set: { if !$0 { pendingCancelJob = nil } }
-                ),
-                presenting: pendingCancelJob
-            ) { job in
-                Button("Keep Running (Recommended)", role: .cancel) { pendingCancelJob = nil }
-                Button("Force Cancel Restore", role: .destructive) {
-                    let id = job.id
-                    pendingCancelJob = nil
-                    mSeries.cancelJob(id: id)
-                }
-            } message: { job in
-                let elapsed = OperationStageMapper.formatElapsed(startedAt: job.startedAt, completedAt: nil, now: Date()) ?? "running"
-                Text("Restore for \(job.deviceLabel) is actively running (\(Int(job.progress * 100))% • Elapsed: \(elapsed)). Cancelling mid-flash can leave the target Mac at the ! Recovery screen until you re-run DFU Restore.")
-            }
-            .alert("Abort All Active M-Series DFU Restores?", isPresented: $showingCancelAllConfirm) {
-                Button("Keep Running (Recommended)", role: .cancel) {}
-                Button("Force Cancel All", role: .destructive) {
-                    mSeries.cancelAllActive()
-                }
-            } message: {
-                Text("This will immediately terminate all active cfgutil DFU restore processes. Interrupted Macs may boot to the ! Recovery screen until restored again.")
-            }
-    }
-
     // MARK: - TAB 1: WITH DFU MODE
 
     private func dfuRestoreSection(scrollProxy: ScrollViewProxy) -> some View {
-        let shouldShowJobsCard = controller.auth.isAdmin
-            ? !mSeries.jobs.isEmpty
+        let canViewConsole = controller.auth.hasPermission(.liveConsole)
+        let shouldShowJobsCard = canViewConsole
+            ? (!mSeries.jobs.isEmpty || mSeries.isPassiveForensicCaptureActive || !mSeries.passiveForensicLines.isEmpty)
             : mSeries.jobs.contains(where: { $0.diagnosis != nil })
         return VStack(alignment: .leading, spacing: 14) {
             hostReadinessCard
                 .id("mSeriesLiveHeroAnchor")
+            hostConflictGuardCard(scrollProxy: scrollProxy)
             if !completedSafeToUnplugJobs.isEmpty {
                 ForEach(completedSafeToUnplugJobs.prefix(2)) { job in
                     mSeriesSafeToUnplugBanner(for: job)
@@ -443,7 +512,7 @@ struct AppleSiliconRestoreView: View {
             if !mSeries.jobs.isEmpty || mSeries.isDownloadingIPSW || mSeries.ipswDownloadResult != nil {
                 mSeriesLiveProgressHero(scrollProxy: scrollProxy)
             }
-            if !controller.auth.isAdmin && mSeries.jobs.contains(where: { !$0.isRunning }) {
+            if !canViewConsole && mSeries.jobs.contains(where: { !$0.isRunning }) {
                 HStack {
                     Spacer()
                     Button {
@@ -454,7 +523,9 @@ struct AppleSiliconRestoreView: View {
                     .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
                 }
             }
-            connectedDevicesCard
+            connectedDevicesCard(scrollProxy: scrollProxy)
+            smartExclamationRescueCard(scrollProxy: scrollProxy)
+                .id("mSeriesSmartRescueAnchor")
             ipswSelectionAndActionCard
             vdmHardwareControlCard
             if shouldShowJobsCard {
@@ -462,7 +533,7 @@ struct AppleSiliconRestoreView: View {
                     .id("mSeriesLiveConsoleAnchor")
             }
             iBootRecoveryAndDFURescueCard
-            if controller.auth.isAdmin {
+            if controller.auth.hasPermission(.backupAndImageLibrary) {
                 autoFirmwareEngineCard
                 ipswLibraryAndDownloaderCard
             }
@@ -671,10 +742,13 @@ struct AppleSiliconRestoreView: View {
                         if job.isDryRun {
                             mSeries.cancelJob(id: job.id)
                         } else {
-                            pendingCancelJob = job
+                            activeAlert = .cancelJob(job)
                         }
                     } : nil,
-                    onSelect: { mSeries.selectedJobID = job.id },
+                    onSelect: {
+                        viewingPassiveForensicStream = false
+                        mSeries.selectedJobID = job.id
+                    },
                     onPrintQRSticker: (!job.isRunning && !job.didFail && !job.isDryRun) ? {
                         printMSeriesQCLabel(for: job, serial: pairedSN)
                     } : nil
@@ -687,7 +761,7 @@ struct AppleSiliconRestoreView: View {
             completedTitle: "Latest M-Series DFU Result",
             accentColor: .indigo,
             items: items,
-            onViewConsole: (controller.auth.isAdmin && !mSeries.jobs.isEmpty) ? {
+            onViewConsole: (controller.auth.hasPermission(.liveConsole) && (!mSeries.jobs.isEmpty || mSeries.isPassiveForensicCaptureActive || !mSeries.passiveForensicLines.isEmpty)) ? {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     scrollProxy.scrollTo("mSeriesLiveConsoleAnchor", anchor: .top)
                 }
@@ -698,7 +772,8 @@ struct AppleSiliconRestoreView: View {
     // MARK: - Built-In Auto-Firmware Engine Card (M-Series macOS IPSW)
 
     private var autoFirmwareEngineCard: some View {
-        GroupBox {
+        let canManageLibrary = controller.auth.hasPermission(.backupAndImageLibrary)
+        return GroupBox {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -764,7 +839,8 @@ struct AppleSiliconRestoreView: View {
                         }
                         .buttonStyle(.bordered)
                         .tint(.indigo)
-                        .disabled(mSeries.isDownloadingIPSW || mSeries.isCheckingFirmware)
+                        .disabled(!canManageLibrary || mSeries.isDownloadingIPSW || mSeries.isCheckingFirmware)
+                        .help(canManageLibrary ? "Download and verify the latest signed Apple Silicon macOS IPSW." : "Requires Backup & Image Library permission.")
                     }
                 }
             }
@@ -779,12 +855,13 @@ struct AppleSiliconRestoreView: View {
 
     private var hostReadinessHasIssues: Bool {
         guard let r = mSeries.readiness else { return false }
-        let adminOnlyIssues = controller.auth.isAdmin && r.configuratorCache.hasCachedFiles
+        let libraryCacheIssues = controller.auth.hasPermission(.backupAndImageLibrary) && r.configuratorCache.hasCachedFiles
         return !r.isCfgutilReady
-            || r.appleConfiguratorAppRunning
+            || (!mSeries.blockAppleConfiguratorGUI && r.appleConfiguratorAppRunning)
+            || mSeries.hostConflictStatus.finderActiveRestoreLogPath != nil
             || !r.tssReachable
             || !r.hasRecommendedHostFreeSpace
-            || adminOnlyIssues
+            || libraryCacheIssues
     }
 
     private var dfuExecutionBlockReason: String? {
@@ -792,8 +869,12 @@ struct AppleSiliconRestoreView: View {
         if mSeries.readiness?.isCfgutilReady != true {
             return "Apple Configurator CLI (cfgutil) is missing — install Apple Configurator to enable DFU Restore & Revive."
         }
-        if mSeries.readiness?.appleConfiguratorAppRunning == true {
-            return "Apple Configurator GUI is open and locks USB DFU devices — quit Apple Configurator before flashing."
+        if let activeLog = mSeries.hostConflictStatus.finderActiveRestoreLogPath {
+            let name = URL(fileURLWithPath: activeLog).lastPathComponent
+            return "Finder is actively restoring a Mac (\(name)) — wait for Finder to finish before starting DFU Restore."
+        }
+        if !mSeries.blockAppleConfiguratorGUI && (mSeries.readiness?.appleConfiguratorAppRunning == true || mSeries.hostConflictStatus.configuratorGUIRunning) {
+            return "Apple Configurator GUI is open and locks USB DFU devices — quit Apple Configurator or enable Host Conflict Guard above before flashing."
         }
         if mSeries.readiness?.tssReachable == false {
             return "Apple TSS signing server (gs.apple.com) is unreachable — connect to the internet to sign macOS firmware."
@@ -803,6 +884,9 @@ struct AppleSiliconRestoreView: View {
 
     private var hostReadinessCard: some View {
         let r = mSeries.readiness
+        let canManageLibrary = controller.auth.hasPermission(.backupAndImageLibrary)
+        let canManagePerms = controller.auth.hasPermission(.permissionsAndUpdates)
+        let canRunDFU = controller.auth.hasPermission(.runRestore)
         return GroupBox {
             DisclosureGroup(isExpanded: $showHostReadinessDetails) {
                 VStack(alignment: .leading, spacing: 10) {
@@ -820,7 +904,7 @@ struct AppleSiliconRestoreView: View {
                         statusPill(
                             ok: !(r?.appleConfiguratorAppRunning ?? false),
                             okText: "Configurator GUI Closed",
-                            badText: "Configurator GUI Running (Conflict!)"
+                            badText: mSeries.blockAppleConfiguratorGUI ? "Configurator GUI Open (Auto-Quit)" : "Configurator GUI Running (Conflict!)"
                         )
                         statusPill(
                             ok: r?.tssReachable ?? false,
@@ -845,7 +929,7 @@ struct AppleSiliconRestoreView: View {
                             message: "Install Apple Configurator (free from Apple) to enable automated ECID-targeted DFU Restore & Revive.",
                             tint: .orange
                         ) {
-                            if controller.auth.isAdmin {
+                            if canManagePerms {
                                 Button("Open Mac App Store") {
                                     mSeries.openAppleConfiguratorInAppStore()
                                 }
@@ -858,17 +942,20 @@ struct AppleSiliconRestoreView: View {
                     if r?.appleConfiguratorAppRunning == true {
                         InlineNoticeBar(
                             icon: "bolt.slash.fill",
-                            message: "Apple Configurator GUI is open and can lock USB DFU devices (Error 21 / 4042). Quit it before restoring.",
+                            message: mSeries.blockAppleConfiguratorGUI
+                                ? "Apple Configurator GUI is open — Host Conflict Guard will auto-quit it on DFU start, or quit it now."
+                                : "Apple Configurator GUI is open and can lock USB DFU devices (Error 21 / 4042). Quit it before restoring.",
                             tint: .orange
                         ) {
                             Button("Quit Apple Configurator") {
                                 Task { await mSeries.quitAppleConfiguratorGUIAndRefresh() }
                             }
                             .buttonStyle(BenchPrimaryButtonStyle(tint: .orange, compact: true))
+                            .disabled(!canRunDFU)
                         }
                     }
 
-                    if let r, (!r.hasRecommendedHostFreeSpace || (controller.auth.isAdmin && r.configuratorCache.hasCachedFiles)) {
+                    if let r, (!r.hasRecommendedHostFreeSpace || (canManageLibrary && r.configuratorCache.hasCachedFiles)) {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(alignment: .top, spacing: 10) {
                                 Image(systemName: r.hasRecommendedHostFreeSpace ? "externaldrive.badge.timemachine" : "internaldrive.trianglebadge.exclamationmark")
@@ -877,13 +964,13 @@ struct AppleSiliconRestoreView: View {
                                     if !r.hasRecommendedHostFreeSpace {
                                         Text("Low Host SSD Space: \(r.formattedHostFreeSpace) free (< 60 GB recommended for IPSW extraction).")
                                             .font(.caption.bold())
-                                        if !controller.auth.isAdmin {
-                                            Text("Select an available IPSW from Restore Images or ask an Administrator to free Host cache space / import IPSWs to the bench drive.")
+                                        if !canManageLibrary {
+                                            Text("Select an available IPSW from Restore Images or ask an operator with Backup & Image Library permission to free Host cache space / import IPSWs to the bench drive.")
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         }
                                     }
-                                    if controller.auth.isAdmin && r.configuratorCache.hasCachedFiles {
+                                    if canManageLibrary && r.configuratorCache.hasCachedFiles {
                                         Text("Apple Configurator cache holds \(r.configuratorCache.formattedTotalSize) on Host SSD (\(r.configuratorCache.macIPSWCount) Mac IPSW). Moving to \(controller.activeDrivePath)/ipsw speeds restores and frees space.")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
@@ -891,9 +978,9 @@ struct AppleSiliconRestoreView: View {
                                 }
                                 Spacer()
                             }
-                            if controller.auth.isAdmin {
-                                HStack(spacing: 8) {
-                                    if r.configuratorCache.hasMacIPSWs {
+                            if canManageLibrary || canManagePerms {
+                                FlowLayout(spacing: 8, lineSpacing: 6) {
+                                    if canManageLibrary && r.configuratorCache.hasMacIPSWs {
                                         Button {
                                             Task { await mSeries.moveConfiguratorMacIPSWsToDrive(drivePath: controller.activeDrivePath) }
                                         } label: {
@@ -904,9 +991,9 @@ struct AppleSiliconRestoreView: View {
                                         .controlSize(.small)
                                         .disabled(mSeries.isManagingConfiguratorCache || mSeries.hasRunningJob)
                                     }
-                                    if r.configuratorCache.hasCachedFiles {
+                                    if canManageLibrary && r.configuratorCache.hasCachedFiles {
                                         Button {
-                                            showingClearConfiguratorCacheConfirm = true
+                                            activeAlert = .clearConfiguratorCache
                                         } label: {
                                             Label("Clear Cache (\(r.configuratorCache.formattedTotalSize))", systemImage: "trash")
                                         }
@@ -915,13 +1002,15 @@ struct AppleSiliconRestoreView: View {
                                         .controlSize(.small)
                                         .disabled(mSeries.isManagingConfiguratorCache || mSeries.hasRunningJob)
                                     }
-                                    Button {
-                                        mSeries.openPrivacyAndSecuritySettings()
-                                    } label: {
-                                        Label("Allow Accessories → Always", systemImage: "lock.shield")
+                                    if canManagePerms {
+                                        Button {
+                                            mSeries.openPrivacyAndSecuritySettings()
+                                        } label: {
+                                            Label("Allow Accessories → Always", systemImage: "lock.shield")
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
                                     }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
                                 }
                             }
                         }
@@ -952,10 +1041,126 @@ struct AppleSiliconRestoreView: View {
         }
     }
 
+    // MARK: - Capability A: Host Conflict Guard Checkboxes & Passive Capture Card
+
+    private func hostConflictGuardCard(scrollProxy: ScrollViewProxy) -> some View {
+        let status = mSeries.hostConflictStatus
+        let canRunDFU = controller.auth.hasPermission(.runRestore)
+        let canViewConsole = controller.auth.hasPermission(.liveConsole)
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                FlowLayout(spacing: 12, lineSpacing: 6) {
+                    Toggle("Block Apple Configurator GUI during DFU", isOn: Bindable(mSeries).blockAppleConfiguratorGUI)
+                        .toggleStyle(.checkbox)
+                        .font(.caption.weight(.medium))
+
+                    Toggle("Guard against Finder DFU takeover (AMPDevicesAgent / devicesui)", isOn: Bindable(mSeries).guardFinderDFUTakeover)
+                        .toggleStyle(.checkbox)
+                        .font(.caption.weight(.medium))
+                }
+
+                FlowLayout(spacing: 6, lineSpacing: 6) {
+                    if status.finderActiveRestoreLogPath != nil {
+                        StatusPill(text: "Finder Active Restore Detected!", icon: "exclamationmark.octagon.fill", tint: .red)
+                    }
+                    if status.configuratorGUIRunning {
+                        StatusPill(
+                            text: mSeries.blockAppleConfiguratorGUI ? "Configurator GUI Open (Auto-Quit on Start)" : "Configurator GUI Open (Conflict!)",
+                            icon: "exclamationmark.triangle.fill",
+                            tint: .orange
+                        )
+                    }
+                    if status.finderDevicesUIRunning {
+                        StatusPill(text: "Finder devicesui Active", icon: "macwindow", tint: .orange)
+                    }
+                    if status.isFinderDiscoverySuspended {
+                        StatusPill(text: "Finder Discovery Suspended (Guarded)", icon: "shield.checkered", tint: .indigo)
+                    }
+                    if !status.hasAnyConflict && !status.isFinderDiscoverySuspended {
+                        StatusPill(text: "No Host Conflicts", icon: "checkmark.shield.fill", tint: .green)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        mSeries.refreshHostConflictStatus()
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
+
+                    if status.isFinderDiscoverySuspended || status.hasAnyConflict {
+                        Button {
+                            mSeries.releaseFinderAndConfiguratorGuards()
+                        } label: {
+                            Label("Release / Restore Finder Agent", systemImage: "arrow.uturn.backward.circle")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo, compact: true))
+                        .help("Restore suspended Finder AMPDeviceDiscoveryAgent and clear Host DFU guards.")
+                    }
+
+                    if canViewConsole {
+                        Toggle(isOn: Binding(
+                            get: { mSeries.isPassiveForensicCaptureActive },
+                            set: { active in
+                                if active {
+                                    mSeries.startPassiveForensicCapture(drivePath: controller.activeDrivePath)
+                                    useForensicConsoleStream = true
+                                    viewingPassiveForensicStream = true
+                                    withAnimation(.easeInOut(duration: 0.25)) {
+                                        scrollProxy.scrollTo("mSeriesLiveConsoleAnchor", anchor: .top)
+                                    }
+                                } else {
+                                    mSeries.stopPassiveForensicCapture()
+                                }
+                            }
+                        )) {
+                            Label(
+                                mSeries.isPassiveForensicCaptureActive
+                                    ? "Passive Capture ON (\(mSeries.passiveForensicLines.count))"
+                                    : "Passive Forensic Capture (Finder)",
+                                systemImage: mSeries.isPassiveForensicCaptureActive ? "record.circle.fill" : "waveform.path.ecg"
+                            )
+                            .font(.caption.weight(.semibold))
+                        }
+                        .toggleStyle(.button)
+                        .controlSize(.small)
+                        .tint(mSeries.isPassiveForensicCaptureActive ? .red : .indigo)
+                        .disabled(!canRunDFU)
+                        .help(
+                            canRunDFU
+                                ? "Capture unredacted millisecond Apple unified/USB logs even when restoring a Mac via Finder."
+                                : "Requires Restore Execution permission to start passive forensic capture."
+                        )
+                    }
+                }
+            }
+            .padding(4)
+        } label: {
+            HStack(spacing: 8) {
+                Label("Host Conflict Guard (USB DFU Protection)", systemImage: "shield.lefthalf.filled")
+                    .font(.subheadline.weight(.semibold))
+                StatusPill(
+                    text: status.summaryLabel,
+                    tint: status.finderActiveRestoreLogPath != nil ? .red : (status.hasAnyConflict ? .orange : .green)
+                )
+            }
+        }
+    }
+
     // MARK: - 1-Click Put Mac into DFU & Restart Target Mac (Native VDM)
 
     private var vdmHardwareControlCard: some View {
         let canUseVDM = mSeries.readiness?.isNativeVDMReady ?? false
+        let hasVDMPermission = controller.auth.hasPermission(.appleSiliconVDM)
+        let canVDM = canUseVDM && hasVDMPermission
+        let vdmDisabled = !canVDM || mSeries.isRunningVDMAction || mSeries.hasRunningJob
+        let vdmHelp: String = {
+            if !hasVDMPermission { return "Requires Apple Silicon 1-Click VDM permission." }
+            if !canUseVDM { return "Requires an Apple Silicon Host Mac with the built-in VDM helper." }
+            if mSeries.hasRunningJob { return "Cannot send USB-PD VDM trigger while a DFU job or download is running." }
+            return "Send native AppleHPM USB-PD VDM trigger over the direct USB-C cable."
+        }()
         return GroupBox {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .center, spacing: 10) {
@@ -969,6 +1174,7 @@ struct AppleSiliconRestoreView: View {
                             }
                         }
                         .frame(maxWidth: 330)
+                        .disabled(!hasVDMPermission || mSeries.isRunningVDMAction || mSeries.hasRunningJob)
                     } else {
                         Text(canUseVDM ? "Host USB-C Port: RID 0 (Default)" : "Intel Host Mac detected — 1-Click USB-PD VDM requires an Apple Silicon Host")
                             .font(.caption)
@@ -976,8 +1182,6 @@ struct AppleSiliconRestoreView: View {
                     }
 
                     Spacer()
-
-                    let canVDM = canUseVDM && controller.auth.hasPermission(.appleSiliconVDM)
 
                     Button {
                         Task { await mSeries.runVDMAction(.enterDFU) }
@@ -989,7 +1193,8 @@ struct AppleSiliconRestoreView: View {
                         }
                     }
                     .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo))
-                    .disabled(!canVDM || mSeries.isRunningVDMAction)
+                    .disabled(vdmDisabled)
+                    .help(vdmHelp)
 
                     Button {
                         Task { await mSeries.runVDMAction(.rebootTarget) }
@@ -997,7 +1202,8 @@ struct AppleSiliconRestoreView: View {
                         Label("Restart Target Mac", systemImage: "restart.circle.fill")
                     }
                     .buttonStyle(BenchSecondaryButtonStyle(tint: .orange))
-                    .disabled(!canVDM || mSeries.isRunningVDMAction)
+                    .disabled(vdmDisabled)
+                    .help(vdmHelp)
                 }
 
                 if let banner = mSeries.vdmStatusBanner {
@@ -1040,7 +1246,7 @@ struct AppleSiliconRestoreView: View {
 
     // MARK: - Connected Apple Silicon Macs Card
 
-    private var connectedDevicesCard: some View {
+    private func connectedDevicesCard(scrollProxy: ScrollViewProxy) -> some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 10) {
                 if let err = mSeries.lastScanError {
@@ -1092,7 +1298,7 @@ struct AppleSiliconRestoreView: View {
                     .padding(.vertical, 6)
                 } else {
                     ForEach(mSeries.devices) { device in
-                        deviceRow(device)
+                        deviceRow(device, scrollProxy: scrollProxy)
                         if device.id != mSeries.devices.last?.id {
                             Divider()
                         }
@@ -1129,11 +1335,16 @@ struct AppleSiliconRestoreView: View {
         }
     }
 
-    private func deviceRow(_ device: AppleSiliconDevice) -> some View {
-        let isRunning = mSeries.runningDeviceECIDs.contains(device.ecid)
+    private func deviceRow(_ device: AppleSiliconDevice, scrollProxy: ScrollViewProxy) -> some View {
+        let isRunning = mSeries.runningDeviceECIDs.contains(ECIDNormalizer.canonicalKey(device.ecid))
         let isSelected = draft.selectedECIDs.contains(device.ecid)
         let isBarcodeTarget = (activeBarcodeTargetECID == device.ecid)
-        let compat = selectedLocalIPSW?.supports(deviceType: device.deviceType)
+        let modelID = device.deviceType.isEmpty ? device.matchedModel?.modelIdentifier : device.deviceType
+        let compat = selectedLocalIPSW?.supports(
+            deviceType: modelID,
+            cpid: device.usbCPID.isEmpty ? nil : device.usbCPID,
+            bdid: device.usbBDID.isEmpty ? nil : device.usbBDID
+        )
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 12) {
@@ -1174,7 +1385,7 @@ struct AppleSiliconRestoreView: View {
                         .foregroundStyle(.secondary)
 
                     if device.isStuckInIBootRecovery {
-                        Text("⚠️ Stuck at '!' (support.apple.com/mac/restore). Click 'Put Mac into DFU (1-Click)' or use the Rescue Assistant below to enter True DFU.")
+                        Text("⚠️ Stuck at '!' (support.apple.com/mac/restore). Use the Smart (!) Recovery Rescue card below or 'Put Mac into DFU (1-Click)' to enter True DFU.")
                             .font(.caption2)
                             .foregroundStyle(.orange)
                     }
@@ -1184,9 +1395,16 @@ struct AppleSiliconRestoreView: View {
 
                 if device.isStuckInIBootRecovery {
                     Button {
+                        selectedExclamationTargetECID = device.ecid
                         isRescueGuideExpanded = true
                         if let matched = device.matchedModel {
                             draft.guideModelID = matched.id
+                        }
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            scrollProxy.scrollTo("mSeriesSmartRescueAnchor", anchor: .top)
+                        }
+                        Task {
+                            await mSeries.analyzeExclamationRecoveryDevice(device, drivePath: controller.activeDrivePath)
                         }
                     } label: {
                         Label("Fix ! Recovery", systemImage: "wrench.and.screwdriver.fill")
@@ -1236,10 +1454,461 @@ struct AppleSiliconRestoreView: View {
         .padding(.vertical, 4)
     }
 
+    // MARK: - Capability B: Smart (!) Exclamation-Mark Recovery Rescue Card
+
+    private var exclamationRescueTargetDevice: AppleSiliconDevice? {
+        if mSeries.isRunningExclamationRescue, let active = mSeries.exclamationRescueDevice {
+            return active
+        }
+        if let pickedECID = selectedExclamationTargetECID,
+           let matched = mSeries.devices.first(where: { ECIDNormalizer.matches($0.ecid, pickedECID) }) {
+            return matched
+        }
+        if let selectedRecovery = selectedDevices.first(where: \.isStuckInIBootRecovery) {
+            return selectedRecovery
+        }
+        if let anyRecovery = mSeries.devices.first(where: \.isStuckInIBootRecovery) {
+            return anyRecovery
+        }
+        if let analyzed = mSeries.exclamationRescueDevice,
+           let stillConnected = mSeries.devices.first(where: { ECIDNormalizer.matches($0.ecid, analyzed.ecid) }) {
+            return stillConnected
+        }
+        return selectedDevices.first ?? mSeries.devices.first
+    }
+
+    private func smartExclamationRescueCard(scrollProxy: ScrollViewProxy) -> some View {
+        let hasRecovery = mSeries.hasAnyDeviceInIBootRecovery
+        let targetDevice = exclamationRescueTargetDevice
+        let isHighlighted = hasRecovery || mSeries.isRunningExclamationRescue || mSeries.exclamationRescueStage == .hardwareFaultSuspected
+        let canRunDFU = controller.auth.hasPermission(.runRestore)
+        let canManageLibrary = controller.auth.hasPermission(.backupAndImageLibrary)
+        let accentTint: Color = {
+            switch mSeries.exclamationRescueStage {
+            case .recovered: return .green
+            case .hardwareFaultSuspected, .failed: return .red
+            default: return hasRecovery ? .orange : .indigo
+            }
+        }()
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                if hasRecovery && mSeries.devices.isEmpty,
+                   let usbRecCount = mSeries.readiness?.nativeUSBRecoveryCount, usbRecCount > 0 {
+                    InlineNoticeBar(
+                        icon: "exclamationmark.triangle.fill",
+                        message: "Detected \(usbRecCount) Apple device(s) in (!) iBoot Recovery on the native USB bus, waiting for cfgutil enumeration. Approve 'Allow accessory to connect?' if prompted, click Scan USB, or use 1-Click VDM DFU.",
+                        tint: .orange
+                    )
+                }
+
+                if mSeries.devices.count > 1 {
+                    HStack(spacing: 8) {
+                        Text("Rescue Target Mac:")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        Picker("Rescue Target", selection: Binding(
+                            get: { targetDevice?.ecid ?? "" },
+                            set: { selectedExclamationTargetECID = $0 }
+                        )) {
+                            ForEach(mSeries.devices) { dev in
+                                Text("\(dev.displayName) (\(dev.bootState.rawValue) • ECID \(dev.ecid))").tag(dev.ecid)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: 380)
+                        .disabled(mSeries.isRunningExclamationRescue)
+                    }
+                }
+
+                if let dev = targetDevice {
+                    exclamationRescueHardwareSummary(dev)
+                } else {
+                    Text("Connect an Apple Silicon Mac stuck at (!) (support.apple.com/mac/restore) or in True DFU to run automated Hardware Probe → Force True DFU → Matched IPSW → Guided Rescue → Post-Flash Verification.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let hostOSWarn = mSeries.exclamationRescueHostOSWarning, !hostOSWarn.isEmpty {
+                    InlineNoticeBar(
+                        icon: "laptopcomputer.trianglebadge.exclamationmark",
+                        message: hostOSWarn,
+                        tint: .orange
+                    )
+                }
+
+                exclamationRescueIPSWMatchRow(canManageLibrary: canManageLibrary)
+
+                FlowLayout(spacing: 10, lineSpacing: 8) {
+                    Picker("Rescue Strategy", selection: Bindable(mSeries).exclamationRescueStrategy) {
+                        ForEach(ExclamationRescueStrategy.allCases) { strategy in
+                            Text(strategy.rawValue).tag(strategy)
+                        }
+                    }
+                    .frame(minWidth: 260, maxWidth: 380)
+                    .disabled(mSeries.isRunningExclamationRescue)
+
+                    Button {
+                        if let dev = targetDevice {
+                            Task {
+                                await mSeries.analyzeExclamationRecoveryDevice(dev, drivePath: controller.activeDrivePath)
+                            }
+                        }
+                    } label: {
+                        Label("Analyze Connected Mac", systemImage: "magnifyingglass.circle.fill")
+                    }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo, compact: true))
+                    .disabled(targetDevice == nil || mSeries.isRunningExclamationRescue)
+
+                    if mSeries.isRunningExclamationRescue {
+                        Button(role: .destructive) {
+                            mSeries.cancelExclamationMarkRescue()
+                        } label: {
+                            Label("Cancel Rescue", systemImage: "stop.circle.fill")
+                        }
+                        .buttonStyle(BenchPrimaryButtonStyle(tint: .red, compact: true))
+                    } else {
+                        Button {
+                            if let dev = targetDevice {
+                                liveHeroScrollTrigger += 1
+                                Task {
+                                    await mSeries.startExclamationMarkRescue(
+                                        device: dev,
+                                        strategy: mSeries.exclamationRescueStrategy,
+                                        drivePath: controller.activeDrivePath,
+                                        dryRun: controller.dryRunMode,
+                                        onAuditUpdated: { await controller.refreshAuditLogs() }
+                                    )
+                                }
+                            }
+                        } label: {
+                            Label(
+                                controller.dryRunMode ? "Dry-Run Guided (!) Rescue" : "Start Guided (!) Rescue",
+                                systemImage: "wand.and.stars.inverse"
+                            )
+                        }
+                        .buttonStyle(BenchPrimaryButtonStyle(tint: hasRecovery ? .orange : .indigo, compact: true))
+                        .disabled(!canRunDFU || targetDevice == nil || mSeries.hasRunningJob || dfuExecutionBlockReason != nil)
+                        .help(
+                            !canRunDFU
+                                ? "Restore execution permission is not enabled for your account."
+                                : (dfuExecutionBlockReason ?? "Automatically probe CPID/BDID, force True DFU via VDM, match/download signed IPSW, flash, and verify post-flash exit from (!) Recovery.")
+                        )
+                    }
+                }
+
+                // Live stage status bar & final verdicts
+                if mSeries.exclamationRescueStage != .idle || !mSeries.exclamationRescueMessage.isEmpty {
+                    exclamationRescueStageAndVerdictView(targetDevice: targetDevice, scrollProxy: scrollProxy)
+                }
+            }
+            .padding(6)
+        } label: {
+            FlowLayout(spacing: 8, lineSpacing: 4) {
+                Label("Smart (!) Exclamation-Mark Recovery Rescue", systemImage: "exclamationmark.shield.fill")
+                    .font(.headline)
+                    .foregroundStyle(isHighlighted ? accentTint : .primary)
+                if hasRecovery {
+                    StatusPill(text: "(!) RECOVERY DETECTED", icon: "exclamationmark.triangle.fill", tint: .orange)
+                }
+                if mSeries.exclamationRescueStage != .idle {
+                    exclamationRescueStagePill(mSeries.exclamationRescueStage)
+                }
+            }
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                .stroke(isHighlighted ? accentTint.opacity(0.60) : Color.clear, lineWidth: isHighlighted ? 1.5 : 0)
+        )
+        .background(
+            RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                .fill(isHighlighted ? accentTint.opacity(0.05) : Color.clear)
+        )
+    }
+
+    private func exclamationRescueHardwareSummary(_ dev: AppleSiliconDevice) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            FlowLayout(spacing: 6, lineSpacing: 6) {
+                StatusPill(
+                    text: dev.displayName,
+                    icon: "laptopcomputer",
+                    tint: dev.isStuckInIBootRecovery ? .orange : .indigo
+                )
+                StatusPill(
+                    text: dev.isStuckInIBootRecovery ? "! iBoot Recovery" : dev.bootState.rawValue,
+                    icon: dev.isStuckInIBootRecovery ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                    tint: dev.isStuckInIBootRecovery ? .orange : .green
+                )
+                if !dev.deviceType.isEmpty {
+                    StatusPill(text: "Model: \(dev.deviceType)", tint: .secondary)
+                }
+                StatusPill(text: "ECID: \(dev.ecid)", tint: .secondary)
+                StatusPill(text: "CPID: \(dev.usbCPID.isEmpty ? "Probing…" : dev.usbCPID)", tint: .teal)
+                if !dev.usbBDID.isEmpty {
+                    StatusPill(text: "BDID: \(dev.usbBDID)", tint: .teal)
+                }
+                if !dev.usbProductID.isEmpty {
+                    StatusPill(text: "USB PID: \(dev.usbProductID)", tint: .secondary)
+                }
+            }
+
+            if let dfuPort = dev.matchedModel?.dfuPortLocation, !dfuPort.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "cable.connector.horizontal")
+                        .font(.caption)
+                        .foregroundStyle(.indigo)
+                    Text("Exact Apple 120694 DFU Port: \(dfuPort)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.06))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+    }
+
+    @ViewBuilder
+    private func exclamationRescueIPSWMatchRow(canManageLibrary: Bool) -> some View {
+        if let local = mSeries.exclamationRescueMatchedIPSW {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.seal.fill")
+                    .foregroundStyle(.green)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Matched Local IPSW Ready: \(local.displayLabel)")
+                        .font(.caption.bold())
+                        .foregroundStyle(.green)
+                    Text("\(local.fileName) • \(local.formattedSize) • BuildManifest CPID/BDID Verified")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if mSeries.selectedIPSWID != local.id {
+                    Button("Select IPSW") {
+                        mSeries.selectedIPSWID = local.id
+                    }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .green, compact: true))
+                }
+            }
+            .padding(8)
+            .background(Color.green.opacity(0.08))
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+        } else if let remote = mSeries.exclamationRescueRecommendedRemoteIPSW {
+            HStack(spacing: 8) {
+                Image(systemName: "icloud.and.arrow.down.fill")
+                    .foregroundStyle(.indigo)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Recommended Signed Apple IPSW: \(remote.displayLabel)")
+                        .font(.caption.bold())
+                        .foregroundStyle(.indigo)
+                    Text("\(remote.fileName) • SHA-1 verified official Apple feed")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if canManageLibrary {
+                    Button {
+                        Task {
+                            await mSeries.downloadOfficialIPSW(entry: remote, toDrive: controller.activeDrivePath)
+                            if let dev = exclamationRescueTargetDevice {
+                                await mSeries.analyzeExclamationRecoveryDevice(dev, drivePath: controller.activeDrivePath)
+                            }
+                        }
+                    } label: {
+                        Label(
+                            mSeries.isDownloadingIPSW ? "Downloading…" : "Download Matched IPSW",
+                            systemImage: "arrow.down.circle.fill"
+                        )
+                    }
+                    .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
+                    .disabled(mSeries.isDownloadingIPSW || mSeries.isRunningExclamationRescue)
+                }
+            }
+            .padding(8)
+            .background(Color.indigo.opacity(0.08))
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+        }
+    }
+
+    @ViewBuilder
+    private func exclamationRescueStageAndVerdictView(
+        targetDevice: AppleSiliconDevice?,
+        scrollProxy: ScrollViewProxy
+    ) -> some View {
+        let stage = mSeries.exclamationRescueStage
+        switch stage {
+        case .recovered:
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.title3)
+                    .foregroundStyle(.green)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("RECOVERED — Target Exited (!) iBoot Recovery")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.green)
+                    Text(mSeries.exclamationRescueMessage)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                }
+                Spacer()
+            }
+            .padding(10)
+            .background(Color.green.opacity(0.12))
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                    .stroke(Color.green.opacity(0.45), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+
+        case .hardwareFaultSuspected:
+            let relatedJob: AppleSiliconJobState? = {
+                if let dev = targetDevice ?? mSeries.exclamationRescueDevice {
+                    return mSeries.jobs.first(where: { ECIDNormalizer.matches($0.ecid, dev.ecid) })
+                }
+                return mSeries.jobs.first
+            }()
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "xmark.octagon.fill")
+                        .font(.title3)
+                        .foregroundStyle(.red)
+                    VStack(alignment: .leading, spacing: 2) {
+                        FlowLayout(spacing: 6, lineSpacing: 4) {
+                            Text("HARDWARE FAULT SUSPECTED")
+                                .font(.subheadline.bold())
+                                .foregroundStyle(.red)
+                            if let cat = relatedJob?.diagnosis?.category {
+                                StatusPill(text: cat.rawValue, icon: faultCategoryIcon(cat), tint: .red)
+                            }
+                        }
+                        Text(mSeries.exclamationRescueMessage)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .textSelection(.enabled)
+                    }
+                    Spacer()
+                }
+
+                if let diag = relatedJob?.diagnosis {
+                    Text("\(diag.code) — \(diag.title)")
+                        .font(.caption.bold())
+                        .foregroundStyle(.red)
+                    ForEach(Array(diag.recommendedSteps.enumerated()), id: \.offset) { idx, step in
+                        Text("\(idx + 1). \(step)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if !diag.matchedEvidenceLines.isEmpty {
+                        DisclosureGroup(
+                            "Forensic Millisecond Evidence (\(diag.matchedEvidenceLines.count) line\(diag.matchedEvidenceLines.count == 1 ? "" : "s"))",
+                            isExpanded: $showRescueFaultEvidence
+                        ) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(Array(diag.matchedEvidenceLines.enumerated()), id: \.offset) { _, line in
+                                    Text(line)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(ConsoleFormatting.lineColor(for: line, darkTheme: false))
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            .padding(8)
+                            .background(Color(nsColor: .textBackgroundColor))
+                            .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                            .padding(.top, 4)
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                }
+
+                FlowLayout(spacing: 8, lineSpacing: 6) {
+                    if let logPath = relatedJob?.forensicLogPath, !logPath.isEmpty {
+                        Button {
+                            NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
+                        } label: {
+                            Label("Open .forensic.log", systemImage: "doc.text.magnifyingglass")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .red, compact: true))
+                    }
+                    if controller.auth.hasPermission(.liveConsole), let job = relatedJob {
+                        Button {
+                            viewingPassiveForensicStream = false
+                            mSeries.selectedJobID = job.id
+                            useForensicConsoleStream = true
+                            forensicFilterMode = .errorsAndFaults
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                scrollProxy.scrollTo("mSeriesLiveConsoleAnchor", anchor: .top)
+                            }
+                        } label: {
+                            Label("Inspect Forensic Console", systemImage: "terminal")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo, compact: true))
+                    }
+                }
+            }
+            .padding(10)
+            .background(Color.red.opacity(0.10))
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                    .stroke(Color.red.opacity(0.50), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+
+        case .failed:
+            InlineNoticeBar(
+                icon: "exclamationmark.triangle.fill",
+                message: mSeries.exclamationRescueMessage.isEmpty ? "Smart (!) Rescue failed." : mSeries.exclamationRescueMessage,
+                tone: .error
+            )
+
+        default:
+            HStack(spacing: 8) {
+                if mSeries.isRunningExclamationRescue {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(.indigo)
+                }
+                Text(mSeries.exclamationRescueMessage.isEmpty ? stage.rawValue : mSeries.exclamationRescueMessage)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                Spacer()
+            }
+            .padding(8)
+            .background(Color.indigo.opacity(0.08))
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+        }
+    }
+
+    private func exclamationRescueStagePill(_ stage: ExclamationRescueStage) -> some View {
+        let (icon, tint): (String, Color) = {
+            switch stage {
+            case .idle: return ("circle", .secondary)
+            case .probingHardware: return ("cpu", .indigo)
+            case .forcingTrueDFU: return ("bolt.circle.fill", .orange)
+            case .resolvingMatchedIPSW: return ("doc.zipper", .indigo)
+            case .runningRevive: return ("wand.and.stars", .indigo)
+            case .runningCleanRestore: return ("arrow.triangle.2.circlepath", .orange)
+            case .verifyingPostFlash: return ("checkmark.shield", .teal)
+            case .recovered: return ("checkmark.seal.fill", .green)
+            case .hardwareFaultSuspected: return ("xmark.octagon.fill", .red)
+            case .failed: return ("exclamationmark.triangle.fill", .red)
+            }
+        }()
+        return StatusPill(text: stage.rawValue, icon: icon, tint: tint)
+    }
+
     // MARK: - 4-Layer ! iBoot Recovery Rescue & Interactive 10s DFU Countdown Card
 
     private var iBootRecoveryAndDFURescueCard: some View {
         let hasRecovery = mSeries.hasAnyDeviceInIBootRecovery
+        let hasVDMPermission = controller.auth.hasPermission(.appleSiliconVDM)
+        let canUseVDM = (mSeries.readiness?.isNativeVDMReady ?? false) && hasVDMPermission
         return GroupBox {
             DisclosureGroup(isExpanded: $isRescueGuideExpanded) {
                 VStack(alignment: .leading, spacing: 12) {
@@ -1279,7 +1948,8 @@ struct AppleSiliconRestoreView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.indigo)
-                        .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction)
+                        .disabled(!canUseVDM || mSeries.isRunningVDMAction || mSeries.hasRunningJob)
+                        .help(hasVDMPermission ? "Send USB-PD VDM Force-DFU signal over the direct USB-C cable." : "Requires Apple Silicon 1-Click VDM permission.")
                     }
                     .padding(10)
                     .background(Color.indigo.opacity(0.06))
@@ -1491,7 +2161,7 @@ struct AppleSiliconRestoreView: View {
                     .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
                     .disabled(mSeries.isScanningIPSWs || mSeries.isDownloadingIPSW)
 
-                    if !controller.auth.isAdmin {
+                    if !controller.auth.hasPermission(.backupAndImageLibrary) && controller.auth.hasPermission(.restoreImages) {
                         Button {
                             controller.selectedSection = .restoreImages
                         } label: {
@@ -1501,23 +2171,13 @@ struct AppleSiliconRestoreView: View {
                     }
                 }
 
-                if !controller.auth.isAdmin && mSeries.localIPSWs.isEmpty {
+                // H-27: Never expose "Download Official macOS IPSW" without `.backupAndImageLibrary` permission.
+                if !controller.auth.hasPermission(.backupAndImageLibrary) && mSeries.localIPSWs.isEmpty {
                     InlineNoticeBar(
-                        icon: "arrow.down.circle.fill",
-                        message: "No local M-Series UniversalMac IPSW cached on the bench drive. You can restore via Apple Online Auto-Download above, or cache the latest official signed IPSW (~15 GB) once for ~10-minute restores.",
+                        icon: "icloud.and.arrow.down",
+                        message: "No local M-Series UniversalMac IPSW cached on the bench drive. You can restore via Apple Online Auto-Download above, or ask an operator with Backup & Image Library permission to cache the latest signed IPSW (~15 GB).",
                         tint: .indigo
-                    ) {
-                        Button {
-                            Task { await mSeries.downloadLatestMacOSAndAutoSelect(drivePath: controller.activeDrivePath) }
-                        } label: {
-                            Label(
-                                mSeries.isDownloadingIPSW ? "Downloading…" : "Download Official macOS IPSW",
-                                systemImage: "arrow.down.circle.fill"
-                            )
-                        }
-                        .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
-                        .disabled(mSeries.isDownloadingIPSW || mSeries.isCheckingFirmware)
-                    }
+                    )
                 }
 
                 if selectedHasIPSWMismatch {
@@ -1539,11 +2199,12 @@ struct AppleSiliconRestoreView: View {
                         message: blockReason,
                         tone: .warning,
                         trailing: {
-                            if mSeries.readiness?.appleConfiguratorAppRunning == true {
+                            if mSeries.readiness?.appleConfiguratorAppRunning == true || mSeries.hostConflictStatus.configuratorGUIRunning {
                                 Button("Quit Configurator GUI") {
                                     Task { await mSeries.quitAppleConfiguratorGUIAndRefresh() }
                                 }
                                 .buttonStyle(BenchPrimaryButtonStyle(tint: .orange, compact: true))
+                                .disabled(!controller.auth.hasPermission(.runRestore))
                             }
                         }
                     )
@@ -1552,7 +2213,7 @@ struct AppleSiliconRestoreView: View {
                 let canRunDFU = controller.auth.hasPermission(.runRestore)
                 HStack(spacing: 10) {
                     Button {
-                        showingRestoreConfirm = true
+                        activeAlert = .confirmRestore
                     } label: {
                         Label(
                             controller.dryRunMode ? "Dry-Run DFU Restore" : "DFU Restore (Erase Data + Clean OS → 'Hello')",
@@ -1564,7 +2225,7 @@ struct AppleSiliconRestoreView: View {
                     .help(!canRunDFU ? "Restore execution permission is not enabled for your account." : (dfuExecutionBlockReason ?? "Erase all data and install clean macOS to the 'Hello' screen."))
 
                     Button {
-                        showingReviveConfirm = true
+                        activeAlert = .confirmRevive
                     } label: {
                         Label(
                             controller.dryRunMode ? "Dry-Run DFU Revive" : "DFU Revive (Keep Data)",
@@ -1582,7 +2243,7 @@ struct AppleSiliconRestoreView: View {
                             if mSeries.runningJobs.allSatisfy(\.isDryRun) {
                                 mSeries.cancelAllActive()
                             } else {
-                                showingCancelAllConfirm = true
+                                activeAlert = .cancelAllJobs
                             }
                         }
                         .buttonStyle(BenchSecondaryButtonStyle(tint: .red, compact: true))
@@ -1603,150 +2264,102 @@ struct AppleSiliconRestoreView: View {
         }
     }
 
-    // MARK: - Active Jobs, Live Console & Smart Error Diagnostic Card
+    // MARK: - Active Jobs, Dual-Mode Millisecond Forensic Console & Deep Fault Diagnosis Card
 
     private var activeJobsAndConsoleCard: some View {
-        GroupBox {
+        let canViewConsole = controller.auth.hasPermission(.liveConsole)
+        let canRunDFU = controller.auth.hasPermission(.runRestore)
+        let activeJob = mSeries.selectedJob ?? mSeries.jobs.first(where: { $0.diagnosis != nil })
+        let showPassiveOnly = canViewConsole && (viewingPassiveForensicStream || activeJob == nil) && (mSeries.isPassiveForensicCaptureActive || !mSeries.passiveForensicLines.isEmpty)
+
+        return GroupBox {
             VStack(alignment: .leading, spacing: 10) {
-                if controller.auth.hasPermission(.liveConsole) {
-                    ForEach(mSeries.jobs) { job in
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(job.deviceLabel)
-                                        .font(.subheadline.bold())
-                                    if let port = resolvedPortLabel(for: job), !port.isEmpty {
-                                        pill(port, color: .teal)
-                                    }
-                                    pill(job.operation == .dfuRestore ? "RESTORE" : "REVIVE", color: job.operation == .dfuRestore ? .red : .indigo)
-                                    if job.isDryRun { pill("DRY-RUN", color: .secondary) }
-                                    if job.didFail {
-                                        if job.diagnosis?.isLikelyPostFlashSuccess == true {
-                                            pill("CHECK TARGET SCREEN", color: .orange)
-                                        } else {
-                                            pill("FAILED", color: .red)
+                if canViewConsole {
+                    if !mSeries.jobs.isEmpty {
+                        ForEach(mSeries.jobs) { job in
+                            let isSelected = !showPassiveOnly && (mSeries.selectedJobID == job.id || (mSeries.selectedJobID == nil && job.id == activeJob?.id))
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(job.deviceLabel)
+                                            .font(.subheadline.bold())
+                                        if let port = resolvedPortLabel(for: job), !port.isEmpty {
+                                            pill(port, color: .teal)
                                         }
-                                    } else if !job.isRunning {
-                                        pill("SUCCESS", color: .green)
+                                        pill(job.operation == .dfuRestore ? "RESTORE" : "REVIVE", color: job.operation == .dfuRestore ? .red : .indigo)
+                                        if job.isDryRun { pill("DRY-RUN", color: .secondary) }
+                                        if job.didFail {
+                                            if job.diagnosis?.isLikelyPostFlashSuccess == true {
+                                                pill("CHECK TARGET SCREEN", color: .orange)
+                                            } else {
+                                                pill("FAILED", color: .red)
+                                            }
+                                        } else if !job.isRunning {
+                                            pill("SUCCESS", color: .green)
+                                        }
                                     }
+                                    Text("\(job.currentStep) • \(job.ipswName)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    ProgressView(value: job.progress)
+                                        .tint(job.didFail ? .red : (job.isRunning ? .indigo : .green))
                                 }
-                                Text("\(job.currentStep) • \(job.ipswName)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                ProgressView(value: job.progress)
-                                    .tint(job.didFail ? .red : (job.isRunning ? .indigo : .green))
-                            }
 
-                            Button(mSeries.selectedJobID == job.id ? "Viewing Log" : "View Log") {
-                                mSeries.selectedJobID = job.id
-                            }
-                            .controlSize(.small)
-
-                            if job.isRunning {
-                                Button("Cancel", role: .destructive) {
-                                    if job.isDryRun {
-                                        mSeries.cancelJob(id: job.id)
-                                    } else {
-                                        pendingCancelJob = job
-                                    }
+                                Button(isSelected ? "Viewing Log" : "View Log") {
+                                    viewingPassiveForensicStream = false
+                                    mSeries.selectedJobID = job.id
                                 }
                                 .controlSize(.small)
+
+                                if job.isRunning {
+                                    Button("Cancel", role: .destructive) {
+                                        if job.isDryRun {
+                                            mSeries.cancelJob(id: job.id)
+                                        } else {
+                                            activeAlert = .cancelJob(job)
+                                        }
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+                            .padding(8)
+                            .background(isSelected ? Color.indigo.opacity(0.08) : Color.secondary.opacity(0.04))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+
+                    if mSeries.isPassiveForensicCaptureActive || !mSeries.passiveForensicLines.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: mSeries.isPassiveForensicCaptureActive ? "record.circle.fill" : "waveform.path.ecg")
+                                .foregroundStyle(mSeries.isPassiveForensicCaptureActive ? .red : .indigo)
+                            Text("Passive Forensic Capture (Finder / Unified / USB): \(mSeries.passiveForensicLines.count) lines")
+                                .font(.caption.bold())
+                            Spacer()
+                            if !mSeries.jobs.isEmpty {
+                                Button(showPassiveOnly ? "Viewing Passive Stream" : "View Passive Stream") {
+                                    viewingPassiveForensicStream = true
+                                    useForensicConsoleStream = true
+                                }
+                                .controlSize(.small)
+                                .disabled(showPassiveOnly)
                             }
                         }
                         .padding(8)
-                        .background(mSeries.selectedJobID == job.id ? Color.indigo.opacity(0.08) : Color.secondary.opacity(0.04))
+                        .background(showPassiveOnly ? Color.indigo.opacity(0.10) : Color.secondary.opacity(0.04))
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                 }
 
-                if let activeJob = mSeries.selectedJob ?? mSeries.jobs.first(where: { $0.diagnosis != nil }) {
+                if showPassiveOnly {
+                    passiveForensicConsoleSection(canRunDFU: canRunDFU)
+                } else if let activeJob {
                     VStack(alignment: .leading, spacing: 10) {
-                        if controller.auth.hasPermission(.liveConsole) {
-                            let activePort = resolvedPortLabel(for: activeJob)
-                            ConsoleTerminalView(
-                                title: "Live DFU Console — \(activeJob.deviceLabel)",
-                                subtitle: "ECID \(activeJob.ecid)\(activePort.map { " • \($0)" } ?? "")",
-                                lines: activeJob.consoleLines,
-                                rawLines: activeJob.rawConsoleLines.isEmpty ? nil : activeJob.rawConsoleLines,
-                                emptyPlaceholder: "Waiting for Apple cfgutil output...",
-                                isRunning: activeJob.isRunning,
-                                isDryRun: activeJob.isDryRun,
-                                didFail: activeJob.didFail,
-                                progress: activeJob.progress,
-                                currentStep: activeJob.currentStep,
-                                resultMessage: activeJob.lastResultMessage,
-                                startedAt: activeJob.startedAt,
-                                completedAt: activeJob.completedAt,
-                                accentColor: .indigo,
-                                showAwakeBadge: mSeries.hasRunningJob,
-                                showProgressHero: false,
-                                savedLogsCount: controller.savedJobLogs.count,
-                                onOpenSavedLogs: {
-                                    Task { await controller.refreshSavedJobLogs() }
-                                    showingSavedLogsSheet = true
-                                },
-                                onCancel: activeJob.isRunning ? {
-                                    if activeJob.isDryRun {
-                                        mSeries.cancelJob(id: activeJob.id)
-                                    } else {
-                                        pendingCancelJob = activeJob
-                                    }
-                                } : nil,
-                                onClear: mSeries.runningJobs.isEmpty ? {
-                                    mSeries.clearFinishedJobs()
-                                } : nil
-                            )
+                        if canViewConsole {
+                            dualModeForensicConsole(for: activeJob, canRunDFU: canRunDFU)
                         }
 
-                        // Layer 3: Smart Error 21 / 4013 / 4042 / Post-Flash Timeout Diagnostic Card
                         if let diag = activeJob.diagnosis {
-                            let accentColor: Color = diag.isLikelyPostFlashSuccess ? .orange : .red
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(spacing: 8) {
-                                    Image(systemName: diag.isLikelyPostFlashSuccess ? "checkmark.circle.trianglebadge.exclamationmark" : "stethoscope")
-                                        .foregroundStyle(accentColor)
-                                    Text("\(diag.code) — \(diag.title)")
-                                        .font(.subheadline.bold())
-                                        .foregroundStyle(accentColor)
-                                    Spacer()
-                                }
-                                Text(diag.cause)
-                                    .font(.caption)
-                                ForEach(Array(diag.recommendedSteps.enumerated()), id: \.offset) { idx, step in
-                                    Text("\(idx + 1). \(step)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                HStack(spacing: 8) {
-                                    if controller.auth.isAdmin && diag.isLikelyPostFlashSuccess {
-                                        Button {
-                                            mSeries.openPrivacyAndSecuritySettings()
-                                        } label: {
-                                            Label("Allow Accessories → Always", systemImage: "lock.shield")
-                                        }
-                                        .buttonStyle(BenchPrimaryButtonStyle(tint: .orange, compact: true))
-                                    }
-
-                                    Button {
-                                        Task { await mSeries.runVDMAction(.enterDFU) }
-                                    } label: {
-                                        Label("Put Mac into DFU (1-Click)", systemImage: "bolt.circle.fill")
-                                    }
-                                    .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
-                                    .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction)
-
-                                    Button {
-                                        Task { await mSeries.runVDMAction(.rebootTarget) }
-                                    } label: {
-                                        Label("Restart Target Mac", systemImage: "restart.circle")
-                                    }
-                                    .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
-                                    .disabled(!(mSeries.readiness?.isNativeVDMReady ?? false) || mSeries.isRunningVDMAction)
-                                }
-                            }
-                            .padding(10)
-                            .background(accentColor.opacity(0.1))
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            deepFaultDiagnosisCard(diag: diag, job: activeJob)
                         }
                     }
                 }
@@ -1754,17 +2367,424 @@ struct AppleSiliconRestoreView: View {
             .padding(4)
         } label: {
             Label(
-                controller.auth.isAdmin ? "DFU Job Queue & Live Output" : "DFU Recovery Guidance",
-                systemImage: controller.auth.isAdmin ? "terminal" : "stethoscope"
+                canViewConsole ? "DFU Job Queue & Millisecond Forensic Console" : "DFU Recovery Guidance",
+                systemImage: canViewConsole ? "terminal" : "stethoscope"
             )
             .font(.headline)
+        }
+    }
+
+    @ViewBuilder
+    private func dualModeForensicConsole(for activeJob: AppleSiliconJobState, canRunDFU: Bool) -> some View {
+        let activePort = resolvedPortLabel(for: activeJob)
+        let rawLines = activeJob.rawConsoleLines
+        let displayedLines = useForensicConsoleStream
+            ? filteredMSeriesForensicLines(rawLines)
+            : activeJob.consoleLines
+
+        VStack(alignment: .leading, spacing: 8) {
+            FlowLayout(spacing: 8, lineSpacing: 6) {
+                Picker("Console Mode", selection: $useForensicConsoleStream) {
+                    Text("Clean Bench Milestones (\(activeJob.consoleLines.count))").tag(false)
+                    Text("Forensic Millisecond Stream (\(rawLines.count))").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 390)
+
+                forensicSourceStatusPill(activeJob.forensicSourceStatus)
+
+                if let logPath = activeJob.forensicLogPath, !logPath.isEmpty {
+                    Button {
+                        NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
+                    } label: {
+                        Label("Open .forensic.log", systemImage: "doc.text.magnifyingglass")
+                    }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo, compact: true))
+                    .help("Open full unredacted millisecond forensic log: \(logPath)")
+
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: logPath)])
+                    } label: {
+                        Label("Reveal in Finder", systemImage: "folder")
+                    }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
+                }
+
+                Toggle(isOn: Binding(
+                    get: { mSeries.isPassiveForensicCaptureActive },
+                    set: { active in
+                        if active {
+                            mSeries.startPassiveForensicCapture(drivePath: controller.activeDrivePath)
+                            useForensicConsoleStream = true
+                            viewingPassiveForensicStream = true
+                        } else {
+                            mSeries.stopPassiveForensicCapture()
+                        }
+                    }
+                )) {
+                    Label(
+                        mSeries.isPassiveForensicCaptureActive ? "Stop Passive Capture" : "Passive Capture",
+                        systemImage: mSeries.isPassiveForensicCaptureActive ? "stop.circle.fill" : "waveform.path.ecg"
+                    )
+                    .font(.caption.weight(.medium))
+                }
+                .toggleStyle(.button)
+                .controlSize(.small)
+                .tint(mSeries.isPassiveForensicCaptureActive ? .red : .teal)
+                .disabled(!canRunDFU)
+            }
+
+            if useForensicConsoleStream {
+                forensicFilterBar(displayedCount: displayedLines.count, totalCount: rawLines.count)
+            }
+
+            ConsoleTerminalView(
+                title: useForensicConsoleStream
+                    ? "Forensic Millisecond Stream — \(activeJob.deviceLabel)"
+                    : "Live DFU Console — \(activeJob.deviceLabel)",
+                subtitle: "ECID \(activeJob.ecid)\(activePort.map { " • \($0)" } ?? "")",
+                lines: displayedLines,
+                rawLines: useForensicConsoleStream ? nil : (rawLines.isEmpty ? nil : rawLines),
+                emptyPlaceholder: useForensicConsoleStream
+                    ? "Waiting for unredacted millisecond forensic stream (host.log / unified / cfgutil)..."
+                    : "Waiting for Apple cfgutil output...",
+                isRunning: activeJob.isRunning,
+                isDryRun: activeJob.isDryRun,
+                didFail: activeJob.didFail,
+                progress: activeJob.progress,
+                currentStep: activeJob.currentStep,
+                resultMessage: activeJob.lastResultMessage,
+                startedAt: activeJob.startedAt,
+                completedAt: activeJob.completedAt,
+                accentColor: .indigo,
+                showAwakeBadge: mSeries.hasRunningJob,
+                showProgressHero: false,
+                savedLogsCount: controller.savedJobLogs.count,
+                onOpenSavedLogs: {
+                    Task { await controller.refreshSavedJobLogs() }
+                    showingSavedLogsSheet = true
+                },
+                onCancel: activeJob.isRunning ? {
+                    if activeJob.isDryRun {
+                        mSeries.cancelJob(id: activeJob.id)
+                    } else {
+                        activeAlert = .cancelJob(activeJob)
+                    }
+                } : nil,
+                onClear: mSeries.runningJobs.isEmpty ? {
+                    mSeries.clearFinishedJobs()
+                } : nil
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func passiveForensicConsoleSection(canRunDFU: Bool) -> some View {
+        let rawLines = mSeries.passiveForensicLines
+        let displayedLines = filteredMSeriesForensicLines(rawLines)
+
+        VStack(alignment: .leading, spacing: 8) {
+            FlowLayout(spacing: 8, lineSpacing: 6) {
+                StatusPill(
+                    text: mSeries.isPassiveForensicCaptureActive ? "Passive Capture Recording" : "Passive Capture Stopped",
+                    icon: mSeries.isPassiveForensicCaptureActive ? "record.circle.fill" : "waveform.path.ecg",
+                    tint: mSeries.isPassiveForensicCaptureActive ? .red : .indigo
+                )
+
+                Toggle(isOn: Binding(
+                    get: { mSeries.isPassiveForensicCaptureActive },
+                    set: { active in
+                        if active {
+                            mSeries.startPassiveForensicCapture(drivePath: controller.activeDrivePath)
+                        } else {
+                            mSeries.stopPassiveForensicCapture()
+                        }
+                    }
+                )) {
+                    Label(
+                        mSeries.isPassiveForensicCaptureActive ? "Stop Passive Capture" : "Resume Passive Capture",
+                        systemImage: mSeries.isPassiveForensicCaptureActive ? "stop.circle.fill" : "record.circle"
+                    )
+                    .font(.caption.weight(.medium))
+                }
+                .toggleStyle(.button)
+                .controlSize(.small)
+                .tint(mSeries.isPassiveForensicCaptureActive ? .red : .indigo)
+                .disabled(!canRunDFU)
+
+                if let logPath = mSeries.passiveForensicLogPath, !logPath.isEmpty {
+                    Button {
+                        NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
+                    } label: {
+                        Label("Open .forensic.log", systemImage: "doc.text.magnifyingglass")
+                    }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo, compact: true))
+
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: logPath)])
+                    } label: {
+                        Label("Reveal in Finder", systemImage: "folder")
+                    }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
+                }
+            }
+
+            forensicFilterBar(displayedCount: displayedLines.count, totalCount: rawLines.count)
+
+            ConsoleTerminalView(
+                title: "Passive Millisecond Forensic Stream (Finder / Unified / USB)",
+                subtitle: mSeries.passiveForensicLogPath.map { URL(fileURLWithPath: $0).lastPathComponent },
+                lines: displayedLines,
+                emptyPlaceholder: "Passive Forensic Capture active — start a Finder or Configurator DFU restore to stream millisecond Apple MobileDevice & USB kernel logs here...",
+                isRunning: mSeries.isPassiveForensicCaptureActive,
+                didFail: false,
+                progress: mSeries.isPassiveForensicCaptureActive ? 0.5 : 1.0,
+                currentStep: mSeries.isPassiveForensicCaptureActive ? "Recording Apple unified & ANRI forensic logs..." : "Capture stopped",
+                accentColor: .indigo,
+                showAwakeBadge: mSeries.isPassiveForensicCaptureActive,
+                showProgressHero: false,
+                savedLogsCount: controller.savedJobLogs.count,
+                onOpenSavedLogs: {
+                    Task { await controller.refreshSavedJobLogs() }
+                    showingSavedLogsSheet = true
+                },
+                onCancel: mSeries.isPassiveForensicCaptureActive ? {
+                    mSeries.stopPassiveForensicCapture()
+                } : nil,
+                onClear: !mSeries.isPassiveForensicCaptureActive ? {
+                    mSeries.passiveForensicLines.removeAll()
+                    viewingPassiveForensicStream = false
+                } : nil
+            )
+        }
+    }
+
+    private func forensicFilterBar(displayedCount: Int, totalCount: Int) -> some View {
+        FlowLayout(spacing: 6, lineSpacing: 6) {
+            ForEach(DFUConsoleFilterMode.allCases) { mode in
+                Button {
+                    forensicFilterMode = mode
+                } label: {
+                    Text(mode.rawValue)
+                        .font(.caption2.weight(forensicFilterMode == mode ? .bold : .medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(forensicFilterMode == mode ? Color.indigo.opacity(0.22) : Color.secondary.opacity(0.10))
+                        .foregroundStyle(forensicFilterMode == mode ? Color.indigo : Color.primary)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            TextField("Filter millisecond forensic stream…", text: $forensicSearchText)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+                .frame(minWidth: 180, maxWidth: 260)
+
+            StatusPill(
+                text: "\(displayedCount) / \(totalCount) lines",
+                icon: "line.3.horizontal.decrease.circle",
+                tint: .secondary
+            )
+        }
+    }
+
+    private func deepFaultDiagnosisCard(diag: DFUErrorDiagnosis, job: AppleSiliconJobState) -> some View {
+        let accentColor = faultCategoryTint(diag.category, isLikelyPostFlashSuccess: diag.isLikelyPostFlashSuccess)
+        let hasVDMPermission = controller.auth.hasPermission(.appleSiliconVDM)
+        let vdmDisabled = !(mSeries.readiness?.isNativeVDMReady ?? false) || !hasVDMPermission || mSeries.isRunningVDMAction || mSeries.hasRunningJob
+        let vdmHelp = hasVDMPermission ? "Send USB-PD VDM trigger over direct USB-C cable." : "Requires Apple Silicon 1-Click VDM permission."
+
+        return VStack(alignment: .leading, spacing: 8) {
+            FlowLayout(spacing: 6, lineSpacing: 4) {
+                Image(systemName: diag.isLikelyPostFlashSuccess ? "checkmark.circle.trianglebadge.exclamationmark" : "stethoscope")
+                    .foregroundStyle(accentColor)
+                Text("\(diag.code) — \(diag.title)")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(accentColor)
+                StatusPill(text: diag.category.rawValue, icon: faultCategoryIcon(diag.category), tint: accentColor)
+            }
+
+            Text(diag.cause)
+                .font(.caption)
+
+            ForEach(Array(diag.recommendedSteps.enumerated()), id: \.offset) { idx, step in
+                Text("\(idx + 1). \(step)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !diag.matchedEvidenceLines.isEmpty {
+                DisclosureGroup(
+                    "Matched Forensic Evidence (\(diag.matchedEvidenceLines.count) verbatim millisecond line\(diag.matchedEvidenceLines.count == 1 ? "" : "s"))",
+                    isExpanded: $showDiagnosisEvidence
+                ) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(Array(diag.matchedEvidenceLines.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(ConsoleFormatting.lineColor(for: line, darkTheme: false))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(8)
+                    .background(Color(nsColor: .textBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                    .padding(.top, 4)
+                }
+                .font(.caption.weight(.semibold))
+            }
+
+            FlowLayout(spacing: 8, lineSpacing: 6) {
+                if controller.auth.hasPermission(.permissionsAndUpdates) && diag.isLikelyPostFlashSuccess {
+                    Button {
+                        mSeries.openPrivacyAndSecuritySettings()
+                    } label: {
+                        Label("Allow Accessories → Always", systemImage: "lock.shield")
+                    }
+                    .buttonStyle(BenchPrimaryButtonStyle(tint: .orange, compact: true))
+                }
+
+                Button {
+                    Task { await mSeries.runVDMAction(.enterDFU) }
+                } label: {
+                    Label("Put Mac into DFU (1-Click)", systemImage: "bolt.circle.fill")
+                }
+                .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
+                .disabled(vdmDisabled)
+                .help(vdmHelp)
+
+                Button {
+                    Task { await mSeries.runVDMAction(.rebootTarget) }
+                } label: {
+                    Label("Restart Target Mac", systemImage: "restart.circle")
+                }
+                .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
+                .disabled(vdmDisabled)
+                .help(vdmHelp)
+
+                if let logPath = job.forensicLogPath, !logPath.isEmpty {
+                    Button {
+                        NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
+                    } label: {
+                        Label("Open .forensic.log", systemImage: "doc.text.magnifyingglass")
+                    }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: accentColor, compact: true))
+                }
+            }
+        }
+        .padding(10)
+        .background(accentColor.opacity(0.10))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                .stroke(accentColor.opacity(0.35), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+    }
+
+    private func filteredMSeriesForensicLines(_ lines: [ConsoleLine]) -> [ConsoleLine] {
+        let query = forensicSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard forensicFilterMode != .all || !query.isEmpty else { return lines }
+        return lines.filter { line in
+            let lower = line.text.lowercased()
+            let modeMatches: Bool = {
+                switch forensicFilterMode {
+                case .all:
+                    return true
+                case .errorsAndFaults:
+                    return line.severity == .error
+                        || line.severity == .warning
+                        || lower.contains("error")
+                        || lower.contains("fail")
+                        || lower.contains("fault")
+                        || lower.contains("panic")
+                        || lower.contains("4013")
+                        || lower.contains("4014")
+                        || lower.contains("4042")
+                        || lower.contains("4005")
+                        || lower.contains("4010")
+                        || lower.contains("nand")
+                        || lower.contains("sep")
+                        || lower.contains("conflict")
+                        || lower.contains("timeout")
+                case .amRestore:
+                    return lower.contains("[amrestore]")
+                        || lower.contains("amrestore")
+                        || lower.contains("ramrod")
+                        || lower.contains("restoreos")
+                        || lower.contains("checkpoint")
+                        || lower.contains("tss")
+                        || lower.contains("personaliz")
+                case .usbAndKernel:
+                    return lower.contains("[usb-kernel]")
+                        || lower.contains("[anri]")
+                        || lower.contains("[guard]")
+                        || lower.contains("usbmux")
+                        || lower.contains("iokit")
+                        || lower.contains("usb")
+                        || lower.contains("anri")
+                        || lower.contains("ampdevices")
+                case .cfgutil:
+                    return lower.contains("[cfgutil]") || lower.contains("cfgutil")
+                }
+            }()
+            guard modeMatches else { return false }
+            if !query.isEmpty {
+                return line.text.localizedCaseInsensitiveContains(query)
+            }
+            return true
+        }
+    }
+
+    private func forensicSourceStatusPill(_ status: DFUForensicLogSourceStatus) -> some View {
+        let (icon, tint): (String, Color) = {
+            switch status {
+            case .hostLogUnredacted:
+                return ("checkmark.seal.fill", .green)
+            case .unifiedLogFallback:
+                return ("waveform.path.ecg", .orange)
+            case .cfgutilOnly:
+                return ("terminal", .secondary)
+            }
+        }()
+        return StatusPill(text: status.rawValue, icon: icon, tint: tint)
+    }
+
+    private func faultCategoryTint(_ category: DFUFaultCategory, isLikelyPostFlashSuccess: Bool) -> Color {
+        if isLikelyPostFlashSuccess { return .orange }
+        switch category {
+        case .nandStorage, .sepSecureEnclave:
+            return .red
+        case .modelOrFirmwareMismatch, .hostOSVersionTooOld, .tssOrSigning:
+            return .purple
+        case .powerOrCable, .hostAppConflict, .postFlashTransition:
+            return .orange
+        case .unknown:
+            return .red
+        }
+    }
+
+    private func faultCategoryIcon(_ category: DFUFaultCategory) -> String {
+        switch category {
+        case .nandStorage: return "internaldrive.trianglebadge.exclamationmark"
+        case .sepSecureEnclave: return "lock.trianglebadge.exclamationmark"
+        case .powerOrCable: return "cable.connector.slash"
+        case .modelOrFirmwareMismatch: return "doc.badge.ellipsis"
+        case .hostOSVersionTooOld: return "laptopcomputer.trianglebadge.exclamationmark"
+        case .tssOrSigning: return "network.slash"
+        case .hostAppConflict: return "macwindow.badge.plus"
+        case .postFlashTransition: return "clock.badge.exclamationmark"
+        case .unknown: return "exclamationmark.triangle.fill"
         }
     }
 
     // MARK: - Local IPSW Library & Official Apple IPSW Downloader
 
     private var ipswLibraryAndDownloaderCard: some View {
-        GroupBox {
+        let canManageLibrary = controller.auth.hasPermission(.backupAndImageLibrary)
+        return GroupBox {
             DisclosureGroup(isExpanded: $showIPSWLibrary) {
                 VStack(alignment: .leading, spacing: 12) {
                     Divider().padding(.vertical, 2)
@@ -1779,6 +2799,7 @@ struct AppleSiliconRestoreView: View {
                         Label("Import .ipsw", systemImage: "plus.circle")
                     }
                     .controlSize(.small)
+                    .disabled(!canManageLibrary)
 
                     Button {
                         Task { await mSeries.refreshLocalIPSWs(drivePath: controller.activeDrivePath) }
@@ -1824,14 +2845,20 @@ struct AppleSiliconRestoreView: View {
                             .buttonStyle(.bordered)
                             .disabled(mSeries.selectedIPSWID == ipsw.id)
 
+                            // C-15: Block deleting local IPSW while any DFU job, (!) rescue, or IPSW download is active.
                             Button(role: .destructive) {
-                                pendingDeleteIPSW = ipsw
+                                activeAlert = .deleteIPSW(ipsw)
                             } label: {
                                 Image(systemName: "trash")
                             }
                             .buttonStyle(.borderless)
+                            .disabled(!canManageLibrary || mSeries.hasRunningJob || mSeries.isDownloadingIPSW)
                             .accessibilityLabel("Delete \(ipsw.fileName)")
-                            .help("Delete local IPSW")
+                            .help(
+                                (mSeries.hasRunningJob || mSeries.isDownloadingIPSW)
+                                    ? "Cannot delete local IPSW while a DFU job, Smart (!) Rescue, or IPSW download is running."
+                                    : (canManageLibrary ? "Delete local IPSW" : "Requires Backup & Image Library permission.")
+                            )
                         }
                         .padding(.vertical, 3)
                     }
@@ -1911,7 +2938,7 @@ struct AppleSiliconRestoreView: View {
                             .controlSize(.small)
                             .buttonStyle(.borderedProminent)
                             .tint(.indigo)
-                            .disabled(mSeries.isDownloadingIPSW)
+                            .disabled(!canManageLibrary || mSeries.isDownloadingIPSW)
                         }
                         .padding(.vertical, 2)
                     }
@@ -1931,7 +2958,8 @@ struct AppleSiliconRestoreView: View {
             .padding(4)
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-            handleDroppedIPSWs(providers)
+            guard controller.auth.hasPermission(.backupAndImageLibrary) else { return false }
+            return handleDroppedIPSWs(providers)
         }
     }
 
@@ -1971,6 +2999,7 @@ struct AppleSiliconRestoreView: View {
                         showingSavedLogsSheet = true
                     },
                     onCancel: mSeries.isRunningOOBE ? {
+                        oobeSSHPassword = "" // L-13: Clear plaintext SSH password on cancel
                         mSeries.cancelOOBEOperation()
                     } : nil,
                     onClear: !mSeries.isRunningOOBE ? {
@@ -1982,6 +3011,9 @@ struct AppleSiliconRestoreView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .id("mSeriesOOBEConsoleAnchor")
             }
+        }
+        .onDisappear {
+            oobeSSHPassword = "" // L-13: Clear plaintext SSH password on tab disappear
         }
     }
 
@@ -2009,6 +3041,7 @@ struct AppleSiliconRestoreView: View {
             stages: OperationStageMapper.mSeriesOOBEStages,
             activeStageIndex: stageIdx,
             onCancel: mSeries.isRunningOOBE ? {
+                oobeSSHPassword = "" // L-13: Clear plaintext SSH password on cancel
                 mSeries.cancelOOBEOperation()
             } : nil
         )
@@ -2188,7 +3221,8 @@ struct AppleSiliconRestoreView: View {
                         .disabled(sshDisabled || mSeries.isRunningOOBE)
                     }
 
-                    if controller.auth.hasPermission(.liveConsole) {
+                    // H-29: Interactive SSH Terminal launches Erase Assistant.app, so gate on `.clearDataSysprep`.
+                    if canClearData && controller.auth.hasPermission(.liveConsole) {
                         Button {
                             AppleSiliconOOBEService.openInteractiveSSHTerminal(
                                 host: draft.remoteSSHHost,
@@ -2245,7 +3279,7 @@ struct AppleSiliconRestoreView: View {
                             Spacer()
 
                             Button {
-                                showEraseOOBEPanicsConfirm = true
+                                activeAlert = .eraseOOBEPanics
                             } label: {
                                 Label(
                                     mSeries.isErasingOOBEPanics ? "Erasing Panics…" : "Erase Panic Logs",
@@ -2398,7 +3432,10 @@ struct AppleSiliconRestoreView: View {
             mSeries.startContentCacheAutoPolling()
         }
         .onDisappear {
-            mSeries.stopContentCacheAutoPolling()
+            // H-23: Do not cancel an armed Content Cache Auto-Activate watcher when navigating away.
+            if !mSeries.isAutoActivateOnLinkArmed {
+                mSeries.stopContentCacheAutoPolling(force: false)
+            }
         }
     }
 
@@ -2406,7 +3443,7 @@ struct AppleSiliconRestoreView: View {
         let cache = mSeries.contentCacheStatus
         let preflight = mSeries.contentCachePreflight
         let lifecycle = cache?.lifecycleState ?? .inactive
-        let isAdmin = controller.auth.hasPermission(.hostContentCacheControl)
+        let canControlCache = controller.auth.hasPermission(.hostContentCacheControl)
         let cannotActivate = (cache?.canActivate == false)
         let activeBridges = cache?.activeBridgeInterfaces ?? []
         let idleBridges = cache?.configuredIdleBridgeInterfaces ?? []
@@ -2463,7 +3500,7 @@ struct AppleSiliconRestoreView: View {
                         message: "Cache Storage Path Issue: \(pathErr)",
                         tone: .error,
                         trailing: {
-                            if isAdmin {
+                            if canControlCache {
                                 Button {
                                     Task { await mSeries.resetContentCacheDataPath() }
                                 } label: {
@@ -2541,7 +3578,7 @@ struct AppleSiliconRestoreView: View {
                             }
                         }
 
-                        if isAdmin {
+                        if canControlCache {
                             FlowLayout(spacing: 8, lineSpacing: 6) {
                                 if let activeIface = preflight.activeRFC1918BindCandidate {
                                     Button {
@@ -2667,7 +3704,7 @@ struct AppleSiliconRestoreView: View {
                         if !cache.privateAddresses.isEmpty {
                             pill("Registered IP: \(cache.privateAddresses.joined(separator: ", "))", color: .teal)
                         }
-                        if isAdmin && cache.dataPathIsExternal {
+                        if canControlCache && cache.dataPathIsExternal {
                             Button {
                                 Task { await mSeries.moveContentCacheToInternalSSD() }
                             } label: {
@@ -2679,8 +3716,8 @@ struct AppleSiliconRestoreView: View {
                     }
                 }
 
-                // Action Bar (Admin full controls vs Standard User read-only refresh)
-                if isAdmin {
+                // Action Bar (Permitted full controls vs read-only refresh)
+                if canControlCache {
                     FlowLayout(spacing: 8, lineSpacing: 8) {
                         switch preflight.adaptiveMode {
                         case .needsActiveRFC1918Interface:
@@ -2791,7 +3828,7 @@ struct AppleSiliconRestoreView: View {
                             .disabled(mSeries.isUpdatingContentCache)
 
                             Button(role: .destructive) {
-                                showingFlushSharedCacheConfirm = true
+                                activeAlert = .flushSharedCache
                             } label: {
                                 Label("Flush Shared Cache", systemImage: "trash")
                             }
@@ -2847,7 +3884,7 @@ struct AppleSiliconRestoreView: View {
                 Label("Host OS Cache Accelerator (Apple Built-In AssetCacheManagerUtil)", systemImage: "bolt.shield.fill")
                     .font(.headline)
                 pill("ZERO USB • ZERO .APP", color: .green)
-                if !isAdmin {
+                if !canControlCache {
                     pill("READ-ONLY", color: .teal)
                 }
             }

@@ -24,10 +24,13 @@ struct DashboardView: View {
     private var activeSheetBinding: Binding<DashboardActiveSheet?> {
         Binding(
             get: {
+                guard controller.auth.canDeployAndSync else { return nil }
                 if controller.showExternalPickerSheet { return .externalPicker }
                 if controller.showDeploySyncSheet { return .deploySync }
                 if controller.showMasterDriveBuilderSheet { return .masterDriveBuilder }
-                if controller.showBatchInstallersSheet { return .batchInstallers }
+                if controller.showBatchInstallersSheet && controller.auth.canManageBackupAndLibrary {
+                    return .batchInstallers
+                }
                 return nil
             },
             set: { newValue in
@@ -81,10 +84,25 @@ struct DashboardView: View {
                     Label("Scan Serial (⌘B)", systemImage: "barcode.viewfinder")
                 }
                 .buttonStyle(.bordered)
-                .help("Scan Mac serial barcode (⌘B)")
+                .disabled(!controller.hasBarcodeCapableSection)
+                .help(controller.hasBarcodeCapableSection
+                      ? "Scan Mac serial barcode (⌘B)"
+                      : "Barcode scanner requires access to at least one restore or audit section.")
                 .accessibilityLabel("Scan Mac serial barcode")
 
-                if controller.auth.canUseInternetRecoveryRescue {
+                if controller.auth.canErasePanicLogs {
+                    Button {
+                        controller.openPanicLogEraser()
+                    } label: {
+                        Label("Panic Log Eraser", systemImage: "waveform.path.ecg")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.orange)
+                    .help("Open non-disruptive Kernel Panic Log Eraser popup (⇧⌘P)")
+                    .accessibilityLabel("Open Panic Log Eraser")
+                }
+
+                if controller.auth.hasPermission(.internetRecoveryRescue) && controller.auth.hasPermission(.runRestore) {
                     Button {
                         controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
                     } label: {
@@ -117,17 +135,36 @@ struct DashboardView: View {
             }
         }
         .sheet(item: activeSheetBinding) { sheet in
-            if controller.auth.canDeployAndSync {
-                switch sheet {
-                case .externalPicker:
-                    ExternalDestinationPickerSheet(controller: controller)
-                case .deploySync:
-                    DeployAndTwoWaySyncSheet(controller: controller)
-                case .masterDriveBuilder:
-                    MasterDriveBuilderSheet(controller: controller)
-                case .batchInstallers:
-                    BatchExistingPartitionInstallersSheet(controller: controller)
+            switch sheet {
+            case .externalPicker where controller.auth.canDeployAndSync:
+                ExternalDestinationPickerSheet(controller: controller)
+            case .deploySync where controller.auth.canDeployAndSync:
+                DeployAndTwoWaySyncSheet(controller: controller)
+            case .masterDriveBuilder where controller.auth.canDeployAndSync:
+                MasterDriveBuilderSheet(controller: controller)
+            case .batchInstallers where controller.auth.canDeployAndSync && controller.auth.canManageBackupAndLibrary:
+                BatchExistingPartitionInstallersSheet(controller: controller)
+            default:
+                VStack(spacing: 12) {
+                    Image(systemName: "lock.shield")
+                        .font(.title2)
+                        .foregroundStyle(.orange)
+                    Text("Permission Required")
+                        .font(.headline)
+                    Text("Your current account no longer has access to this drive tool.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("Close") {
+                        controller.showExternalPickerSheet = false
+                        controller.showDeploySyncSheet = false
+                        controller.showMasterDriveBuilderSheet = false
+                        controller.showBatchInstallersSheet = false
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.cancelAction)
                 }
+                .padding(24)
+                .frame(minWidth: 320)
             }
         }
         .onChange(of: preflightIssueCount) { _, issues in
@@ -148,7 +185,9 @@ struct DashboardView: View {
         var items: [OperationHeroItem] = []
 
         // 1. Active Internet Recovery Rescue
-        if controller.internetRecoveryRescue.isActive && controller.auth.canUseInternetRecoveryRescue {
+        if controller.internetRecoveryRescue.isActive
+            && controller.auth.hasPermission(.internetRecoveryRescue)
+            && controller.auth.hasPermission(.runRestore) {
             let rescue = controller.internetRecoveryRescue
             let rescueStages: [OperationStagePillDescriptor] = [
                 .init(id: 0, title: "1. DFU & ECID"),

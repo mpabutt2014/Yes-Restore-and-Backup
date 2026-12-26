@@ -10,6 +10,17 @@ import Foundation
 import Observation
 import os
 
+extension DFUHostConflictStatus {
+    nonisolated static let clean = DFUHostConflictStatus(
+        configuratorGUIRunning: false,
+        finderDevicesUIRunning: false,
+        ampDevicesAgentRunning: false,
+        ampDiscoveryAgentRunning: false,
+        finderActiveRestoreLogPath: nil,
+        isFinderDiscoverySuspended: false
+    )
+}
+
 @Observable
 @MainActor
 final class AppleSiliconController {
@@ -113,6 +124,27 @@ final class AppleSiliconController {
     var selectedJobID: UUID?
     var statusMessage: String?
 
+    // Host Conflict Guard & Millisecond Forensic Capture State (Capability A)
+    var blockAppleConfiguratorGUI: Bool = true
+    var guardFinderDFUTakeover: Bool = true
+    var hostConflictStatus: DFUHostConflictStatus = .clean
+    var isPassiveForensicCaptureActive: Bool = false
+    var passiveForensicLogPath: String? = nil
+    var passiveForensicLines: [ConsoleLine] = []
+    @ObservationIgnored private var passiveForensicLogger: DFUForensicSessionLogger?
+    @ObservationIgnored private var passiveUnifiedMonitor: DeviceServiceLiveMonitor?
+
+    // Smart (!) Exclamation-Mark Recovery Engine State (Capability B)
+    var exclamationRescueStage: ExclamationRescueStage = .idle
+    var exclamationRescueStrategy: ExclamationRescueStrategy = .cleanRestore
+    var exclamationRescueDevice: AppleSiliconDevice? = nil
+    var exclamationRescueMatchedIPSW: IPSWImageInfo? = nil
+    var exclamationRescueRecommendedRemoteIPSW: OfficialIPSWFeedEntry? = nil
+    var exclamationRescueHostOSWarning: String? = nil
+    var exclamationRescueMessage: String = ""
+    var isRunningExclamationRescue: Bool = false
+    @ObservationIgnored private var exclamationRescueTask: Task<Void, Never>?
+
     @ObservationIgnored private var nextLineID: Int = 1
     @ObservationIgnored private let service = AppleSiliconService()
     @ObservationIgnored private let firmwareEngine = DFUFirmwareEngineService()
@@ -129,11 +161,11 @@ final class AppleSiliconController {
     }
 
     var hasRunningJob: Bool {
-        !runningJobs.isEmpty || isDownloadingIPSW
+        !runningJobs.isEmpty || isDownloadingIPSW || isRunningExclamationRescue
     }
 
     var runningDeviceECIDs: Set<String> {
-        Set(runningJobs.map(\.ecid))
+        Set(runningJobs.map { ECIDNormalizer.canonicalKey($0.ecid) })
     }
 
     var selectedJob: AppleSiliconJobState? {
@@ -161,17 +193,21 @@ final class AppleSiliconController {
         async let ipswTask = service.scanLocalIPSWLibrary(drivePath: drivePath)
         async let portsTask = service.listHostUSBPorts()
         async let cacheTask = service.fetchContentCacheStatus()
+        async let conflictTask = Task.detached(priority: .utility) {
+            DFUHostConflictGuard.shared.inspectHostConflicts()
+        }.value
 
         isScanningDevices = true
         isScanningIPSWs = true
 
-        let (newReadiness, scanResult, ipsws, portInv, cacheStatus) = await (
-            readinessTask, devicesTask, ipswTask, portsTask, cacheTask
+        let (newReadiness, scanResult, ipsws, portInv, cacheStatus, conflict) = await (
+            readinessTask, devicesTask, ipswTask, portsTask, cacheTask, conflictTask
         )
         self.readiness = newReadiness
         self.devices = scanResult.devices
         self.ignoredNonMSeriesCount = scanResult.ignoredNonMSeriesCount
         self.lastScanError = scanResult.errorMessage
+        self.hostConflictStatus = conflict
         self.localIPSWs = ipsws
         if let best = DFUFirmwareEngineService.selectBestLocalIPSW(from: ipsws) {
             self.autoSelectedIPSWID = best.id
@@ -194,12 +230,16 @@ final class AppleSiliconController {
         async let r = service.checkReadiness()
         async let d = service.scanConnectedMSeriesDevices(catalog: models)
         async let p = service.listHostUSBPorts()
-        let (newReadiness, scanResult, portInv) = await (r, d, p)
+        async let c = Task.detached(priority: .utility) {
+            DFUHostConflictGuard.shared.inspectHostConflicts()
+        }.value
+        let (newReadiness, scanResult, portInv, conflict) = await (r, d, p, c)
         self.readiness = newReadiness
         self.devices = scanResult.devices
         self.ignoredNonMSeriesCount = scanResult.ignoredNonMSeriesCount
         self.lastScanError = scanResult.errorMessage
         self.hostPortInventory = portInv
+        self.hostConflictStatus = conflict
         syncSelectedVDMPort(from: portInv)
         self.isScanningDevices = false
     }
@@ -242,7 +282,7 @@ final class AppleSiliconController {
         let baselineDFUECIDs = Set(
             devices
                 .filter { $0.bootState == .dfu }
-                .map { IntelT2DFUService.normalizeECID($0.ecid) }
+                .map { ECIDNormalizer.canonicalKey($0.ecid) }
         )
         let baselineUSBDFUCount = readiness?.nativeUSBDFUCount ?? 0
         isRunningVDMAction = true
@@ -289,7 +329,7 @@ final class AppleSiliconController {
                 if Task.isCancelled { break }
                 await self.refreshDevicesAndReadiness()
                 let currentDFU = self.devices.filter { $0.bootState == .dfu }
-                let hasNewECID = currentDFU.contains { !baselineDFUECIDs.contains(IntelT2DFUService.normalizeECID($0.ecid)) }
+                let hasNewECID = currentDFU.contains { !baselineDFUECIDs.contains(ECIDNormalizer.canonicalKey($0.ecid)) }
                 let usbCountIncreased = (self.readiness?.nativeUSBDFUCount ?? 0) > baselineUSBDFUCount
                 if hasNewECID || usbCountIncreased || (baselineDFUECIDs.isEmpty && baselineUSBDFUCount == 0 && self.hasAnyDeviceInTrueDFU) {
                     self.isPollingPostVDM = false
@@ -359,7 +399,7 @@ final class AppleSiliconController {
         if let provider = permissionProvider {
             return provider(permission)
         }
-        return isAdminProvider?() ?? true
+        return isAdminProvider?() ?? false
     }
 
     @discardableResult
@@ -527,15 +567,24 @@ final class AppleSiliconController {
         }
     }
 
-    func stopContentCacheAutoPolling() {
+    func stopContentCacheAutoPolling(force: Bool = false) {
+        if !force && isAutoActivateOnLinkArmed {
+            // H-23: Keep the armed Auto-Activate watcher alive across tab switches; only pause live rate readout.
+            contentCacheServedRateMBps = 0
+            return
+        }
         cachePollingTask?.cancel()
         cachePollingTask = nil
+        if force {
+            isAutoActivateOnLinkArmed = false
+        }
         contentCacheServedRateMBps = 0
     }
 
     func armAutoActivateOnRFC1918Link() async {
         guard requirePermission(.hostContentCacheControl, action: "arm Auto-Activate on USB-C / RFC 1918 link", logToCacheConsole: true) else { return }
         guard !isUpdatingContentCache else { return }
+        isUpdatingContentCache = true
         let freshPreflight = await Task.detached(priority: .utility) {
             AppleSiliconService.inspectContentCacheNetworkPreflight()
         }.value
@@ -543,16 +592,19 @@ final class AppleSiliconController {
         switch freshPreflight.adaptiveMode {
         case .autoBindActiveRFC1918, .autoDefaultHost:
             isAutoActivateOnLinkArmed = false
-            await configureBenchContentCache()
+            await executeConfigureBenchContentCacheLocked(preflight: freshPreflight)
+            isUpdatingContentCache = false
         case .needsActiveRFC1918Interface(let badIface, let badIP):
             isAutoActivateOnLinkArmed = true
+            isUpdatingContentCache = false
             cacheDidFail = false
             cacheCurrentStep = "Waiting for USB-C / Thunderbolt Mac or RFC 1918 network..."
             cacheLastResult = "Auto-Activate armed — plug in a target Mac via USB-C/Thunderbolt (activates bridge0/bridge100) or switch from \(badIface) (\(badIP)) to a 192.168.x / 10.x network."
             statusMessage = cacheLastResult ?? ""
             appendCacheLine("[AUTO-ACTIVATE ARMED] Watching every 4s for an active RFC 1918 link (USB-C/Thunderbolt target Mac on bridge0/bridge100, or 192.168.x / 10.x Wi-Fi/Ethernet)...")
             // Restart polling so the 4s cadence takes effect immediately
-            stopContentCacheAutoPolling()
+            cachePollingTask?.cancel()
+            cachePollingTask = nil
             startContentCacheAutoPolling()
         }
     }
@@ -578,10 +630,16 @@ final class AppleSiliconController {
         guard requirePermission(.hostContentCacheControl, action: "configure and activate the USB-C / Bench Content Cache preset", logToCacheConsole: true) else { return }
         guard !isUpdatingContentCache else { return }
         isUpdatingContentCache = true
-        cacheDidFail = false
-        contentCachePreflight = await Task.detached(priority: .utility) {
+        defer { isUpdatingContentCache = false }
+        let preflight = await Task.detached(priority: .utility) {
             AppleSiliconService.inspectContentCacheNetworkPreflight()
         }.value
+        await executeConfigureBenchContentCacheLocked(preflight: preflight)
+    }
+
+    private func executeConfigureBenchContentCacheLocked(preflight: ContentCacheNetworkPreflight) async {
+        cacheDidFail = false
+        contentCachePreflight = preflight
         switch contentCachePreflight.adaptiveMode {
         case .autoDefaultHost:
             cacheCurrentStep = "Applying Auto Host LAN Content Cache preset & activating..."
@@ -599,7 +657,6 @@ final class AppleSiliconController {
         statusMessage = res.message
         try? await Task.sleep(for: .milliseconds(800))
         await refreshContentCacheStatus()
-        isUpdatingContentCache = false
     }
 
     func bindContentCacheToInterface(_ iface: HostIPv4InterfaceInfo) async {
@@ -646,6 +703,9 @@ final class AppleSiliconController {
     func toggleContentCache() async {
         guard requirePermission(.hostContentCacheControl, action: "start or stop Host Content Caching", logToCacheConsole: true) else { return }
         guard !isUpdatingContentCache else { return }
+        isUpdatingContentCache = true
+        defer { isUpdatingContentCache = false }
+
         let currentlyActivated = contentCacheStatus?.activated ?? false
         if !currentlyActivated {
             let freshPreflight = await Task.detached(priority: .utility) {
@@ -657,7 +717,7 @@ final class AppleSiliconController {
                     .map { "\($0.interfaceName)=\($0.ipAddress)" }
                     .joined(separator: ", ")
                 appendCacheLine("[PREFLIGHT AUTO-PRESET] Host has non-RFC 1918 IP (\(badIPs)). Automatically applying Adaptive Bench Preset (\(freshPreflight.adaptiveMode.badgeTitle)) instead of plain activate to prevent Apple CDN HTTP 403 / 60s timeout.")
-                await configureBenchContentCache()
+                await executeConfigureBenchContentCacheLocked(preflight: freshPreflight)
                 return
             }
             if let warn = freshPreflight.summaryWarning {
@@ -665,7 +725,6 @@ final class AppleSiliconController {
             }
         }
 
-        isUpdatingContentCache = true
         cacheDidFail = false
         cacheCurrentStep = currentlyActivated ? "Stopping Apple Content Caching..." : "Activating Apple Content Caching..."
         appendCacheLine("=== \(cacheCurrentStep) ===")
@@ -678,7 +737,6 @@ final class AppleSiliconController {
         statusMessage = res.message
         try? await Task.sleep(for: .milliseconds(800))
         await refreshContentCacheStatus()
-        isUpdatingContentCache = false
     }
 
     func fixThunderboltBridgeCaching() async {
@@ -774,6 +832,7 @@ final class AppleSiliconController {
     }
 
     func checkContentCacheReachability() async {
+        guard requirePermission(.hostContentCacheControl, action: "test Host Content Cache reachability", logToCacheConsole: true) else { return }
         guard !isTestingCacheReachability else { return }
         isTestingCacheReachability = true
         defer { isTestingCacheReachability = false }
@@ -916,6 +975,8 @@ final class AppleSiliconController {
     }
 
     func cancelOOBEOperation() {
+        // C-12: Immediately terminate live ssh/expect subprocesses BEFORE clearing controller flags.
+        oobeService.cancelActiveOperations()
         activeOOBETask?.cancel()
         activeOOBETask = nil
         guard isRunningOOBE || isErasingOOBEPanics else { return }
@@ -1226,7 +1287,15 @@ final class AppleSiliconController {
             self.oobeLastResult = res.summary
             self.statusMessage = res.summary
 
-            if succeeded, !dryRun, let snap = self.latestOOBEInspection {
+            let matchingSnapshot: OOBEInspectionSnapshot? = {
+                guard let snap = self.latestOOBEInspection,
+                      snap.hostAddress.caseInsensitiveCompare(trimmedHost) == .orderedSame else {
+                    return nil
+                }
+                return snap
+            }()
+
+            if succeeded, !dryRun, let snap = matchingSnapshot {
                 self.latestOOBEInspection = OOBEInspectionSnapshot(
                     hostAddress: snap.hostAddress,
                     modelName: snap.modelName,
@@ -1256,9 +1325,18 @@ final class AppleSiliconController {
                 let df = ISO8601DateFormatter()
                 df.formatOptions = [.withInternetDateTime]
                 let ts = df.string(from: Date())
-                let serial = self.latestOOBEInspection?.serialNumber ?? trimmedHost
-                let modelName = self.latestOOBEInspection?.modelName ?? "Apple Silicon (OOBE SSH)"
-                let osLabel = self.latestOOBEInspection?.macOSVersion ?? "macOS"
+                // M-20: Never contaminate CSV with another host's inspection or literal "Not reported via SSH".
+                let validSerial: String? = {
+                    guard let raw = matchingSnapshot?.serialNumber.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !raw.isEmpty,
+                          raw.caseInsensitiveCompare("Not reported via SSH") != .orderedSame else {
+                        return nil
+                    }
+                    return raw
+                }()
+                let serial = validSerial ?? ""
+                let modelName = matchingSnapshot?.modelName ?? "Apple Silicon (OOBE SSH)"
+                let osLabel = matchingSnapshot?.macOSVersion ?? "macOS"
                 let notes = "Host=\(trimmedHost); Erased=\(res.erasedCount); Remaining=\(res.remainingCount); UnifiedLogs=\(clearUnifiedLogs ? "Yes" : "No")"
                 let csvFields = [
                     ts,
@@ -1501,6 +1579,11 @@ final class AppleSiliconController {
 
     func deleteIPSW(_ ipsw: IPSWImageInfo, drivePath: String) async {
         guard requirePermission(.backupAndImageLibrary, action: "delete cached IPSW images") else { return }
+        // C-15: Never allow deleting an IPSW while any DFU restore/revive, (!) rescue, or IPSW download is active.
+        if !runningJobs.isEmpty || isDownloadingIPSW || isRunningExclamationRescue {
+            statusMessage = "Cannot delete \(ipsw.fileName) while a DFU job, Smart (!) Rescue, or IPSW download is running."
+            return
+        }
         do {
             try await service.deleteLocalIPSW(ipsw, drivePath: drivePath)
             statusMessage = "Deleted \(ipsw.fileName)."
@@ -1511,8 +1594,10 @@ final class AppleSiliconController {
     }
 
     func quitAppleConfiguratorGUIAndRefresh() async {
+        guard requirePermission(.runRestore, action: "quit Apple Configurator GUI") else { return }
         _ = AppleSiliconService.quitAppleConfiguratorGUI()
         try? await Task.sleep(for: .milliseconds(500))
+        _ = await refreshHostConflictStatusAsync()
         await refreshDevicesAndReadiness()
     }
 
@@ -1524,6 +1609,318 @@ final class AppleSiliconController {
 
     func openFinderForDFU() {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: "/")])
+    }
+
+    // MARK: - Host Conflict Guard & Passive Forensic Capture (Capability A)
+
+    func refreshHostConflictStatus() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.refreshHostConflictStatusAsync()
+        }
+    }
+
+    @discardableResult
+    func refreshHostConflictStatusAsync() async -> DFUHostConflictStatus {
+        let status = await Task.detached(priority: .utility) {
+            DFUHostConflictGuard.shared.inspectHostConflicts()
+        }.value
+        self.hostConflictStatus = status
+        return status
+    }
+
+    func releaseFinderAndConfiguratorGuards() {
+        Task { @MainActor [weak self] in
+            await Task.detached(priority: .utility) {
+                DFUHostConflictGuard.shared.releaseAllGuards(log: nil)
+            }.value
+            _ = await self?.refreshHostConflictStatusAsync()
+        }
+    }
+
+    func startPassiveForensicCapture(drivePath: String) {
+        guard requirePermission(.runRestore, action: "start passive DFU forensic capture") else { return }
+        guard !isPassiveForensicCaptureActive else { return }
+        stopPassiveForensicCapture()
+        passiveForensicLines.removeAll()
+
+        let logger = DFUForensicSessionLogger(
+            ecid: "PASSIVE_HOST",
+            drivePath: drivePath,
+            sessionLabel: "passive-finder-capture",
+            onBatchEmit: { [weak self] batch in
+                Task { @MainActor [weak self] in
+                    self?.appendPassiveForensicBatch(batch)
+                }
+            }
+        )
+        let monitor = DeviceServiceLiveMonitor(
+            targetECID: nil,
+            startedAt: Date(),
+            onLogLine: { _ in },
+            onInterfaceSample: { iface, txBytes, _ in
+                logger.append("anri_sample iface=\(iface) tx_bytes=\(txBytes)", tag: .anri)
+            },
+            onRawUnifiedLine: { rawLine in
+                logger.append(rawLine, tag: .unified)
+            }
+        )
+        passiveForensicLogger = logger
+        passiveUnifiedMonitor = monitor
+        passiveForensicLogPath = logger.logFilePath
+        isPassiveForensicCaptureActive = true
+        monitor.start()
+        statusMessage = "Passive Forensic Capture active — recording Finder/Configurator/USB logs to \(logger.logFilePath)."
+    }
+
+    func stopPassiveForensicCapture() {
+        passiveUnifiedMonitor?.stop()
+        passiveUnifiedMonitor = nil
+        passiveForensicLogger?.flush()
+        passiveForensicLogger?.close()
+        passiveForensicLogger = nil
+        isPassiveForensicCaptureActive = false
+    }
+
+    // MARK: - Smart (!) Exclamation-Mark Recovery Engine (Capability B)
+
+    func analyzeExclamationRecoveryDevice(_ device: AppleSiliconDevice, drivePath: String) async {
+        exclamationRescueDevice = device
+        let matchedLocal = DFUFirmwareEngineService.selectBestLocalIPSW(from: localIPSWs, forDevice: device)
+        exclamationRescueMatchedIPSW = matchedLocal
+
+        let preferredModelID: String? = {
+            if !device.deviceType.isEmpty { return device.deviceType }
+            return device.matchedModel?.modelIdentifier
+        }()
+
+        let catalog = await firmwareEngine.fetchOfficialCatalogWithFallback(
+            for: .appleSiliconMacOS,
+            preferredModelID: preferredModelID
+        )
+        if !catalog.entries.isEmpty {
+            officialFeedEntries = catalog.entries
+        }
+        let remotePool = catalog.entries.isEmpty ? officialFeedEntries : catalog.entries
+        let matchedRemote = DFUFirmwareEngineService.selectBestRemoteIPSW(from: remotePool, forDevice: device)
+        exclamationRescueRecommendedRemoteIPSW = matchedRemote
+
+        let checkVersion = matchedLocal?.productVersion ?? matchedRemote?.productVersion
+        let hostCheck = DFUFirmwareEngineService.isHostOSCompatible(withIPSWProductVersion: checkVersion)
+        exclamationRescueHostOSWarning = hostCheck.compatible ? nil : hostCheck.message
+
+        if let matchedLocal {
+            exclamationRescueMessage = "Matched local IPSW ready: \(matchedLocal.displayLabel) for \(device.displayName)."
+        } else if let matchedRemote {
+            exclamationRescueMessage = "No compatible local IPSW for \(device.displayName) — ready to auto-download \(matchedRemote.displayLabel)."
+        } else {
+            exclamationRescueMessage = "Ready to rescue \(device.displayName) using Apple's latest signed macOS IPSW."
+        }
+    }
+
+    func startExclamationMarkRescue(
+        device: AppleSiliconDevice,
+        strategy: ExclamationRescueStrategy,
+        drivePath: String,
+        dryRun: Bool,
+        onAuditUpdated: @escaping @MainActor () async -> Void
+    ) async {
+        guard requirePermission(.runRestore, action: "run Smart (!) Exclamation-Mark Recovery") else { return }
+        guard !isRunningExclamationRescue else { return }
+        exclamationRescueTask?.cancel()
+
+        isRunningExclamationRescue = true
+        exclamationRescueDevice = device
+        exclamationRescueStrategy = strategy
+        exclamationRescueStage = .probingHardware
+        exclamationRescueMessage = "Probing USB hardware identity (CPID/BDID/ECID) for \(device.displayName)..."
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isRunningExclamationRescue = false
+                self.exclamationRescueTask = nil
+            }
+
+            // Stage 1: Probe hardware & analyze IPSW match
+            await self.refreshDevicesAndReadiness()
+            if Task.isCancelled { return }
+            var activeDevice = self.devices.first(where: { ECIDNormalizer.matches($0.ecid, device.ecid) }) ?? device
+            self.exclamationRescueDevice = activeDevice
+            await self.analyzeExclamationRecoveryDevice(activeDevice, drivePath: drivePath)
+            if Task.isCancelled { return }
+
+            // Stage 2: Force True DFU if target is stuck in (!) iBoot Recovery
+            if activeDevice.bootState != .dfu {
+                self.exclamationRescueStage = .forcingTrueDFU
+                let canVDM = (self.readiness?.isNativeVDMReady == true) && !self.usbCPorts.isEmpty
+                if canVDM && !dryRun {
+                    self.exclamationRescueMessage = "Target Mac is in (!) iBoot Recovery — sending Apple USB-PD VDM Force-DFU on Port RID \(self.selectedVDMPortRID)..."
+                    let vdmRes = await self.service.runVDMAction(.enterDFU, rid: self.selectedVDMPortRID)
+                    self.vdmStatusIsError = !vdmRes.success
+                    self.vdmStatusBanner = vdmRes.output
+                } else {
+                    self.exclamationRescueMessage = dryRun
+                        ? "[Dry-Run] Simulating True DFU transition from (!) Recovery..."
+                        : "Target Mac is in (!) Recovery — waiting up to 24s for True DFU enumeration (use 10s keyboard combo if needed)..."
+                }
+
+                if !dryRun {
+                    for tick in 1...16 {
+                        if Task.isCancelled { return }
+                        try? await Task.sleep(for: .milliseconds(1500))
+                        if Task.isCancelled { return }
+                        await self.refreshDevicesAndReadiness()
+                        if let updated = self.devices.first(where: { ECIDNormalizer.matches($0.ecid, activeDevice.ecid) }) {
+                            activeDevice = updated
+                            self.exclamationRescueDevice = updated
+                            if updated.bootState == .dfu {
+                                break
+                            }
+                        } else if let anyDFU = self.devices.first(where: { $0.bootState == .dfu && !self.runningDeviceECIDs.contains(ECIDNormalizer.canonicalKey($0.ecid)) }) {
+                            activeDevice = anyDFU
+                            self.exclamationRescueDevice = anyDFU
+                            break
+                        }
+                        self.exclamationRescueMessage = "Waiting for True DFU enumeration (\(tick * 15 / 10)s / 24s)..."
+                    }
+                }
+            }
+            if Task.isCancelled { return }
+
+            // Stage 3: Resolve or auto-download hardware-matched IPSW
+            self.exclamationRescueStage = .resolvingMatchedIPSW
+            var chosenIPSW = DFUFirmwareEngineService.selectBestLocalIPSW(from: self.localIPSWs, forDevice: activeDevice)
+            if chosenIPSW == nil && !dryRun {
+                if self.exclamationRescueRecommendedRemoteIPSW == nil {
+                    await self.analyzeExclamationRecoveryDevice(activeDevice, drivePath: drivePath)
+                    if Task.isCancelled { return }
+                }
+                if let remote = self.exclamationRescueRecommendedRemoteIPSW {
+                    self.exclamationRescueMessage = "Auto-downloading matched IPSW \(remote.displayLabel)..."
+                    await self.downloadOfficialIPSW(entry: remote, toDrive: drivePath)
+                    if Task.isCancelled { return }
+                    chosenIPSW = DFUFirmwareEngineService.selectBestLocalIPSW(from: self.localIPSWs, forDevice: activeDevice)
+                }
+            }
+            self.exclamationRescueMatchedIPSW = chosenIPSW
+            let hostCheck = DFUFirmwareEngineService.isHostOSCompatible(
+                withIPSWProductVersion: chosenIPSW?.productVersion ?? self.exclamationRescueRecommendedRemoteIPSW?.productVersion
+            )
+            self.exclamationRescueHostOSWarning = hostCheck.compatible ? nil : hostCheck.message
+
+            if !dryRun, chosenIPSW == nil, !self.localIPSWs.isEmpty, self.exclamationRescueRecommendedRemoteIPSW != nil, self.ipswDownloadDidFail {
+                self.exclamationRescueStage = .failed
+                self.exclamationRescueMessage = self.ipswDownloadResult ?? "Failed to download a compatible macOS IPSW for \(activeDevice.displayName)."
+                return
+            }
+
+            // Helper to run one DFU operation and retrieve its completed job record
+            let runSingleOp: @MainActor (AppleSiliconOperationKind) async -> AppleSiliconJobState? = { op in
+                let priorIDs = Set(self.jobs.map(\.id))
+                await self.runDFUBatch(
+                    devices: [activeDevice],
+                    operation: op,
+                    ipsw: chosenIPSW,
+                    drivePath: drivePath,
+                    dryRun: dryRun,
+                    onAuditUpdated: onAuditUpdated
+                )
+                return self.jobs.first(where: {
+                    !priorIDs.contains($0.id) && ECIDNormalizer.matches($0.ecid, activeDevice.ecid)
+                })
+            }
+
+            // Stage 4: Execute chosen strategy (Clean Restore, or Revive -> Auto-Escalate to Clean Restore)
+            var finalJob: AppleSiliconJobState?
+            switch strategy {
+            case .reviveFirstThenEscalate:
+                self.exclamationRescueStage = .runningRevive
+                self.exclamationRescueMessage = "Step 1/2: Running DFU Revive on \(activeDevice.displayName)..."
+                let reviveJob = await runSingleOp(.dfuRevive)
+                if Task.isCancelled { return }
+                finalJob = reviveJob
+                let reviveSucceeded = (reviveJob?.didFail == false) || (reviveJob?.diagnosis?.isLikelyPostFlashSuccess == true)
+                if !reviveSucceeded {
+                    self.exclamationRescueStage = .runningCleanRestore
+                    self.exclamationRescueMessage = "DFU Revive did not clear (!) — auto-escalating to Clean DFU Restore..."
+                    try? await Task.sleep(for: .seconds(2))
+                    if Task.isCancelled { return }
+                    await self.refreshDevicesAndReadiness()
+                    if let refreshed = self.devices.first(where: { ECIDNormalizer.matches($0.ecid, activeDevice.ecid) }) {
+                        activeDevice = refreshed
+                        self.exclamationRescueDevice = refreshed
+                    }
+                    finalJob = await runSingleOp(.dfuRestore)
+                    if Task.isCancelled { return }
+                }
+            case .cleanRestore:
+                self.exclamationRescueStage = .runningCleanRestore
+                self.exclamationRescueMessage = "Running Clean DFU Restore on \(activeDevice.displayName)..."
+                finalJob = await runSingleOp(.dfuRestore)
+                if Task.isCancelled { return }
+            }
+
+            guard let job = finalJob else {
+                self.exclamationRescueStage = .failed
+                self.exclamationRescueMessage = self.statusMessage ?? "DFU rescue job did not start — check host conflicts and USB-C cable."
+                return
+            }
+
+            if job.didFail && job.diagnosis?.isLikelyPostFlashSuccess != true {
+                if let cat = job.diagnosis?.category, cat == .nandStorage || cat == .sepSecureEnclave {
+                    self.exclamationRescueStage = .hardwareFaultSuspected
+                } else {
+                    self.exclamationRescueStage = .failed
+                }
+                self.exclamationRescueMessage = job.diagnosis.map { "\($0.code): \($0.title) — \($0.cause)" }
+                    ?? job.lastResultMessage
+                    ?? "Smart (!) Rescue failed."
+                return
+            }
+
+            // Stage 5: Post-Flash Verification (12s settle + USB rescan)
+            if dryRun {
+                self.exclamationRescueStage = .recovered
+                self.exclamationRescueMessage = "[Dry-Run] Smart (!) Rescue completed all stages for \(activeDevice.displayName)."
+                return
+            }
+
+            self.exclamationRescueStage = .verifyingPostFlash
+            self.exclamationRescueMessage = "Flash complete — verifying \(activeDevice.displayName) exits (!) Recovery (12s)..."
+            for _ in 1...12 {
+                if Task.isCancelled { return }
+                try? await Task.sleep(for: .seconds(1))
+            }
+            if Task.isCancelled { return }
+            await self.refreshDevicesAndReadiness()
+
+            if let postDev = self.devices.first(where: { ECIDNormalizer.matches($0.ecid, activeDevice.ecid) }),
+               postDev.bootState == .recovery {
+                self.exclamationRescueStage = .hardwareFaultSuspected
+                self.exclamationRescueMessage = "\(activeDevice.displayName) returned to (!) iBoot Recovery after DFU Restore — inspect the forensic log for NAND / SEP / logic-board fault."
+            } else {
+                self.exclamationRescueStage = .recovered
+                self.exclamationRescueMessage = "RECOVERED — \(activeDevice.displayName) exited (!) Recovery and is booting into macOS Setup Assistant."
+            }
+        }
+
+        exclamationRescueTask = task
+        await task.value
+    }
+
+    func cancelExclamationMarkRescue() {
+        exclamationRescueTask?.cancel()
+        exclamationRescueTask = nil
+        cancelIPSWDownload()
+        if let dev = exclamationRescueDevice {
+            for job in runningJobs where ECIDNormalizer.matches(job.ecid, dev.ecid) {
+                _ = service.processRegistry.cancel(id: job.id)
+            }
+        }
+        isRunningExclamationRescue = false
+        exclamationRescueStage = .idle
+        exclamationRescueMessage = "Smart (!) Rescue cancelled."
     }
 
     // MARK: - Parallel ECID-Targeted DFU Restore / Revive
@@ -1541,15 +1938,53 @@ final class AppleSiliconController {
         onAuditUpdated: @escaping @MainActor () async -> Void
     ) async {
         guard requirePermission(.runRestore, action: "run Apple Silicon DFU \(operation.displayTitle)") else { return }
-        let eligible = targetDevices.filter { !runningDeviceECIDs.contains($0.ecid) }
+        let eligible = targetDevices.filter { !runningDeviceECIDs.contains(ECIDNormalizer.canonicalKey($0.ecid)) }
         guard !eligible.isEmpty else {
             statusMessage = "Select at least one connected Apple Silicon Mac in DFU/Recovery mode first."
             return
         }
 
-        if !dryRun && AppleSiliconService.isAppleConfiguratorGUIRunning() {
-            statusMessage = "Quit Apple Configurator GUI first so it does not conflict with cfgutil over USB DFU."
-            return
+        // Hard IPSW compatibility preflight (prevents burning 10 minutes on an incompatible IPSW)
+        if let ipsw {
+            for device in eligible {
+                let modelID = device.deviceType.isEmpty ? device.matchedModel?.modelIdentifier : device.deviceType
+                let cpid = device.usbCPID.isEmpty ? nil : device.usbCPID
+                let bdid = device.usbBDID.isEmpty ? nil : device.usbBDID
+                if ipsw.supports(deviceType: modelID, cpid: cpid, bdid: bdid) == false {
+                    let modelTag = modelID.map { " (\($0))" } ?? ""
+                    let chipTag = cpid.map { " [CPID:\($0)]" } ?? ""
+                    statusMessage = "Blocked (Incompatible IPSW): \(ipsw.fileName) does not support \(device.displayName)\(modelTag)\(chipTag). Select or download a matching macOS IPSW."
+                    return
+                }
+            }
+        }
+
+        let hostOSWarning: String? = ipsw.flatMap {
+            let check = DFUFirmwareEngineService.isHostOSCompatible(withIPSWProductVersion: $0.productVersion)
+            return check.compatible ? nil : check.message
+        }
+
+        // Host Conflict Guard (Capability A)
+        if !dryRun {
+            let conflict = await refreshHostConflictStatusAsync()
+            if let activeFinderLog = conflict.finderActiveRestoreLogPath {
+                statusMessage = "Blocked: Finder is actively restoring a Mac (\(URL(fileURLWithPath: activeFinderLog).lastPathComponent)). Wait for Finder to finish before launching cfgutil."
+                return
+            }
+            if !blockAppleConfiguratorGUI && conflict.configuratorGUIRunning {
+                statusMessage = "Quit Apple Configurator GUI first (or enable 'Block Apple Configurator GUI') so it does not conflict with cfgutil over USB DFU."
+                return
+            }
+            let shouldBlockCfg = blockAppleConfiguratorGUI
+            let shouldGuardFinder = guardFinderDFUTakeover
+            await Task.detached(priority: .userInitiated) {
+                DFUHostConflictGuard.shared.activateGuards(
+                    blockConfiguratorGUI: shouldBlockCfg,
+                    guardFinderTakeover: shouldGuardFinder,
+                    log: nil
+                )
+            }.value
+            _ = await refreshHostConflictStatusAsync()
         }
 
         // Capture launching operator at job start so mid-job shift changes never misattribute audit rows.
@@ -1560,7 +1995,9 @@ final class AppleSiliconController {
         var launched: [(UUID, AppleSiliconDevice)] = []
         for device in eligible {
             let jobID = UUID()
-            let perSerial = perECIDSerialOverrides[device.ecid]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let perSerialRaw = perECIDSerialOverrides[device.ecid]
+                ?? perECIDSerialOverrides.first(where: { ECIDNormalizer.matches($0.key, device.ecid) })?.value
+            let perSerial = perSerialRaw?.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedSerial: String? = {
                 if let perSerial, !perSerial.isEmpty { return perSerial }
                 if eligible.count == 1, let trimmedGlobalSerial, !trimmedGlobalSerial.isEmpty { return trimmedGlobalSerial }
@@ -1568,7 +2005,9 @@ final class AppleSiliconController {
                 if let trimmedGlobalSerial, !trimmedGlobalSerial.isEmpty { return trimmedGlobalSerial }
                 return nil
             }()
-            let perPort = perECIDPortLabels[device.ecid]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let perPortRaw = perECIDPortLabels[device.ecid]
+                ?? perECIDPortLabels.first(where: { ECIDNormalizer.matches($0.key, device.ecid) })?.value
+            let perPort = perPortRaw?.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedPort: String? = {
                 if let perPort, !perPort.isEmpty { return perPort }
                 if let trimmedGlobalPort, !trimmedGlobalPort.isEmpty { return trimmedGlobalPort }
@@ -1595,6 +2034,9 @@ final class AppleSiliconController {
                 portLabel: resolvedPort
             )
             jobs.insert(job, at: 0)
+            if let hostOSWarning {
+                appendJobLine(jobID: jobID, text: "[WARNING] \(hostOSWarning)")
+            }
             if selectedJobID == nil {
                 selectedJobID = jobID
             }
@@ -1603,7 +2045,12 @@ final class AppleSiliconController {
         selectedJobID = launched.first?.0
         trimOldCompletedJobs()
         sleepManager.beginActivity(reason: "Apple Silicon \(operation.displayTitle) (\(launched.count) device(s))")
-        defer { sleepManager.endActivity() }
+        defer {
+            sleepManager.endActivity()
+            if !dryRun && runningJobs.isEmpty {
+                releaseFinderAndConfiguratorGuards()
+            }
+        }
 
         await withTaskGroup(of: Void.self) { group in
             for (jobID, device) in launched {
@@ -1616,16 +2063,23 @@ final class AppleSiliconController {
                         ipsw: ipsw,
                         dryRun: dryRun,
                         jobID: jobID,
+                        drivePath: drivePath,
+                        onForensicLogReady: { [weak self] logPath, sourceStatus in
+                            Task { @MainActor [weak self] in
+                                self?.updateJobForensicMetadata(jobID: jobID, logPath: logPath, sourceStatus: sourceStatus)
+                            }
+                        },
+                        onRawBatch: { [weak self] batch in
+                            Task { @MainActor [weak self] in
+                                self?.appendJobRawLinesBatch(jobID: jobID, lines: batch)
+                            }
+                        },
                         onLine: { [weak self] line in
                             Task { @MainActor [weak self] in
                                 self?.appendJobLine(jobID: jobID, text: line)
                             }
                         },
-                        onRawLine: { [weak self] rawLine in
-                            Task { @MainActor [weak self] in
-                                self?.appendJobRawLine(jobID: jobID, text: rawLine)
-                            }
-                        },
+                        onRawLine: nil,
                         onProgress: { [weak self] pct, step in
                             Task { @MainActor [weak self] in
                                 self?.updateJobProgress(jobID: jobID, progress: pct, step: step)
@@ -1657,6 +2111,7 @@ final class AppleSiliconController {
     }
 
     func cancelJob(id: UUID) {
+        guard requirePermission(.runRestore, action: "cancel an active Apple Silicon DFU job") else { return }
         if service.processRegistry.cancel(id: id) {
             updateJobProgress(jobID: id, progress: 0, step: "Cancelling cfgutil operation...")
         }
@@ -1664,8 +2119,19 @@ final class AppleSiliconController {
 
     func cancelAllActive() {
         postVDMPollTask?.cancel()
+        postVDMPollTask = nil
+        isPollingPostVDM = false
         dfuCountdownTask?.cancel()
-        stopContentCacheAutoPolling()
+        dfuCountdownTask = nil
+        dfuCountdownPhase = .idle
+        exclamationRescueTask?.cancel()
+        exclamationRescueTask = nil
+        isRunningExclamationRescue = false
+        exclamationRescueStage = .idle
+        cancelIPSWDownload()
+        stopPassiveForensicCapture()
+        stopContentCacheAutoPolling(force: true)
+        isAutoActivateOnLinkArmed = false
         if isRunningOOBE || isErasingOOBEPanics {
             cancelOOBEOperation()
         } else {
@@ -1673,6 +2139,28 @@ final class AppleSiliconController {
             activeOOBETask = nil
         }
         service.processRegistry.cancelAll()
+        releaseFinderAndConfiguratorGuards()
+    }
+
+    /// Clears transient per-operator UI state on logout without silently terminating in-flight jobs.
+    func resetSessionState() {
+        statusMessage = nil
+        vdmStatusBanner = nil
+        vdmStatusIsError = false
+        lastScanError = nil
+        officialFeedError = nil
+        latestOOBEInspection = nil
+        if !isRunningExclamationRescue {
+            exclamationRescueStage = .idle
+            exclamationRescueDevice = nil
+            exclamationRescueMatchedIPSW = nil
+            exclamationRescueRecommendedRemoteIPSW = nil
+            exclamationRescueHostOSWarning = nil
+            exclamationRescueMessage = ""
+        }
+        if !isPassiveForensicCaptureActive {
+            passiveForensicLines.removeAll()
+        }
     }
 
     func clearFinishedJobs() {
@@ -1726,9 +2214,49 @@ final class AppleSiliconController {
         let id = nextLineID
         nextLineID += 1
         jobs[idx].rawConsoleLines.append(ConsoleLine(id: id, text: text))
-        if jobs[idx].rawConsoleLines.count > 2000 {
-            jobs[idx].rawConsoleLines.removeFirst(jobs[idx].rawConsoleLines.count - 2000)
+        if jobs[idx].rawConsoleLines.count > 25_000 {
+            jobs[idx].rawConsoleLines.removeFirst(jobs[idx].rawConsoleLines.count - 25_000)
         }
+    }
+
+    private func appendJobRawLinesBatch(jobID: UUID, lines: [String]) {
+        guard !lines.isEmpty, let idx = jobs.firstIndex(where: { $0.id == jobID }) else { return }
+        var appended: [ConsoleLine] = []
+        appended.reserveCapacity(lines.count)
+        for text in lines {
+            let id = nextLineID
+            nextLineID += 1
+            appended.append(ConsoleLine(id: id, text: text))
+        }
+        jobs[idx].rawConsoleLines.append(contentsOf: appended)
+        if jobs[idx].rawConsoleLines.count > 25_000 {
+            jobs[idx].rawConsoleLines.removeFirst(jobs[idx].rawConsoleLines.count - 25_000)
+        }
+    }
+
+    private func appendPassiveForensicBatch(_ lines: [String]) {
+        guard !lines.isEmpty else { return }
+        var appended: [ConsoleLine] = []
+        appended.reserveCapacity(lines.count)
+        for text in lines {
+            let id = nextLineID
+            nextLineID += 1
+            appended.append(ConsoleLine(id: id, text: text))
+        }
+        passiveForensicLines.append(contentsOf: appended)
+        if passiveForensicLines.count > 25_000 {
+            passiveForensicLines.removeFirst(passiveForensicLines.count - 25_000)
+        }
+    }
+
+    private func updateJobForensicMetadata(
+        jobID: UUID,
+        logPath: String,
+        sourceStatus: DFUForensicLogSourceStatus
+    ) {
+        guard let idx = jobs.firstIndex(where: { $0.id == jobID }) else { return }
+        jobs[idx].forensicLogPath = logPath
+        jobs[idx].forensicSourceStatus = sourceStatus
     }
 
     private func updateJobProgress(jobID: UUID, progress: Double, step: String) {

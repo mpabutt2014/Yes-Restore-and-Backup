@@ -347,14 +347,15 @@ nonisolated final class IntelSerialModelDecoder: @unchecked Sendable {
     }
 
     /// Validates a 12-character pre-2021 Intel Mac serial number and returns its 4-character `EEEE` model code.
-    /// Rejects 10-character Apple Silicon randomized serials and the Host Mac's own serial.
+    /// Normalizes Apple retail box barcodes (`S` + 12-char serial) and hyphenated barcodes first,
+    /// and rejects 10-character Apple Silicon randomized serials and the Host Mac's own serial.
     static func extractIntelEEEECode(from serial: String) -> String? {
-        let cleaned = serial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let cleaned = SerialBarcodeNormalizer.normalize(serial)
         guard cleaned.count == 12,
               cleaned.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
             return nil
         }
-        let hostSN = HostMachineProtection.hostSerialNumber.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let hostSN = SerialBarcodeNormalizer.normalize(HostMachineProtection.hostSerialNumber)
         if !hostSN.isEmpty && cleaned == hostSN {
             return nil
         }

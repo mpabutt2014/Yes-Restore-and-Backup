@@ -6,6 +6,7 @@
 //
 
 import AppKit
+import Darwin
 import Foundation
 import os
 
@@ -224,6 +225,74 @@ actor CommandExecutionService {
     private var singleCancelFlags: [UUID: URL] = [:]
     private var batchCancelFlags: [UUID: URL] = [:]
     private var batchProcesses: [UUID: Process] = [:]
+    private let pendingCancelledJobIDs = OSAllocatedUnfairLock(initialState: Set<UUID>())
+
+    nonisolated private func markPendingCancelled(_ id: UUID) {
+        pendingCancelledJobIDs.withLock { _ = $0.insert(id) }
+    }
+
+    nonisolated private func consumePendingCancelled(_ id: UUID) -> Bool {
+        pendingCancelledJobIDs.withLock { $0.remove(id) != nil }
+    }
+
+    nonisolated private static func collectDescendantPIDs(of rootPID: pid_t) -> [pid_t] {
+        guard rootPID > 1 else { return [] }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        proc.arguments = ["-P", String(rootPID)]
+        proc.standardInput = FileHandle.nullDevice
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            try? pipe.fileHandleForWriting.close()
+            let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
+            try? pipe.fileHandleForReading.close()
+            proc.waitUntilExit()
+            let direct = (String(data: data, encoding: .utf8) ?? "")
+                .components(separatedBy: .whitespacesAndNewlines)
+                .compactMap { pid_t($0) }
+                .filter { $0 > 1 && $0 != rootPID }
+            var all: [pid_t] = []
+            for child in direct {
+                all.append(contentsOf: collectDescendantPIDs(of: child))
+                all.append(child)
+            }
+            return all
+        } catch {
+            try? pipe.fileHandleForWriting.close()
+            try? pipe.fileHandleForReading.close()
+            return []
+        }
+    }
+
+    nonisolated private static func terminateProcessTree(_ process: Process) {
+        guard process.isRunning else { return }
+        let rootPID = process.processIdentifier
+        guard rootPID > 1 else {
+            process.terminate()
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let initialTree = collectDescendantPIDs(of: rootPID) + [rootPID]
+            for pid in initialTree {
+                _ = Darwin.kill(pid, SIGTERM)
+            }
+            let deadline = Date().addingTimeInterval(3.0)
+            while Date() < deadline {
+                let alive = (collectDescendantPIDs(of: rootPID) + [rootPID]).filter {
+                    Darwin.kill($0, 0) == 0
+                }
+                if alive.isEmpty { return }
+                Thread.sleep(forTimeInterval: 0.15)
+            }
+            let survivors = collectDescendantPIDs(of: rootPID) + [rootPID]
+            for pid in survivors where Darwin.kill(pid, 0) == 0 {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+        }
+    }
 
     func cancelJob(id: UUID) {
         if let flagURL = batchCancelFlags[id] {
@@ -243,13 +312,19 @@ actor CommandExecutionService {
             }
             return
         }
-        if let proc = activeProcesses[id], proc.isRunning {
-            proc.terminate()
+        if let proc = activeProcesses[id] {
+            if proc.isRunning {
+                Self.terminateProcessTree(proc)
+            }
+            activeProcesses.removeValue(forKey: id)
+            return
         }
-        activeProcesses.removeValue(forKey: id)
+        // Job has not registered its process/flag yet (e.g. awaiting actor turn or auth dialog).
+        markPendingCancelled(id)
     }
 
     func cancelAllProcesses() {
+        let privilegedSingleIDs = Set(singleCancelFlags.keys)
         let hadPrivilegedFlags = !batchCancelFlags.isEmpty || !singleCancelFlags.isEmpty
         for (_, flagURL) in batchCancelFlags {
             FileManager.default.createFile(atPath: flagURL.path, contents: Data("1".utf8))
@@ -260,15 +335,27 @@ actor CommandExecutionService {
         }
         singleCancelFlags.removeAll()
 
-        let remainingActive = Array(activeProcesses.values)
+        var privilegedActive: [Process] = []
+        var unprivilegedActive: [Process] = []
+        for (id, proc) in activeProcesses {
+            if privilegedSingleIDs.contains(id) {
+                privilegedActive.append(proc)
+            } else {
+                unprivilegedActive.append(proc)
+            }
+        }
         activeProcesses.removeAll()
         let remainingBatch = Array(batchProcesses.values)
         batchProcesses.removeAll()
 
+        for proc in unprivilegedActive where proc.isRunning {
+            Self.terminateProcessTree(proc)
+        }
+
         if hadPrivilegedFlags {
             Task {
                 try? await Task.sleep(for: .milliseconds(5500))
-                for proc in remainingActive where proc.isRunning {
+                for proc in privilegedActive where proc.isRunning {
                     proc.terminate()
                 }
                 for proc in remainingBatch where proc.isRunning {
@@ -276,7 +363,7 @@ actor CommandExecutionService {
                 }
             }
         } else {
-            for proc in remainingActive where proc.isRunning {
+            for proc in privilegedActive where proc.isRunning {
                 proc.terminate()
             }
             for proc in remainingBatch where proc.isRunning {
@@ -296,6 +383,11 @@ actor CommandExecutionService {
         requiresAdmin: Bool,
         onEvent: @escaping @Sendable (EngineStreamEvent) -> Void
     ) async -> Int32 {
+        if consumePendingCancelled(jobID) || Task.isCancelled {
+            onEvent(.warning("Operation cancelled before launch."))
+            return 143
+        }
+
         guard let scriptURL = Bundle.main.url(forResource: "macdeploy", withExtension: "sh") else {
             onEvent(.error("Bundled macdeploy.sh engine not found inside app resources."))
             return 127
@@ -324,7 +416,18 @@ actor CommandExecutionService {
     ) async {
         guard !specs.isEmpty else { return }
 
-        if specs.count == 1, let only = specs.first {
+        var activeSpecs: [EngineBatchJobSpec] = []
+        for spec in specs {
+            if consumePendingCancelled(spec.jobID) || Task.isCancelled {
+                onEvent(spec.jobID, .warning("Operation cancelled before launch."))
+                onJobFinished(spec.jobID, 143)
+            } else {
+                activeSpecs.append(spec)
+            }
+        }
+        guard !activeSpecs.isEmpty else { return }
+
+        if activeSpecs.count == 1, let only = activeSpecs.first {
             let code = await runBundledEngine(
                 jobID: only.jobID,
                 arguments: only.arguments,
@@ -337,7 +440,7 @@ actor CommandExecutionService {
         }
 
         guard let scriptURL = Bundle.main.url(forResource: "macdeploy", withExtension: "sh") else {
-            for spec in specs {
+            for spec in activeSpecs {
                 onEvent(spec.jobID, .error("Bundled macdeploy.sh engine not found inside app resources."))
                 onJobFinished(spec.jobID, 127)
             }
@@ -346,7 +449,7 @@ actor CommandExecutionService {
 
         if !requiresAdmin {
             await withTaskGroup(of: Void.self) { group in
-                for spec in specs {
+                for spec in activeSpecs {
                     group.addTask {
                         let code = await self.runUnprivileged(
                             jobID: spec.jobID,
@@ -364,7 +467,7 @@ actor CommandExecutionService {
 
         let fdaProceed = await AdminElevationPrompt.confirmFullDiskAccessIfNeeded()
         guard fdaProceed else {
-            for spec in specs {
+            for spec in activeSpecs {
                 onEvent(spec.jobID, .warning("Operation paused — enable Full Disk Access for Yes Restore & Backup in System Settings and relaunch the app."))
                 onJobFinished(spec.jobID, 126)
             }
@@ -379,7 +482,7 @@ actor CommandExecutionService {
 
         var useZeroPrompt = zpActive && (bundleIssue == nil)
         if zpActive, let bundleIssue {
-            for spec in specs {
+            for spec in activeSpecs {
                 onEvent(spec.jobID, .info("Skipping Zero-Prompt runner (\(bundleIssue)) — using direct TCC-preserving administrator elevation."))
             }
         }
@@ -387,10 +490,10 @@ actor CommandExecutionService {
         var adminPassword: String? = nil
         if !useZeroPrompt {
             guard let pw = await AdminElevationPrompt.requestValidatedAdminPassword(
-                reason: "Authorize parallel macOS restore/imaging batch (\(specs.count) jobs).",
+                reason: "Authorize parallel macOS restore/imaging batch (\(activeSpecs.count) jobs).",
                 offerEnableZeroPrompt: bundleIssue == nil
             ) else {
-                for spec in specs {
+                for spec in activeSpecs {
                     onEvent(spec.jobID, .warning("Administrator authorization cancelled by user."))
                     onJobFinished(spec.jobID, 128)
                 }
@@ -404,6 +507,18 @@ actor CommandExecutionService {
             }
         }
 
+        // Re-check pending cancellations after async auth prompts
+        var launchSpecs: [EngineBatchJobSpec] = []
+        for spec in activeSpecs {
+            if consumePendingCancelled(spec.jobID) || Task.isCancelled {
+                onEvent(spec.jobID, .warning("Operation cancelled before launch."))
+                onJobFinished(spec.jobID, 143)
+            } else {
+                launchSpecs.append(spec)
+            }
+        }
+        guard !launchSpecs.isEmpty else { return }
+
         // Single-prompt / Zero-Prompt privileged parallel batch coordinator via direct TCC-preserving sudo
         let batchID = UUID()
         let tempDir = FileManager.default.temporaryDirectory
@@ -412,6 +527,7 @@ actor CommandExecutionService {
 
         var jobLogURLs: [UUID: URL] = [:]
         var jobExitURLs: [UUID: URL] = [:]
+        var jobCancelURLs: [UUID: URL] = [:]
         var scriptLines: [String] = [
             "#!/bin/zsh -f",
             ZeroPromptAuthService.whitelistedScriptHeader,
@@ -419,6 +535,7 @@ actor CommandExecutionService {
             "typeset -A CHILD_PIDS",
             "typeset -A CANCEL_FLAGS",
             "typeset -A CANCEL_TICKS",
+            "typeset -A EXIT_FILES",
             "kill_tree() {",
             "  local target_pid=\"$1\" sig=\"${2:-TERM}\"",
             "  local child",
@@ -439,29 +556,33 @@ actor CommandExecutionService {
             try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tempDir.path)
 
-            for (index, spec) in specs.enumerated() {
+            for (index, spec) in launchSpecs.enumerated() {
                 let key = "job_\(index)"
                 let logURL = tempDir.appendingPathComponent("stream_\(spec.jobID.uuidString).log")
                 let exitURL = tempDir.appendingPathComponent("exit_\(spec.jobID.uuidString).code")
+                let exitTmpURL = tempDir.appendingPathComponent("exit_\(spec.jobID.uuidString).code.tmp")
                 let cancelURL = tempDir.appendingPathComponent("cancel_\(spec.jobID.uuidString).flag")
                 FileManager.default.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
 
                 jobLogURLs[spec.jobID] = logURL
                 jobExitURLs[spec.jobID] = exitURL
+                jobCancelURLs[spec.jobID] = cancelURL
                 batchCancelFlags[spec.jobID] = cancelURL
 
                 let quotedArgs = ([scriptURL.path] + spec.arguments).map { Self.shellQuote($0) }.joined(separator: " ")
                 let qLog = Self.shellQuote(logURL.path)
                 let qExit = Self.shellQuote(exitURL.path)
+                let qExitTmp = Self.shellQuote(exitTmpURL.path)
                 let qCancel = Self.shellQuote(cancelURL.path)
 
                 scriptLines.append("(")
                 scriptLines.append("  /bin/zsh -f \(quotedArgs) >> \(qLog) 2>&1")
                 scriptLines.append("  rc=$?")
-                scriptLines.append("  echo \"$rc\" > \(qExit)")
+                scriptLines.append("  printf '%s\\n' \"$rc\" > \(qExitTmp) && /bin/mv -f \(qExitTmp) \(qExit)")
                 scriptLines.append(") &")
                 scriptLines.append("CHILD_PIDS[\(key)]=$!")
                 scriptLines.append("CANCEL_FLAGS[\(key)]=\(qCancel)")
+                scriptLines.append("EXIT_FILES[\(key)]=\(qExit)")
             }
 
             scriptLines.append("""
@@ -475,6 +596,7 @@ actor CommandExecutionService {
                     ticks="${CANCEL_TICKS[$k]:-0}"
                     if (( ticks == 0 )); then
                       kill_tree "$pid" TERM
+                      printf '%s\\n' "143" > "${EXIT_FILES[$k]}.tmp" && /bin/mv -f "${EXIT_FILES[$k]}.tmp" "${EXIT_FILES[$k]}"
                     elif (( ticks >= 15 )); then
                       kill_tree "$pid" KILL
                     fi
@@ -492,7 +614,7 @@ actor CommandExecutionService {
             try scriptLines.joined(separator: "\n").write(to: coordinatorURL, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: coordinatorURL.path)
         } catch {
-            for spec in specs {
+            for spec in launchSpecs {
                 batchCancelFlags.removeValue(forKey: spec.jobID)
                 onEvent(spec.jobID, .error("Failed to prepare privileged batch runner: \(error.localizedDescription)"))
                 onJobFinished(spec.jobID, 1)
@@ -502,7 +624,7 @@ actor CommandExecutionService {
         }
 
         defer {
-            for spec in specs {
+            for spec in launchSpecs {
                 batchCancelFlags.removeValue(forKey: spec.jobID)
             }
             try? FileManager.default.removeItem(at: tempDir)
@@ -518,11 +640,12 @@ actor CommandExecutionService {
 
         let logSnapshot = jobLogURLs
         let exitSnapshot = jobExitURLs
+        let specsSnapshot = launchSpecs
         let offsetsLock = OSAllocatedUnfairLock(initialState: [UUID: UInt64]())
         let partialBuffersLock = OSAllocatedUnfairLock(initialState: [UUID: String]())
 
         let drainBatchLogs: @Sendable () -> Void = {
-            for spec in specs {
+            for spec in specsSnapshot {
                 if let logURL = logSnapshot[spec.jobID],
                    let handle = try? FileHandle(forReadingFrom: logURL) {
                     let off = offsetsLock.withLock { $0[spec.jobID] ?? 0 }
@@ -551,7 +674,8 @@ actor CommandExecutionService {
                 }
                 if let exitURL = exitSnapshot[spec.jobID],
                    FileManager.default.fileExists(atPath: exitURL.path),
-                   let raw = try? String(contentsOf: exitURL, encoding: .utf8) {
+                   let raw = try? String(contentsOf: exitURL, encoding: .utf8),
+                   let code = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)) {
                     // Flush any final unterminated line before marking finished
                     let trailing: String = partialBuffersLock.withLock { buffers in
                         let rem = buffers[spec.jobID] ?? ""
@@ -561,7 +685,6 @@ actor CommandExecutionService {
                     if !trailing.isEmpty {
                         onEvent(spec.jobID, EngineStreamEvent.parse(line: trailing))
                     }
-                    let code = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1
                     markFinishedOnce(spec.jobID, code)
                 }
             }
@@ -574,7 +697,7 @@ actor CommandExecutionService {
             }
         }
 
-        let batchCancelFlagPaths = specs.compactMap { batchCancelFlags[$0.jobID]?.path }
+        let batchCancelFlagPaths = launchSpecs.compactMap { jobCancelURLs[$0.jobID]?.path }
 
         func executeBatchAttempt(
             useZeroPrompt attemptZeroPrompt: Bool,
@@ -622,7 +745,7 @@ actor CommandExecutionService {
                         let errData = errBox.withLock { $0 }
                         let errStr = String(data: errData, encoding: .utf8) ?? ""
                         Task {
-                            await self?.clearBatchProcess(id: batchID)
+                            await self?.clearBatchProcess(id: batchID, process: proc)
                         }
                         resumeOnce(proc.terminationStatus, errStr)
                     }
@@ -646,7 +769,7 @@ actor CommandExecutionService {
                         try? errPipe.fileHandleForWriting.close()
                         try? errPipe.fileHandleForReading.close()
                         errReadDone.leave()
-                        self.clearBatchProcess(id: batchID)
+                        self.clearBatchProcess(id: batchID, process: process)
                         resumeOnce(1, "Failed to launch privileged sudo batch: \(error.localizedDescription)")
                     }
                 }
@@ -671,7 +794,7 @@ actor CommandExecutionService {
                 .components(separatedBy: .newlines)
                 .first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
                 ?? "Zero-Prompt runner rejected batch (exit 126)"
-            for spec in specs {
+            for spec in launchSpecs {
                 onEvent(spec.jobID, .warning("Zero-Prompt runner returned exit 126 (\(reasonSummary)) — falling back to direct administrator elevation."))
             }
 
@@ -680,7 +803,7 @@ actor CommandExecutionService {
                 fallbackPassword = existing
             } else {
                 fallbackPassword = await AdminElevationPrompt.requestValidatedAdminPassword(
-                    reason: "Zero-Prompt runner fallback — authorize parallel macOS restore/imaging batch (\(specs.count) jobs).",
+                    reason: "Zero-Prompt runner fallback — authorize parallel macOS restore/imaging batch (\(launchSpecs.count) jobs).",
                     offerEnableZeroPrompt: false
                 )
             }
@@ -691,7 +814,7 @@ actor CommandExecutionService {
                 tailTask.cancel()
                 await tailTask.value
                 drainBatchLogs()
-                for spec in specs {
+                for spec in launchSpecs {
                     onEvent(spec.jobID, .warning("Administrator authorization cancelled by user."))
                     markFinishedOnce(spec.jobID, 128)
                 }
@@ -707,7 +830,7 @@ actor CommandExecutionService {
             }
             let hadOutput = hasFileBytes || offsetsLock.withLock { dict in dict.values.contains(where: { $0 > 0 }) }
             if let event = Self.formatPrivilegedStderr(attempt.stderr, hadStreamOutput: hadOutput) {
-                for spec in specs {
+                for spec in launchSpecs {
                     onEvent(spec.jobID, event)
                 }
             }
@@ -718,13 +841,16 @@ actor CommandExecutionService {
         await tailTask.value
         drainBatchLogs()
 
-        for spec in specs {
+        for spec in launchSpecs {
             if let exitURL = jobExitURLs[spec.jobID],
                let raw = try? String(contentsOf: exitURL, encoding: .utf8),
                let code = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 markFinishedOnce(spec.jobID, code)
+            } else if let cancelURL = jobCancelURLs[spec.jobID],
+                      FileManager.default.fileExists(atPath: cancelURL.path) {
+                markFinishedOnce(spec.jobID, 143)
             } else {
-                markFinishedOnce(spec.jobID, batchExit == 0 ? 0 : max(batchExit, 1))
+                markFinishedOnce(spec.jobID, max(batchExit, 1))
             }
         }
     }
@@ -735,6 +861,11 @@ actor CommandExecutionService {
         arguments: [String],
         onEvent: @escaping @Sendable (EngineStreamEvent) -> Void
     ) async -> Int32 {
+        if consumePendingCancelled(jobID) || Task.isCancelled {
+            onEvent(.warning("Operation cancelled before launch."))
+            return 143
+        }
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -755,8 +886,9 @@ actor CommandExecutionService {
                 let readHandle = pipe.fileHandleForReading
                 let writeHandle = pipe.fileHandleForWriting
                 let buffer = OSAllocatedUnfairLock(initialState: Data())
-                let closedLock = OSAllocatedUnfairLock(initialState: false)
+                let terminatedDeadline = OSAllocatedUnfairLock(initialState: Date?.none)
                 let resumed = OSAllocatedUnfairLock(initialState: false)
+                let drainDone = DispatchSemaphore(value: 0)
                 let drainQueue = DispatchQueue(label: "com.yesrestorebackup.cmd.drain.\(jobID.uuidString)", qos: .utility)
 
                 let resumeOnce: @Sendable (Int32) -> Void = { code in
@@ -791,50 +923,12 @@ actor CommandExecutionService {
                     }
                 }
 
-                let closeReadHandleOnce: @Sendable () -> Void = {
-                    let shouldClose = closedLock.withLock { closed -> Bool in
-                        if closed { return false }
-                        closed = true
-                        return true
-                    }
-                    if shouldClose {
-                        readHandle.readabilityHandler = nil
-                        try? readHandle.close()
-                    }
-                }
-
-                readHandle.readabilityHandler = { handle in
-                    // Never hold an unfair lock across blocking FileHandle I/O!
-                    if closedLock.withLock({ $0 }) {
-                        handle.readabilityHandler = nil
-                        return
-                    }
-                    let chunk = handle.availableData
-                    if chunk.isEmpty {
-                        handle.readabilityHandler = nil
-                        closeReadHandleOnce()
-                        return
-                    }
-                    consumeChunk(chunk)
-                }
-
                 process.terminationHandler = { [weak self] proc in
-                    // Detach handler and drain remaining bytes on a serial queue with a bounded wait
-                    // so inherited grandchild FDs can never deadlock terminationHandler.
-                    readHandle.readabilityHandler = nil
-                    let drainDone = DispatchSemaphore(value: 0)
-                    drainQueue.async {
-                        if !closedLock.withLock({ $0 }) {
-                            if let remaining = try? readHandle.readToEnd(), !remaining.isEmpty {
-                                consumeChunk(remaining)
-                            }
-                        }
-                        closeReadHandleOnce()
-                        drainDone.signal()
-                    }
-                    if drainDone.wait(timeout: .now() + 2.0) == .timedOut {
-                        closeReadHandleOnce()
-                    }
+                    // Signal the single reader thread to finish draining within a bounded window
+                    // so inherited grandchild FDs can never deadlock terminationHandler and the
+                    // FileHandle is NEVER closed from another thread while reading.
+                    terminatedDeadline.withLock { $0 = Date().addingTimeInterval(1.5) }
+                    _ = drainDone.wait(timeout: .now() + 2.5)
 
                     let trailing: String? = buffer.withLock { data in
                         guard !data.isEmpty else { return nil }
@@ -848,7 +942,7 @@ actor CommandExecutionService {
                     }
 
                     Task {
-                        await self?.clearProcess(id: jobID)
+                        await self?.clearProcess(id: jobID, process: proc)
                     }
                     resumeOnce(proc.terminationStatus)
                 }
@@ -856,20 +950,49 @@ actor CommandExecutionService {
                 do {
                     try process.run()
                     try? writeHandle.close()
+
+                    let fd = readHandle.fileDescriptor
+                    drainQueue.async {
+                        defer {
+                            try? readHandle.close()
+                            drainDone.signal()
+                        }
+                        var readBuf = [UInt8](repeating: 0, count: 4096)
+                        while true {
+                            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                            let pr = Darwin.poll(&pfd, 1, 100)
+                            if pr > 0 {
+                                let n = Darwin.read(fd, &readBuf, readBuf.count)
+                                if n > 0 {
+                                    consumeChunk(Data(bytes: readBuf, count: n))
+                                } else {
+                                    break
+                                }
+                            } else if pr == 0 {
+                                if let deadline = terminatedDeadline.withLock({ $0 }), Date() >= deadline {
+                                    break
+                                }
+                            } else {
+                                if errno == EINTR { continue }
+                                break
+                            }
+                        }
+                    }
+
                     if Task.isCancelled && process.isRunning {
-                        process.terminate()
+                        Self.terminateProcessTree(process)
                     }
                 } catch {
                     try? writeHandle.close()
-                    closeReadHandleOnce()
+                    try? readHandle.close()
                     onEvent(.error("Failed to launch process: \(error.localizedDescription)"))
-                    self.clearProcess(id: jobID)
+                    self.clearProcess(id: jobID, process: process)
                     resumeOnce(1)
                 }
             }
         } onCancel: {
             if process.isRunning {
-                process.terminate()
+                Self.terminateProcessTree(process)
             }
         }
     }
@@ -882,6 +1005,11 @@ actor CommandExecutionService {
         arguments: [String],
         onEvent: @escaping @Sendable (EngineStreamEvent) -> Void
     ) async -> Int32 {
+        if consumePendingCancelled(jobID) || Task.isCancelled {
+            onEvent(.warning("Operation cancelled before launch."))
+            return 143
+        }
+
         let fdaProceed = await AdminElevationPrompt.confirmFullDiskAccessIfNeeded()
         guard fdaProceed else {
             onEvent(.warning("Operation paused — enable Full Disk Access for Yes Restore & Backup in System Settings and relaunch the app."))
@@ -915,6 +1043,11 @@ actor CommandExecutionService {
                     ZeroPromptAuthService.isActive() && ZeroPromptAuthService.currentBundleCompatibilityIssue() == nil
                 }.value
             }
+        }
+
+        if consumePendingCancelled(jobID) || Task.isCancelled {
+            onEvent(.warning("Operation cancelled before launch."))
+            return 143
         }
 
         let tempDir = FileManager.default.temporaryDirectory
@@ -1073,7 +1206,7 @@ actor CommandExecutionService {
                         let errData = errBox.withLock { $0 }
                         let errStr = String(data: errData, encoding: .utf8) ?? ""
                         Task {
-                            await self?.clearProcess(id: jobID)
+                            await self?.clearProcess(id: jobID, process: proc)
                         }
                         resumeOnce(proc.terminationStatus, errStr)
                     }
@@ -1096,7 +1229,7 @@ actor CommandExecutionService {
                         try? errPipe.fileHandleForWriting.close()
                         try? errPipe.fileHandleForReading.close()
                         errReadDone.leave()
-                        self.clearProcess(id: jobID)
+                        self.clearProcess(id: jobID, process: process)
                         resumeOnce(1, "Failed to launch privileged sudo runner: \(error.localizedDescription)")
                     }
                 }
@@ -1170,16 +1303,21 @@ actor CommandExecutionService {
         return .error(trimmed)
     }
 
-    private func clearProcess(id: UUID) {
-        activeProcesses.removeValue(forKey: id)
+    private func clearProcess(id: UUID, process: Process) {
+        if activeProcesses[id] === process {
+            activeProcesses.removeValue(forKey: id)
+        }
     }
 
-    private func clearBatchProcess(id: UUID) {
-        batchProcesses.removeValue(forKey: id)
+    private func clearBatchProcess(id: UUID, process: Process) {
+        if batchProcesses[id] === process {
+            batchProcesses.removeValue(forKey: id)
+        }
     }
 
     nonisolated static func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let sanitized = ZeroPromptAuthService.sanitizeScriptArgument(value)
+        return "'" + sanitized.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     nonisolated static func appleScriptStringLiteral(_ value: String) -> String {

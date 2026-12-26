@@ -35,7 +35,7 @@ nonisolated final class RecentT2DFUHandoffStore: @unchecked Sendable {
 
     func record(_ entry: RecentT2DFUHandoffRecord) {
         lock.withLock { records in
-            var next = records.filter { $0.isFresh && $0.ecid != entry.ecid }
+            var next = records.filter { $0.isFresh && !ECIDNormalizer.matches($0.ecid, entry.ecid) }
             next.insert(entry, at: 0)
             if next.count > 10 {
                 next = Array(next.prefix(10))
@@ -198,7 +198,8 @@ nonisolated final class IntelT2DFUService: Sendable {
                 mode = lastModeHint
             }
 
-            let dedupeKey = "\(cpid)-\(bdidNorm)-\(ecidFormatted)"
+            let dedupeECID = ecidRaw.isEmpty ? "UNKNOWN" : ECIDNormalizer.canonicalKey(ecidRaw)
+            let dedupeKey = "\(cpid)-\(bdidNorm)-\(dedupeECID)"
             guard !seenKeys.contains(dedupeKey) else { continue }
             seenKeys.insert(dedupeKey)
 
@@ -258,7 +259,12 @@ nonisolated final class IntelT2DFUService: Sendable {
                     uniquingKeysWith: { first, _ in first }
                 )
 
+                var seenCfgutilCanonicalECIDs = Set<String>()
                 for entry in rawEntries {
+                    let canonicalEntryECID = Self.normalizeECID(entry.ecid)
+                    if !canonicalEntryECID.isEmpty && !seenCfgutilCanonicalECIDs.insert(canonicalEntryECID).inserted {
+                        continue
+                    }
                     let details = await Task.detached(priority: .userInitiated) {
                         Self.fetchCfgutilDeviceProperties(cfgPath: cfgPath, ecid: entry.ecid)
                     }.value
@@ -379,12 +385,7 @@ nonisolated final class IntelT2DFUService: Sendable {
     }
 
     nonisolated static func normalizeECID(_ raw: String) -> String {
-        let cleaned = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .replacingOccurrences(of: "0x", with: "")
-            .drop(while: { $0 == "0" })
-        return String(cleaned)
+        ECIDNormalizer.canonicalKey(raw)
     }
 
     nonisolated private static func fetchCfgutilDeviceProperties(
@@ -418,12 +419,53 @@ nonisolated final class IntelT2DFUService: Sendable {
         return args
     }
 
+    /// Line-buffered byte accumulator preventing broken lines & split UTF-8 characters across pipe read chunks (M-22).
+    private nonisolated struct T2PipeLineBuffer: Sendable {
+        private var pending = Data()
+
+        mutating func append(_ chunk: Data) -> [String] {
+            guard !chunk.isEmpty else { return [] }
+            pending.append(chunk)
+            var lines: [String] = []
+            var scanStart = pending.startIndex
+            while scanStart < pending.endIndex {
+                if let delimIdx = pending[scanStart...].firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+                    let slice = pending[scanStart..<delimIdx]
+                    if !slice.isEmpty {
+                        lines.append(String(decoding: slice, as: UTF8.self))
+                    }
+                    scanStart = pending.index(after: delimIdx)
+                } else {
+                    break
+                }
+            }
+            if scanStart > pending.startIndex {
+                pending.removeSubrange(pending.startIndex..<scanStart)
+            }
+            if pending.count > 262_144 {
+                lines.append(String(decoding: pending, as: UTF8.self))
+                pending.removeAll(keepingCapacity: true)
+            }
+            return lines
+        }
+
+        mutating func flushRemaining() -> [String] {
+            guard !pending.isEmpty else { return [] }
+            let line = String(decoding: pending, as: UTF8.self)
+            pending.removeAll(keepingCapacity: false)
+            return line.isEmpty ? [] : [line]
+        }
+    }
+
     nonisolated func runT2DFUOperation(
         device: IntelT2Device,
         operation: IntelT2OperationKind,
         ipsw: IPSWImageInfo?,
         dryRun: Bool,
         jobID: UUID,
+        drivePath: String? = nil,
+        onForensicLogReady: (@Sendable (String, DFUForensicLogSourceStatus) -> Void)? = nil,
+        onRawBatch: (@Sendable ([String]) -> Void)? = nil,
         onLine: @escaping @Sendable (String) -> Void,
         onProgress: @escaping @Sendable (Double, String) -> Void
     ) async -> (exitCode: Int32, summary: String, diagnosis: DFUErrorDiagnosis?) {
@@ -455,6 +497,14 @@ nonisolated final class IntelT2DFUService: Sendable {
             return (127, msg, Self.diagnoseT2CfgutilError(exitCode: 127, logText: msg))
         }
 
+        let forensicLogger = DFUForensicSessionLogger(
+            ecid: device.ecid,
+            drivePath: drivePath,
+            sessionLabel: "t2-\(operation.cfgutilSubcommand)",
+            onBatchEmit: onRawBatch
+        )
+        onForensicLogReady?(forensicLogger.logFilePath, .cfgutilOnly)
+
         onLine("======================================================================")
         onLine("  Yes Restore & Backup (v\(AppMetadata.version)) — Intel T2 DFU Engine")
         onLine("  Developed by Muhammad Muzammal Ashraf")
@@ -463,7 +513,12 @@ nonisolated final class IntelT2DFUService: Sendable {
         onLine("[INFO] Target    : \(device.displayName) (\(device.displaySubtitle))")
         onLine("[INFO] State     : \(device.bootState.rawValue)")
         onLine("[INFO] BridgeOS  : \(ipsw?.fileURL.path ?? "Latest signed BridgeOS from Apple")")
+        onLine("[INFO] Forensic  : \(forensicLogger.logFilePath)")
         onLine("[INFO] Launching : \(cfgPath) \(args.joined(separator: " "))")
+        forensicLogger.append(
+            "Operation=t2-\(operation.cfgutilSubcommand) Target=\(device.iBridgeType) BDID=\(device.bdidHex ?? "") State=\(device.bootState.rawValue) IPSW=\(ipsw?.fileURL.path ?? "AppleCDN")",
+            tag: .guardEvent
+        )
         onProgress(0.05, "Connecting to Intel T2 Security Chip in \(device.bootState.rawValue)...")
 
         let proc = Process()
@@ -477,7 +532,10 @@ nonisolated final class IntelT2DFUService: Sendable {
         proc.standardError = stderrPipe
 
         let restoreStartedAt = Date()
-        let expectedIPSWBytes: UInt64? = ipsw.map { UInt64(max(0, $0.sizeBytes)) }
+        // M-15: Revive only transfers partial firmware; do not anchor byte scaling to full IPSW size.
+        let expectedIPSWBytes: UInt64? = (operation == .dfuRevive)
+            ? nil
+            : ipsw.map { UInt64(max(0, $0.sizeBytes)) }
         let stateLock = OSAllocatedUnfairLock(
             initialState: (
                 progress: 0.05,
@@ -497,11 +555,18 @@ nonisolated final class IntelT2DFUService: Sendable {
                 ),
                 liveAMRestoreActive: false,
                 liveUnifiedActive: false,
+                forensicSourceStatus: DFUForensicLogSourceStatus.cfgutilOnly,
+                lastANRILoggedBytes: UInt64(0),
+                lastANRILoggedAt: Date.distantPast,
                 lastTelemetryAt: restoreStartedAt
             )
         )
 
+        let stdoutLineBuf = OSAllocatedUnfairLock(initialState: T2PipeLineBuffer())
+        let stderrLineBuf = OSAllocatedUnfairLock(initialState: T2PipeLineBuffer())
+
         let handleAMRestoreLine: @Sendable (String) -> Void = { rawLine in
+            forensicLogger.append(rawLine, tag: .amRestore)
             let update: AMRestoreProgressUpdate? = stateLock.withLock { st in
                 st.lastTelemetryAt = Date()
                 guard let parsed = st.amRestoreParser.consume(rawLine) else { return nil }
@@ -524,10 +589,24 @@ nonisolated final class IntelT2DFUService: Sendable {
             }
         }
 
+        let handleRawUnifiedLine: @Sendable (String) -> Void = { rawLine in
+            forensicLogger.append(rawLine, tag: .unified)
+            let upgraded: DFUForensicLogSourceStatus? = stateLock.withLock { st in
+                if st.forensicSourceStatus == .cfgutilOnly {
+                    st.forensicSourceStatus = .unifiedLogFallback
+                    return .unifiedLogFallback
+                }
+                return nil
+            }
+            if let upgraded {
+                onForensicLogReady?(forensicLogger.logFilePath, upgraded)
+            }
+        }
+
         let handleUnifiedLogLine: @Sendable (String) -> Void = { rawLine in
             let update: AMRestoreProgressUpdate? = stateLock.withLock { st in
-                guard !st.liveAMRestoreActive else { return nil }
                 guard let parsed = st.unifiedParser.consumeLogLine(rawLine) else { return nil }
+                guard !st.liveAMRestoreActive else { return nil }
                 st.liveUnifiedActive = true
                 st.lastTelemetryAt = Date()
                 let monotonic = max(st.progress, parsed.progress)
@@ -549,6 +628,23 @@ nonisolated final class IntelT2DFUService: Sendable {
         }
 
         let handleInterfaceSample: @Sendable (String, UInt64, TimeInterval) -> Void = { iface, txBytes, elapsed in
+            let shouldLogANRI: Bool = stateLock.withLock { st in
+                let now = Date()
+                let deltaBytes = txBytes >= st.lastANRILoggedBytes ? (txBytes - st.lastANRILoggedBytes) : txBytes
+                if deltaBytes >= 25_000_000 || now.timeIntervalSince(st.lastANRILoggedAt) >= 5.0 {
+                    st.lastANRILoggedBytes = txBytes
+                    st.lastANRILoggedAt = now
+                    return true
+                }
+                return false
+            }
+            if shouldLogANRI {
+                forensicLogger.append(
+                    "\(iface) tx=\(DeviceServiceUnifiedLogParser.formatGB(txBytes)) (\(txBytes) bytes) t=+\(String(format: "%.1f", elapsed))s",
+                    tag: .anri
+                )
+            }
+
             let update: AMRestoreProgressUpdate? = stateLock.withLock { st in
                 guard !st.liveAMRestoreActive else { return nil }
                 guard let parsed = st.unifiedParser.consumeInterfaceSample(
@@ -581,6 +677,11 @@ nonisolated final class IntelT2DFUService: Sendable {
             targetKind: .intelT2BridgeOS,
             startedAt: restoreStartedAt,
             onAttachedPath: { path in
+                stateLock.withLock { st in
+                    st.forensicSourceStatus = .hostLogUnredacted
+                }
+                onForensicLogReady?(forensicLogger.logFilePath, .hostLogUnredacted)
+                forensicLogger.append("Attached unredacted BridgeOS AMRestore stream: \(path)", tag: .guardEvent)
                 onLine("[LIVE] Attached to Apple BridgeOS telemetry stream: \((path as NSString).lastPathComponent)")
             },
             onRawLogLine: handleAMRestoreLine
@@ -590,59 +691,58 @@ nonisolated final class IntelT2DFUService: Sendable {
             targetECID: device.ecid,
             startedAt: restoreStartedAt,
             onLogLine: handleUnifiedLogLine,
-            onInterfaceSample: handleInterfaceSample
+            onInterfaceSample: handleInterfaceSample,
+            onRawUnifiedLine: handleRawUnifiedLine
         )
 
-        let handleChunk: @Sendable (Data) -> Void = { data in
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            for raw in text.components(separatedBy: CharacterSet(charactersIn: "\r\n")) {
-                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { continue }
-                let parsed = AppleSiliconService.parseCfgutilProgressLine(trimmed)
-                let stepMeta = AppleSiliconService.parseCfgutilStepFraction(from: trimmed)
+        let processCfgutilLine: @Sendable (String) -> Void = { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            forensicLogger.append(trimmed, tag: .cfgutil)
+            let parsed = AppleSiliconService.parseCfgutilProgressLine(trimmed)
+            let stepMeta = AppleSiliconService.parseCfgutilStepFraction(from: trimmed)
 
-                let formatted: String? = stateLock.withLock { st in
-                    st.lastTelemetryAt = Date()
-                    st.allLogs.append(trimmed)
-                    if st.allLogs.count > 200 {
-                        st.allLogs.removeFirst(st.allLogs.count - 200)
-                    }
-                    return st.formatter.consume(trimmed)
+            let formatted: String? = stateLock.withLock { st in
+                st.lastTelemetryAt = Date()
+                st.allLogs.append(trimmed)
+                if st.allLogs.count > 400 {
+                    st.allLogs.removeFirst(st.allLogs.count - 400)
                 }
-                if let formatted {
-                    onLine(formatted)
-                }
+                return st.formatter.consume(trimmed)
+            }
+            if let formatted {
+                onLine(formatted)
+            }
 
-                let progressUpdate: (Double, String)? = stateLock.withLock { st in
-                    if let stepMeta {
-                        st.stepIndex = stepMeta.current
-                        st.stepTotal = max(1, stepMeta.total)
-                    }
-                    if st.liveAMRestoreActive || st.liveUnifiedActive {
-                        return nil
-                    }
-                    var changed = false
-                    if let step = parsed.step, !step.isEmpty {
-                        st.lastStep = step
+            let progressUpdate: (Double, String)? = stateLock.withLock { st in
+                if let stepMeta {
+                    st.stepIndex = stepMeta.current
+                    st.stepTotal = max(1, stepMeta.total)
+                }
+                if st.liveAMRestoreActive || st.liveUnifiedActive {
+                    return nil
+                }
+                var changed = false
+                if let step = parsed.step, !step.isEmpty {
+                    st.lastStep = step
+                    changed = true
+                }
+                if let frac = parsed.progress {
+                    let overall = AppleSiliconService.mapCfgutilOverallProgress(
+                        stepIndex: st.stepIndex,
+                        stepTotal: st.stepTotal,
+                        stepFraction: frac
+                    )
+                    let clamped = min(0.98, max(st.progress, overall))
+                    if abs(clamped - st.progress) >= 0.005 {
+                        st.progress = clamped
                         changed = true
                     }
-                    if let frac = parsed.progress {
-                        let overall = AppleSiliconService.mapCfgutilOverallProgress(
-                            stepIndex: st.stepIndex,
-                            stepTotal: st.stepTotal,
-                            stepFraction: frac
-                        )
-                        let clamped = min(0.98, max(st.progress, overall))
-                        if abs(clamped - st.progress) >= 0.005 {
-                            st.progress = clamped
-                            changed = true
-                        }
-                    }
-                    return changed ? (st.progress, st.lastStep) : nil
                 }
-                if let progressUpdate {
-                    onProgress(progressUpdate.0, progressUpdate.1)
-                }
+                return changed ? (st.progress, st.lastStep) : nil
+            }
+            if let progressUpdate {
+                onProgress(progressUpdate.0, progressUpdate.1)
             }
         }
 
@@ -655,17 +755,23 @@ nonisolated final class IntelT2DFUService: Sendable {
             let d = h.availableData
             if d.isEmpty {
                 h.readabilityHandler = nil
+                let trailing = stdoutLineBuf.withLock { $0.flushRemaining() }
+                for line in trailing { processCfgutilLine(line) }
                 return
             }
-            handleChunk(d)
+            let lines = stdoutLineBuf.withLock { $0.append(d) }
+            for line in lines { processCfgutilLine(line) }
         }
         errRead.readabilityHandler = { h in
             let d = h.availableData
             if d.isEmpty {
                 h.readabilityHandler = nil
+                let trailing = stderrLineBuf.withLock { $0.flushRemaining() }
+                for line in trailing { processCfgutilLine(line) }
                 return
             }
-            handleChunk(d)
+            let lines = stderrLineBuf.withLock { $0.append(d) }
+            for line in lines { processCfgutilLine(line) }
         }
 
         let launchOutcome: Result<Int32, Error> = await withTaskCancellationHandler {
@@ -697,16 +803,20 @@ nonisolated final class IntelT2DFUService: Sendable {
                     drainGroup.enter()
                     DispatchQueue.global(qos: .utility).async {
                         if let trailingOut = try? outRead.readToEnd(), !trailingOut.isEmpty {
-                            handleChunk(trailingOut)
+                            let lines = stdoutLineBuf.withLock { $0.append(trailingOut) }
+                            for line in lines { processCfgutilLine(line) }
                         }
+                        for line in stdoutLineBuf.withLock({ $0.flushRemaining() }) { processCfgutilLine(line) }
                         try? outRead.close()
                         drainGroup.leave()
                     }
                     drainGroup.enter()
                     DispatchQueue.global(qos: .utility).async {
                         if let trailingErr = try? errRead.readToEnd(), !trailingErr.isEmpty {
-                            handleChunk(trailingErr)
+                            let lines = stderrLineBuf.withLock { $0.append(trailingErr) }
+                            for line in lines { processCfgutilLine(line) }
                         }
+                        for line in stderrLineBuf.withLock({ $0.flushRemaining() }) { processCfgutilLine(line) }
                         try? errRead.close()
                         drainGroup.leave()
                     }
@@ -741,14 +851,16 @@ nonisolated final class IntelT2DFUService: Sendable {
                                 let xferSuffix = sentBytes > 5_000_000
                                     ? " • \(DeviceServiceUnifiedLogParser.formatGB(sentBytes)) sent over USB-C"
                                     : ""
-                                onLine(String(format: "[HEARTBEAT] BridgeOS DFU active (cfgutil PID %d • %dm %02ds elapsed%@) — %@", runningPID, mins, secs, xferSuffix, stepLabel))
+                                let hb = String(format: "[HEARTBEAT] BridgeOS DFU active (cfgutil PID %d • %dm %02ds elapsed%@) — %@", runningPID, mins, secs, xferSuffix, stepLabel)
+                                forensicLogger.append(hb, tag: .guardEvent)
+                                onLine(hb)
                                 onProgress(prog, stepLabel)
                             }
                         }
                     }
                     heartbeatBox.withLock { $0 = hbTask }
                     if Task.isCancelled && proc.isRunning {
-                        proc.terminate()
+                        _ = self.processRegistry.cancel(id: jobID)
                     }
                 } catch {
                     heartbeatBox.withLock { $0?.cancel(); $0 = nil }
@@ -765,9 +877,7 @@ nonisolated final class IntelT2DFUService: Sendable {
                 }
             }
         } onCancel: {
-            if proc.isRunning {
-                proc.terminate()
-            }
+            _ = self.processRegistry.cancel(id: jobID)
         }
 
         let rc: Int32
@@ -776,11 +886,25 @@ nonisolated final class IntelT2DFUService: Sendable {
             rc = code
         case .failure(let error):
             let msg = "Failed to launch cfgutil: \(error.localizedDescription)"
+            forensicLogger.append(msg, tag: .guardEvent)
+            forensicLogger.flush()
+            forensicLogger.close()
             onLine("[ERROR] \(msg)")
             return (1, msg, Self.diagnoseT2CfgutilError(exitCode: 1, logText: msg))
         }
 
-        let combinedLogs = stateLock.withLock { $0.allLogs.joined(separator: "\n") }
+        forensicLogger.append("T2 cfgutil exited with code \(rc)", tag: .guardEvent)
+        forensicLogger.flush()
+        let fullEvidence = forensicLogger.buildFullEvidenceSnapshot()
+        forensicLogger.close()
+
+        let snapshot = stateLock.withLock { st in
+            (
+                progress: st.progress,
+                sawRestoreOSDisconnect: st.unifiedParser.sawRestoreOSDisconnect,
+                sawBootedOSConnect: st.unifiedParser.sawBootedOSConnect
+            )
+        }
 
         if rc == 0 {
             onProgress(1.0, "BridgeOS Complete")
@@ -804,7 +928,13 @@ nonisolated final class IntelT2DFUService: Sendable {
             return (0, "Intel T2 \(operation.displayTitle) completed on \(device.displayName).", nil)
         }
 
-        let diag = Self.diagnoseT2CfgutilError(exitCode: rc, logText: combinedLogs)
+        let diag = Self.diagnoseT2CfgutilError(
+            exitCode: rc,
+            logText: fullEvidence,
+            reachedStep4AtPercent: snapshot.progress,
+            sawRestoreOSDisconnect: snapshot.sawRestoreOSDisconnect,
+            sawBootedOSConnect: snapshot.sawBootedOSConnect
+        )
         onLine("[ERROR] T2 DFU operation exited with code \(rc).")
         if let diag {
             onLine("[DIAGNOSIS] \(diag.code): \(diag.title) — \(diag.cause)")
@@ -816,48 +946,20 @@ nonisolated final class IntelT2DFUService: Sendable {
         _ = processRegistry.cancel(id: id)
     }
 
-    nonisolated static func diagnoseT2CfgutilError(exitCode: Int32, logText: String) -> DFUErrorDiagnosis? {
-        guard exitCode != 0 else { return nil }
-        let lower = logText.lowercased()
-
-        if lower.contains("4042") || lower.contains("gave up waiting for device to transition") {
-            return DFUErrorDiagnosis(
-                code: "T2 Error 4042",
-                title: "Intel T2 Mac Timed Out Transitioning Between DFU & BridgeOS",
-                cause: "The T2 Mac was either plugged into the wrong USB-C port, connected via an active Thunderbolt 3 cable/hub instead of a standard USB-C data cable, or macOS held the accessory behind an 'Allow accessory to connect?' prompt.",
-                recommendedSteps: [
-                    "Plug a standard USB-C to USB-C data/charging cable (NOT an active Thunderbolt 3 cable) into the left front-most USB-C port on T2 MacBooks (or rightmost rear port on T2 desktops).",
-                    "Click 'Put T2 Mac into DFU (1-Click)' or repeat the 3-second T2 keyboard combo (Left Control + Left Option + Right Shift + Power).",
-                    "Approve 'Allow accessory to connect?' immediately if macOS displays a prompt."
-                ]
-            )
-        }
-
-        if lower.contains("tss") || lower.contains("not eligible") || lower.contains("personaliz") || lower.contains("gs.apple.com") {
-            return DFUErrorDiagnosis(
-                code: "Apple TSS Signing",
-                title: "BridgeOS IPSW Not Signed or Host Offline",
-                cause: "Apple's TSS server (gs.apple.com) could not sign the selected BridgeOS IPSW.",
-                recommendedSteps: [
-                    "Confirm internet access & green Apple TSS status in the Readiness Bar.",
-                    "Click 'Check & Download Latest BridgeOS' in the Auto-Firmware Engine above so the newest signed BridgeOS IPSW is auto-selected."
-                ]
-            )
-        }
-
-        if lower.contains("4013") || lower.contains("4014") {
-            return DFUErrorDiagnosis(
-                code: "T2 Error 4013/4014",
-                title: "T2 USB Disconnect or Internal NAND/Power Fault",
-                cause: "The T2 chip lost USB connection mid-flash (cable, battery sag, or SSD/T2 power rail fault).",
-                recommendedSteps: [
-                    "Ensure the T2 MacBook battery has charge or connect power to a second USB-C port (away from the DFU port).",
-                    "Swap to a known-good Apple USB-C charging/data cable directly into this Host Mac and retry once."
-                ]
-            )
-        }
-
-        return AppleSiliconService.diagnoseCfgutilError(exitCode: exitCode, logText: logText)
+    nonisolated static func diagnoseT2CfgutilError(
+        exitCode: Int32,
+        logText: String,
+        reachedStep4AtPercent: Double? = nil,
+        sawRestoreOSDisconnect: Bool = false,
+        sawBootedOSConnect: Bool = false
+    ) -> DFUErrorDiagnosis? {
+        DFUForensicFaultAnalyzer.diagnose(
+            exitCode: exitCode,
+            fullEvidenceLog: logText,
+            reachedStep4AtPercent: reachedStep4AtPercent,
+            sawRestoreOSDisconnect: sawRestoreOSDisconnect,
+            sawBootedOSConnect: sawBootedOSConnect
+        )
     }
 
     // MARK: - Sync Subprocess Helper

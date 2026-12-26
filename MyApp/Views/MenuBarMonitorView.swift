@@ -14,20 +14,27 @@ struct MenuBarMonitorView: View {
     @State private var confirmCancelJobID: UUID?
 
     private var visibleRunningJobs: [ParallelJobState] {
-        if controller.auth.canManageBackupAndLibrary {
-            return controller.runningJobs
-        }
-        return controller.runningJobs.filter { job in
-            (job.category == .tdmRestore && controller.auth.canAccess(.tdmRestore)) || job.ownerRole == .standard
-        }
+        controller.runningJobs.filter { controller.isJobVisibleToCurrentUser($0) }
     }
 
     private var visibleT2Jobs: [IntelT2JobState] {
-        controller.auth.canAccess(.intelT2DFU) ? controller.intelT2DFU.runningJobs : []
+        guard controller.auth.canAccess(.intelT2DFU) else { return [] }
+        if controller.auth.isAdmin { return controller.intelT2DFU.runningJobs }
+        let currentUser = controller.auth.currentUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        return controller.intelT2DFU.runningJobs.filter { job in
+            let owner = job.ownerUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            return owner.isEmpty || (!currentUser.isEmpty && owner.caseInsensitiveCompare(currentUser) == .orderedSame)
+        }
     }
 
     private var visibleMSeriesJobs: [AppleSiliconJobState] {
-        controller.auth.canAccess(.appleSilicon) ? controller.appleSilicon.runningJobs : []
+        guard controller.auth.canAccess(.appleSilicon) else { return [] }
+        if controller.auth.isAdmin { return controller.appleSilicon.runningJobs }
+        let currentUser = controller.auth.currentUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        return controller.appleSilicon.runningJobs.filter { job in
+            let owner = job.ownerUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            return owner.isEmpty || (!currentUser.isEmpty && owner.caseInsensitiveCompare(currentUser) == .orderedSame)
+        }
     }
 
     private var showRescueInMenuBar: Bool {
@@ -39,11 +46,15 @@ struct MenuBarMonitorView: View {
     }
 
     private var showMSeriesIPSWDownloadInMenuBar: Bool {
-        controller.appleSilicon.isDownloadingIPSW && controller.auth.canAccess(.appleSilicon)
+        controller.appleSilicon.isDownloadingIPSW
+            && controller.auth.canAccess(.appleSilicon)
+            && (controller.auth.isAdmin || controller.auth.canManageBackupAndLibrary)
     }
 
     private var showT2FirmwareDownloadInMenuBar: Bool {
-        controller.intelT2DFU.isDownloadingFirmware && controller.auth.canAccess(.intelT2DFU)
+        controller.intelT2DFU.isDownloadingFirmware
+            && controller.auth.canAccess(.intelT2DFU)
+            && (controller.auth.isAdmin || controller.auth.canManageBackupAndLibrary)
     }
 
     private var showContentCacheUpdateInMenuBar: Bool {
@@ -64,16 +75,22 @@ struct MenuBarMonitorView: View {
         }
     }
 
+    private var visibleOperationsCount: Int {
+        controller.visibleRunningOperationsCount()
+    }
+
     private var hasVisibleActiveOperation: Bool {
-        showRescueInMenuBar
-            || showMSeriesOOBEInMenuBar
-            || showMSeriesIPSWDownloadInMenuBar
-            || showT2FirmwareDownloadInMenuBar
-            || showContentCacheUpdateInMenuBar
-            || !visibleRunningJobs.isEmpty
-            || !visibleT2Jobs.isEmpty
-            || !visibleMSeriesJobs.isEmpty
-            || showSyncInMenuBar
+        visibleOperationsCount > 0 && (
+            showRescueInMenuBar
+                || showMSeriesOOBEInMenuBar
+                || showMSeriesIPSWDownloadInMenuBar
+                || showT2FirmwareDownloadInMenuBar
+                || showContentCacheUpdateInMenuBar
+                || !visibleRunningJobs.isEmpty
+                || !visibleT2Jobs.isEmpty
+                || !visibleMSeriesJobs.isEmpty
+                || showSyncInMenuBar
+        )
     }
 
     var body: some View {
@@ -140,6 +157,14 @@ struct MenuBarMonitorView: View {
                         value: "\(controller.tdmCandidateDisks.count) / \(controller.intelT2DFU.devices.count) / \(controller.appleSilicon.devices.count)",
                         monospaced: true
                     )
+                    if visibleOperationsCount > 0 {
+                        statusLine(
+                            "Active Operations",
+                            value: "\(visibleOperationsCount)",
+                            tint: .orange,
+                            monospaced: true
+                        )
+                    }
                     if !controller.auth.isAdmin {
                         let ipswTotal = controller.intelT2DFU.localIPSWs.count + controller.appleSilicon.localIPSWs.count
                         statusLine(
@@ -402,7 +427,7 @@ struct MenuBarMonitorView: View {
                     MenuBarActionRow(title: "Open \(AppMetadata.appName)", systemImage: "macwindow") {
                         openMain(section: nil)
                     }
-                    if controller.auth.canUseInternetRecoveryRescue {
+                    if controller.auth.canUseInternetRecoveryRescue && controller.auth.canRunRestore {
                         MenuBarActionRow(
                             title: "Internet Recovery Rescue…",
                             systemImage: "wand.and.stars.inverse",
@@ -464,7 +489,7 @@ struct MenuBarMonitorView: View {
                         title: "Sign Out (\(controller.auth.currentUsername))",
                         systemImage: "rectangle.portrait.and.arrow.right"
                     ) {
-                        if controller.hasAnyActiveOperation {
+                        if visibleOperationsCount > 0 {
                             openMain(section: nil)
                         }
                         controller.requestSignOut()
@@ -475,11 +500,11 @@ struct MenuBarMonitorView: View {
             Divider()
 
             MenuBarActionRow(
-                title: (controller.auth.isAuthenticated && controller.hasAnyActiveOperation)
+                title: (controller.auth.isAuthenticated && visibleOperationsCount > 0)
                     ? "Quit (Operations Running)…"
                     : "Quit \(AppMetadata.appName)",
                 systemImage: "power",
-                tint: (controller.auth.isAuthenticated && controller.hasAnyActiveOperation) ? .orange : nil
+                tint: (controller.auth.isAuthenticated && visibleOperationsCount > 0) ? .orange : nil
             ) {
                 NSApp.terminate(nil)
             }
@@ -570,7 +595,14 @@ struct MenuBarMonitorView: View {
         let isCancelling = controller.cancellingJobIDs.contains(job.id)
         let targetSection: AppSection = job.category == .tdmRestore ? .tdmRestore : .backupAndImages
         let canJump = controller.auth.canAccess(targetSection)
-        let canCancel = controller.auth.isAdmin || job.ownerRole == .standard
+        let canCancel: Bool = {
+            if controller.auth.isAdmin { return true }
+            let currentUser = controller.auth.currentUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            let jobOwner = job.ownerUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            return job.ownerRole == .standard
+                && !currentUser.isEmpty
+                && jobOwner.caseInsensitiveCompare(currentUser) == .orderedSame
+        }()
         let portPrefix = job.portLabel.flatMap { $0.isEmpty ? nil : "\($0) • " } ?? ""
 
         VStack(alignment: .leading, spacing: 3) {

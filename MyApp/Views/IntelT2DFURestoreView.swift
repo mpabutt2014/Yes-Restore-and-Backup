@@ -9,14 +9,31 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+private enum T2ConfirmDialog {
+    case restoreDevice(IntelT2Device)
+    case reviveDevice(IntelT2Device)
+    case deleteIPSW(IPSWImageInfo)
+    case batchRestore
+
+    var title: String {
+        switch self {
+        case .restoreDevice:
+            return "Confirm Intel T2 DFU Restore?"
+        case .reviveDevice:
+            return "Confirm Intel T2 DFU Revive?"
+        case .deleteIPSW:
+            return "Delete Local BridgeOS IPSW?"
+        case .batchRestore:
+            return "Batch Restore All Connected Intel T2 Macs?"
+        }
+    }
+}
+
 struct IntelT2DFURestoreView: View {
     @Bindable var controller: AppController
 
     @State private var showingImportSheet = false
-    @State private var confirmRestoreDevice: IntelT2Device?
-    @State private var confirmReviveDevice: IntelT2Device?
-    @State private var pendingDeleteIPSW: IPSWImageInfo?
-    @State private var confirmBatchRestore = false
+    @State private var activeConfirmDialog: T2ConfirmDialog?
     @State private var showDFUKeyGuide = false
     @State private var showPortReference = false
     @State private var showLocalIPSWs = false
@@ -26,14 +43,27 @@ struct IntelT2DFURestoreView: View {
     @State private var dismissedSafeToUnplugJobIDs: Set<UUID> = []
     @State private var focusedBarcodeECID: String?
     @State private var barcodeFeedbackBanner: String?
+    @State private var useForensicConsoleStream: Bool = false
+    @State private var forensicFilterMode: DFUConsoleFilterMode = .all
+    @State private var forensicSearchText: String = ""
+    @State private var showDiagnosisEvidence: Bool = false
+
+    private var canRunInternetRecoveryRescue: Bool {
+        controller.auth.hasPermission(.internetRecoveryRescue)
+            && controller.auth.hasPermission(.runRestore)
+    }
 
     private var t2DFUExecutionBlockReason: String? {
         guard !controller.dryRunMode else { return nil }
         if t2.readiness?.cfgutilPath == nil {
             return "Apple Configurator CLI (cfgutil) is not installed — install Apple Configurator to enable T2 DFU Restore & Revive."
         }
-        if t2.readiness?.appleConfiguratorAppRunning == true {
-            return "Apple Configurator GUI is open and locks USB DFU devices — click 'Quit Configurator GUI' above before flashing."
+        if let activeLog = t2.hostConflictStatus.finderActiveRestoreLogPath {
+            let name = URL(fileURLWithPath: activeLog).lastPathComponent
+            return "Finder is actively restoring a Mac (\(name)) — wait for Finder to finish before starting T2 DFU."
+        }
+        if !t2.blockAppleConfiguratorGUI && (t2.readiness?.appleConfiguratorAppRunning == true || t2.hostConflictStatus.configuratorGUIRunning) {
+            return "Apple Configurator GUI is open and locks USB DFU devices — click 'Quit Configurator GUI' or enable Host Conflict Guard above before flashing."
         }
         if t2.readiness?.tssReachable == false {
             return "Apple TSS signing server is unreachable — connect to the internet to sign BridgeOS firmware."
@@ -48,184 +78,165 @@ struct IntelT2DFURestoreView: View {
     }
 
     var body: some View {
-        bodyWithPrimaryDialogs
-        .confirmationDialog(
-            "Confirm Intel T2 DFU Revive?",
-            isPresented: Binding(
-                get: { confirmReviveDevice != nil },
-                set: { if !$0 { confirmReviveDevice = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let dev = confirmReviveDevice {
-                Button("Revive BridgeOS on \(dev.displayName)") {
-                    confirmReviveDevice = nil
-                    liveHeroScrollTrigger += 1
-                    t2.startT2Operation(
-                        for: dev,
-                        operation: .dfuRevive,
-                        ipsw: t2.selectedIPSW,
-                        drivePath: controller.activeDrivePath,
-                        dryRun: controller.dryRunMode,
-                        portLabel: controller.displayPortLabel(forDiskOrECID: dev.ecid)
-                    ) {
-                        await controller.refreshAuditLogs()
-                    }
-                }
-            }
-            Button("Cancel", role: .cancel) { confirmReviveDevice = nil }
-        } message: {
-            Text("Revive updates Apple BridgeOS firmware without wiping internal SSD data. Keep USB-C connected until completion.")
-        }
-        .confirmationDialog(
-            "Delete Local BridgeOS IPSW?",
-            isPresented: Binding(
-                get: { pendingDeleteIPSW != nil },
-                set: { if !$0 { pendingDeleteIPSW = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let ipsw = pendingDeleteIPSW {
-                Button("Delete \(ipsw.fileName)", role: .destructive) {
-                    let target = ipsw
-                    pendingDeleteIPSW = nil
-                    Task { await t2.deleteLocalIPSW(target, drivePath: controller.activeDrivePath) }
-                }
-            }
-            Button("Cancel", role: .cancel) { pendingDeleteIPSW = nil }
-        } message: {
-            Text("This removes the cached BridgeOS IPSW from \(controller.activeDrivePath)/ipsw/intel-t2/.")
-        }
-        .alert(
-            "Abort Active Intel T2 DFU Operation?",
-            isPresented: Binding(
-                get: { pendingCancelJob != nil },
-                set: { if !$0 { pendingCancelJob = nil } }
-            ),
-            presenting: pendingCancelJob
-        ) { job in
-            Button("Keep Running (Recommended)", role: .cancel) { pendingCancelJob = nil }
-            Button("Force Cancel T2 DFU", role: .destructive) {
-                let target = job
-                pendingCancelJob = nil
-                t2.cancelJob(target)
-            }
-        } message: { job in
-            Text("BridgeOS \(job.operation.displayTitle) on \(job.deviceDisplayName) is running (\(Int(job.progress * 100))% • Elapsed: \(job.formattedElapsed)). Cancelling mid-flash will require re-running T2 DFU Restore.")
-        }
-    }
-
-    private var bodyWithPrimaryDialogs: some View {
         mainScrollContent
-        .navigationTitle("Intel T2 DFU (BridgeOS)")
-        .toolbar {
-            ToolbarItemGroup {
-                Button {
-                    controller.internetRecoveryRescue.openWizard(origin: .intelT2DFU, app: controller)
-                } label: {
-                    Label(
-                        controller.internetRecoveryRescue.isActive ? "Active Rescue…" : "Rescue Stuck Mac",
-                        systemImage: "wand.and.stars.inverse"
-                    )
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.pink)
-                .help("Automated T2 DFU → ECID Lock → TDM Rescue Wizard for Macs stuck on Internet Recovery globe / -2003F / -1008F.")
-
-                if controller.auth.isAdmin {
+            .navigationTitle("Intel T2 DFU (BridgeOS)")
+            .toolbar {
+                ToolbarItemGroup {
                     Button {
-                        controller.dryRunMode.toggle()
+                        controller.internetRecoveryRescue.openWizard(origin: .intelT2DFU, app: controller)
                     } label: {
                         Label(
-                            controller.dryRunMode ? "Dry-Run: ON" : "Dry-Run: OFF",
-                            systemImage: controller.dryRunMode ? "shield.checkered" : "shield.lefthalf.filled"
+                            controller.internetRecoveryRescue.isActive ? "Active Rescue…" : "Rescue Stuck Mac",
+                            systemImage: "wand.and.stars.inverse"
                         )
                     }
-                    .tint(controller.dryRunMode ? .orange : .secondary)
-                }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.pink)
+                    .disabled(!canRunInternetRecoveryRescue)
+                    .help(
+                        canRunInternetRecoveryRescue
+                            ? "Automated T2 DFU → ECID Lock → TDM Rescue Wizard for Macs stuck on Internet Recovery globe / -2003F / -1008F."
+                            : "Requires Internet Recovery Rescue and Restore Execution permissions."
+                    )
 
-                Button {
-                    Task { await t2.refreshAll(drivePath: controller.activeDrivePath, checkRemoteFeed: false) }
-                } label: {
-                    Label(t2.isScanningDevices ? "Scanning…" : "Refresh T2", systemImage: "arrow.clockwise")
-                }
-                .disabled(t2.isScanningDevices)
-            }
-        }
-        .onAppear {
-            consumePendingT2BarcodeIfNeeded()
-        }
-        .onChange(of: controller.pendingBarcodeDispatch) { _, _ in
-            consumePendingT2BarcodeIfNeeded()
-        }
-        .onChange(of: t2.devices) { _, newDevices in
-            let validECIDs = Set(newDevices.map(\.ecid))
-            if let focused = focusedBarcodeECID, !validECIDs.contains(focused) {
-                focusedBarcodeECID = nil
-            }
-        }
-        .task {
-            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-                await t2.refreshAll(drivePath: controller.activeDrivePath, checkRemoteFeed: t2.lastFirmwareCheck == nil)
-            }
-        }
-        .fileImporter(
-            isPresented: $showingImportSheet,
-            allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data],
-            allowsMultipleSelection: false
-        ) { result in
-            if case .success(let urls) = result, let first = urls.first {
-                Task { await t2.importLocalIPSW(from: first, drivePath: controller.activeDrivePath) }
-            }
-        }
-        .confirmationDialog(
-            "Confirm Intel T2 DFU Restore?",
-            isPresented: Binding(
-                get: { confirmRestoreDevice != nil },
-                set: { if !$0 { confirmRestoreDevice = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let dev = confirmRestoreDevice {
-                Button("Erase SSD & Restore BridgeOS on \(dev.displayName)", role: .destructive) {
-                    confirmRestoreDevice = nil
-                    liveHeroScrollTrigger += 1
-                    t2.startT2Operation(
-                        for: dev,
-                        operation: .dfuRestore,
-                        ipsw: t2.selectedIPSW,
-                        drivePath: controller.activeDrivePath,
-                        dryRun: controller.dryRunMode,
-                        portLabel: controller.displayPortLabel(forDiskOrECID: dev.ecid)
-                    ) {
-                        await controller.refreshAuditLogs()
+                    if controller.auth.hasPermission(.settingsAndBenchConfig) {
+                        Button {
+                            controller.dryRunMode.toggle()
+                        } label: {
+                            Label(
+                                controller.dryRunMode ? "Dry-Run: ON" : "Dry-Run: OFF",
+                                systemImage: controller.dryRunMode ? "shield.checkered" : "shield.lefthalf.filled"
+                            )
+                        }
+                        .tint(controller.dryRunMode ? .orange : .secondary)
                     }
+
+                    Button {
+                        Task { await t2.refreshAll(drivePath: controller.activeDrivePath, checkRemoteFeed: false) }
+                    } label: {
+                        Label(t2.isScanningDevices ? "Scanning…" : "Refresh T2", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(t2.isScanningDevices)
                 }
             }
-            Button("Cancel", role: .cancel) { confirmRestoreDevice = nil }
-        } message: {
-            Text("T2 DFU Restore flashes fresh Apple BridgeOS firmware and cryptographically wipes the internal SSD. Afterward, hold 'T' to enter Target Disk Mode and restore macOS — your exact Mac model will be auto-selected.")
-        }
-        .confirmationDialog(
-            "Batch Restore All Connected Intel T2 Macs?",
-            isPresented: $confirmBatchRestore,
-            titleVisibility: .visible
-        ) {
-            Button("Erase & Restore All (\(t2.devices.count)) T2 Macs", role: .destructive) {
-                liveHeroScrollTrigger += 1
-                t2.startBatchOperation(
-                    operation: .dfuRestore,
-                    ipsw: t2.selectedIPSW,
-                    drivePath: controller.activeDrivePath,
-                    dryRun: controller.dryRunMode
-                ) {
-                    await controller.refreshAuditLogs()
+            .onAppear {
+                consumePendingT2BarcodeIfNeeded()
+            }
+            .onChange(of: controller.pendingBarcodeDispatch) { _, _ in
+                consumePendingT2BarcodeIfNeeded()
+            }
+            .onChange(of: t2.devices) { _, newDevices in
+                let validECIDs = Set(newDevices.map(\.ecid))
+                if let focused = focusedBarcodeECID, !validECIDs.contains(focused) {
+                    focusedBarcodeECID = nil
                 }
             }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Runs parallel ECID-targeted BridgeOS DFU Restore on all connected cfgutil-ready Intel T2 Macs simultaneously.")
-        }
+            .task {
+                if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+                    await t2.refreshAll(drivePath: controller.activeDrivePath, checkRemoteFeed: t2.lastFirmwareCheck == nil)
+                }
+            }
+            .fileImporter(
+                isPresented: $showingImportSheet,
+                allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data],
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let first = urls.first {
+                    Task { await t2.importLocalIPSW(from: first, drivePath: controller.activeDrivePath) }
+                }
+            }
+            .confirmationDialog(
+                activeConfirmDialog?.title ?? "",
+                isPresented: Binding(
+                    get: { activeConfirmDialog != nil },
+                    set: { if !$0 { activeConfirmDialog = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: activeConfirmDialog
+            ) { dialog in
+                switch dialog {
+                case .restoreDevice(let dev):
+                    Button("Erase SSD & Restore BridgeOS on \(dev.displayName)", role: .destructive) {
+                        activeConfirmDialog = nil
+                        liveHeroScrollTrigger += 1
+                        t2.startT2Operation(
+                            for: dev,
+                            operation: .dfuRestore,
+                            ipsw: t2.selectedIPSW,
+                            drivePath: controller.activeDrivePath,
+                            dryRun: controller.dryRunMode,
+                            portLabel: controller.displayPortLabel(forDiskOrECID: dev.ecid)
+                        ) {
+                            await controller.refreshAuditLogs()
+                        }
+                    }
+                    Button("Cancel", role: .cancel) { activeConfirmDialog = nil }
+                case .reviveDevice(let dev):
+                    Button("Revive BridgeOS on \(dev.displayName)") {
+                        activeConfirmDialog = nil
+                        liveHeroScrollTrigger += 1
+                        t2.startT2Operation(
+                            for: dev,
+                            operation: .dfuRevive,
+                            ipsw: t2.selectedIPSW,
+                            drivePath: controller.activeDrivePath,
+                            dryRun: controller.dryRunMode,
+                            portLabel: controller.displayPortLabel(forDiskOrECID: dev.ecid)
+                        ) {
+                            await controller.refreshAuditLogs()
+                        }
+                    }
+                    Button("Cancel", role: .cancel) { activeConfirmDialog = nil }
+                case .deleteIPSW(let ipsw):
+                    Button("Delete \(ipsw.fileName)", role: .destructive) {
+                        activeConfirmDialog = nil
+                        Task { await t2.deleteLocalIPSW(ipsw, drivePath: controller.activeDrivePath) }
+                    }
+                    Button("Cancel", role: .cancel) { activeConfirmDialog = nil }
+                case .batchRestore:
+                    Button("Erase & Restore All (\(t2.devices.count)) T2 Macs", role: .destructive) {
+                        activeConfirmDialog = nil
+                        liveHeroScrollTrigger += 1
+                        t2.startBatchOperation(
+                            operation: .dfuRestore,
+                            ipsw: t2.selectedIPSW,
+                            drivePath: controller.activeDrivePath,
+                            dryRun: controller.dryRunMode
+                        ) {
+                            await controller.refreshAuditLogs()
+                        }
+                    }
+                    Button("Cancel", role: .cancel) { activeConfirmDialog = nil }
+                }
+            } message: { dialog in
+                switch dialog {
+                case .restoreDevice:
+                    Text("T2 DFU Restore flashes fresh Apple BridgeOS firmware and cryptographically wipes the internal SSD. Afterward, hold 'T' to enter Target Disk Mode and restore macOS — your exact Mac model will be auto-selected.")
+                case .reviveDevice:
+                    Text("Revive updates Apple BridgeOS firmware without wiping internal SSD data. Keep USB-C connected until completion.")
+                case .deleteIPSW:
+                    Text("This removes the cached BridgeOS IPSW from \(controller.activeDrivePath)/ipsw/intel-t2/.")
+                case .batchRestore:
+                    Text("Runs parallel ECID-targeted BridgeOS DFU Restore on all connected cfgutil-ready Intel T2 Macs simultaneously.")
+                }
+            }
+            .alert(
+                "Abort Active Intel T2 DFU Operation?",
+                isPresented: Binding(
+                    get: { pendingCancelJob != nil },
+                    set: { if !$0 { pendingCancelJob = nil } }
+                ),
+                presenting: pendingCancelJob
+            ) { job in
+                Button("Keep Running (Recommended)", role: .cancel) { pendingCancelJob = nil }
+                Button("Force Cancel T2 DFU", role: .destructive) {
+                    let target = job
+                    pendingCancelJob = nil
+                    t2.cancelJob(target)
+                }
+            } message: { job in
+                Text("BridgeOS \(job.operation.displayTitle) on \(job.deviceDisplayName) is running (\(Int(job.progress * 100))% • Elapsed: \(job.formattedElapsed)). Cancelling mid-flash will require re-running T2 DFU Restore.")
+            }
     }
 
     private var mainScrollContent: some View {
@@ -234,6 +245,7 @@ struct IntelT2DFURestoreView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     compactReadinessStrip
                         .id("t2LiveHeroAnchor")
+                    hostConflictGuardCard
                     if controller.internetRecoveryRescue.isActive {
                         InlineNoticeBar(
                             icon: "wand.and.stars.inverse",
@@ -246,6 +258,7 @@ struct IntelT2DFURestoreView: View {
                             .buttonStyle(.borderedProminent)
                             .tint(.pink)
                             .controlSize(.small)
+                            .disabled(!canRunInternetRecoveryRescue)
                         }
                     }
                     if !completedSafeToUnplugJobs.isEmpty {
@@ -611,6 +624,76 @@ struct IntelT2DFURestoreView: View {
         }
     }
 
+    // MARK: - Capability A: Host Conflict Guard Checkboxes Card
+
+    private var hostConflictGuardCard: some View {
+        let status = t2.hostConflictStatus
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                FlowLayout(spacing: 12, lineSpacing: 6) {
+                    Toggle("Block Apple Configurator GUI during DFU", isOn: Bindable(t2).blockAppleConfiguratorGUI)
+                        .toggleStyle(.checkbox)
+                        .font(.caption.weight(.medium))
+
+                    Toggle("Guard against Finder DFU takeover (AMPDevicesAgent / devicesui)", isOn: Bindable(t2).guardFinderDFUTakeover)
+                        .toggleStyle(.checkbox)
+                        .font(.caption.weight(.medium))
+                }
+
+                FlowLayout(spacing: 6, lineSpacing: 6) {
+                    if status.finderActiveRestoreLogPath != nil {
+                        StatusPill(text: "Finder Active Restore Detected!", icon: "exclamationmark.octagon.fill", tint: .red)
+                    }
+                    if status.configuratorGUIRunning {
+                        StatusPill(
+                            text: t2.blockAppleConfiguratorGUI ? "Configurator GUI Open (Auto-Quit on Start)" : "Configurator GUI Open (Conflict!)",
+                            icon: "exclamationmark.triangle.fill",
+                            tint: .orange
+                        )
+                    }
+                    if status.finderDevicesUIRunning {
+                        StatusPill(text: "Finder devicesui Active", icon: "macwindow", tint: .orange)
+                    }
+                    if status.isFinderDiscoverySuspended {
+                        StatusPill(text: "Finder Discovery Suspended (Guarded)", icon: "shield.checkered", tint: .indigo)
+                    }
+                    if !status.hasAnyConflict && !status.isFinderDiscoverySuspended {
+                        StatusPill(text: "No Host Conflicts", icon: "checkmark.shield.fill", tint: .green)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        t2.refreshHostConflictStatus()
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
+
+                    if status.isFinderDiscoverySuspended || status.hasAnyConflict {
+                        Button {
+                            t2.releaseFinderAndConfiguratorGuards()
+                        } label: {
+                            Label("Release / Restore Finder Agent", systemImage: "arrow.uturn.backward.circle")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo, compact: true))
+                        .help("Restore suspended Finder AMPDeviceDiscoveryAgent and clear Host DFU guards.")
+                    }
+                }
+            }
+            .padding(4)
+        } label: {
+            HStack(spacing: 8) {
+                Label("Host Conflict Guard (USB DFU Protection)", systemImage: "shield.lefthalf.filled")
+                    .font(.subheadline.weight(.semibold))
+                StatusPill(
+                    text: status.summaryLabel,
+                    tint: status.finderActiveRestoreLogPath != nil ? .red : (status.hasAnyConflict ? .orange : .green)
+                )
+            }
+        }
+    }
+
     // MARK: - Built-In Auto-Firmware Engine Card (BridgeOS)
 
     private var autoFirmwareEngineCard: some View {
@@ -657,14 +740,18 @@ struct IntelT2DFURestoreView: View {
                                         StatusPill(text: "ACTIVE", tint: .green)
                                     }
                                     Button(role: .destructive) {
-                                        pendingDeleteIPSW = ipsw
+                                        activeConfirmDialog = .deleteIPSW(ipsw)
                                     } label: {
                                         Image(systemName: "trash")
                                     }
-                                    .disabled(t2.hasRunningJob)
+                                    .disabled(t2.hasRunningJob || t2.isDownloadingFirmware)
                                     .buttonStyle(.borderless)
                                     .accessibilityLabel("Delete \(ipsw.fileName)")
-                                    .help("Delete BridgeOS IPSW")
+                                    .help(
+                                        (t2.hasRunningJob || t2.isDownloadingFirmware)
+                                            ? "Cannot delete BridgeOS IPSW while a T2 DFU job or firmware download is running."
+                                            : "Delete BridgeOS IPSW"
+                                    )
                                 }
                                 .padding(.vertical, 2)
                             }
@@ -702,7 +789,8 @@ struct IntelT2DFURestoreView: View {
     }
 
     private func autoFirmwareActionButtons(needsDownload: Bool) -> some View {
-        HStack(spacing: 6) {
+        let canModifyLibrary = controller.auth.hasPermission(.backupAndImageLibrary)
+        return HStack(spacing: 6) {
             Button {
                 Task { await t2.checkForLatestBridgeOSFirmware(drivePath: controller.activeDrivePath) }
             } label: {
@@ -720,7 +808,8 @@ struct IntelT2DFURestoreView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.orange)
                 .controlSize(.small)
-                .disabled(t2.isDownloadingFirmware || t2.isCheckingFirmware)
+                .disabled(!canModifyLibrary || t2.isDownloadingFirmware || t2.isCheckingFirmware)
+                .help(canModifyLibrary ? "Download latest officially signed BridgeOS IPSW" : "Requires Backup & Image Library permission.")
             } else {
                 Button {
                     Task { await t2.downloadLatestAndAutoSelect(drivePath: controller.activeDrivePath) }
@@ -728,7 +817,8 @@ struct IntelT2DFURestoreView: View {
                     Label("Re-Verify", systemImage: "arrow.clockwise.circle")
                 }
                 .controlSize(.small)
-                .disabled(t2.isDownloadingFirmware || t2.isCheckingFirmware)
+                .disabled(!canModifyLibrary || t2.isDownloadingFirmware || t2.isCheckingFirmware)
+                .help(canModifyLibrary ? "Re-verify and download latest BridgeOS IPSW if updated" : "Requires Backup & Image Library permission.")
             }
 
             Button {
@@ -737,7 +827,7 @@ struct IntelT2DFURestoreView: View {
                 Label("Import", systemImage: "square.and.arrow.down")
             }
             .controlSize(.small)
-            .disabled(t2.isDownloadingFirmware)
+            .disabled(!canModifyLibrary || t2.isDownloadingFirmware)
         }
     }
 
@@ -821,7 +911,7 @@ struct IntelT2DFURestoreView: View {
             .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
             .disabled(t2.isDownloadingFirmware)
 
-            if t2.localIPSWs.isEmpty {
+            if t2.localIPSWs.isEmpty && controller.auth.hasPermission(.backupAndImageLibrary) {
                 Button {
                     Task { await t2.downloadLatestAndAutoSelect(drivePath: controller.activeDrivePath) }
                 } label: {
@@ -1020,7 +1110,12 @@ struct IntelT2DFURestoreView: View {
             )
         }
         .buttonStyle(BenchPrimaryButtonStyle(tint: .pink, compact: true))
-        .help("Automated Internet Recovery Rescue Wizard (DFU → ECID Lock → TDM Restore)")
+        .disabled(!canRunInternetRecoveryRescue)
+        .help(
+            canRunInternetRecoveryRescue
+                ? "Automated Internet Recovery Rescue Wizard (DFU → ECID Lock → TDM Restore)"
+                : "Requires Internet Recovery Rescue and Restore Execution permissions."
+        )
 
         Button {
             withAnimation(.easeInOut(duration: 0.16)) { showDFUKeyGuide.toggle() }
@@ -1093,14 +1188,19 @@ struct IntelT2DFURestoreView: View {
                         .help("Scan or enter a Mac serial/box barcode to pair with the active T2 DFU device (⌘B)")
 
                         if t2.devices.filter({ !$0.detectedViaNativeUSBOnly }).count >= 2 {
+                            let canRunBatch = controller.auth.hasPermission(.runRestore)
                             Button {
-                                confirmBatchRestore = true
+                                activeConfirmDialog = .batchRestore
                             } label: {
                                 Label("Batch Erase & Restore All T2 Macs", systemImage: "square.stack.3d.up.fill")
                             }
                             .buttonStyle(BenchPrimaryButtonStyle(tint: .red, compact: true))
-                            .disabled(t2DFUExecutionBlockReason != nil || t2.hasRunningJob)
-                            .help(t2DFUExecutionBlockReason ?? "Erase & Restore BridgeOS on all cfgutil-ready connected Intel T2 Macs simultaneously.")
+                            .disabled(!canRunBatch || t2DFUExecutionBlockReason != nil || t2.hasRunningJob)
+                            .help(
+                                !canRunBatch
+                                    ? "Restore execution permission is not enabled for your account."
+                                    : (t2DFUExecutionBlockReason ?? "Erase & Restore BridgeOS on all cfgutil-ready connected Intel T2 Macs simultaneously.")
+                            )
                         }
                     }
 
@@ -1292,13 +1392,11 @@ struct IntelT2DFURestoreView: View {
         } else {
             let canRunDFU = controller.auth.hasPermission(.runRestore)
             let canExecuteDFU = canRunDFU && (controller.dryRunMode || (
-                t2.readiness?.cfgutilPath != nil
-                && t2.readiness?.appleConfiguratorAppRunning != true
-                && t2.readiness?.tssReachable != false
+                t2DFUExecutionBlockReason == nil
                 && !device.detectedViaNativeUSBOnly
             ))
             Button {
-                confirmReviveDevice = device
+                activeConfirmDialog = .reviveDevice(device)
             } label: {
                 Label("Revive BridgeOS (Keep Data)", systemImage: "wrench.and.screwdriver.fill")
             }
@@ -1307,14 +1405,12 @@ struct IntelT2DFURestoreView: View {
 
             let disableHint: String = {
                 if !canRunDFU { return "Restore execution permission is not enabled for your account." }
-                if t2.readiness?.cfgutilPath == nil { return "Install Apple Configurator (cfgutil) to run DFU Restore." }
-                if t2.readiness?.appleConfiguratorAppRunning == true { return "Quit Apple Configurator GUI above before flashing." }
-                if t2.readiness?.tssReachable == false { return "Apple TSS signing server is unreachable (internet required)." }
+                if let block = t2DFUExecutionBlockReason { return block }
                 if device.detectedViaNativeUSBOnly { return "Waiting for cfgutil USB enumeration — click Refresh T2 or reconnect cable." }
                 return "Flash fresh Apple BridgeOS firmware & cryptographically erase internal SSD data."
             }()
             Button {
-                confirmRestoreDevice = device
+                activeConfirmDialog = .restoreDevice(device)
             } label: {
                 Label("Erase Data & Restore BridgeOS", systemImage: "arrow.counterclockwise.circle.fill")
             }
@@ -1459,40 +1555,114 @@ struct IntelT2DFURestoreView: View {
                 .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
 
                 if controller.auth.hasPermission(.liveConsole) {
-                    ConsoleTerminalView(
-                        title: "Intel T2 DFU Console — \(job.deviceDisplayName)",
-                        subtitle: jobMetaSubtitle,
-                        lines: job.consoleLines,
-                        emptyPlaceholder: "Waiting for Intel T2 BridgeOS output...",
-                        isRunning: job.isRunning,
-                        isDryRun: job.isDryRun,
-                        didFail: job.didFail,
-                        progress: job.progress,
-                        currentStep: job.currentStep,
-                        resultMessage: job.resultSummary,
-                        startedAt: job.startedAt,
-                        completedAt: job.completedAt,
-                        accentColor: .orange,
-                        showAwakeBadge: job.isRunning,
-                        showProgressHero: false,
-                        onCancel: job.isRunning ? {
-                            if job.isDryRun {
-                                t2.cancelJob(job)
-                            } else {
-                                pendingCancelJob = job
+                    let rawLines = t2.rawConsoleLines(for: job.id)
+                    let displayedLines = useForensicConsoleStream
+                        ? filteredT2ForensicLines(rawLines)
+                        : job.consoleLines
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        FlowLayout(spacing: 8, lineSpacing: 6) {
+                            Picker("Console Mode", selection: $useForensicConsoleStream) {
+                                Text("Clean Milestones (\(job.consoleLines.count))").tag(false)
+                                Text("Forensic Millisecond Stream (\(rawLines.count))").tag(true)
                             }
-                        } : nil
-                    )
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(maxWidth: 370)
+
+                            forensicSourceStatusPill(job.forensicSourceStatus)
+
+                            if let logPath = job.forensicLogPath, !logPath.isEmpty {
+                                Button {
+                                    NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
+                                } label: {
+                                    Label("Open .forensic.log", systemImage: "doc.text.magnifyingglass")
+                                }
+                                .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo, compact: true))
+                                .help("Open full unredacted millisecond forensic log: \(logPath)")
+
+                                Button {
+                                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: logPath)])
+                                } label: {
+                                    Label("Reveal in Finder", systemImage: "folder")
+                                }
+                                .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
+                            }
+                        }
+
+                        if useForensicConsoleStream {
+                            FlowLayout(spacing: 6, lineSpacing: 6) {
+                                ForEach(DFUConsoleFilterMode.allCases) { mode in
+                                    Button {
+                                        forensicFilterMode = mode
+                                    } label: {
+                                        Text(mode.rawValue)
+                                            .font(.caption2.weight(forensicFilterMode == mode ? .bold : .medium))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(forensicFilterMode == mode ? Color.orange.opacity(0.22) : Color.secondary.opacity(0.10))
+                                            .foregroundStyle(forensicFilterMode == mode ? Color.orange : Color.primary)
+                                            .clipShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
+                                TextField("Filter millisecond forensic stream…", text: $forensicSearchText)
+                                    .textFieldStyle(.roundedBorder)
+                                    .controlSize(.small)
+                                    .frame(minWidth: 180, maxWidth: 260)
+
+                                StatusPill(
+                                    text: "\(displayedLines.count) / \(rawLines.count) lines",
+                                    icon: "line.3.horizontal.decrease.circle",
+                                    tint: .secondary
+                                )
+                            }
+                        }
+
+                        ConsoleTerminalView(
+                            title: useForensicConsoleStream
+                                ? "Forensic Millisecond Stream — \(job.deviceDisplayName)"
+                                : "Intel T2 DFU Console — \(job.deviceDisplayName)",
+                            subtitle: jobMetaSubtitle,
+                            lines: displayedLines,
+                            rawLines: useForensicConsoleStream ? nil : (rawLines.isEmpty ? nil : rawLines),
+                            emptyPlaceholder: useForensicConsoleStream
+                                ? "Waiting for unredacted millisecond forensic stream (host.log / unified / cfgutil)..."
+                                : "Waiting for Intel T2 BridgeOS output...",
+                            isRunning: job.isRunning,
+                            isDryRun: job.isDryRun,
+                            didFail: job.didFail,
+                            progress: job.progress,
+                            currentStep: job.currentStep,
+                            resultMessage: job.resultSummary,
+                            startedAt: job.startedAt,
+                            completedAt: job.completedAt,
+                            accentColor: .orange,
+                            showAwakeBadge: job.isRunning,
+                            showProgressHero: false,
+                            onCancel: job.isRunning ? {
+                                if job.isDryRun {
+                                    t2.cancelJob(job)
+                                } else {
+                                    pendingCancelJob = job
+                                }
+                            } : nil
+                        )
+                    }
                 }
 
                 if let diag = job.diagnosis {
+                    let diagColor = faultCategoryTint(diag.category, isLikelyPostFlashSuccess: diag.isLikelyPostFlashSuccess)
                     GroupBox {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "stethoscope")
-                                    .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 8) {
+                            FlowLayout(spacing: 6, lineSpacing: 4) {
+                                Image(systemName: diag.isLikelyPostFlashSuccess ? "checkmark.circle.trianglebadge.exclamationmark" : "stethoscope")
+                                    .foregroundStyle(diagColor)
                                 Text("\(diag.code): \(diag.title)")
                                     .font(.subheadline.bold())
+                                    .foregroundStyle(diagColor)
+                                StatusPill(text: diag.category.rawValue, icon: faultCategoryIcon(diag.category), tint: diagColor)
                             }
                             Text(diag.cause)
                                 .font(.caption)
@@ -1501,14 +1671,131 @@ struct IntelT2DFURestoreView: View {
                                 Text("\(idx + 1). \(step)")
                                     .font(.caption)
                             }
+                            if !diag.matchedEvidenceLines.isEmpty {
+                                DisclosureGroup(
+                                    "Matched Forensic Evidence (\(diag.matchedEvidenceLines.count) verbatim millisecond line\(diag.matchedEvidenceLines.count == 1 ? "" : "s"))",
+                                    isExpanded: $showDiagnosisEvidence
+                                ) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        ForEach(Array(diag.matchedEvidenceLines.enumerated()), id: \.offset) { _, line in
+                                            Text(line)
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(ConsoleFormatting.lineColor(for: line, darkTheme: false))
+                                                .textSelection(.enabled)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                    }
+                                    .padding(8)
+                                    .background(Color(nsColor: .textBackgroundColor))
+                                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                                    .padding(.top, 4)
+                                }
+                                .font(.caption.weight(.semibold))
+                            }
                         }
                         .padding(6)
                     } label: {
-                        Label("T2 DFU Diagnosis", systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
+                        Label("T2 DFU Deep Hardware vs. Firmware Diagnosis", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(diagColor)
                     }
                 }
             }
+        }
+    }
+
+    private func filteredT2ForensicLines(_ lines: [ConsoleLine]) -> [ConsoleLine] {
+        let query = forensicSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard forensicFilterMode != .all || !query.isEmpty else { return lines }
+        return lines.filter { line in
+            let lower = line.text.lowercased()
+            let modeMatches: Bool = {
+                switch forensicFilterMode {
+                case .all:
+                    return true
+                case .errorsAndFaults:
+                    return line.severity == .error
+                        || line.severity == .warning
+                        || lower.contains("error")
+                        || lower.contains("fail")
+                        || lower.contains("fault")
+                        || lower.contains("panic")
+                        || lower.contains("4013")
+                        || lower.contains("4014")
+                        || lower.contains("4042")
+                        || lower.contains("4005")
+                        || lower.contains("4010")
+                        || lower.contains("nand")
+                        || lower.contains("sep")
+                        || lower.contains("conflict")
+                        || lower.contains("timeout")
+                case .amRestore:
+                    return lower.contains("[amrestore]")
+                        || lower.contains("amrestore")
+                        || lower.contains("ramrod")
+                        || lower.contains("restoreos")
+                        || lower.contains("checkpoint")
+                        || lower.contains("tss")
+                        || lower.contains("personaliz")
+                case .usbAndKernel:
+                    return lower.contains("[usb-kernel]")
+                        || lower.contains("[anri]")
+                        || lower.contains("[guard]")
+                        || lower.contains("usbmux")
+                        || lower.contains("iokit")
+                        || lower.contains("usb")
+                        || lower.contains("anri")
+                        || lower.contains("ampdevices")
+                case .cfgutil:
+                    return lower.contains("[cfgutil]") || lower.contains("cfgutil")
+                }
+            }()
+            guard modeMatches else { return false }
+            if !query.isEmpty {
+                return line.text.localizedCaseInsensitiveContains(query)
+            }
+            return true
+        }
+    }
+
+    private func forensicSourceStatusPill(_ status: DFUForensicLogSourceStatus) -> some View {
+        let (icon, tint): (String, Color) = {
+            switch status {
+            case .hostLogUnredacted:
+                return ("checkmark.seal.fill", .green)
+            case .unifiedLogFallback:
+                return ("waveform.path.ecg", .orange)
+            case .cfgutilOnly:
+                return ("terminal", .secondary)
+            }
+        }()
+        return StatusPill(text: status.rawValue, icon: icon, tint: tint)
+    }
+
+    private func faultCategoryTint(_ category: DFUFaultCategory, isLikelyPostFlashSuccess: Bool) -> Color {
+        if isLikelyPostFlashSuccess { return .orange }
+        switch category {
+        case .nandStorage, .sepSecureEnclave:
+            return .red
+        case .modelOrFirmwareMismatch, .hostOSVersionTooOld, .tssOrSigning:
+            return .purple
+        case .powerOrCable, .hostAppConflict, .postFlashTransition:
+            return .orange
+        case .unknown:
+            return .red
+        }
+    }
+
+    private func faultCategoryIcon(_ category: DFUFaultCategory) -> String {
+        switch category {
+        case .nandStorage: return "internaldrive.trianglebadge.exclamationmark"
+        case .sepSecureEnclave: return "lock.trianglebadge.exclamationmark"
+        case .powerOrCable: return "cable.connector.slash"
+        case .modelOrFirmwareMismatch: return "doc.badge.ellipsis"
+        case .hostOSVersionTooOld: return "laptopcomputer.trianglebadge.exclamationmark"
+        case .tssOrSigning: return "network.slash"
+        case .hostAppConflict: return "macwindow.badge.plus"
+        case .postFlashTransition: return "clock.badge.exclamationmark"
+        case .unknown: return "exclamationmark.triangle.fill"
         }
     }
 

@@ -5,6 +5,7 @@
 //  Developed by Muhammad Muzammal Ashraf
 //
 
+import Darwin
 import Foundation
 import os
 
@@ -698,15 +699,20 @@ nonisolated struct LibrarySyncService: Sendable {
             guard newForHost > 0 || newForDrive > 0 else { return 0 }
 
             let csvText = AuditAndSyncService.formatAuditCSV(entries: merged)
-            for targetCSV in [hostCSV, driveCSV] {
+            var persistedCount = 0
+            let targets: [(url: URL, newCount: Int)] = hostCSV.path == driveCSV.path
+                ? [(hostCSV, newForHost + newForDrive)]
+                : [(hostCSV, newForHost), (driveCSV, newForDrive)]
+            for target in targets where target.newCount > 0 {
                 do {
-                    try FileManager.default.createDirectory(at: targetCSV.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try csvText.write(to: targetCSV, atomically: true, encoding: .utf8)
+                    try FileManager.default.createDirectory(at: target.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try csvText.write(to: target.url, atomically: true, encoding: .utf8)
+                    persistedCount += target.newCount
                 } catch {
-                    // Non-fatal if one side is read-only
+                    // Do not count rows that failed to persist (e.g., read-only volume or I/O failure)
                 }
             }
-            return newForHost + newForDrive
+            return persistedCount
         }
 
         // Acquire cross-process POSIX locks in canonical path order so concurrent writers cannot
@@ -914,27 +920,91 @@ nonisolated struct LibrarySyncService: Sendable {
         liveOSes: [MasterLiveOSSlot],
         syncPairs: [(relativePath: String, sourcePath: String)]
     ) throws -> URL {
+        func validateTSVField(_ value: String, fieldName: String) throws -> String {
+            if value.contains("\t") || value.contains("\r") || value.contains("\n") || value.utf8.contains(0) {
+                throw NSError(
+                    domain: "LibrarySyncService",
+                    code: 400,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Invalid control character in Master Drive plan field '\(fieldName)': tabs, newlines, and NUL bytes are not allowed."
+                    ]
+                )
+            }
+            return value
+        }
+
         let cleanMain = mainVolumeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "os"
             : sanitizePartitionName(mainVolumeName, prefix: "")
         let mainSizeSpec = useRemainderForMain ? "R" : "\(max(10, mainExplicitGB))G"
+        let validMain = try validateTSVField(cleanMain, fieldName: "mainVolumeName")
+        let validMainFS = try validateTSVField(mainFS.rawValue, fieldName: "mainFS")
+        let validMainSize = try validateTSVField(mainSizeSpec, fieldName: "mainSizeSpec")
+        let validAppBundle = try validateTSVField(appBundlePath, fieldName: "appBundlePath")
+
         var lines: [String] = [
             "# Yes Restore & Backup Master Drive Plan",
-            "MAIN_OS\t\(cleanMain)\t\(mainFS.rawValue)\t\(mainSizeSpec)\t\(appBundlePath)"
+            "MAIN_OS\t\(validMain)\t\(validMainFS)\t\(validMainSize)\t\(validAppBundle)"
         ]
         for slot in installers where slot.isSelected {
-            lines.append("INSTALLER\t\(slot.partitionName)\t\(slot.allocatedGB)\t\(slot.sourcePath)")
+            let pName = try validateTSVField(slot.partitionName, fieldName: "installer.partitionName")
+            let src = try validateTSVField(slot.sourcePath, fieldName: "installer.sourcePath")
+            lines.append("INSTALLER\t\(pName)\t\(slot.allocatedGB)\t\(src)")
         }
         for slot in liveOSes where slot.isSelected {
-            lines.append("LIVE_OS\t\(slot.partitionName)\t\(slot.allocatedGB)\t\(slot.dmgPath)\t\(slot.bootLabel)")
+            let pName = try validateTSVField(slot.partitionName, fieldName: "liveOS.partitionName")
+            let dmg = try validateTSVField(slot.dmgPath, fieldName: "liveOS.dmgPath")
+            let label = try validateTSVField(slot.bootLabel, fieldName: "liveOS.bootLabel")
+            lines.append("LIVE_OS\t\(pName)\t\(slot.allocatedGB)\t\(dmg)\t\(label)")
         }
         for pair in syncPairs {
-            lines.append("SYNC_FILE\t\(pair.relativePath)\t\(pair.sourcePath)")
+            let rel = try validateTSVField(pair.relativePath, fieldName: "syncPair.relativePath")
+            let src = try validateTSVField(pair.sourcePath, fieldName: "syncPair.sourcePath")
+            lines.append("SYNC_FILE\t\(rel)\t\(src)")
         }
 
         let planURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("yes_master_plan_\(UUID().uuidString).tsv")
-        try (lines.joined(separator: "\n") + "\n").write(to: planURL, atomically: true, encoding: .utf8)
+        let payload = Data((lines.joined(separator: "\n") + "\n").utf8)
+        let fd = Darwin.open(planURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else {
+            let errCode = errno
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(errCode),
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Failed to create Master Drive plan file securely: \(String(cString: strerror(errCode)))"
+                ]
+            )
+        }
+        var writeFailed = false
+        var writeErrno: Int32 = 0
+        payload.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var totalWritten = 0
+            while totalWritten < rawBuf.count {
+                let n = Darwin.write(fd, base.advanced(by: totalWritten), rawBuf.count - totalWritten)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    writeFailed = true
+                    writeErrno = errno
+                    break
+                }
+                totalWritten += n
+            }
+        }
+        let closeResult = Darwin.close(fd)
+        if writeFailed || closeResult != 0 {
+            let errCode = writeFailed ? writeErrno : errno
+            try? FileManager.default.removeItem(at: planURL)
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(errCode),
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Failed to write Master Drive plan file: \(String(cString: strerror(errCode)))"
+                ]
+            )
+        }
         return planURL
     }
 

@@ -403,6 +403,8 @@ final class IntelT2JobState: Identifiable {
     var ownerUsername: String = ""
     var targetSerial: String? = nil
     var portLabel: String? = nil
+    var forensicLogPath: String? = nil
+    var forensicSourceStatus: DFUForensicLogSourceStatus = .cfgutilOnly
 
     init(
         id: UUID = UUID(),
@@ -415,7 +417,9 @@ final class IntelT2JobState: Identifiable {
         startedAt: Date = Date(),
         ownerUsername: String = "",
         targetSerial: String? = nil,
-        portLabel: String? = nil
+        portLabel: String? = nil,
+        forensicLogPath: String? = nil,
+        forensicSourceStatus: DFUForensicLogSourceStatus = .cfgutilOnly
     ) {
         self.id = id
         self.ecid = ecid
@@ -428,6 +432,8 @@ final class IntelT2JobState: Identifiable {
         self.ownerUsername = ownerUsername
         self.targetSerial = targetSerial
         self.portLabel = portLabel
+        self.forensicLogPath = forensicLogPath
+        self.forensicSourceStatus = forensicSourceStatus
     }
 
     var formattedElapsed: String {

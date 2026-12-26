@@ -16,7 +16,8 @@ struct LiveConsoleView: View {
 
     @State private var isExpanded: Bool = true
     @State private var showingSavedLogsSheet = false
-    @State private var showCancelJobConfirmation = false
+    @State private var pendingCancelJobID: UUID? = nil
+    @State private var pendingCancelJobTitle: String = ""
 
     private var selectedJob: ParallelJobState? {
         guard let id = controller.selectedJobID else { return controller.jobs.last }
@@ -48,13 +49,24 @@ struct LiveConsoleView: View {
         .sheet(isPresented: $showingSavedLogsSheet) {
             SavedJobLogsSheet(controller: controller)
         }
-        .alert("Cancel Running Operation?", isPresented: $showCancelJobConfirmation) {
-            Button("Keep Running", role: .cancel) {}
-            Button("Cancel Job", role: .destructive) {
-                Task { await controller.cancelActiveJob() }
+        .alert(
+            "Cancel Running Operation?",
+            isPresented: Binding(
+                get: { pendingCancelJobID != nil },
+                set: { if !$0 { pendingCancelJobID = nil } }
+            ),
+            presenting: pendingCancelJobID
+        ) { capturedID in
+            Button("Keep Running", role: .cancel) {
+                pendingCancelJobID = nil
             }
-        } message: {
-            let jobTitle = controller.activeJob.title.isEmpty ? "the active job" : "\"\(controller.activeJob.title)\""
+            Button("Cancel Job", role: .destructive) {
+                pendingCancelJobID = nil
+                Task { await controller.cancelJob(id: capturedID) }
+            }
+        } message: { capturedID in
+            let resolvedTitle = controller.jobs.first(where: { $0.id == capturedID })?.title ?? pendingCancelJobTitle
+            let jobTitle = resolvedTitle.isEmpty ? "the active job" : "\"\(resolvedTitle)\""
             Text("Aborting \(jobTitle) mid-operation may leave a target Mac disk or image incomplete. Are you sure you want to stop it?")
         }
         .onAppear {
@@ -190,7 +202,10 @@ struct LiveConsoleView: View {
                     showingSavedLogsSheet = true
                 },
                 onCancel: controller.activeJob.isRunning ? {
-                    showCancelJobConfirmation = true
+                    let capturedID = selectedJob?.id ?? controller.selectedJobID ?? controller.activeJob.id
+                    let capturedTitle = selectedJob?.title ?? controller.activeJob.title
+                    pendingCancelJobTitle = capturedTitle
+                    pendingCancelJobID = capturedID
                 } : nil,
                 isCancelling: isCancelling,
                 onClear: {

@@ -13,7 +13,7 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="3.1.2"
+ENGINE_VERSION="3.2.0"
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
 
 detect_default_drive() {
@@ -188,13 +188,52 @@ get_internal_physical_disk() {
 # and underlying physical store disk(s) for a path (safe on both APFS and HFS+ drives).
 get_backing_whole_disks() {
     local path="$1"
+    [ -n "$path" ] || return 0
     local whole phys_store phys_base result=""
-    whole="$(/usr/sbin/diskutil info "$path" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Part of Whole:/{print $2; f=1}')"
+    local query_target="$path"
+    whole="$(/usr/sbin/diskutil info "$query_target" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Part of Whole:/{print $2; f=1}')"
+    if [ -z "$whole" ]; then
+        # Fallback for files, subdirectories, or non-existent target paths: walk up to
+        # nearest existing ancestor and resolve the mounted device node via /bin/df -P.
+        local probe="$path"
+        case "$probe" in
+            /dev/disk*|disk*)
+                ;;
+            *)
+                while [ -n "$probe" ] && [ ! -e "$probe" ]; do
+                    local parent
+                    parent="$(/usr/bin/dirname "$probe" 2>/dev/null || echo "")"
+                    if [ -z "$parent" ] || [ "$parent" = "$probe" ]; then
+                        probe=""
+                        break
+                    fi
+                    probe="$parent"
+                done
+                if [ -n "$probe" ] && [ -e "$probe" ]; then
+                    local df_dev
+                    df_dev="$(/bin/df -P "$probe" 2>/dev/null | /usr/bin/awk 'NR==2 {print $1}')"
+                    if [ -n "$df_dev" ]; then
+                        query_target="$df_dev"
+                        whole="$(/usr/sbin/diskutil info "$query_target" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Part of Whole:/{print $2; f=1}')"
+                        if [ -z "$whole" ]; then
+                            case "$df_dev" in
+                                /dev/disk*|disk*)
+                                    local df_base
+                                    df_base="$(whole_disk_node "$df_dev")"
+                                    whole="${df_base#/dev/}"
+                                    ;;
+                            esac
+                        fi
+                    fi
+                fi
+                ;;
+        esac
+    fi
     if [ -n "$whole" ]; then
         result="/dev/$whole"
         phys_store="$(/usr/sbin/diskutil info "/dev/$whole" 2>/dev/null | /usr/bin/awk -F': *' '/APFS Physical Store:/{print $2}')"
         if [ -z "$phys_store" ]; then
-            phys_store="$(/usr/sbin/diskutil list "/dev/$whole" 2>/dev/null | /usr/bin/awk '/Physical Store/{print $NF}')"
+            phys_store="$(/usr/sbin/diskutil list "/dev/$whole" 2>/dev/null | /usr/bin/awk '/Physical Store/{for(i=1;i<=NF;i++){if($i ~ /^disk[0-9]+/){print $i}}}')"
         fi
         local ps=""
         if [ -n "$phys_store" ]; then
@@ -719,7 +758,7 @@ cmd_info() {
     matched_dmg="$(resolve_image_for_model "$model" "$drive/imgs" 2>/dev/null || true)"
     catalog_count=0
     if [ -f "$MODELS_TSV" ]; then
-        catalog_count="$(/usr/bin/awk '!/^[[:space:]]*(#|$)/ {c++} END{print c+0}' "$MODELS_TSV")"
+        catalog_count="$(/usr/bin/awk 'NR > 1 && NF > 0 && !/^[[:space:]]*#/ { c++ } END { print c+0 }' "$MODELS_TSV")"
     fi
 
     banner
@@ -801,7 +840,11 @@ cmd_restore() {
 
     local root_boot_disks
     root_boot_disks="$(get_backing_whole_disks "/")"
-    if [ -n "$root_boot_disks" ] && disk_matches_any "$target_disk" "$root_boot_disks"; then
+    if [ -z "$root_boot_disks" ]; then
+        emit_error "SAFETY BLOCK: Unable to determine active host macOS boot disk (/). Refusing to erase $target_disk."
+        exit 1
+    fi
+    if disk_matches_any "$target_disk" "$root_boot_disks"; then
         emit_error "SAFETY BLOCK: Target disk $target_disk is the active host macOS boot disk (/)!"
         exit 1
     fi

@@ -727,6 +727,8 @@ enum QCLabelGenerator {
     static let labelWidthPt: CGFloat = 162   // 2.25 in @ 72 dpi
     static let labelHeightPt: CGFloat = 90   // 1.25 in @ 72 dpi
 
+    private nonisolated static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
+
     static func availablePrinterNames() -> [String] {
         NSPrinter.printerNames
     }
@@ -746,8 +748,7 @@ enum QCLabelGenerator {
         filter.setValue("M", forKey: "inputCorrectionLevel")
         guard let outputImage = filter.outputImage else { return nil }
         let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let context = CIContext(options: [.useSoftwareRenderer: false])
-        return context.createCGImage(scaled, from: scaled.extent)
+        return Self.sharedCIContext.createCGImage(scaled, from: scaled.extent)
     }
 
     static func generateThermalLabelPDFData(for entry: AuditLogEntry) -> Data? {
@@ -904,8 +905,7 @@ enum QCLabelGenerator {
         }
         op.showsPrintPanel = !silent
         op.showsProgressPanel = !silent
-        op.run()
-        return true
+        return op.run()
     }
 
     private static func drawLabelText(

@@ -110,7 +110,7 @@ nonisolated struct AMRestoreLiveLogParser: Sendable {
             return nil
         }
 
-        let ts = timestamp ?? Self.extractBracketHHMMSS(from: trimmed) ?? Self.nowHHMMSS()
+        let ts = timestamp ?? Self.extractBracketHHMMSSMillis(from: trimmed) ?? Self.nowHHMMSSMillis()
 
         // 1. Live numeric operation progress (`<DFU Device ...>: operation 2 progress 45`)
         if let op = Self.parseOperationProgress(from: body) {
@@ -492,6 +492,35 @@ nonisolated struct AMRestoreLiveLogParser: Sendable {
         return prefix8
     }
 
+    /// Extracts leading `[HH:MM:SS.xxxx]` / `[HH:MM:SS.xxx]` preserving native fractional millisecond precision
+    /// (e.g. `"[10:53:30.2251] ..."` -> `"10:53:30.2251"`, `"[10:53:30.194] ..."` -> `"10:53:30.194"`,
+    /// `"[10:53:30] ..."` -> `"10:53:30.000"`).
+    nonisolated static func extractBracketHHMMSSMillis(from line: String) -> String? {
+        guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else { return nil }
+        let inside = String(line[line.index(after: line.startIndex)..<close]).trimmingCharacters(in: .whitespaces)
+        guard inside.count >= 8 else { return nil }
+        let prefix8 = String(inside.prefix(8))
+        let parts = prefix8.split(separator: ":")
+        guard parts.count == 3, parts.allSatisfy({ $0.count == 2 && $0.allSatisfy(\.isNumber) }) else {
+            return nil
+        }
+        if inside.count > 8 {
+            let rest = inside.dropFirst(8)
+            if rest.first == "." {
+                let fracDigits = rest.dropFirst().prefix(while: { $0.isNumber })
+                if !fracDigits.isEmpty {
+                    if fracDigits.count < 3 {
+                        let padded = String(fracDigits) + String(repeating: "0", count: 3 - fracDigits.count)
+                        return "\(prefix8).\(padded)"
+                    }
+                    // Preserve native 3- or 4-digit Apple `.xxxx` sub-millisecond precision cleanly.
+                    return "\(prefix8).\(fracDigits.prefix(4))"
+                }
+            }
+        }
+        return "\(prefix8).000"
+    }
+
     nonisolated static func parseOperationProgress(from body: String) -> (number: Int, percent: Int)? {
         guard let opRange = body.range(of: "operation "),
               let progRange = body.range(of: " progress ", range: opRange.upperBound..<body.endIndex) else {
@@ -522,31 +551,27 @@ nonisolated struct AMRestoreLiveLogParser: Sendable {
     /// into uppercase canonical hex without leading `0x` or leading zeros so it matches
     /// Apple's `ACURestoreLogs/Restore/%llX/host.log` directory name reliably.
     nonisolated static func normalizedECIDHex(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.lowercased().hasPrefix("0x") {
-            let hexPart = String(trimmed.dropFirst(2))
-            if let val = UInt64(hexPart, radix: 16) {
-                return String(format: "%llX", val)
-            }
-            return hexPart.trimmingCharacters(in: CharacterSet(charactersIn: "0")).uppercased()
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.lowercased().hasPrefix("ecid:") || trimmed.lowercased().hasPrefix("ecid-") {
+            trimmed = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        // Apple zero-padded 16-char hex ECIDs (e.g. "0012345678901234") are hex even if all digits
-        if trimmed.count >= 10 && trimmed.hasPrefix("0"), let hex = UInt64(trimmed, radix: 16) {
-            return String(format: "%llX", hex)
+        let hasHexPrefix = trimmed.hasPrefix("0x") || trimmed.hasPrefix("0X")
+        let hasHexLetters = trimmed.contains { ("a"..."f").contains($0) || ("A"..."F").contains($0) }
+        let isZeroPadded16 = trimmed.count == 16 && trimmed.hasPrefix("0")
+        if hasHexPrefix || hasHexLetters || isZeroPadded16 {
+            return ECIDNormalizer.canonicalKey(trimmed)
         }
-        if let dec = UInt64(trimmed, radix: 10) {
-            return String(format: "%llX", dec)
+        if trimmed.allSatisfy(\.isNumber) {
+            return ECIDNormalizer.fromDecimal(trimmed)
         }
-        if let hex = UInt64(trimmed, radix: 16) {
-            return String(format: "%llX", hex)
-        }
-        return trimmed.uppercased()
+        return ECIDNormalizer.canonicalKey(trimmed)
     }
 
-    private static func nowHHMMSS() -> String {
+    private static func nowHHMMSSMillis() -> String {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "HH:mm:ss"
+        df.dateFormat = "HH:mm:ss.SSS"
         return df.string(from: Date())
     }
 }
@@ -580,7 +605,7 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
         onAttachedPath: (@Sendable (String) -> Void)? = nil,
         onRawLogLine: @escaping @Sendable (String) -> Void
     ) {
-        self.ecidHex = AMRestoreLiveLogParser.normalizedECIDHex(ecid)
+        self.ecidHex = ECIDNormalizer.canonicalKey(ecid)
         self.targetKind = targetKind
         self.startedAt = startedAt
         self.onAttachedPath = onAttachedPath
@@ -682,6 +707,7 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
                 return parts
             }
 
+            // Preserve native `[HH:MM:SS.xxxx]` precision verbatim on forwarded raw lines.
             for line in completedLines where !line.isEmpty {
                 onRawLogLine(line)
             }
@@ -715,7 +741,8 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
         guard !pids.isEmpty else { return nil }
 
         let lsofOut = runQuickCapture("/usr/sbin/lsof", arguments: ["-Fn", "-p", pids.joined(separator: ",")])
-        let upperECID = ecidHex.uppercased()
+        let upperECID = ECIDNormalizer.canonicalKey(ecidHex)
+        let upperHex16 = ECIDNormalizer.hex16(ecidHex)
         var fallbackHostLog: String?
 
         var openLogs: [String] = []
@@ -724,7 +751,8 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
             let path = String(rawLine.dropFirst())
             guard path.contains("ACURestoreLogs") && path.hasSuffix("/host.log") else { continue }
             openLogs.append(path)
-            if !upperECID.isEmpty && path.uppercased().contains("/\(upperECID)/HOST.LOG") {
+            let upperPath = path.uppercased()
+            if !upperECID.isEmpty && (upperPath.contains("/\(upperECID)/HOST.LOG") || (!upperHex16.isEmpty && upperPath.contains("/\(upperHex16)/HOST.LOG"))) {
                 return path
             }
             if fallbackHostLog == nil {
@@ -742,6 +770,7 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
         let fm = FileManager.default
         let cutoff = startedAt.addingTimeInterval(-10)
         let home = fm.homeDirectoryForCurrentUser
+        let canonical = ECIDNormalizer.canonicalKey(ecidHex)
         var candidateRoots: [URL] = [
             // Apple Configurator's actual App-Sandboxed XPC container temp paths (readable when FDA is active)
             home.appendingPathComponent("Library/Containers/com.apple.configurator.xpc.DeviceService/Data/tmp", isDirectory: true),
@@ -764,9 +793,9 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
             let key = root.path
             guard seen.insert(key).inserted else { continue }
             let restoreRoot = root.appendingPathComponent("ACURestoreLogs/Restore", isDirectory: true)
-            if !ecidHex.isEmpty {
+            if !canonical.isEmpty {
                 let exact = restoreRoot
-                    .appendingPathComponent(ecidHex, isDirectory: true)
+                    .appendingPathComponent(canonical, isDirectory: true)
                     .appendingPathComponent("host.log")
                 if fm.fileExists(atPath: exact.path), isFileFresh(exact.path, cutoff: cutoff) {
                     return exact.path
@@ -776,7 +805,7 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
                 for dir in subdirs {
                     let candidate = dir.appendingPathComponent("host.log")
                     if fm.fileExists(atPath: candidate.path), isFileFresh(candidate.path, cutoff: cutoff) {
-                        if ecidHex.isEmpty || dir.lastPathComponent.caseInsensitiveCompare(ecidHex) == .orderedSame {
+                        if canonical.isEmpty || ECIDNormalizer.matches(dir.lastPathComponent, canonical) {
                             return candidate.path
                         }
                     }
@@ -817,11 +846,20 @@ nonisolated final class AMRestoreLiveLogTailer: @unchecked Sendable {
             }
             .sorted { $0.1 > $1.1 }
 
+        let canonical = ECIDNormalizer.canonicalKey(ecidHex)
+        let hex16 = ECIDNormalizer.hex16(ecidHex)
+
+        // L-09: Read ONLY the first 8192 bytes via FileHandle.read(upToCount: 8192)
+        // instead of loading entire multi-MB log files into memory every 500ms.
         for (url, _) in recent.prefix(4) {
-            if let head = try? String(contentsOf: url, encoding: .utf8).prefix(8192) {
-                if ecidHex.isEmpty || head.uppercased().contains(ecidHex.uppercased()) {
-                    return url.path
-                }
+            guard let handle = try? FileHandle(forReadingFrom: url) else { continue }
+            defer { try? handle.close() }
+            guard let headData = try? handle.read(upToCount: 8192), !headData.isEmpty else { continue }
+            let headUpper = String(decoding: headData, as: UTF8.self).uppercased()
+            if canonical.isEmpty
+                || headUpper.contains(canonical)
+                || (!hex16.isEmpty && headUpper.contains(hex16)) {
+                return url.path
             }
         }
         return nil

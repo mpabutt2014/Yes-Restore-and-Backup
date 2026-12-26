@@ -48,6 +48,57 @@ struct PermissionsView: View {
         return nil
     }
 
+    private var isBundleOnReadOnlyVolume: Bool {
+        controller.benchSigningStatus?.isBundleOnReadOnlyVolume ?? false
+    }
+
+    private var canModifyBundleSigning: Bool {
+        let status = controller.benchSigningStatus
+        return (status?.isRunningFromAppBundle ?? true) && !(status?.isBundleOnReadOnlyVolume ?? false)
+    }
+
+    private var canConfigurePermanentFDA: Bool {
+        controller.auth.canManagePermissionsAndUpdates
+            && !controller.isConfiguringPermanentFDA
+            && !controller.isConfiguringZeroPrompt
+            && !controller.hasAnyActiveOperation
+            && canModifyBundleSigning
+    }
+
+    private var canConfigureZeroPrompt: Bool {
+        controller.auth.canManagePermissionsAndUpdates
+            && !controller.isConfiguringZeroPrompt
+            && !controller.isConfiguringPermanentFDA
+            && !controller.hasAnyActiveOperation
+            && !isBundleOnReadOnlyVolume
+    }
+
+    private var fdaDisabledHelpText: String {
+        if !canModifyBundleSigning {
+            return "Copy Yes Restore & Backup.app to /Applications first (cannot sign a read-only DMG)."
+        }
+        if controller.hasAnyActiveOperation {
+            return "Wait for active bench operations to finish before modifying Bench Signer or Full Disk Access."
+        }
+        if controller.isConfiguringPermanentFDA || controller.isConfiguringZeroPrompt {
+            return "Permission setup is currently in progress."
+        }
+        return "Uses your Mac admin password once to install a free Local Bench Signer, clear old broken FDA entries, and preserve FDA across all future updates."
+    }
+
+    private var zeroPromptDisabledHelpText: String {
+        if isBundleOnReadOnlyVolume {
+            return "Copy Yes Restore & Backup.app to /Applications first (cannot configure Zero-Prompt from a read-only DMG)."
+        }
+        if controller.hasAnyActiveOperation {
+            return "Wait for active bench operations to finish before installing or upgrading Zero-Prompt access."
+        }
+        if controller.isConfiguringZeroPrompt || controller.isConfiguringPermanentFDA {
+            return "Permission setup is currently in progress."
+        }
+        return "Installs or upgrades the root-owned visudo-validated V3 Zero-Prompt runner."
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -164,8 +215,7 @@ struct PermissionsView: View {
     }
 
     private func upgradeZeroPromptRunner() async {
-        guard controller.auth.canManagePermissionsAndUpdates else { return }
-        guard !controller.isConfiguringZeroPrompt else { return }
+        guard canConfigureZeroPrompt else { return }
         controller.isConfiguringZeroPrompt = true
         defer { controller.isConfiguringZeroPrompt = false }
 
@@ -179,7 +229,6 @@ struct PermissionsView: View {
     private var permanentFDACard: some View {
         let status = controller.benchSigningStatus
         let fullyLocked = fdaGranted && isFDAUpdateProof
-        let canAutoFix = (status?.isRunningFromAppBundle ?? true) && !(status?.isBundleOnReadOnlyVolume ?? false)
 
         return GroupBox {
             VStack(alignment: .leading, spacing: 12) {
@@ -219,6 +268,7 @@ struct PermissionsView: View {
 
                         if !fullyLocked {
                             Button {
+                                guard canConfigurePermanentFDA else { return }
                                 Task {
                                     await controller.configurePermanentFullDiskAccess()
                                     await refreshRunnerDiagnostics()
@@ -238,10 +288,11 @@ struct PermissionsView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.regular)
-                            .disabled(controller.isConfiguringPermanentFDA || controller.hasAnyActiveOperation || !canAutoFix)
-                            .help(canAutoFix ? "Uses your Mac admin password once to install a free Local Bench Signer, clear old broken FDA entries, and preserve FDA across all future updates." : "Copy Yes Restore & Backup.app to /Applications first.")
+                            .disabled(!canConfigurePermanentFDA)
+                            .help(fdaDisabledHelpText)
                         } else {
                             Button {
+                                guard canConfigurePermanentFDA else { return }
                                 Task {
                                     await controller.configurePermanentFullDiskAccess()
                                     await refreshRunnerDiagnostics()
@@ -250,7 +301,8 @@ struct PermissionsView: View {
                                 Label(controller.isConfiguringPermanentFDA ? "Re-Signing…" : "Repair / Re-Sign", systemImage: "arrow.clockwise")
                             }
                             .controlSize(.small)
-                            .disabled(controller.isConfiguringPermanentFDA || controller.hasAnyActiveOperation || !canAutoFix)
+                            .disabled(!canConfigurePermanentFDA)
+                            .help(fdaDisabledHelpText)
                         }
                     }
                 }
@@ -578,6 +630,7 @@ struct PermissionsView: View {
             VStack(alignment: .trailing, spacing: 6) {
                 if item.id == .fullDiskAccess && item.canAutoFix {
                     Button(controller.isConfiguringPermanentFDA ? "Configuring…" : (fdaGranted ? "Lock Updates" : "Auto-Fix & Lock")) {
+                        guard canConfigurePermanentFDA else { return }
                         Task {
                             await controller.configurePermanentFullDiskAccess()
                             await refreshRunnerDiagnostics()
@@ -585,7 +638,8 @@ struct PermissionsView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(controller.isConfiguringPermanentFDA || controller.hasAnyActiveOperation)
+                    .disabled(!canConfigurePermanentFDA)
+                    .help(fdaDisabledHelpText)
                 }
 
                 if item.id == .notifications && item.canRequestDirectly {
@@ -600,14 +654,17 @@ struct PermissionsView: View {
                 if item.id == .adminAutomation {
                     if isRunnerUpgradeAvailable {
                         Button(controller.isConfiguringZeroPrompt ? "Upgrading…" : "Upgrade Runner to V3") {
+                            guard canConfigureZeroPrompt else { return }
                             Task { await upgradeZeroPromptRunner() }
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.orange)
                         .controlSize(.small)
-                        .disabled(controller.isConfiguringZeroPrompt || controller.hasAnyActiveOperation || item.state == .unavailable)
+                        .disabled(!canConfigureZeroPrompt || item.state == .unavailable)
+                        .help(zeroPromptDisabledHelpText)
                     } else if !controller.isZeroPromptAccessActive {
                         Button(controller.isConfiguringZeroPrompt ? "Enabling…" : "Enable One-Time") {
+                            guard canConfigureZeroPrompt else { return }
                             Task {
                                 await controller.enableZeroPromptAccess()
                                 await refreshRunnerDiagnostics()
@@ -615,7 +672,8 @@ struct PermissionsView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(controller.isConfiguringZeroPrompt || item.state == .unavailable)
+                        .disabled(!canConfigureZeroPrompt || item.state == .unavailable)
+                        .help(zeroPromptDisabledHelpText)
                     }
                     Button {
                         Task {
@@ -626,16 +684,17 @@ struct PermissionsView: View {
                         Text(controller.isTestingAdminAuth ? "Testing…" : "Verify Root")
                     }
                     .controlSize(.small)
-                    .disabled(controller.isTestingAdminAuth || item.state == .unavailable)
+                    .disabled(controller.isTestingAdminAuth || controller.isConfiguringZeroPrompt || item.state == .unavailable)
                 }
 
                 if item.id == .cliExecutables && item.canAutoFix {
                     Button(controller.isRepairingCLI ? "Repairing…" : "Repair (+x)") {
+                        guard !controller.hasAnyActiveOperation && !isBundleOnReadOnlyVolume else { return }
                         Task { await controller.repairCLIExecutablePermissions() }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(controller.isRepairingCLI)
+                    .disabled(controller.isRepairingCLI || controller.hasAnyActiveOperation || isBundleOnReadOnlyVolume)
                 }
 
                 if item.id == .imagingDriveWritable && item.state != .granted {

@@ -14,12 +14,7 @@ struct ActiveOperationsStripView: View {
     @Bindable var controller: AppController
 
     private var visibleRunningJobs: [ParallelJobState] {
-        if controller.auth.canManageBackupAndLibrary {
-            return controller.runningJobs
-        }
-        return controller.runningJobs.filter { job in
-            (job.category == .tdmRestore && controller.auth.canAccess(.tdmRestore)) || job.ownerRole == .standard
-        }
+        controller.runningJobs.filter { controller.isJobVisibleToCurrentUser($0) }
     }
 
     private var showRescue: Bool {
@@ -31,11 +26,15 @@ struct ActiveOperationsStripView: View {
     }
 
     private var showMSeriesIPSWDownload: Bool {
-        controller.appleSilicon.isDownloadingIPSW && controller.auth.canAccess(.appleSilicon)
+        controller.appleSilicon.isDownloadingIPSW
+            && controller.auth.canAccess(.appleSilicon)
+            && (controller.auth.isAdmin || controller.auth.canManageBackupAndLibrary)
     }
 
     private var showT2FirmwareDownload: Bool {
-        controller.intelT2DFU.isDownloadingFirmware && controller.auth.canAccess(.intelT2DFU)
+        controller.intelT2DFU.isDownloadingFirmware
+            && controller.auth.canAccess(.intelT2DFU)
+            && (controller.auth.isAdmin || controller.auth.canManageBackupAndLibrary)
     }
 
     private var showContentCacheUpdate: Bool {
@@ -43,11 +42,23 @@ struct ActiveOperationsStripView: View {
     }
 
     private var visibleT2Jobs: [IntelT2JobState] {
-        controller.auth.canAccess(.intelT2DFU) ? controller.intelT2DFU.runningJobs : []
+        guard controller.auth.canAccess(.intelT2DFU) else { return [] }
+        if controller.auth.isAdmin { return controller.intelT2DFU.runningJobs }
+        let currentUser = controller.auth.currentUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        return controller.intelT2DFU.runningJobs.filter { job in
+            let owner = job.ownerUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            return owner.isEmpty || (!currentUser.isEmpty && owner.caseInsensitiveCompare(currentUser) == .orderedSame)
+        }
     }
 
     private var visibleMSeriesJobs: [AppleSiliconJobState] {
-        controller.auth.canAccess(.appleSilicon) ? controller.appleSilicon.runningJobs : []
+        guard controller.auth.canAccess(.appleSilicon) else { return [] }
+        if controller.auth.isAdmin { return controller.appleSilicon.runningJobs }
+        let currentUser = controller.auth.currentUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        return controller.appleSilicon.runningJobs.filter { job in
+            let owner = job.ownerUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            return owner.isEmpty || (!currentUser.isEmpty && owner.caseInsensitiveCompare(currentUser) == .orderedSame)
+        }
     }
 
     private var showSync: Bool {
@@ -65,15 +76,7 @@ struct ActiveOperationsStripView: View {
     }
 
     private var visibleActiveCount: Int {
-        visibleRunningJobs.count
-            + visibleT2Jobs.count
-            + visibleMSeriesJobs.count
-            + (showRescue ? 1 : 0)
-            + (showMSeriesOOBE ? 1 : 0)
-            + (showMSeriesIPSWDownload ? 1 : 0)
-            + (showT2FirmwareDownload ? 1 : 0)
-            + (showContentCacheUpdate ? 1 : 0)
-            + (showSync ? 1 : 0)
+        controller.visibleRunningOperationsCount()
     }
 
     var body: some View {

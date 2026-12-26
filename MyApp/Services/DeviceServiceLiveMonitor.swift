@@ -10,8 +10,8 @@ import Foundation
 import os
 
 /// Pure, deterministic parser for Apple Configurator's `com.apple.configurator.xpc.DeviceService`
-/// unified log stream (`log stream --style compact`) paired with live USB-C `anri*` kernel
-/// interface byte counters (`getifaddrs` `if_data.ifi_obytes`).
+/// unified log stream (`log stream --info --debug --style compact`) paired with live USB-C `anri*` kernel
+/// interface byte counters (`sysctl(NET_RT_IFLIST2)` / `getifaddrs` `if_data.ifi_obytes`).
 ///
 /// Zero-sudo & zero-FDA fallback telemetry layer that tracks every hardware transition
 /// (DFU → Recovery → TSS → RestoreOS → Live USB-C ASR stream in GB & MB/s → Cryptex1 →
@@ -31,6 +31,8 @@ nonisolated struct DeviceServiceUnifiedLogParser: Sendable {
     private(set) var isInRestoreOS: Bool = false
     private(set) var sawBulkTransferStart: Bool = false
     private(set) var sawBulkTransferComplete: Bool = false
+    private(set) var sawRestoreOSDisconnect: Bool = false
+    private(set) var sawBootedOSConnect: Bool = false
 
     private var sawDFUDisconnect: Bool = false
     private var sawRecoveryConnect: Bool = false
@@ -40,8 +42,6 @@ nonisolated struct DeviceServiceUnifiedLogParser: Sendable {
     private var sawSOCKSProxy: Bool = false
     private var sawCryptexPhase: Bool = false
     private var sawFinalizeSocket: Bool = false
-    private var sawRestoreOSDisconnect: Bool = false
-    private var sawBootedOSConnect: Bool = false
     private var postASRDisconnectCount: Int = 0
 
     private var baselineTXBytes: UInt64?
@@ -60,22 +60,26 @@ nonisolated struct DeviceServiceUnifiedLogParser: Sendable {
     ) {
         self.targetKind = targetKind
         self.isRevive = isRevive
-        if let expectedPayloadBytes, expectedPayloadBytes >= 100_000_000 {
+        // M-15: Revive only flashes bootloader/RecoveryOS/firmware (~2.5 GB M-Series / ~350 MB T2);
+        // NEVER override Revive with the full 15–18 GB macOS IPSW archive size!
+        if isRevive {
+            self.expectedPayloadBytes = (targetKind == .intelT2BridgeOS) ? 350_000_000 : 2_500_000_000
+        } else if let expectedPayloadBytes, expectedPayloadBytes >= 100_000_000 {
             self.expectedPayloadBytes = expectedPayloadBytes
         } else if targetKind == .intelT2BridgeOS {
-            self.expectedPayloadBytes = isRevive ? 350_000_000 : 850_000_000
+            self.expectedPayloadBytes = 850_000_000
         } else {
-            self.expectedPayloadBytes = isRevive ? 2_500_000_000 : 15_200_000_000
+            self.expectedPayloadBytes = 15_200_000_000
         }
     }
 
-    /// Consumes a single compact line from `/usr/bin/log stream --predicate 'process == "com.apple.configurator.xpc.DeviceService"' --style compact`.
+    /// Consumes a single compact line from `/usr/bin/log stream --info --debug --style compact`.
     mutating func consumeLogLine(_ rawLine: String, timestamp: String? = nil) -> AMRestoreProgressUpdate? {
         let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
         let lower = trimmed.lowercased()
-        let ts = timestamp ?? Self.extractCompactHHMMSS(from: trimmed) ?? Self.nowHHMMSS()
+        let ts = timestamp ?? Self.extractCompactHHMMSSMillis(from: trimmed) ?? Self.nowHHMMSSMillis()
 
         // Always inspect for live Apple Network Restore Interface (`%anri19`, etc.)
         if let iface = Self.extractANRIInterface(from: trimmed) {
@@ -180,7 +184,7 @@ nonisolated struct DeviceServiceUnifiedLogParser: Sendable {
             return emitMilestone(progress: pct, stageIndex: stg, step: label, tag: "USB-C", timestamp: ts)
         }
 
-        // 7. Post-ASR Cryptex1 / Preboot personalization bursts (only after bulk stream or >= 60%)
+        // 7. Post-ASR Cryptex1 / Preboot personalization bursts (only after bulk stream or >= 58%)
         if (lower.contains("socks5server.c") || (lower.contains("url request: server response 200") && isInRestoreOS && sawBulkTransferStart))
             && (sawBulkTransferComplete || progress >= 0.58)
             && !sawCryptexPhase
@@ -280,7 +284,7 @@ nonisolated struct DeviceServiceUnifiedLogParser: Sendable {
         sampleTime: TimeInterval,
         timestamp: String? = nil
     ) -> AMRestoreProgressUpdate? {
-        let ts = timestamp ?? Self.nowHHMMSS()
+        let ts = timestamp ?? Self.nowHHMMSSMillis()
         if discoveredInterface == nil {
             discoveredInterface = interfaceName
         }
@@ -510,6 +514,34 @@ nonisolated struct DeviceServiceUnifiedLogParser: Sendable {
         return hhmmss
     }
 
+    /// Extracts full millisecond timestamp `HH:mm:ss.SSS` from compact unified log lines
+    /// (`2026-12-19 14:18:33.194 ...` or `12:00:00.000 ...`).
+    nonisolated static func extractCompactHHMMSSMillis(from line: String) -> String? {
+        let parts = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+        let candidates: [Substring] = parts.count >= 2 ? [parts[1], parts[0]] : parts
+        for rawToken in candidates {
+            let token = String(rawToken)
+            guard token.count >= 8 else { continue }
+            let hhmmss = String(token.prefix(8))
+            let segs = hhmmss.split(separator: ":")
+            guard segs.count == 3, segs.allSatisfy({ $0.count == 2 && $0.allSatisfy(\.isNumber) }) else {
+                continue
+            }
+            if token.count > 8 {
+                let rest = token.dropFirst(8)
+                if rest.first == "." {
+                    let frac = rest.dropFirst().prefix(while: { $0.isNumber })
+                    if !frac.isEmpty {
+                        let padded = String(frac) + "000"
+                        return "\(hhmmss).\(padded.prefix(3))"
+                    }
+                }
+            }
+            return "\(hhmmss).000"
+        }
+        return nil
+    }
+
     nonisolated static func formatGB(_ bytes: UInt64) -> String {
         if bytes >= 1_000_000_000 {
             return String(format: "%.1f GB", Double(bytes) / 1_000_000_000.0)
@@ -517,10 +549,10 @@ nonisolated struct DeviceServiceUnifiedLogParser: Sendable {
         return String(format: "%.0f MB", Double(bytes) / 1_000_000.0)
     }
 
-    private static func nowHHMMSS() -> String {
+    private static func nowHHMMSSMillis() -> String {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "HH:mm:ss"
+        df.dateFormat = "HH:mm:ss.SSS"
         return df.string(from: Date())
     }
 }
@@ -686,19 +718,39 @@ nonisolated enum KernelInterfaceByteReader {
     }
 }
 
-/// Zero-sudo background monitor combining `/usr/bin/log stream` on `com.apple.configurator.xpc.DeviceService`
-/// with 1-second kernel `anri*` USB-C byte-counter sampling.
+/// Zero-sudo background monitor combining expanded forensic `/usr/bin/log stream --info --debug --style compact`
+/// (Configurator DeviceService, Finder AMPDevicesAgent/Discovery/DevicesUI, MobileDeviceUpdater, usbmuxd,
+/// remoted, and USB/Thunderbolt/anri* kernel events) with 1-second kernel `anri*` USB-C byte-counter sampling.
 nonisolated final class DeviceServiceLiveMonitor: @unchecked Sendable {
+    static let forensicUnifiedLogPredicate: String = """
+    process == "com.apple.configurator.xpc.DeviceService" \
+    OR process == "AMPDevicesAgent" \
+    OR process == "AMPDeviceDiscoveryAgent" \
+    OR process == "com.apple.amp.devicesui" \
+    OR process == "MobileDeviceUpdater" \
+    OR process == "usbmuxd" \
+    OR process == "remoted" \
+    OR (process == "kernel" AND (eventMessage CONTAINS[c] "anri" OR eventMessage CONTAINS[c] "USB" OR eventMessage CONTAINS[c] "Thunderbolt" OR eventMessage CONTAINS[c] "DFU" OR eventMessage CONTAINS[c] "AppleMobileDevice"))
+    """
+
+    /// M-17: Global lock table of `anri*` interfaces currently claimed by active monitor instances
+    /// so parallel restores on multiple USB-C ports never cross-contaminate each other's byte counters.
+    private static let claimedInterfacesLock = OSAllocatedUnfairLock(initialState: [String: UUID]())
+
+    private let monitorID = UUID()
     private let targetECIDNormalized: String?
     private let onLogLine: @Sendable (String) -> Void
     private let onInterfaceSample: @Sendable (String, UInt64, TimeInterval) -> Void
+    private let onRawUnifiedLine: (@Sendable (String) -> Void)?
     private let startedAt: Date
     private let initialANRIs: Set<String>
 
     private let stateLock = OSAllocatedUnfairLock(initialState: MonitorState())
 
-    private static let foreignECIDRegex = try? NSRegularExpression(
-        pattern: #"(?i)(?:ecid[:=\s]+(?:0x)?|0x)([0-9a-f]{10,16})\b"#
+    /// H-20: Strictly match ONLY explicit ECID-labeled fields (`ecid:`, `ecid=`, `ecid `, or
+    /// `ACURestoreLogs/Restore/<HEX>/`) — NEVER bare 64-bit heap object pointers (`0x6000...` / `0x7f...`).
+    private static let explicitECIDRegex = try? NSRegularExpression(
+        pattern: #"(?i)\becid\s*[:=]\s*(0x[0-9a-f]{4,16}|[0-9a-f]{4,20})\b|\becid\s+(0x[0-9a-f]{4,16}|[0-9a-f]{4,20})\b|ACURestoreLogs/Restore/([0-9a-f]{4,16})/"#
     )
 
     private struct MonitorState {
@@ -714,14 +766,12 @@ nonisolated final class DeviceServiceLiveMonitor: @unchecked Sendable {
         targetECID: String? = nil,
         startedAt: Date = Date(),
         onLogLine: @escaping @Sendable (String) -> Void,
-        onInterfaceSample: @escaping @Sendable (String, UInt64, TimeInterval) -> Void
+        onInterfaceSample: @escaping @Sendable (String, UInt64, TimeInterval) -> Void,
+        onRawUnifiedLine: (@Sendable (String) -> Void)? = nil
     ) {
         if let ecid = targetECID {
-            let norm = ecid.trimmingCharacters(in: .whitespacesAndNewlines)
-                .uppercased()
-                .replacingOccurrences(of: "0X", with: "")
-                .drop(while: { $0 == "0" })
-            self.targetECIDNormalized = norm.isEmpty ? nil : String(norm)
+            let canonical = ECIDNormalizer.canonicalKey(ecid)
+            self.targetECIDNormalized = canonical.isEmpty ? nil : canonical
         } else {
             self.targetECIDNormalized = nil
         }
@@ -729,25 +779,38 @@ nonisolated final class DeviceServiceLiveMonitor: @unchecked Sendable {
         self.initialANRIs = Set(KernelInterfaceByteReader.snapshotANRIInterfaces().keys)
         self.onLogLine = onLogLine
         self.onInterfaceSample = onInterfaceSample
+        self.onRawUnifiedLine = onRawUnifiedLine
     }
 
     deinit {
         stop()
     }
 
-    private func lineBelongsToAnotherECID(_ line: String) -> Bool {
+    /// H-20: Returns `true` ONLY when the line explicitly references a foreign ECID (hex or decimal,
+    /// normalized via `ECIDNormalizer`) and does NOT reference our target ECID.
+    /// Bare 64-bit heap pointers (`0x6000...` / `0x7f...` without an explicit `ecid` label) are ignored.
+    nonisolated func lineBelongsToAnotherECID(_ line: String) -> Bool {
         guard let target = targetECIDNormalized else { return false }
-        // Check explicit ECID mentions (e.g., ECID:0x... or 0x<10-16 hex>)
-        guard let regex = Self.foreignECIDRegex else { return false }
+        guard let regex = Self.explicitECIDRegex else { return false }
         let nsRange = NSRange(line.startIndex..., in: line)
         let matches = regex.matches(in: line, range: nsRange)
         guard !matches.isEmpty else { return false }
+
         var sawMatchingECID = false
         var sawForeignECID = false
         for m in matches {
-            guard m.numberOfRanges > 1, let r = Range(m.range(at: 1), in: line) else { continue }
-            let found = String(line[r]).uppercased().drop(while: { $0 == "0" })
-            if String(found) == target {
+            var captured: String?
+            for idx in 1..<m.numberOfRanges {
+                let r = m.range(at: idx)
+                if r.location != NSNotFound, let swiftRange = Range(r, in: line) {
+                    captured = String(line[swiftRange])
+                    break
+                }
+            }
+            guard let rawCandidate = captured else { continue }
+            let normalized = ECIDNormalizer.canonicalKey(rawCandidate)
+            guard !normalized.isEmpty else { continue }
+            if normalized == target {
                 sawMatchingECID = true
             } else {
                 sawForeignECID = true
@@ -757,7 +820,40 @@ nonisolated final class DeviceServiceLiveMonitor: @unchecked Sendable {
     }
 
     func setPreferredInterface(_ iface: String) {
-        stateLock.withLock { $0.trackedInterface = iface }
+        let lower = iface.lowercased()
+        let claimed = claimInterfaceIfAvailable(lower)
+        if claimed {
+            stateLock.withLock { $0.trackedInterface = lower }
+        }
+    }
+
+    private func claimInterfaceIfAvailable(_ iface: String) -> Bool {
+        let myID = monitorID
+        return Self.claimedInterfacesLock.withLock { claims in
+            if let existing = claims[iface], existing != myID {
+                return false
+            }
+            claims[iface] = myID
+            return true
+        }
+    }
+
+    private func isClaimedByAnotherMonitor(_ iface: String) -> Bool {
+        let myID = monitorID
+        return Self.claimedInterfacesLock.withLock { claims in
+            guard let existing = claims[iface] else { return false }
+            return existing != myID
+        }
+    }
+
+    private func releaseClaimedInterfaces() {
+        let myID = monitorID
+        Self.claimedInterfacesLock.withLock { claims in
+            let owned = claims.filter { $0.value == myID }.map(\.key)
+            for key in owned {
+                claims.removeValue(forKey: key)
+            }
+        }
     }
 
     func start() {
@@ -774,8 +870,10 @@ nonisolated final class DeviceServiceLiveMonitor: @unchecked Sendable {
             st.process = nil
             st.pollingTask = nil
             st.stdoutReadHandle = nil
+            st.trackedInterface = nil
             return (p, t, h)
         }
+        releaseClaimedInterfaces()
         task?.cancel()
         if let readHandle {
             readHandle.readabilityHandler = nil
@@ -808,10 +906,12 @@ nonisolated final class DeviceServiceLiveMonitor: @unchecked Sendable {
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/log")
         proc.arguments = [
             "stream",
-            "--predicate",
-            "process == \"com.apple.configurator.xpc.DeviceService\"",
+            "--info",
+            "--debug",
             "--style",
-            "compact"
+            "compact",
+            "--predicate",
+            Self.forensicUnifiedLogPredicate
         ]
         let outPipe = Pipe()
         proc.standardInput = FileHandle.nullDevice
@@ -848,11 +948,25 @@ nonisolated final class DeviceServiceLiveMonitor: @unchecked Sendable {
                 return parts
             }
             for line in completedLines where !line.isEmpty {
-                if self.lineBelongsToAnotherECID(line) { continue }
-                if let iface = DeviceServiceUnifiedLogParser.extractANRIInterface(from: line) {
-                    self.setPreferredInterface(iface)
+                if line.hasPrefix("Filtering the log data using") || line.hasPrefix("Timestamp ") {
+                    continue
                 }
-                self.onLogLine(line)
+                if self.lineBelongsToAnotherECID(line) { continue }
+                self.onRawUnifiedLine?(line)
+
+                let lower = line.lowercased()
+                let isDeviceServiceOrRestoreProcess =
+                    lower.contains("com.apple.configurator.xpc.deviceservice")
+                    || lower.contains("(mobiledevice)")
+                    || lower.contains("mobiledeviceupdater")
+                    || lower.contains("anri")
+
+                if isDeviceServiceOrRestoreProcess {
+                    if let iface = DeviceServiceUnifiedLogParser.extractANRIInterface(from: line) {
+                        self.setPreferredInterface(iface)
+                    }
+                    self.onLogLine(line)
+                }
             }
         }
 
@@ -893,15 +1007,19 @@ nonisolated final class DeviceServiceLiveMonitor: @unchecked Sendable {
                     if let preferred, snap[preferred] != nil {
                         return preferred
                     }
-                    // Prefer a uniquely new `anri*` interface that appeared after this restore started
-                    let freshSet = snap.keys.filter { !self.initialANRIs.contains($0) }
-                    if freshSet.count == 1, let fresh = freshSet.first {
+                    // M-17: Prefer a uniquely new, unclaimed `anri*` interface that appeared after this restore started.
+                    let freshUnclaimed = snap.keys.filter {
+                        !self.initialANRIs.contains($0) && !self.isClaimedByAnotherMonitor($0.lowercased())
+                    }
+                    if freshUnclaimed.count == 1, let fresh = freshUnclaimed.first {
                         self.setPreferredInterface(fresh)
                         return fresh
                     }
-                    // Fallback ONLY when exactly ONE active `anri*` interface exists on the host (never mix parallel Macs!)
-                    if snap.count == 1 {
-                        return snap.keys.first
+                    // Fallback ONLY when exactly ONE unclaimed active `anri*` interface exists on the host.
+                    let unclaimedAll = snap.keys.filter { !self.isClaimedByAnotherMonitor($0.lowercased()) }
+                    if snap.count == 1, unclaimedAll.count == 1, let only = unclaimedAll.first {
+                        self.setPreferredInterface(only)
+                        return only
                     }
                     return nil
                 }()
@@ -914,6 +1032,13 @@ nonisolated final class DeviceServiceLiveMonitor: @unchecked Sendable {
                 try? await Task.sleep(for: .seconds(1))
             }
         }
-        stateLock.withLock { $0.pollingTask = task }
+        // M-17: Fix stop/start race — if `stop()` was already called before storing `pollingTask`, cancel immediately.
+        stateLock.withLock { st in
+            if st.stopped {
+                task.cancel()
+            } else {
+                st.pollingTask = task
+            }
+        }
     }
 }

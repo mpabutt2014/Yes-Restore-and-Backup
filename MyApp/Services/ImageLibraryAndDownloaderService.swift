@@ -271,28 +271,57 @@ nonisolated struct ImageLibraryAndDownloaderService: Sendable {
             guard destURL.standardizedFileURL != image.fileURL.standardizedFileURL else {
                 return image.fileURL
             }
-            guard !fm.fileExists(atPath: destURL.path) else {
-                throw NSError(domain: "YesRestoreBackup", code: 3, userInfo: [
-                    NSLocalizedDescriptionKey: "An image named '\(finalFileName)' already exists."
-                ])
+            let isCaseOnlyRename = destURL.standardizedFileURL.path.caseInsensitiveCompare(
+                image.fileURL.standardizedFileURL.path
+            ) == .orderedSame
+            if !isCaseOnlyRename {
+                guard !fm.fileExists(atPath: destURL.path) else {
+                    throw NSError(domain: "YesRestoreBackup", code: 3, userInfo: [
+                        NSLocalizedDescriptionKey: "An image named '\(finalFileName)' already exists."
+                    ])
+                }
             }
 
-            try fm.moveItem(at: image.fileURL, to: destURL)
+            func moveHandlingCaseOnlyRename(from src: URL, to dst: URL) throws {
+                if dst.standardizedFileURL.path.caseInsensitiveCompare(src.standardizedFileURL.path) == .orderedSame {
+                    let tempSibling = src.deletingLastPathComponent()
+                        .appendingPathComponent(".yes_rename_\(UUID().uuidString)_\(dst.lastPathComponent)")
+                    try fm.moveItem(at: src, to: tempSibling)
+                    do {
+                        try fm.moveItem(at: tempSibling, to: dst)
+                    } catch {
+                        try? fm.moveItem(at: tempSibling, to: src)
+                        throw error
+                    }
+                } else {
+                    try fm.moveItem(at: src, to: dst)
+                }
+            }
+
+            try moveHandlingCaseOnlyRename(from: image.fileURL, to: destURL)
+
             let oldManifest = image.fileURL.deletingPathExtension().appendingPathExtension("json")
             if fm.fileExists(atPath: oldManifest.path) {
                 let newManifest = destURL.deletingPathExtension().appendingPathExtension("json")
-                if let rawData = try? Data(contentsOf: oldManifest),
+                try? moveHandlingCaseOnlyRename(from: oldManifest, to: newManifest)
+                if let rawData = try? Data(contentsOf: newManifest),
                    var jsonObj = (try? JSONSerialization.jsonObject(with: rawData)) as? [String: Any] {
                     jsonObj["imageName"] = finalFileName
                     if let updatedData = try? JSONSerialization.data(withJSONObject: jsonObj, options: [.prettyPrinted, .sortedKeys]) {
                         try? updatedData.write(to: newManifest, options: .atomic)
-                        try? fm.removeItem(at: oldManifest)
-                    } else {
-                        try? fm.moveItem(at: oldManifest, to: newManifest)
                     }
-                } else {
-                    try? fm.moveItem(at: oldManifest, to: newManifest)
                 }
+            }
+
+            let oldStemSHA = image.fileURL.deletingPathExtension().appendingPathExtension("sha256")
+            if fm.fileExists(atPath: oldStemSHA.path) {
+                let newStemSHA = destURL.deletingPathExtension().appendingPathExtension("sha256")
+                try? moveHandlingCaseOnlyRename(from: oldStemSHA, to: newStemSHA)
+            }
+            let oldFullSHA = URL(fileURLWithPath: image.fileURL.path + ".sha256")
+            if fm.fileExists(atPath: oldFullSHA.path) {
+                let newFullSHA = URL(fileURLWithPath: destURL.path + ".sha256")
+                try? moveHandlingCaseOnlyRename(from: oldFullSHA, to: newFullSHA)
             }
             return destURL
         }.value

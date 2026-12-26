@@ -131,6 +131,10 @@ struct ModelRulesView: View {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedFamily != "All"
     }
 
+    private var canModifyModelOverrides: Bool {
+        controller.auth.hasPermission(.backupAndImageLibrary)
+    }
+
     private var shownCount: Int {
         switch selectedPlatform {
         case .intel: return filteredIntelModels.count
@@ -195,7 +199,7 @@ struct ModelRulesView: View {
         .navigationTitle("Model Rules")
         .toolbar {
             ToolbarItemGroup {
-                if selectedPlatform == .intel && !controller.modelOverrides.isEmpty {
+                if canModifyModelOverrides && selectedPlatform == .intel && !controller.modelOverrides.isEmpty {
                     Button {
                         showResetOverridesConfirm = true
                     } label: {
@@ -326,40 +330,42 @@ struct ModelRulesView: View {
                         }
                     }
 
-                    Menu {
-                        Button {
-                            Task { await controller.setOverride(imageName: nil, forModelID: model.modelIdentifier) }
-                        } label: {
-                            if overrideName == nil {
-                                Label("Auto-Match Latest Supported OS", systemImage: "checkmark")
-                            } else {
-                                Text("Auto-Match Latest Supported OS")
-                            }
-                        }
-                        if !controller.images.isEmpty {
-                            Divider()
-                            ForEach(controller.images) { img in
-                                let compat = ModelImageCompatibilityStatus.evaluate(image: img, model: model)
-                                Button {
-                                    Task { await controller.setOverride(imageName: img.fileName, forModelID: model.modelIdentifier) }
-                                } label: {
-                                    if overrideName == img.fileName {
-                                        Label("\(img.fileName) (\(img.displayOS))", systemImage: "checkmark")
-                                    } else if compat.isIncompatible {
-                                        Text("⊘ \(img.fileName) (\(img.displayOS) — Incompatible)")
-                                    } else {
-                                        Text("\(img.fileName) (\(img.displayOS))")
-                                    }
+                    if canModifyModelOverrides {
+                        Menu {
+                            Button {
+                                Task { await controller.setOverride(imageName: nil, forModelID: model.modelIdentifier) }
+                            } label: {
+                                if overrideName == nil {
+                                    Label("Auto-Match Latest Supported OS", systemImage: "checkmark")
+                                } else {
+                                    Text("Auto-Match Latest Supported OS")
                                 }
-                                .disabled(compat.isIncompatible)
                             }
+                            if !controller.images.isEmpty {
+                                Divider()
+                                ForEach(controller.images) { img in
+                                    let compat = ModelImageCompatibilityStatus.evaluate(image: img, model: model)
+                                    Button {
+                                        Task { await controller.setOverride(imageName: img.fileName, forModelID: model.modelIdentifier) }
+                                    } label: {
+                                        if overrideName == img.fileName {
+                                            Label("\(img.fileName) (\(img.displayOS))", systemImage: "checkmark")
+                                        } else if compat.isIncompatible {
+                                            Text("⊘ \(img.fileName) (\(img.displayOS) — Incompatible)")
+                                        } else {
+                                            Text("\(img.fileName) (\(img.displayOS))")
+                                        }
+                                    }
+                                    .disabled(compat.isIncompatible)
+                                }
+                            }
+                        } label: {
+                            Label("Rule", systemImage: "slider.horizontal.3")
                         }
-                    } label: {
-                        Label("Rule", systemImage: "slider.horizontal.3")
+                        .menuStyle(.borderlessButton)
+                        .frame(width: 72)
+                        .accessibilityLabel("Image override rule for \(model.modelIdentifier)")
                     }
-                    .menuStyle(.borderlessButton)
-                    .frame(width: 72)
-                    .accessibilityLabel("Image override rule for \(model.modelIdentifier)")
                 }
                 .padding(.vertical, 4)
             }
@@ -465,13 +471,17 @@ struct ModelRulesView: View {
                             Text("Uses Latest Signed IPSW (Apple)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                        } else {
+                        } else if controller.auth.canAccess(.appleSilicon) {
                             Button("Download Newer Signed IPSW →") {
                                 controller.selectedSection = .appleSilicon
                             }
                             .buttonStyle(.link)
                             .font(.caption)
                             .foregroundStyle(.orange)
+                        } else {
+                            Text("Newer Signed IPSW Required")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
                         }
                     }
                 }

@@ -23,17 +23,30 @@ nonisolated final class AppleSiliconProcessRegistry: @unchecked Sendable {
         _ = lock.withLock { processes.removeValue(forKey: id) }
     }
 
+    private func terminateWithEscalation(_ proc: Process) {
+        guard proc.isRunning else { return }
+        let pid = proc.processIdentifier
+        proc.terminate()
+        if pid > 1 {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
+                if proc.isRunning {
+                    kill(pid, SIGKILL)
+                }
+            }
+        }
+    }
+
     func cancel(id: UUID) -> Bool {
         let proc: Process? = lock.withLock { processes[id] }
         guard let proc, proc.isRunning else { return false }
-        proc.terminate()
+        terminateWithEscalation(proc)
         return true
     }
 
     func cancelAll() {
         let active: [Process] = lock.withLock { Array(processes.values) }
         for proc in active where proc.isRunning {
-            proc.terminate()
+            terminateWithEscalation(proc)
         }
     }
 }
@@ -372,7 +385,83 @@ nonisolated struct AppleSiliconService: Sendable {
         }
     }
 
-    nonisolated static func scanNativeUSBDFUCounts() async -> (dfu: Int, recovery: Int) {
+    nonisolated struct USBDFUHardwareProbe: Sendable {
+        let ecidHex: String
+        let cpid: String
+        let bdid: String
+        let productID: String
+        let srtg: String
+        let isTrueDFU: Bool
+        let isRecovery: Bool
+    }
+
+    /// Known Apple Silicon Mac SoC CPIDs (M1/M1 Pro/Max/Ultra, M2/Pro/Max/Ultra, M3/Pro/Max/Ultra, M4/Pro/Max, M5/Pro/Max).
+    private nonisolated static let knownAppleSiliconMacCPIDs: Set<String> = [
+        "8103", "6000", "6001", "6002",
+        "8112", "6020", "6021", "6022",
+        "8122", "6030", "6031", "6034",
+        "8132", "6040", "6041",
+        "8142", "6050", "6051"
+    ]
+
+    /// Known non-Mac Apple SoC CPIDs (iPhone/iPad/Watch/Apple TV A-series & S-series, plus Intel T2 8012).
+    private nonisolated static let knownNonMacAppleCPIDs: Set<String> = [
+        "7000", "7001", "8000", "8001", "8002", "8003", "8004", "8006",
+        "8010", "8011", "8012", "8015", "8020", "8027", "8030",
+        "8101", "8110", "8120", "8130", "8140", "8301", "8960"
+    ]
+
+    nonisolated private static func extractUSBSerialToken(_ key: String, from serialNum: String) -> String {
+        let pattern = #"(?i)\b"# + NSRegularExpression.escapedPattern(for: key) + #":([^\s]+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return "" }
+        let range = NSRange(serialNum.startIndex..<serialNum.endIndex, in: serialNum)
+        guard let match = regex.firstMatch(in: serialNum, range: range),
+              match.numberOfRanges > 1,
+              let r = Range(match.range(at: 1), in: serialNum) else {
+            return ""
+        }
+        return String(serialNum[r]).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+    }
+
+    nonisolated private static func isAppleSiliconMacUSBEntry(
+        vendor: String,
+        product: String,
+        name: String,
+        serialNum: String,
+        cpid: String
+    ) -> Bool {
+        let isAppleVendor = vendor.contains("0x05ac") || vendor.contains("apple")
+        guard isAppleVendor else { return false }
+
+        // Exclude Intel T2 (CPID:8012 / iBridge) and iOS / iPadOS / watchOS / tvOS / Vision devices
+        let lowerSerial = serialNum.lowercased()
+        let lowerName = name.lowercased()
+        let lowerProduct = product.lowercased()
+        let lowerCPID = cpid.lowercased().replacingOccurrences(of: "0x", with: "")
+        if lowerCPID == "8012" || lowerSerial.contains("cpid:8012") || lowerName.contains("ibridge") {
+            return false
+        }
+        let excludedSubstrings = ["iphone", "ipad", "watch", "apple tv", "appletv", "ipod", "vision", "audioaccessory", "homepod"]
+        for excluded in excludedSubstrings {
+            if lowerName.contains(excluded) || lowerSerial.contains(excluded) {
+                return false
+            }
+        }
+
+        // If CPID is reported in USB serial_num, exclude known iPhone/iPad/Watch/TV/T2 CPIDs
+        // while allowing known Apple Silicon Mac CPIDs (and future unknown M-series CPIDs).
+        if !lowerCPID.isEmpty {
+            if knownNonMacAppleCPIDs.contains(lowerCPID) {
+                return false
+            }
+            return knownAppleSiliconMacCPIDs.contains(lowerCPID) || lowerName.contains("mac")
+        }
+
+        // Fallback when serial_num lacks CPID: accept explicit Mac names or generic Apple DFU/Recovery USB PIDs (0x1227 / 0x1281).
+        return lowerName.contains("mac") || lowerProduct.contains("0x1227") || lowerProduct.contains("0x1281")
+    }
+
+    nonisolated static func scanUSBDFUHardwareProbes() async -> [USBDFUHardwareProbe] {
         await Task.detached(priority: .utility) {
             let out = Self.runSyncCommand(
                 executable: "/usr/sbin/system_profiler",
@@ -380,37 +469,57 @@ nonisolated struct AppleSiliconService: Sendable {
                 timeout: 8
             )
             guard out.exitCode == 0, let data = out.stdout.data(using: .utf8) else {
-                return (0, 0)
+                return []
             }
-            return Self.parseNativeUSBDFUCounts(fromJSONData: data)
+            return Self.parseUSBDFUHardwareProbes(fromJSONData: data)
         }.value
     }
 
-    nonisolated static func parseNativeUSBDFUCounts(fromJSONData data: Data) -> (dfu: Int, recovery: Int) {
+    nonisolated static func parseUSBDFUHardwareProbes(fromJSONData data: Data) -> [USBDFUHardwareProbe] {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let buses = root["SPUSBDataType"] as? [[String: Any]] else {
-            return (0, 0)
+            return []
         }
-        var dfu = 0
-        var recovery = 0
+        var probes: [USBDFUHardwareProbe] = []
 
         func walk(_ items: [[String: Any]]) {
             for item in items {
                 let vendor = (item["vendor_id"] as? String ?? "").lowercased()
-                let product = (item["product_id"] as? String ?? "").lowercased()
-                let name = (item["_name"] as? String ?? "").lowercased()
-                let serialNum = (item["serial_num"] as? String ?? "").lowercased()
-                let isAppleVendor = vendor.contains("0x05ac") || vendor.contains("apple")
-                // Exclude Intel T2 (CPID:8012) so T2 DFU Macs do not trigger M-Series DFU banners
-                let isIntelT2 = serialNum.contains("cpid:8012") || name.contains("ibridge")
+                let productRaw = (item["product_id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let productLower = productRaw.lowercased()
+                let name = (item["_name"] as? String ?? "")
+                let nameLower = name.lowercased()
+                let serialNum = (item["serial_num"] as? String ?? "")
 
-                if isAppleVendor && !isIntelT2 {
-                    if product.contains("0x1227") || name.contains("dfu") {
-                        dfu += 1
-                    } else if product.contains("0x1281") || name.contains("recovery") {
-                        recovery += 1
-                    }
+                let cpid = extractUSBSerialToken("CPID", from: serialNum).uppercased()
+                let bdid = extractUSBSerialToken("BDID", from: serialNum).uppercased()
+                let rawECID = extractUSBSerialToken("ECID", from: serialNum)
+                let srtg = extractUSBSerialToken("SRTG", from: serialNum)
+
+                let isDFU = productLower.contains("0x1227") || nameLower.contains("dfu")
+                let isRecovery = !isDFU && (productLower.contains("0x1281") || nameLower.contains("recovery"))
+
+                if (isDFU || isRecovery) && isAppleSiliconMacUSBEntry(
+                    vendor: vendor,
+                    product: productLower,
+                    name: nameLower,
+                    serialNum: serialNum,
+                    cpid: cpid
+                ) {
+                    let normalizedECID = rawECID.isEmpty ? "" : ECIDNormalizer.hex16(rawECID)
+                    probes.append(
+                        USBDFUHardwareProbe(
+                            ecidHex: normalizedECID,
+                            cpid: cpid,
+                            bdid: bdid,
+                            productID: productRaw,
+                            srtg: srtg,
+                            isTrueDFU: isDFU,
+                            isRecovery: isRecovery
+                        )
+                    )
                 }
+
                 if let nested = item["_items"] as? [[String: Any]] {
                     walk(nested)
                 }
@@ -418,6 +527,34 @@ nonisolated struct AppleSiliconService: Sendable {
         }
 
         walk(buses)
+        return probes
+    }
+
+    nonisolated static func scanNativeUSBDFUCounts() async -> (dfu: Int, recovery: Int) {
+        let probes = await scanUSBDFUHardwareProbes()
+        var dfu = 0
+        var recovery = 0
+        for probe in probes {
+            if probe.isTrueDFU {
+                dfu += 1
+            } else if probe.isRecovery {
+                recovery += 1
+            }
+        }
+        return (dfu, recovery)
+    }
+
+    nonisolated static func parseNativeUSBDFUCounts(fromJSONData data: Data) -> (dfu: Int, recovery: Int) {
+        let probes = parseUSBDFUHardwareProbes(fromJSONData: data)
+        var dfu = 0
+        var recovery = 0
+        for probe in probes {
+            if probe.isTrueDFU {
+                dfu += 1
+            } else if probe.isRecovery {
+                recovery += 1
+            }
+        }
         return (dfu, recovery)
     }
 
@@ -484,21 +621,24 @@ nonisolated struct AppleSiliconService: Sendable {
             )
         }
         let clampedRID = max(0, min(32, rid))
+        let shellCmd = "\(Self.shellQuote(helperPath)) \(action.rawValue) --rid \(clampedRID)"
+        let promptMsg = "Yes Restore & Backup needs administrator permission to send Apple USB-PD \(action == .enterDFU ? "DFU" : "Restart") signal over USB-C Port RID \(clampedRID)."
         let res: SyncCommandOutput
-        if ZeroPromptAuthService.isActive() {
+        if ZeroPromptAuthService.isActive(),
+           ZeroPromptAuthService.currentBundleCompatibilityIssue() == nil {
             let zp = await Task.detached(priority: .userInitiated) {
                 ZeroPromptAuthService.runWhitelisted(
                     mode: "--vdm",
                     arguments: [helperPath, action.rawValue, "--rid", "\(clampedRID)"]
                 )
             }.value
-            res = SyncCommandOutput(exitCode: zp.exitCode, stdout: zp.output, stderr: "", rawStdoutData: Data(zp.output.utf8))
+            if zp.exitCode == 126 {
+                res = await Self.runPrivilegedShellCommand(shellCmd, prompt: promptMsg)
+            } else {
+                res = SyncCommandOutput(exitCode: zp.exitCode, stdout: zp.output, stderr: "", rawStdoutData: Data(zp.output.utf8))
+            }
         } else {
-            let shellCmd = "\(Self.shellQuote(helperPath)) \(action.rawValue) --rid \(clampedRID)"
-            res = await Self.runPrivilegedShellCommand(
-                shellCmd,
-                prompt: "Yes Restore & Backup needs administrator permission to send Apple USB-PD \(action == .enterDFU ? "DFU" : "Restart") signal over USB-C Port RID \(clampedRID)."
-            )
+            res = await Self.runPrivilegedShellCommand(shellCmd, prompt: promptMsg)
         }
         let combined = [res.stdout, res.stderr]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -517,7 +657,11 @@ nonisolated struct AppleSiliconService: Sendable {
     // MARK: - Strict M-Series-Only Device Scanner (cfgutil)
 
     nonisolated func scanConnectedMSeriesDevices(catalog: [AppleSiliconMacModel]) async -> AppleSiliconScanResult {
-        let nativeCounts = await Self.scanNativeUSBDFUCounts()
+        let usbProbes = await Self.scanUSBDFUHardwareProbes()
+        let nativeCounts = (
+            dfu: usbProbes.filter(\.isTrueDFU).count,
+            recovery: usbProbes.filter(\.isRecovery).count
+        )
         guard let cfgPath = Self.findCfgutilPath() else {
             return AppleSiliconScanResult(
                 devices: [],
@@ -549,10 +693,25 @@ nonisolated struct AppleSiliconService: Sendable {
             let catalogByID = Dictionary(uniqueKeysWithValues: catalog.map { ($0.modelIdentifier, $0) })
             let catalogIDs = Set(catalogByID.keys)
 
+            // Index native USB hardware probes by normalized ECID (H-19 / M-16)
+            var probeByCanonicalECID: [String: USBDFUHardwareProbe] = [:]
+            for probe in usbProbes {
+                let key = ECIDNormalizer.canonicalKey(probe.ecidHex)
+                if !key.isEmpty {
+                    probeByCanonicalECID[key] = probe
+                }
+            }
+
             var devices: [AppleSiliconDevice] = []
+            var seenCanonicalECIDs = Set<String>()
             var ignoredCount = 0
 
             for entry in rawEntries {
+                let canonicalECID = ECIDNormalizer.canonicalKey(entry.ecid)
+                if !canonicalECID.isEmpty && !seenCanonicalECIDs.insert(canonicalECID).inserted {
+                    continue
+                }
+
                 var deviceType = entry.deviceType
                 var deviceClass = entry.deviceClass
                 var bootedState = entry.bootedState
@@ -607,6 +766,7 @@ nonisolated struct AppleSiliconService: Sendable {
                 }
 
                 let matched = catalogByID[deviceType]
+                let usbProbe = canonicalECID.isEmpty ? nil : probeByCanonicalECID[canonicalECID]
                 devices.append(
                     AppleSiliconDevice(
                         ecid: entry.ecid,
@@ -620,12 +780,16 @@ nonisolated struct AppleSiliconService: Sendable {
                         firmwareVersion: firmware,
                         buildVersion: build,
                         isRestorable: isRestorable,
-                        matchedModel: matched
+                        matchedModel: matched,
+                        usbCPID: usbProbe?.cpid ?? "",
+                        usbBDID: usbProbe?.bdid ?? "",
+                        usbProductID: usbProbe?.productID ?? "",
+                        usbSRTG: usbProbe?.srtg ?? ""
                     )
                 )
             }
 
-            devices.sort { $0.ecid < $1.ecid }
+            devices.sort { ECIDNormalizer.canonicalKey($0.ecid) < ECIDNormalizer.canonicalKey($1.ecid) }
             return AppleSiliconScanResult(
                 devices: devices,
                 ignoredNonMSeriesCount: ignoredCount,
@@ -711,6 +875,8 @@ nonisolated struct AppleSiliconService: Sendable {
         let deviceDict: [String: Any]?
         if let exact = outputMap[ecid] as? [String: Any] {
             deviceDict = exact
+        } else if let normalized = outputMap.first(where: { ECIDNormalizer.matches($0.key, ecid) })?.value as? [String: Any] {
+            deviceDict = normalized
         } else {
             deviceDict = outputMap.values.compactMap { $0 as? [String: Any] }.first
         }
@@ -790,7 +956,8 @@ nonisolated struct AppleSiliconService: Sendable {
                         productVersion: manifest?.productVersion,
                         buildVersion: manifest?.buildVersion,
                         supportedProductTypes: manifest?.supportedProductTypes ?? [],
-                        isValidManifest: manifest != nil
+                        isValidManifest: manifest != nil,
+                        supportedBuildIdentities: manifest?.supportedBuildIdentities ?? []
                     )
                 )
             }
@@ -800,6 +967,11 @@ nonisolated struct AppleSiliconService: Sendable {
                 let rv = rhs.productVersion ?? ""
                 if lv != rv {
                     return lv.compare(rv, options: .numeric) == .orderedDescending
+                }
+                let lb = lhs.buildVersion ?? ""
+                let rb = rhs.buildVersion ?? ""
+                if lb != rb {
+                    return lb.compare(rb, options: .numeric) == .orderedDescending
                 }
                 return lhs.fileName.localizedCaseInsensitiveCompare(rhs.fileName) == .orderedAscending
             }
@@ -811,6 +983,19 @@ nonisolated struct AppleSiliconService: Sendable {
         let productVersion: String
         let buildVersion: String
         let supportedProductTypes: [String]
+        let supportedBuildIdentities: [IPSWBuildIdentity]
+
+        init(
+            productVersion: String,
+            buildVersion: String,
+            supportedProductTypes: [String],
+            supportedBuildIdentities: [IPSWBuildIdentity] = []
+        ) {
+            self.productVersion = productVersion
+            self.buildVersion = buildVersion
+            self.supportedProductTypes = supportedProductTypes
+            self.supportedBuildIdentities = supportedBuildIdentities
+        }
     }
 
     private nonisolated static let manifestCache = OSAllocatedUnfairLock(initialState: [String: IPSWManifestSummary]())
@@ -850,13 +1035,15 @@ nonisolated struct AppleSiliconService: Sendable {
         let supported = (plist["SupportedProductTypes"] as? [String] ?? [])
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        guard !version.isEmpty || !build.isEmpty || !supported.isEmpty else {
+        let identities = DFUFirmwareEngineService.parseBuildIdentities(fromBuildManifestData: data)
+        guard !version.isEmpty || !build.isEmpty || !supported.isEmpty || !identities.isEmpty else {
             return nil
         }
         return IPSWManifestSummary(
             productVersion: version,
             buildVersion: build,
-            supportedProductTypes: supported
+            supportedProductTypes: supported,
+            supportedBuildIdentities: identities
         )
     }
 
@@ -887,8 +1074,14 @@ nonisolated struct AppleSiliconService: Sendable {
 
     nonisolated func deleteLocalIPSW(_ ipsw: IPSWImageInfo, drivePath: String) async throws {
         try await Task.detached(priority: .userInitiated) {
-            let expectedParent = Self.ipswDirectoryURL(forDrive: drivePath).standardizedFileURL.path
-            let targetPath = ipsw.fileURL.standardizedFileURL.path
+            let expectedParent = Self.ipswDirectoryURL(forDrive: drivePath)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+                .path
+            let targetPath = ipsw.fileURL
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+                .path
             guard targetPath.hasPrefix(expectedParent + "/"),
                   ipsw.fileURL.pathExtension.lowercased() == "ipsw" else {
                 throw NSError(domain: "AppleSiliconService", code: 12, userInfo: [
@@ -935,7 +1128,8 @@ nonisolated struct AppleSiliconService: Sendable {
         var byURL: [String: Accumulator] = [:]
 
         func collectRestoreDict(_ dict: [String: Any], modelKey: String) {
-            guard let fwURL = dict["FirmwareURL"] as? String,
+            guard let rawFwURL = dict["FirmwareURL"] as? String,
+                  let fwURL = DFUFirmwareEngineService.normalizedAppleCDNURL(rawFwURL),
                   fwURL.contains("UniversalMac_"),
                   fwURL.hasSuffix(".ipsw"),
                   !fwURL.contains("protected") else {
@@ -993,7 +1187,15 @@ nonisolated struct AppleSiliconService: Sendable {
                 supportedModels: acc.models.sorted()
             )
         }.sorted { lhs, rhs in
-            lhs.productVersion.compare(rhs.productVersion, options: .numeric) == .orderedDescending
+            let verCmp = lhs.productVersion.compare(rhs.productVersion, options: .numeric)
+            if verCmp != .orderedSame {
+                return verCmp == .orderedDescending
+            }
+            let buildCmp = lhs.buildVersion.compare(rhs.buildVersion, options: .numeric)
+            if buildCmp != .orderedSame {
+                return buildCmp == .orderedDescending
+            }
+            return lhs.fileName.localizedCaseInsensitiveCompare(rhs.fileName) == .orderedAscending
         }
     }
 
@@ -1004,139 +1206,157 @@ nonisolated struct AppleSiliconService: Sendable {
         onLine: @escaping @Sendable (String) -> Void,
         onProgress: @escaping @Sendable (Double, String) -> Void
     ) async -> (success: Bool, finalURL: URL?, message: String) {
-        await Task.detached(priority: .userInitiated) {
-            let fm = FileManager.default
-            let destDir = Self.ipswDirectoryURL(forDrive: drivePath)
-            do {
-                try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
-            } catch {
-                return (false, nil, "Cannot create \(destDir.path): \(error.localizedDescription)")
-            }
+        guard let normalizedDownloadURL = DFUFirmwareEngineService.normalizedAppleCDNURL(entry.firmwareURL) else {
+            let msg = "Refused download: URL is not an official Apple CDN firmware host (\(entry.firmwareURL))."
+            onLine("[ERROR] \(msg)")
+            return (false, nil, msg)
+        }
 
-            let finalURL = destDir.appendingPathComponent(entry.fileName)
-            let partURL = destDir.appendingPathComponent(entry.fileName + ".part")
+        return await withTaskCancellationHandler {
+            await Task.detached(priority: .userInitiated) {
+                let fm = FileManager.default
+                let destDir = Self.ipswDirectoryURL(forDrive: drivePath)
+                do {
+                    try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+                } catch {
+                    return (false, nil, "Cannot create \(destDir.path): \(error.localizedDescription)")
+                }
 
-            if fm.fileExists(atPath: finalURL.path) {
-                onLine("[INFO] \(entry.fileName) already exists in \(destDir.path).")
-                onProgress(1.0, "Already downloaded")
-                return (true, finalURL, "\(entry.fileName) already exists in \(destDir.path).")
-            }
+                let finalURL = destDir.appendingPathComponent(entry.fileName)
+                let partURL = destDir.appendingPathComponent(entry.fileName + ".part")
 
-            onLine("[INFO] Downloading \(entry.displayLabel)")
-            onLine("[INFO] Source: \(entry.firmwareURL)")
-            onLine("[INFO] Target: \(finalURL.path)")
-            onProgress(0.02, "Starting resumable download...")
+                if fm.fileExists(atPath: finalURL.path) {
+                    onLine("[INFO] \(entry.fileName) already exists in \(destDir.path).")
+                    onProgress(1.0, "Already downloaded")
+                    return (true, finalURL, "\(entry.fileName) already exists in \(destDir.path).")
+                }
 
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-            proc.arguments = [
-                "-L",
-                "--fail",
-                "--continue-at", "-",
-                "--connect-timeout", "20",
-                "--retry", "3",
-                "--retry-delay", "3",
-                "--progress-bar",
-                "-o", partURL.path,
-                entry.firmwareURL
-            ]
+                onLine("[INFO] Downloading \(entry.displayLabel)")
+                onLine("[INFO] Source: \(normalizedDownloadURL)")
+                onLine("[INFO] Target: \(finalURL.path)")
+                onProgress(0.02, "Starting resumable download...")
 
-            let stderrPipe = Pipe()
-            let stdoutPipe = Pipe()
-            proc.standardOutput = stdoutPipe
-            proc.standardError = stderrPipe
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+                proc.arguments = [
+                    "-L",
+                    "--fail",
+                    "--continue-at", "-",
+                    "--connect-timeout", "20",
+                    "--retry", "3",
+                    "--retry-delay", "3",
+                    "--progress-bar",
+                    "-o", partURL.path,
+                    normalizedDownloadURL
+                ]
+                proc.standardInput = FileHandle.nullDevice
 
-            let lastPercentLock = OSAllocatedUnfairLock(initialState: -1)
+                let stderrPipe = Pipe()
+                let stdoutPipe = Pipe()
+                proc.standardOutput = stdoutPipe
+                proc.standardError = stderrPipe
 
-            stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
-                let parts = chunk.components(separatedBy: CharacterSet(charactersIn: "\r\n"))
-                for raw in parts {
-                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { continue }
-                    if let pct = Self.parseProgressPercent(from: trimmed) {
-                        let shouldEmit: Bool = lastPercentLock.withLock { lastPercent in
-                            let rounded = Int(pct * 100)
-                            if rounded != lastPercent {
-                                lastPercent = rounded
-                                return true
+                defer {
+                    stderrPipe.fileHandleForReading.readabilityHandler = nil
+                    stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                    try? stdoutPipe.fileHandleForReading.close()
+                    try? stderrPipe.fileHandleForReading.close()
+                }
+
+                let lastPercentLock = OSAllocatedUnfairLock(initialState: -1)
+
+                stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+                    let data = handle.availableData
+                    if data.isEmpty {
+                        handle.readabilityHandler = nil
+                        return
+                    }
+                    guard let chunk = String(data: data, encoding: .utf8) else { return }
+                    let parts = chunk.components(separatedBy: CharacterSet(charactersIn: "\r\n"))
+                    for raw in parts {
+                        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { continue }
+                        if let pct = Self.parseProgressPercent(from: trimmed) {
+                            let shouldEmit: Bool = lastPercentLock.withLock { lastPercent in
+                                let rounded = Int(pct * 100)
+                                if rounded != lastPercent {
+                                    lastPercent = rounded
+                                    return true
+                                }
+                                return false
                             }
-                            return false
+                            if shouldEmit {
+                                let mapped = 0.02 + pct * 0.86
+                                onProgress(mapped, "Downloading IPSW (\(Int(pct * 100))%)...")
+                            }
+                        } else if !trimmed.allSatisfy({ $0 == "#" || $0 == " " }) {
+                            onLine(trimmed)
                         }
-                        if shouldEmit {
-                            let mapped = 0.02 + pct * 0.86
-                            onProgress(mapped, "Downloading IPSW (\(Int(pct * 100))%)...")
-                        }
-                    } else if !trimmed.allSatisfy({ $0 == "#" || $0 == " " }) {
-                        onLine(trimmed)
                     }
                 }
-            }
 
-            do {
-                try proc.run()
-                self.processRegistry.register(proc, for: jobID)
-                proc.waitUntilExit()
-                self.processRegistry.unregister(for: jobID)
-            } catch {
+                do {
+                    try proc.run()
+                    try? stdoutPipe.fileHandleForWriting.close()
+                    try? stderrPipe.fileHandleForWriting.close()
+                    self.processRegistry.register(proc, for: jobID)
+                    if Task.isCancelled {
+                        _ = self.processRegistry.cancel(id: jobID)
+                    }
+                    proc.waitUntilExit()
+                    self.processRegistry.unregister(for: jobID)
+                } catch {
+                    try? stdoutPipe.fileHandleForWriting.close()
+                    try? stderrPipe.fileHandleForWriting.close()
+                    stderrPipe.fileHandleForReading.readabilityHandler = nil
+                    self.processRegistry.unregister(for: jobID)
+                    return (false, nil, "Failed to launch curl: \(error.localizedDescription)")
+                }
+
                 stderrPipe.fileHandleForReading.readabilityHandler = nil
-                self.processRegistry.unregister(for: jobID)
-                return (false, nil, "Failed to launch curl: \(error.localizedDescription)")
-            }
 
-            stderrPipe.fileHandleForReading.readabilityHandler = nil
-
-            guard proc.terminationStatus == 0 else {
-                return (false, nil, "Download interrupted or failed (exit \(proc.terminationStatus)). Partial file kept at \(partURL.lastPathComponent) for resume.")
-            }
-
-            if !entry.firmwareSHA1.isEmpty {
-                onProgress(0.90, "Verifying Apple SHA-1 checksum...")
-                onLine("[INFO] Verifying FirmwareSHA1 (\(entry.firmwareSHA1))...")
-                guard let computed = Self.streamSHA1Hex(of: partURL) else {
-                    return (false, nil, "Could not compute SHA-1 checksum of downloaded IPSW.")
+                guard proc.terminationStatus == 0 else {
+                    return (false, nil, "Download interrupted or failed (exit \(proc.terminationStatus)). Partial file kept at \(partURL.lastPathComponent) for resume.")
                 }
-                if computed.lowercased() != entry.firmwareSHA1.lowercased() {
-                    try? fm.removeItem(at: partURL)
-                    return (false, nil, "SHA-1 mismatch! Expected \(entry.firmwareSHA1), got \(computed). Removed corrupt partial file.")
+
+                if !entry.firmwareSHA1.isEmpty {
+                    onProgress(0.90, "Verifying Apple SHA-1 checksum...")
+                    onLine("[INFO] Verifying FirmwareSHA1 (\(entry.firmwareSHA1))...")
+                    guard let computed = Self.streamSHA1Hex(of: partURL) else {
+                        return (false, nil, "Could not compute SHA-1 checksum of downloaded IPSW.")
+                    }
+                    if computed.lowercased() != entry.firmwareSHA1.lowercased() {
+                        try? fm.removeItem(at: partURL)
+                        return (false, nil, "SHA-1 mismatch! Expected \(entry.firmwareSHA1), got \(computed). Removed corrupt partial file.")
+                    }
+                    onLine("[OK] Apple FirmwareSHA1 verified cleanly.")
                 }
-                onLine("[OK] Apple FirmwareSHA1 verified cleanly.")
-            }
 
-            onProgress(0.97, "Validating BuildManifest.plist & finalizing...")
-            if let manifest = Self.inspectIPSWBuildManifest(at: partURL) {
-                onLine("[OK] Verified BuildManifest.plist: macOS \(manifest.productVersion) (\(manifest.buildVersion)), \(manifest.supportedProductTypes.count) supported models.")
-            }
-
-            do {
-                if fm.fileExists(atPath: finalURL.path) {
-                    try fm.removeItem(at: finalURL)
+                onProgress(0.97, "Validating BuildManifest.plist & finalizing...")
+                if let manifest = Self.inspectIPSWBuildManifest(at: partURL) {
+                    onLine("[OK] Verified BuildManifest.plist: macOS \(manifest.productVersion) (\(manifest.buildVersion)), \(manifest.supportedProductTypes.count) supported models.")
                 }
-                try fm.moveItem(at: partURL, to: finalURL)
-            } catch {
-                return (false, nil, "Failed finalizing IPSW file: \(error.localizedDescription)")
-            }
 
-            onProgress(1.0, "IPSW Ready")
-            onLine("[OK] Saved ready-to-flash IPSW: \(finalURL.path)")
-            return (true, finalURL, "Downloaded & verified \(entry.fileName).")
-        }.value
+                do {
+                    if fm.fileExists(atPath: finalURL.path) {
+                        try fm.removeItem(at: finalURL)
+                    }
+                    try fm.moveItem(at: partURL, to: finalURL)
+                } catch {
+                    return (false, nil, "Failed finalizing IPSW file: \(error.localizedDescription)")
+                }
+
+                onProgress(1.0, "IPSW Ready")
+                onLine("[OK] Saved ready-to-flash IPSW: \(finalURL.path)")
+                return (true, finalURL, "Downloaded & verified \(entry.fileName).")
+            }.value
+        } onCancel: {
+            _ = self.processRegistry.cancel(id: jobID)
+        }
     }
 
     nonisolated static func streamSHA1Hex(of fileURL: URL) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
-        defer { try? handle.close() }
-        var hasher = Insecure.SHA1()
-        let chunkSize = 1_048_576
-        while true {
-            guard let chunk = try? handle.read(upToCount: chunkSize), !chunk.isEmpty else {
-                break
-            }
-            hasher.update(data: chunk)
-        }
-        let digest = hasher.finalize()
-        return digest.map { String(format: "%02x", $0) }.joined()
+        try? DFUFirmwareEngineService.computeSHA1Hex(of: fileURL)
     }
 
     // MARK: - Parallel ECID-Targeted DFU Restore / Revive Execution & Error Diagnosis
@@ -1153,107 +1373,19 @@ nonisolated struct AppleSiliconService: Sendable {
         return args
     }
 
-    nonisolated static func diagnoseCfgutilError(exitCode: Int32, logText: String) -> DFUErrorDiagnosis? {
-        guard exitCode != 0 else { return nil }
-        let lower = logText.lowercased()
-
-        let reachedStep4Install = lower.contains("step 4 of 4") || lower.contains("installing system")
-        let hasDiskSpaceFailure = lower.contains("no space left") || lower.contains("enospc") || lower.contains("not enough space") || lower.contains("disk full")
-        let hasHardInterrupt = lower.contains("4013") || lower.contains("tss") || lower.contains("not eligible") || hasDiskSpaceFailure
-        let isPostFlashTransitionTimeout = reachedStep4Install && !hasHardInterrupt && (
-            lower.contains("4042") ||
-            lower.contains("gave up waiting for device to transition") ||
-            lower.contains("bootedos") ||
-            lower.contains("-402652943") ||
-            lower.contains("timed out") ||
-            lower.contains("failed with exit code 1")
-        )
-
-        if isPostFlashTransitionTimeout {
-            return DFUErrorDiagnosis(
-                code: "Post-Flash Timeout (Check Target Screen!)",
-                title: "RestoreOS Reached Step 4/4 — Target Mac May Already Be Restored",
-                cause: "Apple's cfgutil reached Step 4 of 4 (Installing System) and waited ~10 minutes for the rebooted Mac to reconnect over USB Ethernet (ncm / Code -402652943 / Error 4042). On macOS 15–27 Hosts, this commonly happens AFTER the OS flash already succeeded — especially when 'Allow accessories to connect' is not set to 'Always' or Host SSD free space is below 60 GB.",
-                recommendedSteps: [
-                    "CHECK THE TARGET MAC SCREEN FIRST: If it shows the 'Hello' / Language Selection screen (or is finishing its Apple-logo progress bar), your restore ALREADY SUCCEEDED 100%!",
-                    "On this Host Mac, open System Settings → Privacy & Security → Allow accessories to connect → set to 'Always' so freshly restored Macs reconnect cleanly.",
-                    "Ensure ≥ 60 GB free on this Host Mac's internal SSD (click 'Move Mac IPSW to Drive' or 'Clear Configurator Cache' above) and select a local IPSW in /Volumes/os/ipsw/."
-                ],
-                isLikelyPostFlashSuccess: true
-            )
-        }
-
-        if lower.contains("4042") || lower.contains("gave up waiting for device to transition") {
-            return DFUErrorDiagnosis(
-                code: "Error 4042",
-                title: "Target Mac Stuck Transitioning (! iBoot Recovery / USB Timeout)",
-                cause: "The target Mac was in iBoot Recovery (!) or timed out while switching between DFU and RestoreOS stages, or macOS held the USB device behind an 'Allow accessory to connect?' prompt.",
-                recommendedSteps: [
-                    "Click 'Put Mac into DFU (1-Click)' to force the target Mac directly into True DFU mode over the USB-C cable.",
-                    "If macOS shows 'Allow accessory to connect?', click Allow immediately.",
-                    "Swap to a direct Apple USB-C charging/data cable (avoid hubs, docks, or active Thunderbolt cables) plugged into the exact Apple 120694 DFU port."
-                ]
-            )
-        }
-
-        if lower.contains("error 21") || lower.contains("(21)") || lower.contains("0x15") || lower.contains("amrestoreerrordomain error 21") {
-            return DFUErrorDiagnosis(
-                code: "Error 21 (0x15)",
-                title: "USB Communication Dropped or Host Conflict",
-                cause: "USB communication dropped during firmware handoff, Apple Configurator GUI competed for the device, or the cable/port disconnected.",
-                recommendedSteps: [
-                    "Ensure Apple Configurator GUI is completely quit before running cfgutil.",
-                    "Reconnect directly using a standard Apple USB-C to USB-C cable (no hubs/docks) on the exact Apple 120694 DFU port.",
-                    "Click 'Put Mac into DFU (1-Click)' and re-run DFU Restore."
-                ]
-            )
-        }
-
-        if lower.contains("4013") {
-            return DFUErrorDiagnosis(
-                code: "Error 4013",
-                title: "Target Disconnected Mid-Flash (Cable / Power / NAND)",
-                cause: "The target Mac disconnected unexpectedly during NAND flashing. Often caused by a loose/faulty USB-C cable, low battery on the target, or internal storage hardware failure.",
-                recommendedSteps: [
-                    "Plug MagSafe / external power into the target Mac so battery voltage cannot sag during restore.",
-                    "Try a different known-good direct USB-C cable on another Host USB-C port.",
-                    "Click 'Put Mac into DFU (1-Click)' and retry once; repeated Error 4013 on a known-good cable indicates internal NAND/logic board fault."
-                ]
-            )
-        }
-
-        if lower.contains("no space left") || lower.contains("enospc") || lower.contains("not enough space") || lower.contains("disk full") {
-            return DFUErrorDiagnosis(
-                code: "Host Disk Space",
-                title: "Insufficient Free Space on Host Mac Boot SSD",
-                cause: "Apple's restore daemon unpacks the 15–18 GB IPSW into temporary storage on the Host Mac's internal SSD before streaming it to the target.",
-                recommendedSteps: [
-                    "Free at least 60 GB on this Host Mac's internal startup disk.",
-                    "Retry DFU Restore once the Host Free Space indicator turns green."
-                ]
-            )
-        }
-
-        if lower.contains("tss") || lower.contains("not eligible") || lower.contains("personaliz") || lower.contains("gs.apple.com") {
-            return DFUErrorDiagnosis(
-                code: "Apple TSS Signing",
-                title: "IPSW Not Signed by Apple or Host Offline",
-                cause: "Apple's TSS server (gs.apple.com) rejected the IPSW build or could not be reached to sign the firmware personalization ticket.",
-                recommendedSteps: [
-                    "Verify Host internet access and that gs.apple.com is reachable (green pill in Readiness card).",
-                    "Download the latest officially signed UniversalMac IPSW from Apple's feed in the IPSW Library below."
-                ]
-            )
-        }
-
-        return DFUErrorDiagnosis(
-            code: "Exit \(exitCode)",
-            title: "DFU Restore / Revive Failed",
-            cause: "cfgutil exited with status \(exitCode). Review the live console output above for the specific Apple MobileDevice error.",
-            recommendedSteps: [
-                "Verify the target Mac is in True DFU (black screen) — not ! iBoot Recovery.",
-                "Use 'Put Mac into DFU (1-Click)' or 'Restart Target Mac', confirm a direct USB-C cable, and retry."
-            ]
+    nonisolated static func diagnoseCfgutilError(
+        exitCode: Int32,
+        logText: String,
+        reachedStep4AtPercent: Double? = nil,
+        sawRestoreOSDisconnect: Bool = false,
+        sawBootedOSConnect: Bool = false
+    ) -> DFUErrorDiagnosis? {
+        DFUForensicFaultAnalyzer.diagnose(
+            exitCode: exitCode,
+            fullEvidenceLog: logText,
+            reachedStep4AtPercent: reachedStep4AtPercent,
+            sawRestoreOSDisconnect: sawRestoreOSDisconnect,
+            sawBootedOSConnect: sawBootedOSConnect
         )
     }
 
@@ -1403,12 +1535,54 @@ nonisolated struct AppleSiliconService: Sendable {
         }
     }
 
+    /// Line-buffered byte accumulator preventing broken lines & split UTF-8 characters across pipe read chunks (M-22).
+    private nonisolated struct PipeLineBuffer: Sendable {
+        private var pending = Data()
+
+        mutating func append(_ chunk: Data) -> [String] {
+            guard !chunk.isEmpty else { return [] }
+            pending.append(chunk)
+            var lines: [String] = []
+            var scanStart = pending.startIndex
+            while scanStart < pending.endIndex {
+                if let delimIdx = pending[scanStart...].firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+                    let slice = pending[scanStart..<delimIdx]
+                    if !slice.isEmpty {
+                        lines.append(String(decoding: slice, as: UTF8.self))
+                    }
+                    scanStart = pending.index(after: delimIdx)
+                } else {
+                    break
+                }
+            }
+            if scanStart > pending.startIndex {
+                pending.removeSubrange(pending.startIndex..<scanStart)
+            }
+            // Safety cap for pathological delimiter-less streams
+            if pending.count > 262_144 {
+                lines.append(String(decoding: pending, as: UTF8.self))
+                pending.removeAll(keepingCapacity: true)
+            }
+            return lines
+        }
+
+        mutating func flushRemaining() -> [String] {
+            guard !pending.isEmpty else { return [] }
+            let line = String(decoding: pending, as: UTF8.self)
+            pending.removeAll(keepingCapacity: false)
+            return line.isEmpty ? [] : [line]
+        }
+    }
+
     nonisolated func runDFUOperation(
         device: AppleSiliconDevice,
         operation: AppleSiliconOperationKind,
         ipsw: IPSWImageInfo?,
         dryRun: Bool,
         jobID: UUID,
+        drivePath: String? = nil,
+        onForensicLogReady: (@Sendable (String, DFUForensicLogSourceStatus) -> Void)? = nil,
+        onRawBatch: (@Sendable ([String]) -> Void)? = nil,
         onLine: @escaping @Sendable (String) -> Void,
         onRawLine: (@Sendable (String) -> Void)? = nil,
         onProgress: @escaping @Sendable (Double, String) -> Void
@@ -1443,153 +1617,222 @@ nonisolated struct AppleSiliconService: Sendable {
             return (127, msg, Self.diagnoseCfgutilError(exitCode: 127, logText: msg))
         }
 
-        return await Task.detached(priority: .userInitiated) {
-            onLine("======================================================================")
-            onLine("  Yes Restore & Backup — Apple Silicon (M-Series) Engine")
-            onLine("  Developed by Muhammad Muzammal Ashraf")
-            onLine("======================================================================")
-            onLine("[INFO] Operation : \(operation.displayTitle)")
-            onLine("[INFO] Target    : \(device.displayName) (\(device.displaySubtitle))")
-            onLine("[INFO] State     : \(device.bootState.rawValue)")
-            onLine("[INFO] IPSW      : \(ipsw?.fileURL.path ?? "Latest signed macOS from Apple")")
-            onLine("[INFO] Launching : \(cfgPath) \(args.joined(separator: " "))")
-            onProgress(0.05, "Connecting to Apple Silicon Mac in \(device.bootState.rawValue)...")
-
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: cfgPath)
-            proc.arguments = args
-
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
-            proc.standardOutput = stdoutPipe
-            proc.standardError = stderrPipe
-
-            let restoreStartedAt = Date()
-            let expectedIPSWBytes: UInt64? = ipsw.map { UInt64(max(0, $0.sizeBytes)) }
-            let progressLock = OSAllocatedUnfairLock(
-                initialState: (
-                    progress: 0.05,
-                    stepIndex: 0,
-                    stepTotal: 4,
-                    pendingPlistPct: Double?.none,
-                    lastStepLabel: "Connecting to Apple Silicon Mac...",
-                    lastError: "",
-                    allLogs: [String](),
-                    formatter: CfgutilLogFormatter(),
-                    amRestoreParser: AMRestoreLiveLogParser(
-                        targetKind: .appleSiliconMac,
-                        isRevive: operation == .dfuRevive
-                    ),
-                    unifiedParser: DeviceServiceUnifiedLogParser(
-                        targetKind: .appleSiliconMac,
-                        isRevive: operation == .dfuRevive,
-                        expectedPayloadBytes: expectedIPSWBytes
-                    ),
-                    liveAMRestoreActive: false,
-                    liveUnifiedActive: false,
-                    lastTelemetryAt: restoreStartedAt
+        return await withTaskCancellationHandler {
+            await Task.detached(priority: .userInitiated) {
+                let forensicLogger = DFUForensicSessionLogger(
+                    ecid: device.ecid,
+                    drivePath: drivePath,
+                    sessionLabel: operation.cfgutilSubcommand,
+                    onBatchEmit: onRawBatch
                 )
-            )
+                onForensicLogReady?(forensicLogger.logFilePath, .cfgutilOnly)
 
-            let handleAMRestoreLine: @Sendable (String) -> Void = { rawLine in
-                onRawLine?(rawLine)
-                let update: AMRestoreProgressUpdate? = progressLock.withLock { state in
-                    state.lastTelemetryAt = Date()
-                    guard let parsed = state.amRestoreParser.consume(rawLine) else { return nil }
-                    state.liveAMRestoreActive = true
-                    let monotonic = max(state.progress, parsed.progress)
-                    state.progress = monotonic
-                    state.lastStepLabel = parsed.stepLabel
-                    return AMRestoreProgressUpdate(
-                        progress: monotonic,
-                        stepLabel: parsed.stepLabel,
-                        stageIndex: parsed.stageIndex,
-                        consoleLine: parsed.consoleLine
+                onLine("======================================================================")
+                onLine("  Yes Restore & Backup — Apple Silicon (M-Series) Engine")
+                onLine("  Developed by Muhammad Muzammal Ashraf")
+                onLine("======================================================================")
+                onLine("[INFO] Operation : \(operation.displayTitle)")
+                onLine("[INFO] Target    : \(device.displayName) (\(device.displaySubtitle))")
+                onLine("[INFO] State     : \(device.bootState.rawValue)")
+                onLine("[INFO] IPSW      : \(ipsw?.fileURL.path ?? "Latest signed macOS from Apple")")
+                onLine("[INFO] Forensic  : \(forensicLogger.logFilePath)")
+                onLine("[INFO] Launching : \(cfgPath) \(args.joined(separator: " "))")
+                forensicLogger.append(
+                    "Operation=\(operation.cfgutilSubcommand) Target=\(device.deviceType) CPID=\(device.usbCPID) BDID=\(device.usbBDID) State=\(device.bootState.rawValue) IPSW=\(ipsw?.fileURL.path ?? "AppleCDN")",
+                    tag: .guardEvent
+                )
+                onProgress(0.05, "Connecting to Apple Silicon Mac in \(device.bootState.rawValue)...")
+
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: cfgPath)
+                proc.arguments = args
+                proc.standardInput = FileHandle.nullDevice
+
+                let stdoutPipe = Pipe()
+                let stderrPipe = Pipe()
+                proc.standardOutput = stdoutPipe
+                proc.standardError = stderrPipe
+
+                defer {
+                    stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                    stderrPipe.fileHandleForReading.readabilityHandler = nil
+                    try? stdoutPipe.fileHandleForReading.close()
+                    try? stderrPipe.fileHandleForReading.close()
+                }
+
+                let restoreStartedAt = Date()
+                // M-15: Revive only flashes small boot/RecoveryOS payloads (~200-600 MB), NOT the full 15 GB IPSW.
+                let expectedIPSWBytes: UInt64? = (operation == .dfuRevive)
+                    ? nil
+                    : ipsw.map { UInt64(max(0, $0.sizeBytes)) }
+                let progressLock = OSAllocatedUnfairLock(
+                    initialState: (
+                        progress: 0.05,
+                        stepIndex: 0,
+                        stepTotal: 4,
+                        pendingPlistPct: Double?.none,
+                        lastStepLabel: "Connecting to Apple Silicon Mac...",
+                        lastError: "",
+                        allLogs: [String](),
+                        formatter: CfgutilLogFormatter(),
+                        amRestoreParser: AMRestoreLiveLogParser(
+                            targetKind: .appleSiliconMac,
+                            isRevive: operation == .dfuRevive
+                        ),
+                        unifiedParser: DeviceServiceUnifiedLogParser(
+                            targetKind: .appleSiliconMac,
+                            isRevive: operation == .dfuRevive,
+                            expectedPayloadBytes: expectedIPSWBytes
+                        ),
+                        liveAMRestoreActive: false,
+                        liveUnifiedActive: false,
+                        forensicSourceStatus: DFUForensicLogSourceStatus.cfgutilOnly,
+                        lastANRILoggedBytes: UInt64(0),
+                        lastANRILoggedAt: Date.distantPast,
+                        lastTelemetryAt: restoreStartedAt
                     )
-                }
-                if let update {
-                    if let line = update.consoleLine {
-                        onLine(line)
+                )
+
+                let stdoutLineBuf = OSAllocatedUnfairLock(initialState: PipeLineBuffer())
+                let stderrLineBuf = OSAllocatedUnfairLock(initialState: PipeLineBuffer())
+
+                let handleAMRestoreLine: @Sendable (String) -> Void = { rawLine in
+                    forensicLogger.append(rawLine, tag: .amRestore)
+                    onRawLine?(rawLine)
+                    let update: AMRestoreProgressUpdate? = progressLock.withLock { state in
+                        state.lastTelemetryAt = Date()
+                        guard let parsed = state.amRestoreParser.consume(rawLine) else { return nil }
+                        state.liveAMRestoreActive = true
+                        let monotonic = max(state.progress, parsed.progress)
+                        state.progress = monotonic
+                        state.lastStepLabel = parsed.stepLabel
+                        return AMRestoreProgressUpdate(
+                            progress: monotonic,
+                            stepLabel: parsed.stepLabel,
+                            stageIndex: parsed.stageIndex,
+                            consoleLine: parsed.consoleLine
+                        )
                     }
-                    onProgress(update.progress, update.stepLabel)
-                }
-            }
-
-            let handleUnifiedLogLine: @Sendable (String) -> Void = { rawLine in
-                let update: AMRestoreProgressUpdate? = progressLock.withLock { state in
-                    guard !state.liveAMRestoreActive else { return nil }
-                    guard let parsed = state.unifiedParser.consumeLogLine(rawLine) else { return nil }
-                    state.liveUnifiedActive = true
-                    state.lastTelemetryAt = Date()
-                    let monotonic = max(state.progress, parsed.progress)
-                    state.progress = monotonic
-                    state.lastStepLabel = parsed.stepLabel
-                    return AMRestoreProgressUpdate(
-                        progress: monotonic,
-                        stepLabel: parsed.stepLabel,
-                        stageIndex: parsed.stageIndex,
-                        consoleLine: parsed.consoleLine
-                    )
-                }
-                if let update {
-                    if let line = update.consoleLine {
-                        onLine(line)
+                    if let update {
+                        if let line = update.consoleLine {
+                            onLine(line)
+                        }
+                        onProgress(update.progress, update.stepLabel)
                     }
-                    onProgress(update.progress, update.stepLabel)
                 }
-            }
 
-            let handleInterfaceSample: @Sendable (String, UInt64, TimeInterval) -> Void = { iface, txBytes, elapsed in
-                let update: AMRestoreProgressUpdate? = progressLock.withLock { state in
-                    guard !state.liveAMRestoreActive else { return nil }
-                    guard let parsed = state.unifiedParser.consumeInterfaceSample(
-                        interfaceName: iface,
-                        txBytes: txBytes,
-                        sampleTime: elapsed
-                    ) else { return nil }
-                    state.liveUnifiedActive = true
-                    state.lastTelemetryAt = Date()
-                    let monotonic = max(state.progress, parsed.progress)
-                    state.progress = monotonic
-                    state.lastStepLabel = parsed.stepLabel
-                    return AMRestoreProgressUpdate(
-                        progress: monotonic,
-                        stepLabel: parsed.stepLabel,
-                        stageIndex: parsed.stageIndex,
-                        consoleLine: parsed.consoleLine
-                    )
-                }
-                if let update {
-                    if let line = update.consoleLine {
-                        onLine(line)
+                let handleRawUnifiedLine: @Sendable (String) -> Void = { rawLine in
+                    forensicLogger.append(rawLine, tag: .unified)
+                    let upgraded: DFUForensicLogSourceStatus? = progressLock.withLock { state in
+                        if state.forensicSourceStatus == .cfgutilOnly {
+                            state.forensicSourceStatus = .unifiedLogFallback
+                            return .unifiedLogFallback
+                        }
+                        return nil
                     }
-                    onProgress(update.progress, update.stepLabel)
+                    if let upgraded {
+                        onForensicLogReady?(forensicLogger.logFilePath, upgraded)
+                    }
                 }
-            }
 
-            let liveTailer = AMRestoreLiveLogTailer(
-                ecid: device.ecid,
-                targetKind: .appleSiliconMac,
-                startedAt: restoreStartedAt,
-                onAttachedPath: { path in
-                    onLine("[LIVE] Attached to Apple AMRestore telemetry stream: \((path as NSString).lastPathComponent)")
-                },
-                onRawLogLine: handleAMRestoreLine
-            )
+                let handleUnifiedLogLine: @Sendable (String) -> Void = { rawLine in
+                    let update: AMRestoreProgressUpdate? = progressLock.withLock { state in
+                        guard let parsed = state.unifiedParser.consumeLogLine(rawLine) else { return nil }
+                        // Keep unified parser state transitions (sawRestoreOSDisconnect / sawBootedOSConnect) up to date
+                        // even when Layer 1 AMRestore host.log is driving UI progress!
+                        guard !state.liveAMRestoreActive else { return nil }
+                        state.liveUnifiedActive = true
+                        state.lastTelemetryAt = Date()
+                        let monotonic = max(state.progress, parsed.progress)
+                        state.progress = monotonic
+                        state.lastStepLabel = parsed.stepLabel
+                        return AMRestoreProgressUpdate(
+                            progress: monotonic,
+                            stepLabel: parsed.stepLabel,
+                            stageIndex: parsed.stageIndex,
+                            consoleLine: parsed.consoleLine
+                        )
+                    }
+                    if let update {
+                        if let line = update.consoleLine {
+                            onLine(line)
+                        }
+                        onProgress(update.progress, update.stepLabel)
+                    }
+                }
 
-            let unifiedMonitor = DeviceServiceLiveMonitor(
-                targetECID: device.ecid,
-                startedAt: restoreStartedAt,
-                onLogLine: handleUnifiedLogLine,
-                onInterfaceSample: handleInterfaceSample
-            )
+                let handleInterfaceSample: @Sendable (String, UInt64, TimeInterval) -> Void = { iface, txBytes, elapsed in
+                    let shouldLogANRI: Bool = progressLock.withLock { state in
+                        let now = Date()
+                        let deltaBytes = txBytes >= state.lastANRILoggedBytes ? (txBytes - state.lastANRILoggedBytes) : txBytes
+                        if deltaBytes >= 50_000_000 || now.timeIntervalSince(state.lastANRILoggedAt) >= 5.0 {
+                            state.lastANRILoggedBytes = txBytes
+                            state.lastANRILoggedAt = now
+                            return true
+                        }
+                        return false
+                    }
+                    if shouldLogANRI {
+                        forensicLogger.append(
+                            "\(iface) tx=\(DeviceServiceUnifiedLogParser.formatGB(txBytes)) (\(txBytes) bytes) t=+\(String(format: "%.1f", elapsed))s",
+                            tag: .anri
+                        )
+                    }
 
-            let handleChunk: @Sendable (Data) -> Void = { data in
-                guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-                let lines = text.components(separatedBy: CharacterSet(charactersIn: "\r\n"))
-                for raw in lines {
+                    let update: AMRestoreProgressUpdate? = progressLock.withLock { state in
+                        guard !state.liveAMRestoreActive else { return nil }
+                        guard let parsed = state.unifiedParser.consumeInterfaceSample(
+                            interfaceName: iface,
+                            txBytes: txBytes,
+                            sampleTime: elapsed
+                        ) else { return nil }
+                        state.liveUnifiedActive = true
+                        state.lastTelemetryAt = Date()
+                        let monotonic = max(state.progress, parsed.progress)
+                        state.progress = monotonic
+                        state.lastStepLabel = parsed.stepLabel
+                        return AMRestoreProgressUpdate(
+                            progress: monotonic,
+                            stepLabel: parsed.stepLabel,
+                            stageIndex: parsed.stageIndex,
+                            consoleLine: parsed.consoleLine
+                        )
+                    }
+                    if let update {
+                        if let line = update.consoleLine {
+                            onLine(line)
+                        }
+                        onProgress(update.progress, update.stepLabel)
+                    }
+                }
+
+                let liveTailer = AMRestoreLiveLogTailer(
+                    ecid: device.ecid,
+                    targetKind: .appleSiliconMac,
+                    startedAt: restoreStartedAt,
+                    onAttachedPath: { path in
+                        progressLock.withLock { state in
+                            state.forensicSourceStatus = .hostLogUnredacted
+                        }
+                        onForensicLogReady?(forensicLogger.logFilePath, .hostLogUnredacted)
+                        forensicLogger.append("Attached unredacted AMRestore stream: \(path)", tag: .guardEvent)
+                        onLine("[LIVE] Attached to Apple AMRestore telemetry stream: \((path as NSString).lastPathComponent)")
+                    },
+                    onRawLogLine: handleAMRestoreLine
+                )
+
+                let unifiedMonitor = DeviceServiceLiveMonitor(
+                    targetECID: device.ecid,
+                    startedAt: restoreStartedAt,
+                    onLogLine: handleUnifiedLogLine,
+                    onInterfaceSample: handleInterfaceSample,
+                    onRawUnifiedLine: handleRawUnifiedLine
+                )
+
+                let processCfgutilLine: @Sendable (String) -> Void = { raw in
                     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { continue }
+                    guard !trimmed.isEmpty else { return }
+                    forensicLogger.append(trimmed, tag: .cfgutil)
                     onRawLine?(trimmed)
 
                     let parsed = Self.parseCfgutilProgressLine(trimmed)
@@ -1604,8 +1847,8 @@ nonisolated struct AppleSiliconService: Sendable {
                     let updated: (Double, String)? = progressLock.withLock { state in
                         state.lastTelemetryAt = Date()
                         state.allLogs.append(trimmed)
-                        if state.allLogs.count > 200 {
-                            state.allLogs.removeFirst(state.allLogs.count - 200)
+                        if state.allLogs.count > 400 {
+                            state.allLogs.removeFirst(state.allLogs.count - 400)
                         }
                         if trimmed.localizedCaseInsensitiveContains("error:") || trimmed.localizedCaseInsensitiveContains("failed") {
                             state.lastError = trimmed
@@ -1656,87 +1899,169 @@ nonisolated struct AppleSiliconService: Sendable {
                         onProgress(updated.0, updated.1)
                     }
                 }
-            }
 
-            stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
-                handleChunk(handle.availableData)
-            }
-            stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-                handleChunk(handle.availableData)
-            }
+                // H-22 & M-22: EOF check disables readabilityHandler immediately (preventing 100% CPU busy-loop)
+                // and PipeLineBuffer preserves lines & UTF-8 code points split across arbitrary pipe chunks.
+                stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
+                    let data = handle.availableData
+                    if data.isEmpty {
+                        handle.readabilityHandler = nil
+                        let trailing = stdoutLineBuf.withLock { $0.flushRemaining() }
+                        for line in trailing { processCfgutilLine(line) }
+                        return
+                    }
+                    let lines = stdoutLineBuf.withLock { $0.append(data) }
+                    for line in lines { processCfgutilLine(line) }
+                }
+                stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+                    let data = handle.availableData
+                    if data.isEmpty {
+                        handle.readabilityHandler = nil
+                        let trailing = stderrLineBuf.withLock { $0.flushRemaining() }
+                        for line in trailing { processCfgutilLine(line) }
+                        return
+                    }
+                    let lines = stderrLineBuf.withLock { $0.append(data) }
+                    for line in lines { processCfgutilLine(line) }
+                }
 
-            var heartbeatTask: Task<Void, Never>?
-            do {
-                try proc.run()
-                self.processRegistry.register(proc, for: jobID)
-                liveTailer.start()
-                unifiedMonitor.start()
-                let runningPID = proc.processIdentifier
-                heartbeatTask = Task.detached(priority: .utility) {
-                    while !Task.isCancelled && proc.isRunning {
-                        try? await Task.sleep(for: .seconds(30))
-                        if Task.isCancelled || !proc.isRunning { break }
-                        let silentInfo: (Double, String, Int, UInt64)? = progressLock.withLock { state in
-                            let silentSec = Int(Date().timeIntervalSince(state.lastTelemetryAt))
-                            guard silentSec >= 45 else { return nil }
-                            let totalSec = Int(Date().timeIntervalSince(restoreStartedAt))
-                            return (state.progress, state.lastStepLabel, totalSec, state.unifiedParser.lastBytesTransferred)
+                var heartbeatTask: Task<Void, Never>?
+                do {
+                    let exitCode: Int32 = try await withCheckedThrowingContinuation { continuation in
+                        let resumed = OSAllocatedUnfairLock(initialState: false)
+                        proc.terminationHandler = { finishedProc in
+                            let shouldResume = resumed.withLock { flag -> Bool in
+                                if flag { return false }
+                                flag = true
+                                return true
+                            }
+                            if shouldResume {
+                                continuation.resume(returning: finishedProc.terminationStatus)
+                            }
                         }
-                        if let (prog, stepLabel, totalSec, sentBytes) = silentInfo {
-                            let mins = totalSec / 60
-                            let secs = totalSec % 60
-                            let xferSuffix = sentBytes > 10_000_000
-                                ? " • \(DeviceServiceUnifiedLogParser.formatGB(sentBytes)) sent over USB-C"
-                                : ""
-                            onLine(String(format: "[HEARTBEAT] Restore active (cfgutil PID %d • %dm %02ds elapsed%@) — %@ (Do NOT unplug USB-C)", runningPID, mins, secs, xferSuffix, stepLabel))
-                            onProgress(prog, stepLabel)
+
+                        do {
+                            try proc.run()
+                            try? stdoutPipe.fileHandleForWriting.close()
+                            try? stderrPipe.fileHandleForWriting.close()
+                            self.processRegistry.register(proc, for: jobID)
+                            if Task.isCancelled {
+                                _ = self.processRegistry.cancel(id: jobID)
+                            }
+                            liveTailer.start()
+                            unifiedMonitor.start()
+                            let runningPID = proc.processIdentifier
+                            heartbeatTask = Task.detached(priority: .utility) {
+                                while !Task.isCancelled && proc.isRunning {
+                                    try? await Task.sleep(for: .seconds(30))
+                                    if Task.isCancelled || !proc.isRunning { break }
+                                    let silentInfo: (Double, String, Int, UInt64)? = progressLock.withLock { state in
+                                        let silentSec = Int(Date().timeIntervalSince(state.lastTelemetryAt))
+                                        guard silentSec >= 45 else { return nil }
+                                        let totalSec = Int(Date().timeIntervalSince(restoreStartedAt))
+                                        return (state.progress, state.lastStepLabel, totalSec, state.unifiedParser.lastBytesTransferred)
+                                    }
+                                    if let (prog, stepLabel, totalSec, sentBytes) = silentInfo {
+                                        let mins = totalSec / 60
+                                        let secs = totalSec % 60
+                                        let xferSuffix = sentBytes > 10_000_000
+                                            ? " • \(DeviceServiceUnifiedLogParser.formatGB(sentBytes)) sent over USB-C"
+                                            : ""
+                                        let hb = String(format: "[HEARTBEAT] Restore active (cfgutil PID %d • %dm %02ds elapsed%@) — %@ (Do NOT unplug USB-C)", runningPID, mins, secs, xferSuffix, stepLabel)
+                                        forensicLogger.append(hb, tag: .guardEvent)
+                                        onLine(hb)
+                                        onProgress(prog, stepLabel)
+                                    }
+                                }
+                            }
+                        } catch {
+                            try? stdoutPipe.fileHandleForWriting.close()
+                            try? stderrPipe.fileHandleForWriting.close()
+                            let shouldResume = resumed.withLock { flag -> Bool in
+                                if flag { return false }
+                                flag = true
+                                return true
+                            }
+                            if shouldResume {
+                                continuation.resume(throwing: error)
+                            }
                         }
                     }
+
+                    heartbeatTask?.cancel()
+                    unifiedMonitor.stop()
+                    liveTailer.stop()
+                    self.processRegistry.unregister(for: jobID)
+
+                    stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                    stderrPipe.fileHandleForReading.readabilityHandler = nil
+
+                    let tailOut = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                    let tailErr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    if !tailOut.isEmpty {
+                        let lines = stdoutLineBuf.withLock { $0.append(tailOut) }
+                        for line in lines { processCfgutilLine(line) }
+                    }
+                    if !tailErr.isEmpty {
+                        let lines = stderrLineBuf.withLock { $0.append(tailErr) }
+                        for line in lines { processCfgutilLine(line) }
+                    }
+                    for line in stdoutLineBuf.withLock({ $0.flushRemaining() }) { processCfgutilLine(line) }
+                    for line in stderrLineBuf.withLock({ $0.flushRemaining() }) { processCfgutilLine(line) }
+
+                    forensicLogger.append("cfgutil exited with code \(exitCode)", tag: .guardEvent)
+                    forensicLogger.flush()
+                    let fullEvidence = forensicLogger.buildFullEvidenceSnapshot()
+                    forensicLogger.close()
+
+                    let snapshot = progressLock.withLock { state in
+                        (
+                            lastError: state.lastError,
+                            progress: state.progress,
+                            sawRestoreOSDisconnect: state.unifiedParser.sawRestoreOSDisconnect,
+                            sawBootedOSConnect: state.unifiedParser.sawBootedOSConnect
+                        )
+                    }
+
+                    if exitCode == 0 {
+                        onProgress(1.0, operation == .dfuRestore ? "Restored to clean 'Hello' screen" : "Revive completed")
+                        let okMsg = operation == .dfuRestore
+                            ? "DFU Restore succeeded for \(device.displayName) — Mac is booting into the clean 'Hello' Setup Assistant."
+                            : "DFU Revive succeeded for \(device.displayName) — firmware & RecoveryOS repaired with user data preserved."
+                        onLine("[OK] \(okMsg)")
+                        return (0, okMsg, nil)
+                    } else {
+                        let failMsg = snapshot.lastError.isEmpty
+                            ? "cfgutil \(operation.cfgutilSubcommand) failed with exit code \(exitCode)."
+                            : snapshot.lastError
+                        onLine("[ERROR] \(failMsg)")
+                        let diag = Self.diagnoseCfgutilError(
+                            exitCode: exitCode,
+                            logText: fullEvidence + "\n" + failMsg,
+                            reachedStep4AtPercent: snapshot.progress,
+                            sawRestoreOSDisconnect: snapshot.sawRestoreOSDisconnect,
+                            sawBootedOSConnect: snapshot.sawBootedOSConnect
+                        )
+                        return (exitCode, failMsg, diag)
+                    }
+                } catch {
+                    heartbeatTask?.cancel()
+                    unifiedMonitor.stop()
+                    liveTailer.stop()
+                    stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                    stderrPipe.fileHandleForReading.readabilityHandler = nil
+                    self.processRegistry.unregister(for: jobID)
+                    let msg = "Failed to start cfgutil: \(error.localizedDescription)"
+                    forensicLogger.append(msg, tag: .guardEvent)
+                    forensicLogger.flush()
+                    forensicLogger.close()
+                    onLine("[ERROR] \(msg)")
+                    return (1, msg, Self.diagnoseCfgutilError(exitCode: 1, logText: msg))
                 }
-                proc.waitUntilExit()
-                heartbeatTask?.cancel()
-                unifiedMonitor.stop()
-                liveTailer.stop()
-                self.processRegistry.unregister(for: jobID)
-            } catch {
-                heartbeatTask?.cancel()
-                unifiedMonitor.stop()
-                liveTailer.stop()
-                stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                stderrPipe.fileHandleForReading.readabilityHandler = nil
-                self.processRegistry.unregister(for: jobID)
-                let msg = "Failed to start cfgutil: \(error.localizedDescription)"
-                onLine("[ERROR] \(msg)")
-                return (1, msg, Self.diagnoseCfgutilError(exitCode: 1, logText: msg))
-            }
-
-            stdoutPipe.fileHandleForReading.readabilityHandler = nil
-            stderrPipe.fileHandleForReading.readabilityHandler = nil
-
-            let tailOut = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            let tailErr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            if !tailOut.isEmpty { handleChunk(tailOut) }
-            if !tailErr.isEmpty { handleChunk(tailErr) }
-
-            let code = proc.terminationStatus
-            let snapshot = progressLock.withLock { ($0.lastError, $0.allLogs.joined(separator: "\n")) }
-
-            if code == 0 {
-                onProgress(1.0, operation == .dfuRestore ? "Restored to clean 'Hello' screen" : "Revive completed")
-                let okMsg = operation == .dfuRestore
-                    ? "DFU Restore succeeded for \(device.displayName) — Mac is booting into the clean 'Hello' Setup Assistant."
-                    : "DFU Revive succeeded for \(device.displayName) — firmware & RecoveryOS repaired with user data preserved."
-                onLine("[OK] \(okMsg)")
-                return (0, okMsg, nil)
-            } else {
-                let failMsg = snapshot.0.isEmpty
-                    ? "cfgutil \(operation.cfgutilSubcommand) failed with exit code \(code)."
-                    : snapshot.0
-                onLine("[ERROR] \(failMsg)")
-                let diag = Self.diagnoseCfgutilError(exitCode: code, logText: snapshot.1 + "\n" + failMsg)
-                return (code, failMsg, diag)
-            }
-        }.value
+            }.value
+        } onCancel: {
+            _ = self.processRegistry.cancel(id: jobID)
+        }
     }
 
     nonisolated static func parseProgressPercent(from line: String) -> Double? {
@@ -2154,8 +2479,12 @@ nonisolated struct AppleSiliconService: Sendable {
         return (active, idle)
     }
 
+    nonisolated private static func standardizedResolvedPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
     nonisolated private static func extractExternalVolumeRoot(for path: String) -> String {
-        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        let normalized = standardizedResolvedPath(path)
         guard normalized.hasPrefix("/Volumes/") else { return normalized }
         let comps = normalized.split(separator: "/").map(String.init)
         if comps.count >= 2 && comps[0] == "Volumes" {
@@ -2212,7 +2541,7 @@ nonisolated struct AppleSiliconService: Sendable {
         guard let fsInfo = statfsInfo(forPath: volRoot) else {
             return (false, "Unable to inspect filesystem mount status for '\(volRoot)'.")
         }
-        if trimmed.hasPrefix("/Volumes/") && fsInfo.mountPoint == "/" {
+        if Self.standardizedResolvedPath(trimmed).hasPrefix("/Volumes/") && fsInfo.mountPoint == "/" {
             return (false, "'\(volRoot)' is a disconnected ghost folder on the internal boot SSD, not a mounted external volume. Reconnect the drive before moving Content Cache.")
         }
 
@@ -2256,7 +2585,8 @@ nonisolated struct AppleSiliconService: Sendable {
     /// Validates the currently configured `DataPath` for health issues (unmounted external drive,
     /// ghost `/Volumes/` folder, ExFAT/FAT32/NTFS filesystem, or disabled POSIX ownership).
     nonisolated static func validateCurrentDataPathHealth(cachePath: String) -> (isExternal: Bool, error: String?) {
-        let isExternal = cachePath.hasPrefix("/Volumes/")
+        let resolvedPath = standardizedResolvedPath(cachePath)
+        let isExternal = resolvedPath.hasPrefix("/Volumes/")
         guard isExternal else { return (false, nil) }
 
         let volRoot = extractExternalVolumeRoot(for: cachePath)
@@ -2292,7 +2622,7 @@ nonisolated struct AppleSiliconService: Sendable {
         if let dpErr = dataPathHealthError, !dpErr.isEmpty {
             return dpErr
         }
-        if dataPath.hasPrefix("/Volumes/") && !FileManager.default.fileExists(atPath: dataPath) {
+        if standardizedResolvedPath(dataPath).hasPrefix("/Volumes/") && !FileManager.default.fileExists(atPath: dataPath) {
             return "Configured external Content Cache DataPath is missing or unmounted: \(dataPath). Click 'Reset DataPath to Internal SSD'."
         }
         let effectiveFree = cacheFreeBytes > 0 ? cacheFreeBytes : hostBootVolumeFreeBytes()
@@ -2488,7 +2818,7 @@ nonisolated struct AppleSiliconService: Sendable {
         locatorReachable: Bool? = nil,
         locatorDetail: String? = nil
     ) -> ContentCacheStatus {
-        let effectiveIsExternal = dataPathIsExternal ?? cachePath.hasPrefix("/Volumes/")
+        let effectiveIsExternal = dataPathIsExternal ?? standardizedResolvedPath(cachePath).hasPrefix("/Volumes/")
         guard let root = extractJSONObject(from: data),
               let res = root["result"] as? [String: Any] else {
             return ContentCacheStatus(
@@ -2649,7 +2979,8 @@ nonisolated struct AppleSiliconService: Sendable {
         prompt: String,
         timeout: TimeInterval = 90
     ) async -> SyncCommandOutput {
-        if ZeroPromptAuthService.isActive() {
+        if ZeroPromptAuthService.isActive(),
+           ZeroPromptAuthService.currentBundleCompatibilityIssue() == nil {
             let zpRes = await Task.detached(priority: .userInitiated) {
                 Self.runSyncCommand(
                     executable: "/usr/bin/sudo",
@@ -2660,12 +2991,7 @@ nonisolated struct AppleSiliconService: Sendable {
                     timeout: timeout
                 )
             }.value
-            let combinedOut = zpRes.stdout + "\n" + zpRes.stderr
-            let unsupportedSubcommand = (zpRes.exitCode == 126) && (
-                combinedOut.localizedCaseInsensitiveContains("Disallowed AssetCacheManagerUtil action")
-                || combinedOut.localizedCaseInsensitiveContains("Invalid listen ranges: auto")
-            )
-            if !unsupportedSubcommand {
+            if zpRes.exitCode != 126 {
                 return zpRes
             }
         }
@@ -2715,7 +3041,7 @@ nonisolated struct AppleSiliconService: Sendable {
 
         let preStatus = await fetchContentCacheStatus()
         let currentDataPath = preStatus.cachePath.isEmpty ? Self.defaultInternalAssetCacheDataPath : preStatus.cachePath
-        let isInternalSSD = !currentDataPath.hasPrefix("/Volumes/")
+        let isInternalSSD = !Self.standardizedResolvedPath(currentDataPath).hasPrefix("/Volumes/")
         let reservedBytes: Int64 = isInternalSSD ? 60_000_000_000 : 20_000_000_000
         let reserveGB = reservedBytes / 1_000_000_000
         let plist = Self.assetCachePlistPath
@@ -3082,10 +3408,14 @@ nonisolated struct AppleSiliconService: Sendable {
     }
 
     nonisolated func moveContentCacheToInternalSSD() async -> (success: Bool, message: String) {
+        let currentStatus = await fetchContentCacheStatus()
+        let currentCacheUsedBytes = max(Int64(0), currentStatus.cacheUsedBytes)
+        let requiredFreeBytes = max(Int64(15_000_000_000), currentCacheUsedBytes + Int64(5_000_000_000))
         let hostFree = Self.hostBootVolumeFreeBytes()
-        if hostFree > 0 && hostFree < 15_000_000_000 {
-            let fmt = ByteCountFormatter.string(fromByteCount: hostFree, countStyle: .file)
-            return (false, "Insufficient free space on internal boot SSD (\(fmt) free). Free at least 15 GB before moving Content Cache back to internal storage.")
+        if hostFree > 0 && hostFree < requiredFreeBytes {
+            let fmtFree = ByteCountFormatter.string(fromByteCount: hostFree, countStyle: .file)
+            let fmtReq = ByteCountFormatter.string(fromByteCount: requiredFreeBytes, countStyle: .file)
+            return (false, "Insufficient free space on internal boot SSD (\(fmtFree) free; need at least \(fmtReq) to safely migrate the current cache plus 5 GB headroom).")
         }
         let targetDir = Self.defaultInternalAssetCacheDataPath
         let cmd = [
@@ -3212,7 +3542,10 @@ nonisolated struct AppleSiliconService: Sendable {
                 maxFoundCount = max(maxFoundCount, count)
             }
             let lower = line.lowercased()
-            if (lower.contains("guid=") || lower.contains("port=") || lower.contains("healthy")) && !lower.contains("found 0") {
+            let mentionsHealthy = lower.contains("healthy") && !lower.contains("unhealthy")
+            if (lower.contains("guid=") || lower.contains("port=") || mentionsHealthy)
+                && !lower.contains("found 0")
+                && !lower.contains("unhealthy") {
                 reachableLines.append(line)
             }
         }
@@ -3347,8 +3680,16 @@ nonisolated struct AppleSiliconService: Sendable {
 
         do {
             try proc.run()
+            try? inPipe.fileHandleForReading.close()
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForWriting.close()
         } catch {
+            try? inPipe.fileHandleForReading.close()
             try? inPipe.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForWriting.close()
             return SyncCommandOutput(exitCode: -1, stdout: "", stderr: error.localizedDescription, rawStdoutData: Data())
         }
 
@@ -3364,12 +3705,14 @@ nonisolated struct AppleSiliconService: Sendable {
         readGroup.enter()
         DispatchQueue.global(qos: .utility).async {
             let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            try? outPipe.fileHandleForReading.close()
             outDataBox.withLock { $0 = data }
             readGroup.leave()
         }
         readGroup.enter()
         DispatchQueue.global(qos: .utility).async {
             let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            try? errPipe.fileHandleForReading.close()
             errDataBox.withLock { $0 = data }
             readGroup.leave()
         }
@@ -3390,6 +3733,8 @@ nonisolated struct AppleSiliconService: Sendable {
             }
         }
         _ = readGroup.wait(timeout: .now() + 2)
+        try? outPipe.fileHandleForReading.close()
+        try? errPipe.fileHandleForReading.close()
 
         let outData = outDataBox.withLock { $0 }
         let errData = errDataBox.withLock { $0 }
@@ -3427,7 +3772,13 @@ nonisolated struct AppleSiliconService: Sendable {
 
         do {
             try proc.run()
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForWriting.close()
         } catch {
+            try? outPipe.fileHandleForReading.close()
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForWriting.close()
             return SyncCommandOutput(exitCode: -1, stdout: "", stderr: error.localizedDescription, rawStdoutData: Data())
         }
 
@@ -3438,12 +3789,14 @@ nonisolated struct AppleSiliconService: Sendable {
         readGroup.enter()
         DispatchQueue.global(qos: .utility).async {
             let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            try? outPipe.fileHandleForReading.close()
             outDataBox.withLock { $0 = data }
             readGroup.leave()
         }
         readGroup.enter()
         DispatchQueue.global(qos: .utility).async {
             let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            try? errPipe.fileHandleForReading.close()
             errDataBox.withLock { $0 = data }
             readGroup.leave()
         }
@@ -3464,6 +3817,8 @@ nonisolated struct AppleSiliconService: Sendable {
             }
         }
         _ = readGroup.wait(timeout: .now() + 2)
+        try? outPipe.fileHandleForReading.close()
+        try? errPipe.fileHandleForReading.close()
 
         let outData = outDataBox.withLock { $0 }
         let errData = errDataBox.withLock { $0 }

@@ -59,35 +59,47 @@ nonisolated enum HostMachineProtection {
     }
 
     /// Returns `true` if `host` (hostname or IP address) resolves to or matches this Host MacBook
-    /// (blocks `localhost`, `127.x.x.x`, `::1`, `0.0.0.0`, this Mac's hostname / `.local`, and all local interface IPs).
+    /// (blocks `localhost`, `127.x.x.x`, shorthand loopback `127.1`, `::1`, `::ffff:127.0.0.1`,
+    /// `0.0.0.0`, this Mac's hostname / `.local` with or without trailing `.`, and all local interface IPs).
     static func isHostSelfTargetAddress(_ rawHost: String) -> Bool {
-        let cleaned = rawHost
+        let trimmed = rawHost
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        guard !cleaned.isEmpty else { return false }
+        guard !trimmed.isEmpty else { return false }
 
-        // Strip optional user@ prefix or :port suffix
-        let afterAt = cleaned.components(separatedBy: "@").last ?? cleaned
-        let hostOnly: String
-        if afterAt.contains(":"), afterAt.filter({ $0 == ":" }).count == 1 {
-            hostOnly = afterAt.components(separatedBy: ":").first ?? afterAt
+        // Strip optional user@ prefix
+        let afterAt = trimmed.components(separatedBy: "@").last ?? trimmed
+
+        // Extract host from bracketed IPv6 ([::1]:22) or host:port
+        let rawHostPart: String
+        if afterAt.hasPrefix("["), let closeBracket = afterAt.firstIndex(of: "]") {
+            rawHostPart = String(afterAt[afterAt.index(after: afterAt.startIndex)..<closeBracket])
+        } else if afterAt.contains(":"), afterAt.filter({ $0 == ":" }).count == 1 {
+            rawHostPart = afterAt.components(separatedBy: ":").first ?? afterAt
         } else {
-            hostOnly = afterAt
+            rawHostPart = afterAt.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         }
+
+        // Strip IPv6 zone/scope ID (e.g. %lo0, %en0) and trailing DNS root dots (e.g. localhost.)
+        var hostOnly = rawHostPart.components(separatedBy: "%").first ?? rawHostPart
+        while hostOnly.hasSuffix(".") {
+            hostOnly.removeLast()
+        }
+        guard !hostOnly.isEmpty else { return false }
 
         if hostOnly == "localhost"
             || hostOnly == "localhost.localdomain"
-            || hostOnly == "0.0.0.0"
-            || hostOnly == "::1"
-            || hostOnly == "0:0:0:0:0:0:0:1"
-            || hostOnly.hasPrefix("127.")
-            || hostOnly.hasPrefix("fe80::1%") {
+            || hostOnly == "ip6-localhost"
+            || hostOnly == "ip6-loopback"
+            || hostOnly.hasSuffix(".localhost") {
             return true
         }
 
         let localNames = localHostNames()
-        if localNames.contains(hostOnly) || localNames.contains(hostOnly.replacingOccurrences(of: ".local", with: "")) {
+        let withoutLocalSuffix = hostOnly.hasSuffix(".local")
+            ? String(hostOnly.dropLast(".local".count))
+            : hostOnly
+        if localNames.contains(hostOnly) || localNames.contains(withoutLocalSuffix) {
             return true
         }
 
@@ -96,20 +108,84 @@ nonisolated enum HostMachineProtection {
             return true
         }
 
+        // Parse IPv6 addresses (including ::1, ::, fe80::1, and IPv4-mapped ::ffff:127.x.x.x)
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, hostOnly, &addr6) == 1 {
+            let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+            if bytes.count == 16 {
+                let isIPv6Loopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+                let isIPv6Unspecified = bytes.allSatisfy { $0 == 0 }
+                let isLinkLocalLoopback = bytes[0] == 0xFE && bytes[1] == 0x80
+                    && bytes[2..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+                if isIPv6Loopback || isIPv6Unspecified || isLinkLocalLoopback {
+                    return true
+                }
+                // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+                let isIPv4Mapped = bytes[0..<10].allSatisfy { $0 == 0 }
+                    && bytes[10] == 0xFF && bytes[11] == 0xFF
+                if isIPv4Mapped {
+                    let b12 = bytes[12], b13 = bytes[13], b14 = bytes[14], b15 = bytes[15]
+                    if b12 == 127 || (b12 == 0 && b13 == 0 && b14 == 0 && b15 == 0) {
+                        return true
+                    }
+                    let mappedV4 = "\(b12).\(b13).\(b14).\(b15)"
+                    if localIPs.contains(mappedV4) {
+                        return true
+                    }
+                }
+            }
+            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            if inet_ntop(AF_INET6, &addr6, &buf, socklen_t(buf.count)) != nil {
+                let canonicalV6 = String(cString: buf).lowercased()
+                if localIPs.contains(canonicalV6) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        // Parse all IPv4 forms via inet_aton (handles 127.x.x.x, 127.1, 127.0.1, 0.0.0.0, 0, hex/decimal loopback)
+        var addr4 = in_addr()
+        if inet_aton(hostOnly, &addr4) != 0 {
+            let hostOrder = UInt32(bigEndian: addr4.s_addr)
+            let firstOctet = (hostOrder >> 24) & 0xFF
+            if firstOctet == 127 || hostOrder == 0 {
+                return true
+            }
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            if inet_ntop(AF_INET, &addr4, &buf, socklen_t(buf.count)) != nil {
+                let canonicalV4 = String(cString: buf).lowercased()
+                if localIPs.contains(canonicalV4) {
+                    return true
+                }
+            }
+        }
+
         return false
     }
 
     static func localHostNames() -> Set<String> {
         var names: Set<String> = []
-        let procHost = ProcessInfo.processInfo.hostName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var procHost = ProcessInfo.processInfo.hostName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while procHost.hasSuffix(".") { procHost.removeLast() }
         if !procHost.isEmpty {
             names.insert(procHost)
-            names.insert(procHost.replacingOccurrences(of: ".local", with: ""))
-            if !procHost.hasSuffix(".local") { names.insert(procHost + ".local") }
+            let baseProc = procHost.hasSuffix(".local")
+                ? String(procHost.dropLast(".local".count))
+                : procHost
+            names.insert(baseProc)
+            names.insert(baseProc + ".local")
         }
-        if let localName = readCommandOutput("/usr/sbin/scutil", ["--get", "LocalHostName"])?.lowercased(), !localName.isEmpty {
-            names.insert(localName)
-            names.insert(localName + ".local")
+        if var localName = readCommandOutput("/usr/sbin/scutil", ["--get", "LocalHostName"])?.lowercased() {
+            while localName.hasSuffix(".") { localName.removeLast() }
+            if !localName.isEmpty {
+                names.insert(localName)
+                let baseLocal = localName.hasSuffix(".local")
+                    ? String(localName.dropLast(".local".count))
+                    : localName
+                names.insert(baseLocal)
+                names.insert(baseLocal + ".local")
+            }
         }
         return names
     }
@@ -293,6 +369,7 @@ nonisolated struct DiskDiscoveryService: Sendable {
 
     nonisolated func discoverDisks(
         activeImagingDrivePath: String,
+        additionalProtectedPaths: [String] = [],
         intelCatalog: [IntelMacModel] = [],
         busyDiskIDs: Set<String> = []
     ) async -> [ConnectedDiskInfo] {
@@ -308,6 +385,7 @@ nonisolated struct DiskDiscoveryService: Sendable {
                 }
                 let disks = Self.discoverDisksSync(
                     activeImagingDrivePath: activeImagingDrivePath,
+                    additionalProtectedPaths: additionalProtectedPaths,
                     intelCatalog: catalog,
                     busyDiskIDs: busyDiskIDs
                 )
@@ -316,8 +394,100 @@ nonisolated struct DiskDiscoveryService: Sendable {
         }
     }
 
+    /// Walks up parent directories from `rawPath` to find the nearest existing path on disk
+    /// (resolved through symlinks) so non-existent subpaths on mounted external volumes still resolve.
+    private nonisolated static func nearestExistingNormalizedPath(for rawPath: String) -> String? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let fm = FileManager.default
+        var candidate = URL(fileURLWithPath: trimmed).resolvingSymlinksInPath().standardizedFileURL
+        while !fm.fileExists(atPath: candidate.path) {
+            let parent = candidate.deletingLastPathComponent().standardizedFileURL
+            if parent.path == candidate.path { break }
+            candidate = parent
+        }
+        guard fm.fileExists(atPath: candidate.path) else { return nil }
+        return candidate.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    /// Resolves the normalized mount point of the volume hosting `rawPath` (or its nearest existing ancestor).
+    private nonisolated static func resolveVolumeMountPoint(for rawPath: String) -> String? {
+        guard let existingPath = nearestExistingNormalizedPath(for: rawPath) else { return nil }
+        let url = URL(fileURLWithPath: existingPath)
+        if let volURL = (try? url.resourceValues(forKeys: [.volumeURLKey]))?.allValues[.volumeURLKey] as? URL {
+            return volURL.resolvingSymlinksInPath().standardizedFileURL.path
+        }
+        return existingPath
+    }
+
+    /// Returns `true` if a normalized mount point (`normMP != "/"`) hosts any protected path (case-insensitive on macOS).
+    nonisolated static func mountPointMatchesProtectedPaths(_ normMP: String, protectedPaths: [String]) -> Bool {
+        let mpLower = normMP.lowercased()
+        guard mpLower != "/", !mpLower.isEmpty else { return false }
+        let mpPrefix = mpLower.hasSuffix("/") ? mpLower : mpLower + "/"
+        for protected in protectedPaths {
+            let pLower = protected.lowercased()
+            guard pLower != "/", !pLower.isEmpty else { continue }
+            if pLower == mpLower || pLower.hasPrefix(mpPrefix) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Parses `diskutil cs list -plist` to map physical store base disk IDs (e.g. `disk2`)
+    /// to their CoreStorage logical volume virtual whole disk IDs (e.g. `disk3`).
+    nonisolated static func parseCoreStoragePhysicalToLogicalMap(from plistData: Data) -> [String: [String]] {
+        guard let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+              let groups = plist["CoreStorageLogicalVolumeGroups"] as? [[String: Any]] else {
+            return [:]
+        }
+        var map: [String: [String]] = [:]
+        for group in groups {
+            var physBases: [String] = []
+            if let pvs = group["CoreStoragePhysicalVolumes"] as? [[String: Any]] {
+                for pv in pvs {
+                    if let devID = pv["DeviceIdentifier"] as? String, !devID.isEmpty {
+                        let base = baseDiskIdentifier(from: devID)
+                        if !physBases.contains(base) { physBases.append(base) }
+                    }
+                }
+            }
+            var logicalWholeDisks: [String] = []
+            if let families = group["CoreStorageLogicalVolumeFamilies"] as? [[String: Any]] {
+                for family in families {
+                    if let lvs = family["CoreStorageLogicalVolumes"] as? [[String: Any]] {
+                        for lv in lvs {
+                            if let devID = lv["DeviceIdentifier"] as? String, !devID.isEmpty {
+                                let whole = baseDiskIdentifier(from: devID)
+                                if !logicalWholeDisks.contains(whole) { logicalWholeDisks.append(whole) }
+                            }
+                        }
+                    }
+                }
+            }
+            if let directLVs = group["CoreStorageLogicalVolumes"] as? [[String: Any]] {
+                for lv in directLVs {
+                    if let devID = lv["DeviceIdentifier"] as? String, !devID.isEmpty {
+                        let whole = baseDiskIdentifier(from: devID)
+                        if !logicalWholeDisks.contains(whole) { logicalWholeDisks.append(whole) }
+                    }
+                }
+            }
+            for phys in physBases {
+                for lv in logicalWholeDisks {
+                    if !(map[phys]?.contains(lv) ?? false) {
+                        map[phys, default: []].append(lv)
+                    }
+                }
+            }
+        }
+        return map
+    }
+
     private nonisolated static func discoverDisksSync(
         activeImagingDrivePath: String,
+        additionalProtectedPaths: [String],
         intelCatalog: [IntelMacModel],
         busyDiskIDs: Set<String>
     ) -> [ConnectedDiskInfo] {
@@ -329,25 +499,75 @@ nonisolated struct DiskDiscoveryService: Sendable {
         }
 
         let rootBootWhole = Self.diskInfo(for: "/")?["ParentWholeDisk"] as? String
-        let normalizedDrivePath = URL(fileURLWithPath: activeImagingDrivePath).standardizedFileURL.path
-        let resolvedDriveVolumePath: String? = {
-            guard FileManager.default.fileExists(atPath: normalizedDrivePath) else { return nil }
-            let url = URL(fileURLWithPath: normalizedDrivePath)
-            if let volURL = (try? url.resourceValues(forKeys: [.volumeURLKey]))?.allValues[.volumeURLKey] as? URL {
-                return volURL.standardizedFileURL.path
+
+        // Collect all non-root protected paths (active imaging drive + any mounted/configured bench drives)
+        // so external imaging drives remain protected even while operating in Host-Workspace mode.
+        var protectedNormalizedPaths: [String] = []
+        var protectedWholeDisks: Set<String> = []
+        let candidateRawPaths = [activeImagingDrivePath] + additionalProtectedPaths
+        for rawPath in candidateRawPaths {
+            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let normPath = URL(fileURLWithPath: trimmed).resolvingSymlinksInPath().standardizedFileURL.path
+            guard normPath != "/" else { continue }
+
+            if let volMount = Self.resolveVolumeMountPoint(for: normPath) {
+                // Exclude Host boot volume ("/") so Host boot disk remains classified as boot, not imaging drive
+                if volMount != "/" {
+                    protectedNormalizedPaths.append(volMount)
+                    protectedNormalizedPaths.append(normPath)
+                    if let whole = Self.diskInfo(for: volMount)?["ParentWholeDisk"] as? String,
+                       whole != rootBootWhole {
+                        protectedWholeDisks.insert(whole)
+                    }
+                }
+            } else {
+                protectedNormalizedPaths.append(normPath)
             }
-            return normalizedDrivePath
-        }()
-        let imagingWhole: String? = {
-            if let volPath = resolvedDriveVolumePath,
-               let whole = Self.diskInfo(for: volPath)?["ParentWholeDisk"] as? String {
-                return whole
+        }
+
+        var physicalToSynthesized: [String: [String]] = [:]
+        var hasCoreStoragePartitions = false
+        for entry in allDisksAndPartitions {
+            if let content = entry["Content"] as? String,
+               content.localizedCaseInsensitiveContains("Apple_CoreStorage") {
+                hasCoreStoragePartitions = true
             }
-            if FileManager.default.fileExists(atPath: normalizedDrivePath) {
-                return Self.diskInfo(for: normalizedDrivePath)?["ParentWholeDisk"] as? String
+            if let parts = entry["Partitions"] as? [[String: Any]] {
+                for part in parts {
+                    if let content = part["Content"] as? String,
+                       content.localizedCaseInsensitiveContains("Apple_CoreStorage") {
+                        hasCoreStoragePartitions = true
+                    }
+                }
             }
-            return nil
-        }()
+            if let synthID = entry["DeviceIdentifier"] as? String,
+               let stores = entry["APFSPhysicalStores"] as? [[String: Any]] {
+                for store in stores {
+                    if let storeID = store["DeviceIdentifier"] as? String {
+                        let basePhysical = Self.baseDiskIdentifier(from: storeID)
+                        if !(physicalToSynthesized[basePhysical]?.contains(synthID) ?? false) {
+                            physicalToSynthesized[basePhysical, default: []].append(synthID)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Only query CoreStorage topology when CoreStorage partitions are actually present on a connected disk
+        var coreStorageLogicalDiskIDs: Set<String> = []
+        if hasCoreStoragePartitions,
+           let csData = Self.runSync("/usr/sbin/diskutil", arguments: ["cs", "list", "-plist"]) {
+            let csMap = Self.parseCoreStoragePhysicalToLogicalMap(from: csData)
+            for (physBase, lvIDs) in csMap {
+                for lvID in lvIDs {
+                    coreStorageLogicalDiskIDs.insert(lvID)
+                    if !(physicalToSynthesized[physBase]?.contains(lvID) ?? false) {
+                        physicalToSynthesized[physBase, default: []].append(lvID)
+                    }
+                }
+            }
+        }
 
         var partitionMap: [String: [[String: Any]]] = [:]
         for entry in allDisksAndPartitions {
@@ -359,20 +579,11 @@ nonisolated struct DiskDiscoveryService: Sendable {
                 if let apfsVols = entry["APFSVolumes"] as? [[String: Any]] {
                     children.append(contentsOf: apfsVols)
                 }
-                partitionMap[devID] = children
-            }
-        }
-
-        var physicalToSynthesized: [String: [String]] = [:]
-        for entry in allDisksAndPartitions {
-            if let synthID = entry["DeviceIdentifier"] as? String,
-               let stores = entry["APFSPhysicalStores"] as? [[String: Any]] {
-                for store in stores {
-                    if let storeID = store["DeviceIdentifier"] as? String {
-                        let basePhysical = Self.baseDiskIdentifier(from: storeID)
-                        physicalToSynthesized[basePhysical, default: []].append(synthID)
-                    }
+                // CoreStorage logical volumes expose MountPoint/VolumeName directly on the virtual whole disk entry
+                if children.isEmpty && (coreStorageLogicalDiskIDs.contains(devID) || entry["MountPoint"] != nil || entry["VolumeName"] != nil) {
+                    children.append(entry)
                 }
+                partitionMap[devID] = children
             }
         }
 
@@ -406,7 +617,7 @@ nonisolated struct DiskDiscoveryService: Sendable {
 
             let synthIDs = physicalToSynthesized[wholeID] ?? []
             var isBootDisk = (wholeID == rootBootWhole) || synthIDs.contains(where: { $0 == rootBootWhole })
-            var isImagingDrive = (wholeID == imagingWhole) || synthIDs.contains(where: { $0 == imagingWhole })
+            var isImagingDrive = protectedWholeDisks.contains(wholeID) || synthIDs.contains(where: { protectedWholeDisks.contains($0) })
 
             var candidateChildren: [[String: Any]] = []
             candidateChildren.append(contentsOf: partitionMap[wholeID] ?? [])
@@ -416,14 +627,10 @@ nonisolated struct DiskDiscoveryService: Sendable {
 
             for child in candidateChildren {
                 guard let mp = child["MountPoint"] as? String, !mp.isEmpty else { continue }
-                if mp == "/" || mp == "/System/Volumes/Data" {
+                let normMP = URL(fileURLWithPath: mp).resolvingSymlinksInPath().standardizedFileURL.path
+                if normMP == "/" || normMP == "/System/Volumes/Data" {
                     isBootDisk = true
-                }
-                let normMP = URL(fileURLWithPath: mp).standardizedFileURL.path
-                if normMP != "/" && (normalizedDrivePath == normMP || normalizedDrivePath.hasPrefix(normMP + "/")) {
-                    isImagingDrive = true
-                }
-                if let volPath = resolvedDriveVolumePath, normMP != "/", volPath == normMP {
+                } else if Self.mountPointMatchesProtectedPaths(normMP, protectedPaths: protectedNormalizedPaths) {
                     isImagingDrive = true
                 }
             }
@@ -735,15 +942,25 @@ nonisolated struct DiskDiscoveryService: Sendable {
         let encStatus = (info["EncryptionStatus"] as? String) ?? ""
         let mountPoint = (info["MountPoint"] as? String) ?? ""
 
+        let encStatusHasLockedWord = encStatus.range(
+            of: #"\blocked\b"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+        let encStatusHasUnlockedWord = encStatus.range(
+            of: #"\bunlocked\b"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+
         let isEncrypted = fileVaultBool
             || encryptionBool
             || encStatus.localizedCaseInsensitiveContains("encrypted")
-            || encStatus.localizedCaseInsensitiveContains("locked")
+            || encStatusHasLockedWord
+            || encStatusHasUnlockedWord
 
         let isLocked = lockedBool
             || apfsLockedBool
-            || encStatus.localizedCaseInsensitiveContains("locked")
-            || (isEncrypted && mountPoint.isEmpty)
+            || encStatusHasLockedWord
+            || (isEncrypted && mountPoint.isEmpty && !encStatusHasUnlockedWord)
 
         return (isEncrypted, isLocked)
     }
@@ -936,7 +1153,7 @@ nonisolated struct DiskDiscoveryService: Sendable {
                 osVersion: nil,
                 osBuild: nil,
                 isIntel: false,
-                isOOBEReady: !setupDoneExists,
+                isOOBEReady: false,
                 hasMDM: hasMDM,
                 modelHint: modelHint,
                 modelSource: modelSource,
@@ -953,7 +1170,7 @@ nonisolated struct DiskDiscoveryService: Sendable {
             osVersion: version,
             osBuild: build,
             isIntel: isIntel,
-            isOOBEReady: !setupDoneExists,
+            isOOBEReady: version != nil && !setupDoneExists,
             hasMDM: hasMDM,
             modelHint: modelHint,
             modelSource: modelSource,

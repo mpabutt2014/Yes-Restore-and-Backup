@@ -77,10 +77,20 @@ if [[ "$(/usr/bin/uname -m)" != "x86_64" ]]; then
     fi
 fi
 
-if id -u "$TEMP_USER" >/dev/null 2>&1; then
-    USER_UID="$(id -u "$TEMP_USER" 2>/dev/null || echo 0)"
+CANON_USER="$(/usr/bin/id -un "$TEMP_USER" 2>/dev/null || true)"
+if [[ -n "$CANON_USER" ]]; then
+    CANON_USER_LOWER="${CANON_USER:l}"
+    if [[ "$CANON_USER_LOWER" == "." || "$CANON_USER_LOWER" == ".." || "$CANON_USER_LOWER" == "root" || "$CANON_USER_LOWER" == "shared" || "$CANON_USER_LOWER" == "guest" || "$CANON_USER_LOWER" == "deleted users" || "$CANON_USER" == _* ]]; then
+        echo "ERROR: Refusing unsafe or system account '$CANON_USER' (resolved from '$TEMP_USER')." >&2
+        exit 1
+    fi
+    if [[ "$DRY_RUN" -eq 0 && -n "$CURRENT_CONSOLE_USER" && "${CURRENT_CONSOLE_USER:l}" == "$CANON_USER_LOWER" ]]; then
+        echo "ERROR: Refusing to delete currently logged-in console user '$CANON_USER'." >&2
+        exit 1
+    fi
+    USER_UID="$(/usr/bin/id -u "$CANON_USER" 2>/dev/null || echo 0)"
     if [[ "$USER_UID" =~ ^[0-9]+$ && "$USER_UID" -lt 500 ]]; then
-        echo "ERROR: Refusing to delete system account '$TEMP_USER' (UID=$USER_UID < 500)." >&2
+        echo "ERROR: Refusing to delete system account '$CANON_USER' (UID=$USER_UID < 500)." >&2
         exit 1
     fi
 fi
@@ -117,18 +127,40 @@ if [[ "$AUTO_YES" -eq 0 ]]; then
 fi
 
 # 1. Remove temporary technician user account safely
-echo "[1/6] Removing temporary account '$TEMP_USER' (if present)..."
-if id "$TEMP_USER" >/dev/null 2>&1; then
-    run_cmd /usr/sbin/dseditgroup -o edit -d "$TEMP_USER" -t user admin >/dev/null 2>&1 || true
-    run_cmd /usr/bin/dscl . -delete "/Users/$TEMP_USER" || true
+echo "[1/6] Removing temporary account '${CANON_USER:-$TEMP_USER}' (if present)..."
+TARGET_HOME=""
+if [[ -n "$CANON_USER" ]]; then
+    TARGET_HOME="$(/usr/bin/dscl . -read "/Users/$CANON_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '/^NFSHomeDirectory:/{sub(/^NFSHomeDirectory:[[:space:]]*/, ""); print; exit}' || true)"
+    run_cmd /usr/sbin/dseditgroup -o edit -d "$CANON_USER" -t user admin >/dev/null 2>&1 || true
+    run_cmd /usr/bin/dscl . -delete "/Users/$CANON_USER" || true
 fi
-TARGET_HOME="/Users/$TEMP_USER"
-if [[ -d "$TARGET_HOME" && ! -L "$TARGET_HOME" ]]; then
+[[ -z "$TARGET_HOME" ]] && TARGET_HOME="/Users/${CANON_USER:-$TEMP_USER}"
+TARGET_HOME="${TARGET_HOME%/}"
+SAFE_HOME_OK=1
+if [[ -z "$TARGET_HOME" || "$TARGET_HOME" != /* || "$TARGET_HOME" == *".."* ]]; then
+    SAFE_HOME_OK=0
+fi
+case "$TARGET_HOME" in
+    /|/Users|/Users/Shared|/Users/Guest|/Volumes|/System|/System/*|/Library|/Library/*|/Applications|/Applications/*|/private|/private/*|/var|/var/*|/usr|/usr/*|/bin|/sbin|/etc|/tmp)
+        SAFE_HOME_OK=0
+        ;;
+esac
+if [[ "$SAFE_HOME_OK" -eq 1 && -d "$TARGET_HOME" && ! -L "$TARGET_HOME" ]]; then
+    CANON_HOME="${TARGET_HOME:A}"
+    case "$CANON_HOME" in
+        /|/Users|/Users/Shared|/Users/Guest|/Volumes|/System|/System/*|/Library|/Library/*|/Applications|/Applications/*|/private|/private/*|/var|/var/*|/usr|/usr/*|/bin|/sbin|/etc|/tmp)
+            SAFE_HOME_OK=0
+            ;;
+    esac
+fi
+if [[ "$SAFE_HOME_OK" -ne 1 ]]; then
+    echo "WARN: Refusing to remove unsafe home directory path '$TARGET_HOME'." >&2
+elif [[ -L "$TARGET_HOME" ]]; then
+    echo "WARN: Refusing to follow or remove symlink at $TARGET_HOME." >&2
+elif [[ -d "$TARGET_HOME" ]]; then
     if ! run_cmd /bin/rm -rf -- "$TARGET_HOME"; then
         echo "WARN: Some TCC-protected files under $TARGET_HOME could not be deleted; continuing to OOBE reset." >&2
     fi
-elif [[ -L "$TARGET_HOME" ]]; then
-    echo "WARN: Refusing to follow or remove symlink at $TARGET_HOME." >&2
 fi
 
 # 2. Remove .AppleSetupDone so macOS boots to the "Hello" Setup Assistant

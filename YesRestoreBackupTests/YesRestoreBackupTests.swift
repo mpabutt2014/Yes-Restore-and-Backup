@@ -512,20 +512,52 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let executor = CommandExecutionService()
 
-        // 1. reset-oobe MUST refuse Host root volume (/)
+        // 1. reset-oobe MUST refuse Host root volume (/) AND subdirectories on Host boot disk (/private)
         let rootBlockCode = await executor.runUnprivileged(
             executable: "/bin/zsh",
             arguments: ["-f", scriptURL.path, "reset-oobe", "--volume", "/", "--dry-run"]
         ) { _ in }
         #expect(rootBlockCode != 0)
 
-        // 2. reset-oobe --dry-run succeeds on a temp volume folder
+        let hostSubdirBlockCode = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", scriptURL.path, "reset-oobe", "--volume", "/private", "--dry-run"]
+        ) { _ in }
+        #expect(hostSubdirBlockCode != 0)
+
+        // 2. reset-oobe --dry-run succeeds on a real attached external disk image (decoupled from Host boot disk)
         let fm = FileManager.default
-        let tempVol = fm.temporaryDirectory.appendingPathComponent("YesRestoreOOBETest-\(UUID().uuidString)", isDirectory: true)
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("YesRestoreOOBETest-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        let dmgURL = tempRoot.appendingPathComponent("ExtTarget.dmg")
+        let mountURL = tempRoot.appendingPathComponent("ExtMount", isDirectory: true)
+        try fm.createDirectory(at: mountURL, withIntermediateDirectories: true)
+        defer {
+            let detach = Process()
+            detach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+            detach.arguments = ["detach", mountURL.path, "-force"]
+            detach.standardOutput = FileHandle.nullDevice
+            detach.standardError = FileHandle.nullDevice
+            try? detach.run()
+            detach.waitUntilExit()
+            try? fm.removeItem(at: tempRoot)
+        }
+
+        let createRC = await executor.runUnprivileged(
+            executable: "/usr/bin/hdiutil",
+            arguments: ["create", "-size", "10m", "-fs", "HFS+", "-volname", "YesTestExt", dmgURL.path]
+        ) { _ in }
+        #expect(createRC == 0)
+        let attachRC = await executor.runUnprivileged(
+            executable: "/usr/bin/hdiutil",
+            arguments: ["attach", dmgURL.path, "-nobrowse", "-mountpoint", mountURL.path]
+        ) { _ in }
+        #expect(attachRC == 0)
+
+        let tempVol = mountURL
         try fm.createDirectory(at: tempVol.appendingPathComponent("private/var/db"), withIntermediateDirectories: true)
         let marker = tempVol.appendingPathComponent("private/var/db/.AppleSetupDone")
         try Data().write(to: marker)
-        defer { try? fm.removeItem(at: tempVol) }
 
         let oobeCode = await executor.runUnprivileged(
             executable: "/bin/zsh",
@@ -535,7 +567,7 @@ struct YesRestoreBackupTests {
         #expect(fm.fileExists(atPath: marker.path))
 
         // 3. recompress --dry-run succeeds on a temp DMG
-        let fakeDMG = tempVol.appendingPathComponent("Sample.dmg")
+        let fakeDMG = tempRoot.appendingPathComponent("Sample.dmg")
         try Data("dmg".utf8).write(to: fakeDMG)
         let recompressCode = await executor.runUnprivileged(
             executable: "/bin/zsh",
@@ -543,12 +575,12 @@ struct YesRestoreBackupTests {
         ) { _ in }
         #expect(recompressCode == 0)
 
-        // 4. backup --clean-oobe --dry-run succeeds and emits clean-OOBE dry-run notice
-        let outDMG = tempVol.appendingPathComponent("Captured.dmg")
+        // 4. backup --clean-oobe --dry-run succeeds on attached external volume and emits clean-OOBE dry-run notice
+        let outDMG = tempRoot.appendingPathComponent("Captured.dmg")
         let backupState = OSAllocatedUnfairLock(initialState: (sawCleanOOBE: false, sawDone: false))
         let backupCode = await executor.runUnprivileged(
             executable: "/bin/zsh",
-            arguments: ["-f", scriptURL.path, "backup", "--drive", tempVol.path, "--source", tempVol.path, "--out", outDMG.path, "--format", "ULFO", "--clean-oobe", "--yes", "--dry-run"]
+            arguments: ["-f", scriptURL.path, "backup", "--drive", tempRoot.path, "--source", tempVol.path, "--out", outDMG.path, "--format", "ULFO", "--clean-oobe", "--yes", "--dry-run"]
         ) { event in
             backupState.withLock { st in
                 switch event {
@@ -943,7 +975,7 @@ struct YesRestoreBackupTests {
         let scriptURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
         let scriptSource = try String(contentsOf: scriptURL, encoding: .utf8)
 
-        #expect(scriptSource.contains("ENGINE_VERSION=\"3.1.2\""))
+        #expect(scriptSource.contains("ENGINE_VERSION=\"3.2.0\""))
         #expect(scriptSource.contains("whole_disk_node()"))
         #expect(scriptSource.contains("ensure_fresh_apfs_target()"))
         #expect(scriptSource.contains("detach_existing_dmg_attachments()"))
@@ -1016,7 +1048,7 @@ struct YesRestoreBackupTests {
         let recoverySource = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         #expect(recoverySource.hasPrefix("#!/bin/bash"))
-        #expect(recoverySource.contains("ENGINE_VERSION=\"3.1.2\""))
+        #expect(recoverySource.contains("ENGINE_VERSION=\"3.2.0\""))
         #expect(!recoverySource.hasPrefix("#!/bin/zsh"))
         #expect(!recoverySource.contains("exec /bin/zsh"))
         #expect(!recoverySource.contains("${0:A"))
@@ -1319,7 +1351,7 @@ struct YesRestoreBackupTests {
         #expect(rc == 0)
         let lines = outLock.withLock { $0 }
         #expect(lines.contains(where: { $0.contains("47 models mapped") }))
-        #expect(lines.contains(where: { $0.contains("v3.1.2") }))
+        #expect(lines.contains(where: { $0.contains("v3.2.0") }))
     }
 
     @Test func imageLibrarySelfImportSafetyRenameTraversalAndSHA256() async throws {
@@ -1594,7 +1626,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"3.1.2\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"3.2.0\""))
         #expect(macdeploySrc.contains("block_clone_apfs_gpt_fallback()"))
         #expect(macdeploySrc.contains("find_apfs_system_volume_in_container()"))
         #expect(macdeploySrc.contains("find_apfs_data_volume_in_container()"))
@@ -1603,7 +1635,7 @@ struct YesRestoreBackupTests {
         #expect(macdeploySrc.contains("dmg_is_udrw"))
         #expect(!macdeploySrc.contains("${synth_dev:+/dev/$synth_dev}${synth_dev:-none}"))
 
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"3.1.2\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"3.2.0\""))
         #expect(recoverySrc.contains("/bin/dd if=\"/dev/r${phys_id}\" of=\"/dev/r${target_id}\" bs=4m"))
         #expect(recoverySrc.contains("diskutil apfs resizeContainer"))
         #expect(recoverySrc.contains("GUID_partition_scheme"))
@@ -1626,8 +1658,8 @@ struct YesRestoreBackupTests {
         let recoverySrc = try String(contentsOf: recoveryURL, encoding: .utf8)
 
         // 1. Both scripts are bumped to 2.2.9 and prefer non-destructive -shadow attach before -readonly
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"3.1.2\""))
-        #expect(recoverySrc.contains("ENGINE_VERSION=\"3.1.2\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"3.2.0\""))
+        #expect(recoverySrc.contains("ENGINE_VERSION=\"3.2.0\""))
         let shadowIdx = try #require(macdeploySrc.range(of: "-shadow \"$shadow_file\" -nomount")?.lowerBound)
         let readonlyIdx = try #require(macdeploySrc.range(of: "-readonly -nomount", range: shadowIdx..<macdeploySrc.endIndex)?.lowerBound)
         #expect(shadowIdx < readonlyIdx)
@@ -1679,7 +1711,7 @@ struct YesRestoreBackupTests {
         let macdeploySrc = try String(contentsOf: macdeployURL, encoding: .utf8)
 
         // 1. Verify subcommand & version exist
-        #expect(macdeploySrc.contains("ENGINE_VERSION=\"3.1.2\""))
+        #expect(macdeploySrc.contains("ENGINE_VERSION=\"3.2.0\""))
         #expect(macdeploySrc.contains("cmd_sysprep_target()"))
         #expect(macdeploySrc.contains("sysprep-target) cmd_sysprep_target"))
 
@@ -1717,9 +1749,12 @@ struct YesRestoreBackupTests {
 
         /usr/libexec/PlistBuddy -c "Add :autoLoginUser string techadmin"             -c "Add :lastUserName string techadmin"             -c "Add :GuestEnabled bool false"             "$MOCK_VOL/Library/Preferences/com.apple.loginwindow.plist" >/dev/null
 
-        # Source macdeploy.sh functions and override id() solely for this isolated /tmp mock directory
+        # Source macdeploy.sh functions and override id() + host-disk probes solely for this isolated /tmp mock directory
         source <(/usr/bin/awk '/^if \[\[ \$# -eq 0 \]\]; then/{exit} {print}' "$1")
         id() { echo 0; }
+        get_root_boot_disks() { echo "/dev/disk999"; }
+        get_backing_whole_disks() { [[ "$1" == "$MOCK_VOL" ]] && echo "/dev/disk998" || echo "/dev/disk997"; }
+        disk_is_internal_anywhere() { return 1; }
         cmd_sysprep_target --volume "$MOCK_VOL" --yes --no-eject
 
         # Verify ALL non-system user data, accounts, auto-login, and OOBE markers were cleanly removed
@@ -2133,15 +2168,32 @@ struct YesRestoreBackupTests {
         let mappedStep4 = AppleSiliconService.mapCfgutilOverallProgress(stepIndex: 4, stepTotal: 4, stepFraction: 0.33)
         #expect(mappedStep4 > 0.70 && mappedStep4 < 0.75)
 
-        // 2. Post-Step-4 RestoreOS -> BootedOS timeout triggers isLikelyPostFlashSuccess
-        let postFlashLog = """
+        // 2. C-11 strict guard: early Step 4 (33%) generic failure must NOT false-positive as post-flash success
+        let earlyStep4Log = """
         Step = "Step 4 of 4: Installing System";
         Progress = "0.33";
         cfgutil restore failed with exit code 1.
         """
-        let postDiag = try #require(AppleSiliconService.diagnoseCfgutilError(exitCode: 1, logText: postFlashLog))
+        let earlyStep4Diag = try #require(AppleSiliconService.diagnoseCfgutilError(exitCode: 1, logText: earlyStep4Log))
+        #expect(earlyStep4Diag.isLikelyPostFlashSuccess == false)
+
+        // Genuine post-flash RestoreOS disconnect -> BootedOS timeout triggers isLikelyPostFlashSuccess
+        let postFlashLog = """
+        Step = "Step 4 of 4: Installing System";
+        Progress = "0.95";
+        RestoreOS mode device disconnected
+        AMRestoreErrorDomain error 4042 - Gave up waiting for device to transition
+        """
+        let postDiag = try #require(
+            AppleSiliconService.diagnoseCfgutilError(
+                exitCode: 1,
+                logText: postFlashLog,
+                reachedStep4AtPercent: 0.95,
+                sawRestoreOSDisconnect: true
+            )
+        )
         #expect(postDiag.isLikelyPostFlashSuccess == true)
-        #expect(postDiag.title.contains("Step 4/4"))
+        #expect(postDiag.category == .postFlashTransition)
 
         // Early pre-Step-4 Error 4042 must NOT be marked as likely post-flash success
         let early4042 = try #require(
@@ -2215,15 +2267,23 @@ struct YesRestoreBackupTests {
         #expect(zshRC == 0)
 
         // 4. Live Zsh harness: verify verify_asr_efi_embed_only_failure rejects empty/non-existent target even when 49197 appears
-        //    and verify backup --dry-run succeeds cleanly on a mock Intel volume directory without touching /Volumes
+        //    and verify backup --dry-run succeeds cleanly on a real attached external disk image (decoupled from Host boot disk)
         let harness = #"""
         set -euo pipefail
-        MOCK_SRC="$(/usr/bin/mktemp -d /tmp/yes_v232_backup_src_XXXXXX)"
         MOCK_OUT="$(/usr/bin/mktemp -d /tmp/yes_v232_backup_out_XXXXXX)"
-        trap '/bin/rm -rf "$MOCK_SRC" "$MOCK_OUT"' EXIT
+        MOCK_MNT="$MOCK_OUT/ext_mnt"
+        MOCK_DMG="$MOCK_OUT/ext_src.dmg"
+        /bin/mkdir -p "$MOCK_MNT"
+        cleanup() {
+            /usr/bin/hdiutil detach "$MOCK_MNT" -force >/dev/null 2>&1 || true
+            /bin/rm -rf "$MOCK_OUT"
+        }
+        trap cleanup EXIT
 
-        /bin/mkdir -p "$MOCK_SRC/System/Library/CoreServices"
-        /usr/libexec/PlistBuddy -c "Add :ProductName string macOS" -c "Add :ProductVersion string 13.7.8" -c "Add :ProductBuildVersion string 22H730" "$MOCK_SRC/System/Library/CoreServices/SystemVersion.plist" >/dev/null
+        /usr/bin/hdiutil create -size 10m -fs HFS+ -volname "YesV232Ext" "$MOCK_DMG" >/dev/null
+        /usr/bin/hdiutil attach "$MOCK_DMG" -nobrowse -mountpoint "$MOCK_MNT" >/dev/null
+        /bin/mkdir -p "$MOCK_MNT/System/Library/CoreServices"
+        /usr/libexec/PlistBuddy -c "Add :ProductName string macOS" -c "Add :ProductVersion string 13.7.8" -c "Add :ProductBuildVersion string 22H730" "$MOCK_MNT/System/Library/CoreServices/SystemVersion.plist" >/dev/null
 
         # Negative test: 49197 log line on non-existent target disk must FAIL guard (never false-positive)
         source <(/usr/bin/awk '/^if \[\[ \$# -eq 0 \]\]; then/{exit} {print}' "$1")
@@ -2233,8 +2293,8 @@ struct YesRestoreBackupTests {
             exit 98
         fi
 
-        # Dry-run test of cmd_backup
-        /bin/zsh -f "$1" backup --source "$MOCK_SRC" --out "$MOCK_OUT/Intel_Test_Ventura.dmg" --drive "$MOCK_OUT" --dry-run >/dev/null
+        # Dry-run test of cmd_backup against external attached volume
+        /bin/zsh -f "$1" backup --source "$MOCK_MNT" --out "$MOCK_OUT/Intel_Test_Ventura.dmg" --drive "$MOCK_OUT" --dry-run >/dev/null
         """#
         let rc = await executor.runUnprivileged(
             executable: "/bin/zsh",
@@ -3143,7 +3203,7 @@ struct YesRestoreBackupTests {
     }
 
     @Test func v260T2DFUtoTDMBlankSSDHandoffStoreRoundTripsAndAppMetadataIs260() throws {
-        #expect(AppMetadata.baseVersion == "3.1.2")
+        #expect(AppMetadata.baseVersion == "3.2.0")
 
         RecentT2DFUHandoffStore.shared.clearAll()
         defer { RecentT2DFUHandoffStore.shared.clearAll() }
@@ -4006,6 +4066,17 @@ struct YesRestoreBackupTests {
         #expect(rescue.isActive == false)
 
         let app = AppController()
+        // C-13 fail-closed RBAC: nil permissionChecker must block opening the rescue wizard
+        rescue.openWizard(origin: .tdmRestore, app: app)
+        #expect(rescue.isSheetPresented == false)
+
+        // Explicit deny must also block opening
+        rescue.permissionChecker = { _ in false }
+        rescue.openWizard(origin: .tdmRestore, app: app)
+        #expect(rescue.isSheetPresented == false)
+
+        // Authorized operator can open wizard and run non-T2 direct TDM watch flow
+        rescue.permissionChecker = { _ in true }
         rescue.openWizard(origin: .tdmRestore, app: app)
         #expect(rescue.isSheetPresented == true)
         #expect(rescue.stage == .preflight)
@@ -4106,5 +4177,327 @@ struct YesRestoreBackupTests {
         #expect(!addUserBody.contains("eraseDisk"))
         #expect(!addUserBody.contains("asr restore"))
         #expect(!addUserBody.contains("rm -rf"))
+    }
+
+    // MARK: - v3.2.0 Full Audit Hardening + Forensic DFU + Smart (!) Recovery + Panic Eraser Regression Tests
+
+    @Test func v320ShellHardeningValidateSafeExternalDiskAndPathTraversal() async throws {
+        let appBundle = Bundle(for: AppController.self)
+        let macdeployURL = try #require(appBundle.url(forResource: "macdeploy", withExtension: "sh"))
+        let recoveryURL = try #require(appBundle.url(forResource: "recovery_restore", withExtension: "sh"))
+        let sysprepURL = try #require(appBundle.url(forResource: "sysprep", withExtension: "sh"))
+        let script = try String(contentsOf: macdeployURL, encoding: .utf8)
+
+        // C-01: validate_safe_external_disk defined & zero undefined resolve_apfs_system/data_volume typos
+        #expect(script.contains("validate_safe_external_disk()"))
+        #expect(!script.contains("resolve_apfs_system_volume"))
+        #expect(!script.contains("resolve_apfs_data_volume"))
+
+        // Strict shell syntax validation across all bundled scripts
+        let executor = CommandExecutionService()
+        #expect(await executor.runUnprivileged(executable: "/bin/zsh", arguments: ["-f", "-n", macdeployURL.path]) { _ in } == 0)
+        #expect(await executor.runUnprivileged(executable: "/bin/zsh", arguments: ["-f", "-n", recoveryURL.path]) { _ in } == 0)
+        #expect(await executor.runUnprivileged(executable: "/bin/bash", arguments: ["-n", recoveryURL.path]) { _ in } == 0)
+        #expect(await executor.runUnprivileged(executable: "/bin/zsh", arguments: ["-f", "-n", sysprepURL.path]) { _ in } == 0)
+
+        // H-03: fetch-master --out-name must reject path traversal
+        let traversalRC = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", macdeployURL.path, "fetch-master", "--url", "https://example.com/a.dmg", "--drive", "/tmp", "--out-name", "../macdeploy.sh", "--dry-run"]
+        ) { _ in }
+        #expect(traversalRC != 0)
+
+        // H-02 & Capability C: scan-panics / erase-panics --dry-run on a real external DMG
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("YesV320Panic-\(UUID().uuidString)", isDirectory: true)
+        let dmgURL = tempRoot.appendingPathComponent("PanicTarget.dmg")
+        let mountURL = tempRoot.appendingPathComponent("PanicMount", isDirectory: true)
+        try fm.createDirectory(at: mountURL, withIntermediateDirectories: true)
+        defer {
+            let detach = Process()
+            detach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+            detach.arguments = ["detach", mountURL.path, "-force"]
+            detach.standardOutput = FileHandle.nullDevice
+            detach.standardError = FileHandle.nullDevice
+            try? detach.run()
+            detach.waitUntilExit()
+            try? fm.removeItem(at: tempRoot)
+        }
+        #expect(await executor.runUnprivileged(executable: "/usr/bin/hdiutil", arguments: ["create", "-size", "10m", "-fs", "HFS+", "-volname", "YesPanicTest", dmgURL.path]) { _ in } == 0)
+        #expect(await executor.runUnprivileged(executable: "/usr/bin/hdiutil", arguments: ["attach", dmgURL.path, "-nobrowse", "-mountpoint", mountURL.path]) { _ in } == 0)
+
+        let diagDir = mountURL.appendingPathComponent("Library/Logs/DiagnosticReports", isDirectory: true)
+        try fm.createDirectory(at: diagDir, withIntermediateDirectories: true)
+        try Data("panic test".utf8).write(to: diagDir.appendingPathComponent("Kernel-2026-12-26-000001.panic"))
+
+        let scanLines = OSAllocatedUnfairLock(initialState: [String]())
+        let scanRC = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", macdeployURL.path, "scan-panics", "--volume", mountURL.path]
+        ) { ev in
+            if case .rawLine(let l) = ev { scanLines.withLock { $0.append(l) } }
+        }
+        #expect(scanRC == 0)
+        let scanOut = scanLines.withLock { $0.joined(separator: "\n") }
+        #expect(scanOut.contains("PANIC_SCAN_COUNT=1"))
+
+        let eraseRC = await executor.runUnprivileged(
+            executable: "/bin/zsh",
+            arguments: ["-f", macdeployURL.path, "erase-panics", "--volume", mountURL.path, "--yes", "--dry-run", "--no-eject"]
+        ) { _ in }
+        #expect(eraseRC == 0)
+        #expect(fm.fileExists(atPath: diagDir.appendingPathComponent("Kernel-2026-12-26-000001.panic").path))
+    }
+
+    @Test func v320ZeroPromptValidateTempScriptAllowsChildPidsAndAtomicExit() async throws {
+        let runner = ZeroPromptAuthService.runnerScriptContent()
+        #expect(runner.contains("CHILD_PIDS"))
+        let executor = CommandExecutionService()
+        let tempBase = FileManager.default.temporaryDirectory.path
+        let harness = #"""
+        set -euo pipefail
+        WORK="$(/usr/bin/mktemp -d "__TEMP_BASE__/yes_zero_prompt_test_XXXXXX")"
+        /bin/chmod 700 "$WORK"
+        trap '/bin/rm -rf "$WORK"' EXIT
+        RUNNER="$WORK/runner.sh"
+        cat <<'EOF_RUNNER' > "$RUNNER"
+        __RUNNER_BODY__
+        EOF_RUNNER
+        # Verify runner itself passes strict zsh syntax check
+        /bin/zsh -f -n "$RUNNER"
+
+        # Extract helper functions up to MODE case dispatch and verify validate_temp_script
+        FUNCS="$WORK/funcs.sh"
+        /usr/bin/awk '/^case "\$MODE" in/{exit} {print}' "$RUNNER" > "$FUNCS"
+        /usr/bin/sed -i '' '/^MODE=/d; /^\[\[ -z "\$MODE" \]\]/d; /^shift$/d' "$FUNCS"
+        source "$FUNCS"
+        validate_bundled_resource() { return 0; }
+
+        GOOD="$WORK/good.sh"
+        BAD="$WORK/bad.sh"
+        cat <<'EOF_GOOD' > "$GOOD"
+        #!/bin/zsh -f
+        # YES_RESTORE_WHITELISTED_SCRIPT_V2
+        typeset -A CHILD_PIDS
+        (
+        /bin/zsh -f '/Applications/Yes Restore & Backup.app/Contents/Resources/macdeploy.sh' 'scan-panics' '--volume' '/Volumes/Target' >> '/tmp/yes_job_0.log' 2>&1
+        rc=$?
+        printf '%s\n' "$rc" > '/tmp/yes_job_0/exit.code.tmp' && /bin/mv -f '/tmp/yes_job_0/exit.code.tmp' '/tmp/yes_job_0/exit.code'
+        ) &
+        CHILD_PIDS[job_0]=$!
+        EOF_GOOD
+        /bin/chmod 600 "$GOOD"
+        validate_temp_script "$GOOD" "yes_zero_prompt_"
+
+        cat <<'EOF_BAD' > "$BAD"
+        #!/bin/zsh -f
+        # YES_RESTORE_WHITELISTED_SCRIPT_V2
+        /bin/rm -rf /
+        EOF_BAD
+        /bin/chmod 600 "$BAD"
+        if (validate_temp_script "$BAD" "yes_zero_prompt_") 2>/dev/null; then
+            exit 97
+        fi
+        """#
+            .replacingOccurrences(of: "__TEMP_BASE__", with: tempBase.hasSuffix("/") ? String(tempBase.dropLast()) : tempBase)
+            .replacingOccurrences(of: "__RUNNER_BODY__", with: runner)
+
+        let rc = await executor.runUnprivileged(executable: "/bin/zsh", arguments: ["-f", "-c", harness]) { _ in }
+        #expect(rc == 0)
+    }
+
+    @Test func v320DiskDiscoveryFileVaultUnlockedWordBoundary() {
+        // C-08: "Unlocked" contains substring "locked", so word-boundary matching MUST return isLocked == false
+        let unlocked = DiskDiscoveryService.detectFileVaultLock(inVolumeInfo: [
+            "FileVault": true,
+            "VolumeName": "Macintosh HD",
+            "FilesystemName": "APFS (Encrypted, Unlocked)",
+            "MountPoint": "/Volumes/Macintosh HD"
+        ])
+        #expect(unlocked.isEncrypted == true)
+        #expect(unlocked.isLocked == false)
+
+        let explicitlyLocked = DiskDiscoveryService.detectFileVaultLock(inVolumeInfo: [
+            "FileVault": true,
+            "FilesystemName": "APFS (Encrypted, Locked)",
+            "MountPoint": ""
+        ])
+        #expect(explicitlyLocked.isEncrypted == true)
+        #expect(explicitlyLocked.isLocked == true)
+    }
+
+    @Test func v320AppUpdateServiceSecurityAndRollbackScript() throws {
+        // C-09: Remote manifest parser must reject file:// URLs by default
+        let fileManifest = """
+        {
+          "version": "3.2.0",
+          "build": "1",
+          "downloadURL": "file:///tmp/evil.zip",
+          "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        }
+        """.data(using: .utf8)!
+        #expect(throws: Error.self) {
+            _ = try AppUpdateService.parseUpdateManifestData(fileManifest, allowLocalFile: false)
+        }
+        let localAllowed = try AppUpdateService.parseUpdateManifestData(fileManifest, allowLocalFile: true)
+        #expect(localAllowed.isLocalBundle == true)
+
+        // C-09: Strict 64-hex SHA-256 validator
+        #expect(AppUpdateService.isValidSHA256Hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") == true)
+        #expect(AppUpdateService.isValidSHA256Hex("not-a-sha") == false)
+        #expect(AppUpdateService.isValidSHA256Hex(String(repeating: "g", count: 64)) == false)
+        #expect(AppUpdateService.isValidSHA256Hex(nil) == false)
+
+        // C-10: Swap script uses explicit `|| rollback` without `set -e`-disabled `( ... ) || rollback` subshell
+        let swapScript = AppUpdateService.buildSwapScriptBody(
+            currentAppPath: "/Applications/Yes Restore & Backup.app",
+            newAppPath: "/tmp/staged/Yes Restore & Backup.app",
+            benchResignCertSHA1: nil
+        )
+        #expect(swapScript.contains("|| rollback"))
+        #expect(!swapScript.contains(") || rollback"))
+    }
+
+    @Test func v320ForensicLoggerFaultAnalyzerAndECIDNormalizer() throws {
+        // H-19: ECIDNormalizer hex idempotency + decimal helper
+        #expect(ECIDNormalizer.canonicalKey("11223344556677") == "11223344556677")
+        #expect(ECIDNormalizer.canonicalKey("0x0011223344556677") == "11223344556677")
+        #expect(ECIDNormalizer.canonicalKey("ECID:0x0011223344556677") == "11223344556677")
+        #expect(ECIDNormalizer.displayHex("11223344556677") == "0x11223344556677")
+        #expect(ECIDNormalizer.fromDecimal("16") == "10")
+
+        // Capability A: Millisecond forensic disk logger
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("YesForensicTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let logger = DFUForensicSessionLogger(ecid: "0x0011223344556677", drivePath: tempDir.path, sessionLabel: "UNIT-TEST")
+        logger.append("checkpoint: clean_nand failed with status 4013", tag: .amRestore)
+        logger.append("ordinary progress chatter", tag: .cfgutil)
+        logger.flush()
+        let snapshot = logger.buildFullEvidenceSnapshot()
+        let total = logger.totalLinesWritten()
+        logger.close()
+
+        #expect(total == 2)
+        #expect(snapshot.contains("[AMRESTORE]"))
+        #expect(snapshot.contains("clean_nand failed"))
+        let diskText = try String(contentsOf: logger.logFileURL, encoding: .utf8)
+        #expect(diskText.contains("UNIT-TEST"))
+        #expect(diskText.contains("clean_nand failed"))
+
+        // Deep Fault Classifier categories + C-11 strict guard
+        let nand = try #require(DFUForensicFaultAnalyzer.diagnose(exitCode: 1, fullEvidenceLog: "checkpoint clean_nand failed AMRestoreErrorDomain error 4013"))
+        #expect(nand.category == .nandStorage)
+        #expect(nand.isLikelyPostFlashSuccess == false)
+
+        let sep = try #require(DFUForensicFaultAnalyzer.diagnose(exitCode: 1, fullEvidenceLog: "checkpoint load_sep_os failed: SEPOS panic"))
+        #expect(sep.category == .sepSecureEnclave)
+
+        let power = try #require(DFUForensicFaultAnalyzer.diagnose(exitCode: 1, fullEvidenceLog: "AMRestoreErrorDomain error 21 (0x15)"))
+        #expect(power.category == .powerOrCable)
+
+        let mismatch = try #require(DFUForensicFaultAnalyzer.diagnose(exitCode: 1, fullEvidenceLog: "BuildManifest has no matching build identity for device"))
+        #expect(mismatch.category == .modelOrFirmwareMismatch)
+
+        let hostOld = try #require(DFUForensicFaultAnalyzer.diagnose(exitCode: 1, fullEvidenceLog: "A newer version of macOS is required to restore this Mac"))
+        #expect(hostOld.category == .hostOSVersionTooOld)
+
+        let tss = try #require(DFUForensicFaultAnalyzer.diagnose(exitCode: 1, fullEvidenceLog: "TSS request failed: device isn't eligible for the requested build (3194)"))
+        #expect(tss.category == .tssOrSigning)
+
+        // C-11: Hard error 4013 even at 95% progress + RestoreOS disconnect MUST NEVER be post-flash success
+        let hardAt95 = try #require(DFUForensicFaultAnalyzer.diagnose(
+            exitCode: 1,
+            fullEvidenceLog: "RestoreOS mode device disconnected\nAMRestoreErrorDomain error 4013",
+            reachedStep4AtPercent: 0.95,
+            sawRestoreOSDisconnect: true
+        ))
+        #expect(hardAt95.isLikelyPostFlashSuccess == false)
+        #expect(hardAt95.category == .nandStorage)
+    }
+
+    @Test func v320SmartExclamationRecoveryIPSWMatchingHostOSAndCDN() throws {
+        // BuildIdentities extraction (ApChipID + ApBoardID + ProductType)
+        let manifestObj: [String: Any] = [
+            "ProductVersion": "15.5",
+            "ProductBuildVersion": "24F74",
+            "SupportedProductTypes": ["Mac15,12"],
+            "BuildIdentities": [
+                [
+                    "ApChipID": "0x8122",
+                    "ApBoardID": "0x28",
+                    "Info": ["ProductType": "Mac15,12", "DeviceClass": "j613ap"]
+                ]
+            ]
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: manifestObj, format: .xml, options: 0)
+        let identities = DFUFirmwareEngineService.parseBuildIdentities(fromBuildManifestData: plistData)
+        #expect(identities.count == 1)
+        #expect(identities[0].apChipID == "8122")
+        #expect(identities[0].apBoardID == "28")
+
+        let ipsw = IPSWImageInfo(
+            id: "/tmp/UniversalMac_15.5_24F74_Restore.ipsw",
+            fileURL: URL(fileURLWithPath: "/tmp/UniversalMac_15.5_24F74_Restore.ipsw"),
+            fileName: "UniversalMac_15.5_24F74_Restore.ipsw",
+            sizeBytes: 15_000_000_000,
+            modifiedDate: Date(),
+            productVersion: "15.5",
+            buildVersion: "24F74",
+            supportedProductTypes: ["Mac15,12"],
+            isValidManifest: true,
+            supportedBuildIdentities: identities
+        )
+        #expect(ipsw.supports(deviceType: nil, cpid: "8122", bdid: "28") == true)
+        #expect(ipsw.supports(deviceType: nil, cpid: "8103", bdid: "0x06") == false)
+
+        // Host macOS compatibility preflight
+        #expect(DFUFirmwareEngineService.isHostOSCompatible(hostVersion: "14.7.1", ipswProductVersion: "15.5").compatible == false)
+        #expect(DFUFirmwareEngineService.isHostOSCompatible(hostVersion: "15.5", ipswProductVersion: "15.4.1").compatible == true)
+
+        // H-24: Apple CDN URL normalization upgrades updates-http -> https://updates.cdn-apple.com
+        #expect(DFUFirmwareEngineService.normalizedAppleCDNURL("http://updates-http.cdn-apple.com/2025/test.ipsw") == "https://updates.cdn-apple.com/2025/test.ipsw")
+        #expect(DFUFirmwareEngineService.normalizedAppleCDNURL("https://evil.example.com/fake.ipsw") == nil)
+    }
+
+    @Test func v320OOBERedactionValidationAndMasterDriveTSVControlCharGuard() throws {
+        // H-21: Password redaction strips secrets anywhere as substrings
+        let redacted = AppleSiliconOOBEService.redactSensitiveText("echo 'MyS3cr3t!' | sudo -S cmd", secret: "MyS3cr3t!")
+        #expect(!redacted.contains("MyS3cr3t!"))
+        #expect(redacted.contains("••••••••"))
+
+        #expect(AppleSiliconOOBEService.validateSSHUsername("tech01").allowed == true)
+        #expect(AppleSiliconOOBEService.validateSSHUsername("-oProxyCommand=evil").allowed == false)
+        #expect(AppleSiliconOOBEService.validateSSHPassword("hello123").allowed == true)
+        #expect(AppleSiliconOOBEService.validateSSHPassword("bad\npass").allowed == false)
+
+        // H-16: Master Drive TSV writer rejects tab/newline control characters and writes 0o600
+        #expect(throws: Error.self) {
+            _ = try LibrarySyncService.writeMasterDrivePlanTSV(
+                mainVolumeName: "os",
+                mainFS: .apfs,
+                useRemainderForMain: true,
+                mainExplicitGB: 200,
+                appBundlePath: "/Applications/Yes\tInjected.app",
+                installers: [],
+                liveOSes: [],
+                syncPairs: []
+            )
+        }
+        let validTSV = try LibrarySyncService.writeMasterDrivePlanTSV(
+            mainVolumeName: "os",
+            mainFS: .apfs,
+            useRemainderForMain: true,
+            mainExplicitGB: 200,
+            appBundlePath: "/Applications/Yes Restore & Backup.app",
+            installers: [],
+            liveOSes: [],
+            syncPairs: []
+        )
+        defer { try? FileManager.default.removeItem(at: validTSV) }
+        let attrs = try FileManager.default.attributesOfItem(atPath: validTSV.path)
+        let perms = try #require(attrs[.posixPermissions] as? NSNumber)
+        #expect((perms.intValue & 0o777) == 0o600)
     }
 }

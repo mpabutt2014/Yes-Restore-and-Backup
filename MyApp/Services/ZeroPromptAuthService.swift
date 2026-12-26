@@ -270,6 +270,8 @@ nonisolated enum ZeroPromptAuthService {
             local found_engine=0
             local raw_line trimmed stripped unquoted_line invoked_script
             local re_ticks='^elif \(\( (cancel_)?ticks >= [0-9]+ \)\); then$'
+            local re_sleep='^/bin/sleep 0\.[0-9]+$'
+            local re_child_pid='^CHILD_PIDS\[job_[0-9]+\]=\$!$'
             while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
                 trimmed="${raw_line#"${raw_line%%[![:space:]]*}"}"
                 trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
@@ -298,7 +300,7 @@ nonisolated enum ZeroPromptAuthService {
 
                 case "$trimmed" in
                     'export PATH="/usr/sbin:/usr/bin:/sbin:/bin"'|\
-                    'typeset -A CHILD_PIDS'|'typeset -A CANCEL_FLAGS'|'typeset -A CANCEL_TICKS'|\
+                    'typeset -A CHILD_PIDS'|'typeset -A CANCEL_FLAGS'|'typeset -A CANCEL_TICKS'|'typeset -A EXIT_FILES'|\
                     'kill_tree() {'|'cleanup_children() {'|'('|') &'|'}'|\
                     'local target_pid="$1" sig="${2:-TERM}"'|'local child'|\
                     'for child in $(/usr/bin/pgrep -P "$target_pid" 2>/dev/null || true); do'|\
@@ -306,6 +308,7 @@ nonisolated enum ZeroPromptAuthService {
                     'kill_tree "${CHILD_PIDS[$k]}" TERM'|\
                     'kill_tree "$pid" TERM'|'kill_tree "$pid" KILL'|\
                     'kill_tree "$child_pid" TERM'|'kill_tree "$child_pid" KILL'|\
+                    'printf '\''%s\n'\'' "143" > "${EXIT_FILES[$k]}.tmp" && /bin/mv -f "${EXIT_FILES[$k]}.tmp" "${EXIT_FILES[$k]}"'|\
                     '/bin/kill -"$sig" "$target_pid" 2>/dev/null || true'|\
                     'for k in ${(k)CHILD_PIDS}; do'|\
                     'trap cleanup_children INT TERM'|\
@@ -327,8 +330,8 @@ nonisolated enum ZeroPromptAuthService {
                         ;;
                 esac
 
-                if [[ "$trimmed" =~ ^/bin/sleep\ 0\.[0-9]+$ ]] \
-                   || [[ "$trimmed" =~ ^CHILD_PIDS\[job_[0-9]+\]=\$!$ ]] \
+                if [[ "$trimmed" =~ $re_sleep ]] \
+                   || [[ "$trimmed" =~ $re_child_pid ]] \
                    || [[ "$trimmed" =~ $re_ticks ]]; then
                     continue
                 fi
@@ -338,13 +341,22 @@ nonisolated enum ZeroPromptAuthService {
                     [[ "$stripped" == "exec >>  2>&1" ]] && continue
                 fi
 
-                if [[ "$trimmed" == 'echo "$rc" > '"'"*"'" ]]; then
-                    stripped="$(printf '%s' "$trimmed" | /usr/bin/sed -E "s/'\\\\''//g; s/'[^']*'//g")"
-                    [[ "$stripped" == 'echo "$rc" > ' ]] && continue
+                if [[ "$trimmed" == 'printf '\''%s\n'\'' "$rc" > '* ]] || [[ "$trimmed" == 'echo "$rc" > '* ]]; then
+                    stripped="$(printf '%s' "$trimmed" | /usr/bin/sed -E "s/'\\\\''//g; s/'[^']*'//g; s/[[:space:]]+/ /g; s/[[:space:]]+$//")"
+                    if [[ "$stripped" == 'echo "$rc" >' ]] \
+                       || [[ "$stripped" == 'echo "$rc" > && /bin/mv -f' ]] \
+                       || [[ "$stripped" == 'printf "$rc" > && /bin/mv -f' ]]; then
+                        continue
+                    fi
                 fi
 
                 if [[ "$trimmed" == "CANCEL_FLAGS[job_"*"='"*"'" ]]; then
                     stripped="$(printf '%s' "$trimmed" | /usr/bin/sed -E "s/^CANCEL_FLAGS\[job_[0-9]+\]=//; s/'\\\\''//g; s/'[^']*'//g")"
+                    [[ -z "$stripped" ]] && continue
+                fi
+
+                if [[ "$trimmed" == "EXIT_FILES[job_"*"='"*"'" ]]; then
+                    stripped="$(printf '%s' "$trimmed" | /usr/bin/sed -E "s/^EXIT_FILES\[job_[0-9]+\]=//; s/'\\\\''//g; s/'[^']*'//g")"
                     [[ -z "$stripped" ]] && continue
                 fi
 
@@ -993,8 +1005,16 @@ nonisolated enum ZeroPromptAuthService {
 
     // MARK: - Process Helpers
 
+    static func sanitizeScriptArgument(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+    }
+
     private static func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let sanitized = sanitizeScriptArgument(value)
+        return "'" + sanitized.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     static func runSync(
@@ -1013,6 +1033,7 @@ nonisolated enum ZeroPromptAuthService {
         let exitSemaphore = DispatchSemaphore(value: 0)
         let readGroup = DispatchGroup()
         let outputBox = OSAllocatedUnfairLock(initialState: Data())
+        let stopReading = OSAllocatedUnfairLock(initialState: false)
 
         process.terminationHandler = { _ in
             exitSemaphore.signal()
@@ -1022,24 +1043,59 @@ nonisolated enum ZeroPromptAuthService {
             try process.run()
             try? pipe.fileHandleForWriting.close()
 
+            let readHandle = pipe.fileHandleForReading
+            let fd = readHandle.fileDescriptor
             readGroup.enter()
             DispatchQueue.global(qos: .utility).async {
-                let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
-                try? pipe.fileHandleForReading.close()
-                outputBox.withLock { $0 = data }
-                readGroup.leave()
+                defer {
+                    try? readHandle.close()
+                    readGroup.leave()
+                }
+                var collected = Data()
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                while true {
+                    var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                    let pollResult = Darwin.poll(&pfd, 1, 100)
+                    if pollResult > 0 {
+                        let bytesRead = Darwin.read(fd, &buffer, buffer.count)
+                        if bytesRead > 0 {
+                            collected.append(buffer, count: bytesRead)
+                        } else {
+                            break
+                        }
+                    } else if pollResult == 0 {
+                        if stopReading.withLock({ $0 }) {
+                            break
+                        }
+                    } else {
+                        if errno == EINTR { continue }
+                        break
+                    }
+                }
+                let finalData = collected
+                outputBox.withLock { $0 = finalData }
             }
 
             let effectiveTimeout = max(1.0, timeout)
             if exitSemaphore.wait(timeout: .now() + effectiveTimeout) == .timedOut {
                 if process.isRunning {
-                    process.terminate()
-                    if exitSemaphore.wait(timeout: .now() + 2.0) == .timedOut && process.isRunning {
-                        Darwin.kill(process.processIdentifier, SIGKILL)
-                        _ = exitSemaphore.wait(timeout: .now() + 1.0)
+                    let pid = process.processIdentifier
+                    if pid > 1 {
+                        let termResult = Darwin.kill(pid, SIGTERM)
+                        if termResult == 0 {
+                            if exitSemaphore.wait(timeout: .now() + 2.0) == .timedOut && process.isRunning {
+                                let killResult = Darwin.kill(pid, SIGKILL)
+                                if killResult == 0 {
+                                    _ = exitSemaphore.wait(timeout: .now() + 1.0)
+                                }
+                            }
+                        } else if errno == EPERM {
+                            // Setuid child (e.g., /usr/bin/sudo) cannot be signalled by unprivileged parent;
+                            // exit cleanly without cross-thread closing the pipe FileHandle.
+                        }
                     }
                 }
-                try? pipe.fileHandleForReading.close()
+                stopReading.withLock { $0 = true }
                 _ = readGroup.wait(timeout: .now() + 1.0)
                 let partial = String(data: outputBox.withLock { $0 }, encoding: .utf8) ?? ""
                 let timeoutNote = "ERROR: Command timed out after \(Int(effectiveTimeout))s."

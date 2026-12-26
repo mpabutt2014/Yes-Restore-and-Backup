@@ -98,6 +98,8 @@ nonisolated enum OfflineUserHashError: LocalizedError, Sendable {
 
 nonisolated enum OfflineUserHashGenerator {
     static let defaultIterations: Int = 100_000
+    static let minIterations: Int = 50_000
+    static let maxIterations: Int = 2_000_000
     static let saltByteCount: Int = 32
     static let entropyByteCount: Int = 128
 
@@ -179,7 +181,10 @@ nonisolated enum OfflineUserHashGenerator {
         if let err = validatePassword(password) {
             throw OfflineUserHashError.invalidPassword(err)
         }
-        let effectiveIterations = max(50_000, iterations)
+        let effectiveIterations = min(max(minIterations, iterations), maxIterations)
+        guard let rounds = UInt32(exactly: effectiveIterations) else {
+            throw OfflineUserHashError.pbkdf2DerivationFailed(Int32(kCCParamError))
+        }
 
         let salt: Data
         if let saltOverride, !saltOverride.isEmpty {
@@ -207,7 +212,7 @@ nonisolated enum OfflineUserHashGenerator {
                         saltPtr.baseAddress,
                         saltPtr.count,
                         CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA512),
-                        UInt32(effectiveIterations),
+                        rounds,
                         outPtr.baseAddress,
                         outPtr.count
                     )
@@ -301,7 +306,8 @@ nonisolated enum OfflineUserHashGenerator {
             let storedIterations = pbkdf["iterations"] as? Int,
             storedSalt.count == saltByteCount,
             storedEntropy.count == entropyByteCount,
-            storedIterations >= 50_000
+            (minIterations...maxIterations).contains(storedIterations),
+            UInt32(exactly: storedIterations) != nil
         else {
             return false
         }
@@ -313,11 +319,16 @@ nonisolated enum OfflineUserHashGenerator {
         ),
               let recomputedDict = try? PropertyListSerialization.propertyList(from: recomputedInner, format: nil) as? [String: Any],
               let recomputedPBKDF = recomputedDict["SALTED-SHA512-PBKDF2"] as? [String: Any],
-              let recomputedEntropy = recomputedPBKDF["entropy"] as? Data
+              let recomputedEntropy = recomputedPBKDF["entropy"] as? Data,
+              storedEntropy.count == recomputedEntropy.count
         else {
             return false
         }
 
-        return storedEntropy == recomputedEntropy
+        var diff: UInt8 = 0
+        for (lhs, rhs) in zip(storedEntropy, recomputedEntropy) {
+            diff |= (lhs ^ rhs)
+        }
+        return diff == 0
     }
 }

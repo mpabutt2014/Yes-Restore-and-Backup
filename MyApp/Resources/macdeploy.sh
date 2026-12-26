@@ -15,7 +15,7 @@ SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 APP_NAME="Yes Restore & Backup"
 AUTHOR_NAME="Muhammad Muzammal Ashraf"
-ENGINE_VERSION="3.1.2"
+ENGINE_VERSION="3.2.0"
 
 # Resolve bundled data & helper paths
 MODELS_TSV="$SCRIPT_DIR/intel_models.tsv"
@@ -43,9 +43,22 @@ AUTO_YES=0
 AUDIT_OPERATOR="${AUDIT_OPERATOR:-${YES_RESTORE_OPERATOR:-}}"
 
 # Temp cleanup tracking
+CLEANUP_MOUNTED_VOLS=()
 CLEANUP_ATTACHED_DISKS=()
 CLEANUP_PATHS=()
 CLEANUP_PIDS=()
+
+register_cleanup_mount() {
+    local dev="$1"
+    [[ -n "$dev" ]] || return 0
+    CLEANUP_MOUNTED_VOLS+=("$dev")
+}
+
+unregister_cleanup_mount() {
+    local dev="$1"
+    [[ -n "$dev" ]] || return 0
+    CLEANUP_MOUNTED_VOLS=("${CLEANUP_MOUNTED_VOLS[@]:#$dev}")
+}
 
 unregister_cleanup_disk() {
     local dev="$1"
@@ -66,10 +79,15 @@ unregister_cleanup_path() {
 }
 
 cleanup_all() {
-    local d p pid
+    local v d p pid
     for pid in "${CLEANUP_PIDS[@]}"; do
         if [[ -n "$pid" ]]; then
             /bin/kill -TERM "$pid" >/dev/null 2>&1 || true
+        fi
+    done
+    for v in "${CLEANUP_MOUNTED_VOLS[@]}"; do
+        if [[ -n "$v" ]]; then
+            /usr/sbin/diskutil unmount "$v" >/dev/null 2>&1 || /usr/sbin/diskutil unmount force "$v" >/dev/null 2>&1 || true
         fi
     done
     for d in "${CLEANUP_ATTACHED_DISKS[@]}"; do
@@ -227,29 +245,57 @@ get_disk_name_text() {
 
 whole_disk_node() {
     local d="$1"
-    if [[ "$d" =~ ^(/dev/disk[0-9]+) ]]; then
-        echo "${match[1]}"
-    elif [[ "$d" =~ ^(disk[0-9]+) ]]; then
+    if [[ "$d" =~ ^/dev/r?(disk[0-9]+) ]]; then
+        echo "/dev/${match[1]}"
+    elif [[ "$d" =~ ^r?(disk[0-9]+) ]]; then
         echo "/dev/${match[1]}"
     else
         echo "$d"
     fi
 }
 
+normalize_whole_disk() {
+    whole_disk_node "$1"
+}
+
 # Resolve ALL whole-disk identifiers backing a mount path or disk node (both synthesized APFS
 # container disk AND underlying physical store whole disk(s)), one `/dev/diskN` per line.
 get_backing_whole_disks() {
     local target="$1"
-    [[ -z "$target" ]] && return 0
+    [[ -z "$target" ]] && return 1
 
     local -a collected=()
-    local info whole phys store_line store_id
+    local info whole store_line store_id
     info="$(/usr/sbin/diskutil info "$target" 2>/dev/null || true)"
     whole="$(echo "$info" | /usr/bin/awk -F': *' '!f && /Part of Whole:/{print $2; f=1}' || true)"
     if [[ -n "$whole" ]]; then
         collected+=("$(whole_disk_node "$whole")")
-    elif [[ "$target" == /dev/disk* || "$target" == disk* ]]; then
-        collected+=("$(whole_disk_node "$target")")
+    elif [[ "$target" == /dev/disk* || "$target" == /dev/rdisk* || "$target" == disk* || "$target" == rdisk* ]]; then
+        if [[ -n "$info" ]]; then
+            collected+=("$(whole_disk_node "$target")")
+        fi
+    else
+        # Fallback for files, subdirectories, or non-existent target paths inside a mounted volume:
+        # walk up to the nearest existing ancestor and resolve the mounted device node via /bin/df -P.
+        local probe="$target"
+        while [[ -n "$probe" && ! -e "$probe" ]]; do
+            local parent="${probe:h}"
+            [[ -z "$parent" || "$parent" == "$probe" ]] && { probe=""; break; }
+            probe="$parent"
+        done
+        if [[ -n "$probe" && -e "$probe" ]]; then
+            local df_dev=""
+            df_dev="$(/bin/df -P "$probe" 2>/dev/null | /usr/bin/awk 'NR==2 {print $1}' || true)"
+            if [[ -n "$df_dev" ]]; then
+                info="$(/usr/sbin/diskutil info "$df_dev" 2>/dev/null || true)"
+                whole="$(echo "$info" | /usr/bin/awk -F': *' '!f && /Part of Whole:/{print $2; f=1}' || true)"
+                if [[ -n "$whole" ]]; then
+                    collected+=("$(whole_disk_node "$whole")")
+                elif [[ "$df_dev" == /dev/disk* || "$df_dev" == /dev/rdisk* || "$df_dev" == disk* ]]; then
+                    collected+=("$(whole_disk_node "$df_dev")")
+                fi
+            fi
+        fi
     fi
 
     # Check direct APFS Physical Store line in `diskutil info`
@@ -269,15 +315,17 @@ get_backing_whole_disks() {
         done < <(/usr/sbin/diskutil list "/dev/$c_id" 2>/dev/null | /usr/bin/awk '/Physical Store /{for(i=1;i<=NF;i++){if($i ~ /^disk[0-9]+/){print $i}}}' || true)
     done
 
-    # Deduplicate and emit
+    # Deduplicate and emit (fail closed with exit 1 when nothing could be resolved)
     local -A seen=()
-    local d
+    local d emitted=0
     for d in "${collected[@]}"; do
         if [[ "$d" =~ ^/dev/disk[0-9]+$ && -z "${seen[$d]:-}" ]]; then
             seen[$d]=1
             echo "$d"
+            emitted=1
         fi
     done
+    (( emitted == 1 )) && return 0 || return 1
 }
 
 disk_matches_any() {
@@ -334,6 +382,200 @@ get_drive_backing_disk() {
 get_drive_backing_disks() {
     local path="$1"
     get_backing_whole_disks "$path" || true
+}
+
+is_disk_protected_boot() {
+    local target="$1"
+    local boot_disks
+    boot_disks="$(get_root_boot_disks || true)"
+    [[ -z "$boot_disks" ]] && return 0
+    local backing b
+    backing="$(get_backing_whole_disks "$target" || true)"
+    [[ -z "$backing" ]] && backing="$(normalize_whole_disk "$target")"
+    while IFS= read -r b; do
+        [[ -z "$b" ]] && continue
+        if disk_matches_any "$b" "$boot_disks"; then
+            return 0
+        fi
+    done <<< "$backing"
+    return 1
+}
+
+is_disk_imaging_drive() {
+    local target="$1"
+    local drive="${2:-$DRIVE_ROOT}"
+    [[ -z "$drive" ]] && return 1
+    local drive_disks
+    drive_disks="$(get_drive_backing_disks "$drive" || true)"
+    [[ -z "$drive_disks" ]] && return 1
+    local backing b
+    backing="$(get_backing_whole_disks "$target" || true)"
+    [[ -z "$backing" ]] && backing="$(normalize_whole_disk "$target")"
+    while IFS= read -r b; do
+        [[ -z "$b" ]] && continue
+        if disk_matches_any "$b" "$drive_disks"; then
+            return 0
+        fi
+    done <<< "$backing"
+    return 1
+}
+
+validate_safe_external_disk() {
+    local raw_disk="$1"
+    local drive="${2:-$DRIVE_ROOT}"
+    local norm_disk
+    norm_disk="$(normalize_whole_disk "$raw_disk")"
+    if [[ ! "$norm_disk" =~ ^/dev/disk[0-9]+$ ]]; then
+        emit_error "SAFETY BLOCK: Invalid target disk identifier '$raw_disk'."
+        exit 1
+    fi
+
+    local boot_disks
+    boot_disks="$(get_root_boot_disks || true)"
+    if [[ -z "$boot_disks" ]]; then
+        emit_error "SAFETY BLOCK: Unable to determine Host Mac boot disk(s). Refusing operation on $norm_disk."
+        exit 1
+    fi
+
+    local backing_disks
+    backing_disks="$(get_backing_whole_disks "$norm_disk" || true)"
+    if [[ -z "$backing_disks" ]]; then
+        emit_error "SAFETY BLOCK: Unable to inspect backing disk(s) for $norm_disk."
+        exit 1
+    fi
+
+    local b b_info loc proto media saw_external=0
+    while IFS= read -r b; do
+        [[ -z "$b" ]] && continue
+        if is_disk_protected_boot "$b"; then
+            emit_error "SAFETY BLOCK: $norm_disk ($b) is the Host Mac's boot disk!"
+            exit 1
+        fi
+        if is_disk_imaging_drive "$b" "$drive"; then
+            emit_error "SAFETY BLOCK: $norm_disk ($b) is the active imaging drive ($drive)!"
+            exit 1
+        fi
+        b_info="$(/usr/sbin/diskutil info "$b" 2>/dev/null || true)"
+        if [[ -z "$b_info" ]]; then
+            emit_error "SAFETY BLOCK: Unable to query diskutil info for $b."
+            exit 1
+        fi
+        loc="$(printf '%s\n' "$b_info" | /usr/bin/awk -F': *' '!f && /Device Location:/{print $2; f=1}' || true)"
+        proto="$(printf '%s\n' "$b_info" | /usr/bin/awk -F': *' '!f && /Protocol:/{print $2; f=1}' || true)"
+        media="$(printf '%s\n' "$b_info" | /usr/bin/awk -F': *' '!f && /Device \/ Media Name:/{print $2; f=1}' || true)"
+
+        local is_tdm_transport=0
+        if [[ "$proto" == *Thunderbolt* || "$proto" == *FireWire* || "$proto" == *USB* || "$media" == *"Target Disk Mode"* ]]; then
+            is_tdm_transport=1
+        fi
+
+        if [[ "$loc" == "Internal" && "$is_tdm_transport" -ne 1 ]]; then
+            emit_error "SAFETY BLOCK: $norm_disk ($b) is an INTERNAL disk of this Host Mac! Only external / Target Disk Mode disks are permitted."
+            exit 1
+        fi
+        if [[ "$loc" == "External" || "$is_tdm_transport" -eq 1 ]]; then
+            saw_external=1
+        fi
+    done <<< "$backing_disks"
+
+    if [[ "$saw_external" -ne 1 ]]; then
+        emit_error "SAFETY BLOCK: $norm_disk could not be verified as an external / Target Disk Mode disk."
+        exit 1
+    fi
+}
+
+validate_safe_external_volume() {
+    local raw_vol="$1"
+    local drive="${2:-$DRIVE_ROOT}"
+    local vol="${raw_vol%/}"
+    [[ -z "$vol" ]] && vol="/"
+    if [[ ! -d "$vol" || -L "$vol" ]]; then
+        emit_error "SAFETY BLOCK: Target volume is missing or unsafe symlink: $raw_vol"
+        exit 1
+    fi
+    local canon_vol="${vol:A}"
+    local canon_drive=""
+    [[ -n "$drive" && -e "$drive" ]] && canon_drive="${drive:A}"
+    if [[ "$vol" == "/" || "$canon_vol" == "/" || "$canon_vol" == /System* || "$canon_vol" == "/Volumes" ]]; then
+        emit_error "SAFETY BLOCK: Refusing operation on protected Host Mac path ($canon_vol)."
+        exit 1
+    fi
+    if [[ -n "$canon_drive" && ( "$canon_vol" == "$canon_drive" || "$canon_vol" == "$canon_drive"/* || "$canon_drive" == "$canon_vol"/* ) ]]; then
+        emit_error "SAFETY BLOCK: Target volume '$raw_vol' overlaps the active imaging drive ($drive)!"
+        exit 1
+    fi
+    local vol_backing
+    vol_backing="$(get_backing_whole_disks "$vol" || true)"
+    if [[ -z "$vol_backing" ]]; then
+        emit_error "SAFETY BLOCK: Could not resolve backing whole disk(s) for volume '$raw_vol'."
+        exit 1
+    fi
+    local first_disk=""
+    first_disk="$(printf '%s\n' "$vol_backing" | /usr/bin/head -n 1)"
+    validate_safe_external_disk "$first_disk" "$drive"
+    local vb
+    while IFS= read -r vb; do
+        [[ -z "$vb" || "$vb" == "$first_disk" ]] && continue
+        if is_disk_protected_boot "$vb"; then
+            emit_error "SAFETY BLOCK: Volume '$raw_vol' is backed by the Host Mac's boot disk ($vb)!"
+            exit 1
+        fi
+        if is_disk_imaging_drive "$vb" "$drive"; then
+            emit_error "SAFETY BLOCK: Volume '$raw_vol' is backed by the active imaging drive ($vb -> $drive)!"
+            exit 1
+        fi
+    done <<< "$vol_backing"
+}
+
+resolve_target_disk_mount_point() {
+    local target_disk="$1"
+    local expected_name="${2:-}"
+    target_disk="$(normalize_whole_disk "$target_disk")"
+    [[ "$target_disk" =~ ^/dev/disk[0-9]+$ ]] || return 1
+
+    local attempt=0 synth_id vol_id v_info v_name v_mnt fallback_mnt=""
+    while (( attempt < 4 )); do
+        synth_id="$(resolve_synthesized_apfs_container "$target_disk" || true)"
+        if [[ -n "$synth_id" ]]; then
+            while IFS= read -r vol_id; do
+                [[ -z "$vol_id" ]] && continue
+                v_info="$(/usr/sbin/diskutil info "/dev/$vol_id" 2>/dev/null || true)"
+                v_mnt="$(printf '%s\n' "$v_info" | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+                [[ -n "$v_mnt" && -d "$v_mnt" ]] || continue
+                v_name="$(printf '%s\n' "$v_info" | /usr/bin/awk -F': *' '!f && /Volume Name:/{print $2; f=1}' || true)"
+                if [[ -n "$expected_name" && "$v_name" == "$expected_name" ]]; then
+                    print -r -- "$v_mnt"
+                    return 0
+                fi
+                [[ -z "$fallback_mnt" ]] && fallback_mnt="$v_mnt"
+            done < <(/usr/sbin/diskutil list "/dev/$synth_id" 2>/dev/null | /usr/bin/awk '/APFS Volume/ && !/Preboot|Recovery|VM|Update/{print $NF}' || true)
+            if [[ -n "$fallback_mnt" ]]; then
+                print -r -- "$fallback_mnt"
+                return 0
+            fi
+        fi
+
+        while IFS= read -r vol_id; do
+            [[ -z "$vol_id" ]] && continue
+            v_info="$(/usr/sbin/diskutil info "/dev/$vol_id" 2>/dev/null || true)"
+            v_mnt="$(printf '%s\n' "$v_info" | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
+            [[ -n "$v_mnt" && -d "$v_mnt" ]] || continue
+            v_name="$(printf '%s\n' "$v_info" | /usr/bin/awk -F': *' '!f && /Volume Name:/{print $2; f=1}' || true)"
+            if [[ -n "$expected_name" && "$v_name" == "$expected_name" ]]; then
+                print -r -- "$v_mnt"
+                return 0
+            fi
+            [[ -z "$fallback_mnt" ]] && fallback_mnt="$v_mnt"
+        done < <(/usr/sbin/diskutil list "$target_disk" 2>/dev/null | /usr/bin/awk '!/EFI|Apple_APFS/ && /disk[0-9]+s[0-9]+/{print $NF}' || true)
+        if [[ -n "$fallback_mnt" ]]; then
+            print -r -- "$fallback_mnt"
+            return 0
+        fi
+
+        attempt=$(( attempt + 1 ))
+        /bin/sleep 1
+    done
+    return 1
 }
 
 lookup_model_row() {
@@ -947,7 +1189,9 @@ verify_asr_efi_embed_only_failure() {
         pb_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
         if [[ -z "$pb_mnt" ]]; then
             pb_was_mounted=0
-            /usr/sbin/diskutil mount readOnly "/dev/$preboot_vol" >/dev/null 2>&1 || true
+            if /usr/sbin/diskutil mount readOnly "/dev/$preboot_vol" >/dev/null 2>&1; then
+                register_cleanup_mount "/dev/$preboot_vol"
+            fi
             pb_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
         fi
         if [[ -n "$pb_mnt" && -d "$pb_mnt" ]]; then
@@ -957,6 +1201,7 @@ verify_asr_efi_embed_only_failure() {
         fi
         if [[ "$pb_was_mounted" -eq 0 ]]; then
             /usr/sbin/diskutil unmount "/dev/$preboot_vol" >/dev/null 2>&1 || true
+            unregister_cleanup_mount "/dev/$preboot_vol"
         fi
     fi
 
@@ -965,7 +1210,9 @@ verify_asr_efi_embed_only_failure() {
         sys_mnt="$(/usr/sbin/diskutil info "/dev/$sys_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
         if [[ -z "$sys_mnt" ]]; then
             sys_was_mounted=0
-            /usr/sbin/diskutil mount readOnly "/dev/$sys_vol" >/dev/null 2>&1 || true
+            if /usr/sbin/diskutil mount readOnly "/dev/$sys_vol" >/dev/null 2>&1; then
+                register_cleanup_mount "/dev/$sys_vol"
+            fi
             sys_mnt="$(/usr/sbin/diskutil info "/dev/$sys_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
         fi
         if [[ -n "$sys_mnt" && ( -f "$sys_mnt/System/Library/CoreServices/boot.efi" || -f "$sys_mnt/System/Library/CoreServices/SystemVersion.plist" ) ]]; then
@@ -973,6 +1220,7 @@ verify_asr_efi_embed_only_failure() {
         fi
         if [[ "$sys_was_mounted" -eq 0 ]]; then
             /usr/sbin/diskutil unmount "/dev/$sys_vol" >/dev/null 2>&1 || true
+            unregister_cleanup_mount "/dev/$sys_vol"
         fi
     fi
 
@@ -1131,7 +1379,9 @@ ensure_intel_apfs_efi_and_bless() {
         sys_mnt="$(/usr/sbin/diskutil info "/dev/$sys_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
         if [[ -z "$sys_mnt" ]]; then
             sys_was_mounted=0
-            /usr/sbin/diskutil mount readOnly "/dev/$sys_vol" >/dev/null 2>&1 || true
+            if /usr/sbin/diskutil mount readOnly "/dev/$sys_vol" >/dev/null 2>&1; then
+                register_cleanup_mount "/dev/$sys_vol"
+            fi
             sys_mnt="$(/usr/sbin/diskutil info "/dev/$sys_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
         fi
         if [[ -n "$sys_mnt" && -f "$sys_mnt/usr/standalone/i386/apfs.efi" ]]; then
@@ -1157,7 +1407,9 @@ ensure_intel_apfs_efi_and_bless() {
         pb_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
         if [[ -z "$pb_mnt" ]]; then
             pb_was_mounted=0
-            /usr/sbin/diskutil mount "/dev/$preboot_vol" >/dev/null 2>&1 || true
+            if /usr/sbin/diskutil mount "/dev/$preboot_vol" >/dev/null 2>&1; then
+                register_cleanup_mount "/dev/$preboot_vol"
+            fi
             pb_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
         fi
 
@@ -1240,6 +1492,7 @@ ensure_intel_apfs_efi_and_bless() {
         fi
         if [[ "$pb_was_mounted" -eq 0 ]]; then
             /usr/sbin/diskutil unmount "/dev/$preboot_vol" >/dev/null 2>&1 || true
+            unregister_cleanup_mount "/dev/$preboot_vol"
         fi
     elif [[ -n "$sys_mnt" && -f "$sys_mnt/System/Library/CoreServices/boot.efi" ]]; then
         if [[ "$host_arch" == "x86_64" ]]; then
@@ -1255,6 +1508,7 @@ ensure_intel_apfs_efi_and_bless() {
 
     if [[ "$sys_was_mounted" -eq 0 && -n "$sys_vol" ]]; then
         /usr/sbin/diskutil unmount "/dev/$sys_vol" >/dev/null 2>&1 || true
+        unregister_cleanup_mount "/dev/$sys_vol"
     fi
 
     # Gates 6/7 & 7/7: Unmount synthesized APFS container cleanly, embed official apfs.efi into
@@ -1379,30 +1633,71 @@ detach_existing_dmg_attachments() {
 rename_restored_system_volume() {
     local target_disk="$1"
     local desired_name="${2:-Macintosh HD}"
+    local force_rename="${3:-0}"
     local base_id="${target_disk:t}"
-    [[ "$base_id" =~ ^disk[0-9]+$ ]] || return 0
+    [[ "$base_id" =~ ^disk[0-9]+(s[0-9]+)?$ ]] || return 0
 
-    # Find synthesized APFS containers backed by this physical disk
-    local containers
-    containers="$(/usr/sbin/diskutil list 2>/dev/null | /usr/bin/awk -v base="$base_id" '
-        /^\/dev\/disk[0-9]+ \(synthesized\):/ { cur=$1; sub(/^\/dev\//, "", cur); next }
-        /Physical Store / && cur != "" {
-            if ($0 ~ ("Physical Store[[:space:]]+" base "(s[0-9]+)?([[:space:]]|$)")) {
-                print cur
-                cur=""
+    # Support physical whole disks (diskN), physical APFS slices (diskNsM), AND synthesized containers (diskN)
+    local containers=""
+    local list_out
+    list_out="$(/usr/sbin/diskutil list "/dev/$base_id" 2>/dev/null || true)"
+    if echo "$list_out" | /usr/bin/grep -qE "^/dev/${base_id} \(synthesized\):"; then
+        containers="$base_id"
+    elif [[ "$base_id" =~ ^disk[0-9]+s[0-9]+$ ]]; then
+        containers="$(/usr/sbin/diskutil info "/dev/$base_id" 2>/dev/null | /usr/bin/awk -F': *' '/APFS Container:/{print $2; exit}' || true)"
+        if [[ -z "$containers" ]]; then
+            containers="$(/usr/sbin/diskutil list 2>/dev/null | /usr/bin/awk -v slice="$base_id" '
+                /^\/dev\/disk[0-9]+ \(synthesized\):/ { cur=$1; sub(/^\/dev\//, "", cur); next }
+                /Physical Store / && cur != "" {
+                    if ($0 ~ ("Physical Store[[:space:]]+" slice "([[:space:]]|$)")) {
+                        print cur
+                        cur=""
+                    }
+                }
+            ' || true)"
+        fi
+    else
+        containers="$(/usr/sbin/diskutil list 2>/dev/null | /usr/bin/awk -v base="$base_id" '
+            /^\/dev\/disk[0-9]+ \(synthesized\):/ { cur=$1; sub(/^\/dev\//, "", cur); next }
+            /Physical Store / && cur != "" {
+                if ($0 ~ ("Physical Store[[:space:]]+" base "(s[0-9]+)?([[:space:]]|$)")) {
+                    print cur
+                    cur=""
+                }
             }
-        }
-    ' || true)"
+        ' || true)"
+    fi
 
     [[ -z "$containers" ]] && return 0
 
-    local c vol_line vol_id vol_name
+    local c sys_vol vol_line vol_id vol_name renamed_any
     while IFS= read -r c; do
         [[ -z "$c" ]] && continue
+        renamed_any=0
+        if [[ "$force_rename" -eq 1 ]]; then
+            sys_vol="$(find_apfs_system_volume_in_container "$c" || true)"
+            if [[ -n "$sys_vol" ]]; then
+                vol_name="$(/usr/sbin/diskutil info "/dev/$sys_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Volume Name:/{print $2; f=1}' || true)"
+                if [[ "$vol_name" != "$desired_name" ]]; then
+                    emit_info "Renaming restored volume '${vol_name:-$sys_vol}' (/dev/$sys_vol) -> '$desired_name'..."
+                    /usr/sbin/diskutil rename "/dev/$sys_vol" "$desired_name" >/dev/null 2>&1 || true
+                fi
+                renamed_any=1
+            fi
+        fi
+        [[ "$renamed_any" -eq 1 ]] && continue
+
         while IFS= read -r vol_line; do
             vol_id="$(echo "$vol_line" | /usr/bin/awk '{print $NF}')"
             [[ -z "$vol_id" ]] && continue
             vol_name="$(/usr/sbin/diskutil info "/dev/$vol_id" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Volume Name:/{print $2; f=1}' || true)"
+            if [[ "$force_rename" -eq 1 ]]; then
+                if [[ "$vol_name" != "$desired_name" ]]; then
+                    emit_info "Renaming restored volume '${vol_name:-$vol_id}' (/dev/$vol_id) -> '$desired_name'..."
+                    /usr/sbin/diskutil rename "/dev/$vol_id" "$desired_name" >/dev/null 2>&1 || true
+                fi
+                break
+            fi
             case "$vol_name" in
                 YesRestore_*|YesStaging*|Restore|Untitled)
                     emit_info "Renaming restored volume '$vol_name' (/dev/$vol_id) -> '$desired_name'..."
@@ -2311,6 +2606,18 @@ cmd_restore() {
     fi
     target_disk="$(whole_disk_node "$target_disk")"
 
+    # Safety lock: never wipe any Host Mac boot disk (synthesized container OR physical backing store)
+    local boot_disks
+    boot_disks="$(get_root_boot_disks || true)"
+    if [[ -z "$boot_disks" ]]; then
+        emit_error "SAFETY BLOCK: Unable to determine Host Mac boot disk(s). Refusing to erase $target_disk."
+        exit 1
+    fi
+    if disk_matches_any "$target_disk" "$boot_disks"; then
+        emit_error "SAFETY BLOCK: Target disk $target_disk is the active Host Mac boot disk (/)!"
+        exit 1
+    fi
+
     # Safety lock: never wipe the disk (synthesized or physical backing store) hosting the imaging drive
     local drive_disks
     drive_disks="$(get_drive_backing_disks "$drive" || true)"
@@ -2426,25 +2733,10 @@ cmd_tdm() {
     fi
 
     # Normalize disk identifier to whole-disk node
-    target_disk="$(whole_disk_node "$target_disk")"
+    target_disk="$(normalize_whole_disk "$target_disk")"
 
     # HARD SAFETY LOCKS: never allow wiping host boot disk, host internal disks, or imaging drive (synthesized OR physical)
-    local boot_disks drive_disks
-    boot_disks="$(get_root_boot_disks || true)"
-    drive_disks="$(get_drive_backing_disks "$drive" || true)"
-
-    if disk_matches_any "$target_disk" "$boot_disks"; then
-        emit_error "SAFETY BLOCK: $target_disk is the Host Mac's boot disk!"
-        exit 1
-    fi
-    if disk_is_internal_anywhere "$target_disk"; then
-        emit_error "SAFETY BLOCK: $target_disk is an INTERNAL disk of this Host Mac! TDM targets must be external."
-        exit 1
-    fi
-    if disk_matches_any "$target_disk" "$drive_disks"; then
-        emit_error "SAFETY BLOCK: $target_disk is the imaging drive ($drive)!"
-        exit 1
-    fi
+    validate_safe_external_disk "$target_disk" "$drive"
 
     local has_t2="0" marketing="Intel Mac (TDM)" latest_os="Custom" latest_major="0"
     if [[ -n "$model_id" ]]; then
@@ -3381,6 +3673,7 @@ cmd_fetch_master() {
     local url=""
     local drive="$DRIVE_ROOT"
     local out_name=""
+    local out_name_specified=0
     local expected_sha=""
     local os_name=""
     local os_version=""
@@ -3391,7 +3684,7 @@ cmd_fetch_master() {
         case "$1" in
             --url) require_opt_arg "$1" "$#"; url="$2"; shift 2 ;;
             --drive) require_opt_arg "$1" "$#"; drive="$2"; shift 2 ;;
-            --out-name) require_opt_arg "$1" "$#"; out_name="$2"; shift 2 ;;
+            --out-name) require_opt_arg "$1" "$#"; out_name="$2"; out_name_specified=1; shift 2 ;;
             --sha256) require_opt_arg "$1" "$#"; expected_sha="$2"; shift 2 ;;
             --os-name) require_opt_arg "$1" "$#"; os_name="$2"; shift 2 ;;
             --os-version) require_opt_arg "$1" "$#"; os_version="$2"; shift 2 ;;
@@ -3413,12 +3706,21 @@ cmd_fetch_master() {
         url="file://$url"
     fi
 
-    if [[ -z "$out_name" ]]; then
+    if [[ "$out_name_specified" -eq 1 ]]; then
+        if [[ -z "${out_name// /}" || "$out_name" == */* || "$out_name" == *".."* || "$out_name" == .* ]]; then
+            emit_error "SAFETY BLOCK: Invalid --out-name '$out_name' (must be a non-empty filename without '/', '..', or leading '.')."
+            exit 1
+        fi
+    else
         local url_no_query="${url%%\?*}"
         out_name="${url_no_query##*/}"
         out_name="${out_name//%20/_}"
     fi
     [[ -z "$out_name" ]] && out_name="Master_Restore.dmg"
+    if [[ "$out_name" == */* || "$out_name" == *".."* || "$out_name" == .* ]]; then
+        emit_error "SAFETY BLOCK: Unsafe output filename '$out_name' (must not contain '/', '..', or leading '.')."
+        exit 1
+    fi
     [[ "${out_name:l}" != *.dmg ]] && out_name="${out_name}.dmg"
 
     local imgs_dir="$drive/imgs"
@@ -3797,10 +4099,14 @@ cmd_install_os() {
     run_cmd /usr/sbin/diskutil eraseDisk APFS "$volume_name" GPT "$target_disk"
 
     local target_vol="/Volumes/$volume_name"
-    if [[ "$DRY_RUN" -eq 0 && ! -d "$target_vol" ]]; then
-        local resolved_mnt
-        resolved_mnt="$(/usr/sbin/diskutil info "$volume_name" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
-        [[ -n "$resolved_mnt" ]] && target_vol="$resolved_mnt"
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        local resolved_mnt=""
+        resolved_mnt="$(resolve_target_disk_mount_point "$target_disk" "$volume_name" || true)"
+        if [[ -z "$resolved_mnt" || ! -d "$resolved_mnt" ]]; then
+            emit_error "Could not resolve mounted target volume on $target_disk after formatting ('$volume_name')."
+            exit 1
+        fi
+        target_vol="$resolved_mnt"
     fi
 
     emit_step "3/3" "Installing clean macOS onto external drive via startosinstall..."
@@ -3959,10 +4265,14 @@ cmd_create_usb() {
     run_cmd /usr/sbin/diskutil eraseDisk JHFS+ "$volume_name" GPT "$target_disk"
 
     local mount_path="/Volumes/$volume_name"
-    if [[ "$DRY_RUN" -eq 0 && ! -d "$mount_path" ]]; then
-        local resolved_mnt
-        resolved_mnt="$(/usr/sbin/diskutil info "$volume_name" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
-        [[ -n "$resolved_mnt" ]] && mount_path="$resolved_mnt"
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        local resolved_mnt=""
+        resolved_mnt="$(resolve_target_disk_mount_point "$target_disk" "$volume_name" || true)"
+        if [[ -z "$resolved_mnt" || ! -d "$resolved_mnt" ]]; then
+            emit_error "Could not resolve mounted target volume on $target_disk after formatting ('$volume_name')."
+            exit 1
+        fi
+        mount_path="$resolved_mnt"
     fi
 
     emit_step "3/3" "Writing bootable installer via createinstallmedia..."
@@ -4025,11 +4335,8 @@ cmd_recompress() {
     emit_step "3/3" "Finalizing image and updating sidecar manifest..."
     emit_progress "92" "Updating SHA-256 manifest..."
     if [[ "$DRY_RUN" -eq 0 ]]; then
-        if [[ "$replace_orig" -eq 1 ]]; then
-            /bin/mv -f "$tmp_dmg" "$final_dmg"
-        else
-            /bin/mv -f "$tmp_dmg" "$final_dmg"
-        fi
+        /bin/mv -f "$tmp_dmg" "$final_dmg"
+        unregister_cleanup_path "$tmp_dmg"
         local new_size sha manifest os_n os_v os_m os_b snap
         new_size="$(/usr/bin/stat -f%z "$final_dmg" 2>/dev/null || echo 0)"
         sha="$(compute_sha256 "$final_dmg")"
@@ -4056,10 +4363,12 @@ cmd_recompress() {
 
 cmd_reset_oobe() {
     local vol_path=""
+    local drive="$DRIVE_ROOT"
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --volume) require_opt_arg "$1" "$#"; vol_path="$2"; shift 2 ;;
+            --drive) require_opt_arg "$1" "$#"; drive="$2"; shift 2 ;;
             --yes|-y) AUTO_YES=1; shift ;;
             --dry-run) DRY_RUN=1; shift ;;
             *) emit_error "Unknown reset-oobe option: $1"; exit 1 ;;
@@ -4072,19 +4381,34 @@ cmd_reset_oobe() {
         exit 1
     fi
     local canon_vol="${vol_path:A}"
+    local canon_drive=""
+    [[ -n "$drive" && -e "$drive" ]] && canon_drive="${drive:A}"
     vol_path="${vol_path%/}"
     [[ -z "$vol_path" ]] && vol_path="/"
     if [[ "$vol_path" == "/" || "$canon_vol" == "/" || "$canon_vol" == "/System/Volumes/Data" ]]; then
         emit_error "HOST PROTECTION BLOCK: Refusing to reset OOBE on the live Host MacBook volume ($canon_vol)."
         exit 1
     fi
-    local oobe_host_disks oobe_backing_disks obd
+    if [[ -n "$canon_drive" && ( "$canon_vol" == "$canon_drive" || "$canon_vol" == "$canon_drive"/* || "$canon_drive" == "$canon_vol"/* ) ]]; then
+        emit_error "SAFETY BLOCK: Refusing to reset OOBE on the active imaging drive ($drive)."
+        exit 1
+    fi
+    local oobe_host_disks oobe_drive_disks oobe_backing_disks obd
     oobe_host_disks="$(get_root_boot_disks || true)"
+    oobe_drive_disks="$(get_drive_backing_disks "$drive" || true)"
     oobe_backing_disks="$(get_backing_whole_disks "$vol_path" || true)"
+    if [[ -z "$oobe_backing_disks" ]]; then
+        emit_error "SAFETY BLOCK: Could not resolve backing disk(s) for volume '$vol_path'. Refusing OOBE reset."
+        exit 1
+    fi
     while IFS= read -r obd; do
         [[ -z "$obd" ]] && continue
         if disk_matches_any "$obd" "$oobe_host_disks" || disk_is_internal_anywhere "$obd"; then
             emit_error "HOST PROTECTION BLOCK: Volume '$vol_path' resides on the Host MacBook internal/boot disk ($obd). Refusing to modify Host MacBook."
+            exit 1
+        fi
+        if [[ -n "$oobe_drive_disks" ]] && disk_matches_any "$obd" "$oobe_drive_disks"; then
+            emit_error "SAFETY BLOCK: Volume '$vol_path' resides on the active imaging drive ($obd -> $drive). Refusing OOBE reset."
             exit 1
         fi
     done <<< "$oobe_backing_disks"
@@ -4193,7 +4517,7 @@ scrub_panic_logs_on_volume() {
     while IFS= read -r f; do
         [[ -z "$f" ]] && continue
         if [[ "$DRY_RUN" -eq 1 ]]; then
-            emit_info "[DRY-RUN] Would delete panic artifact: ${f#$vol/}"
+            emit_info "[DRY-RUN] Would delete panic artifact: ${f#$vol/}" >&2
             deleted=$(( deleted + 1 ))
         else
             if /bin/rm -f -- "$f" 2>/dev/null; then
@@ -4210,7 +4534,7 @@ scrub_panic_logs_on_volume() {
             "$vol/private/var/db/diagnostics/Signpost"; do
             if [[ -d "$udir" && ! -L "$udir" ]]; then
                 if [[ "$DRY_RUN" -eq 1 ]]; then
-                    emit_info "[DRY-RUN] Would clear unified logs in ${udir#$vol/}"
+                    emit_info "[DRY-RUN] Would clear unified logs in ${udir#$vol/}" >&2
                 else
                     /usr/bin/find -P "$udir" -mindepth 1 -type f -delete 2>/dev/null || true
                 fi
@@ -4228,9 +4552,9 @@ resolve_tdm_data_volume_for_panics() {
 
     synth_dev="$(resolve_synthesized_apfs_container "$target_disk" || true)"
     if [[ -n "$synth_dev" ]]; then
-        data_vol="$(resolve_apfs_data_volume_in_container "$synth_dev" || true)"
+        data_vol="$(find_apfs_data_volume_in_container "$synth_dev" || true)"
         if [[ -z "$data_vol" ]]; then
-            data_vol="$(resolve_apfs_system_volume_in_container "$synth_dev" || true)"
+            data_vol="$(find_apfs_system_volume_in_container "$synth_dev" || true)"
         fi
     else
         data_vol="$(/usr/sbin/diskutil list "$target_disk" 2>/dev/null | /usr/bin/awk '/Apple_HFS|Apple_CoreStorage/{print $NF; exit}' || true)"
@@ -4286,11 +4610,12 @@ resolve_tdm_data_volume_for_panics() {
 cmd_scan_panics() {
     local target_disk=""
     local target_volume=""
+    local drive="$DRIVE_ROOT"
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --disk) require_opt_arg "$1" "$#"; target_disk="$2"; shift 2 ;;
             --volume) require_opt_arg "$1" "$#"; target_volume="$2"; shift 2 ;;
-            --drive) require_opt_arg "$1" "$#"; shift 2 ;;
+            --drive) require_opt_arg "$1" "$#"; drive="$2"; shift 2 ;;
             *) emit_error "Unknown option for scan-panics: $1"; exit 1 ;;
         esac
     done
@@ -4303,7 +4628,7 @@ cmd_scan_panics() {
     local data_vol="" data_mnt="" mounted_here=0
     if [[ -n "$target_disk" ]]; then
         [[ "$target_disk" != /dev/* ]] && target_disk="/dev/$target_disk"
-        validate_safe_external_disk "$target_disk"
+        validate_safe_external_disk "$target_disk" "$drive"
         local resolved
         resolved="$(resolve_tdm_data_volume_for_panics "$target_disk" "ro" || true)"
         local status_tag="${resolved%%|*}"
@@ -4312,6 +4637,9 @@ cmd_scan_panics() {
         rest="${rest#*|}"
         data_mnt="${rest%%|*}"
         mounted_here="${rest#*|}"
+        if [[ "$mounted_here" -eq 1 && -n "$data_vol" ]]; then
+            register_cleanup_mount "/dev/$data_vol"
+        fi
         if [[ "$status_tag" == "LOCKED" ]]; then
             print -r -- "PANIC_SCAN_VOLUME=${data_vol:-Locked}"
             print -r -- "PANIC_SCAN_LOCKED=1"
@@ -4325,6 +4653,7 @@ cmd_scan_panics() {
         fi
     else
         data_mnt="${target_volume%/}"
+        validate_safe_external_volume "$data_mnt" "$drive"
     fi
 
     if ! is_safe_panic_target_volume "$data_mnt"; then
@@ -4358,6 +4687,7 @@ cmd_scan_panics() {
 
     if [[ "$mounted_here" -eq 1 && -n "$data_vol" ]]; then
         /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+        unregister_cleanup_mount "/dev/$data_vol"
     fi
 }
 
@@ -4398,7 +4728,7 @@ cmd_erase_panics() {
     local data_vol="" data_mnt="" mounted_here=0
     if [[ -n "$target_disk" ]]; then
         [[ "$target_disk" != /dev/* ]] && target_disk="/dev/$target_disk"
-        validate_safe_external_disk "$target_disk"
+        validate_safe_external_disk "$target_disk" "$drive"
         local resolved
         resolved="$(resolve_tdm_data_volume_for_panics "$target_disk" "rw" || true)"
         local status_tag="${resolved%%|*}"
@@ -4407,6 +4737,9 @@ cmd_erase_panics() {
         rest="${rest#*|}"
         data_mnt="${rest%%|*}"
         mounted_here="${rest#*|}"
+        if [[ "$mounted_here" -eq 1 && -n "$data_vol" ]]; then
+            register_cleanup_mount "/dev/$data_vol"
+        fi
         if [[ "$status_tag" == "LOCKED" ]]; then
             emit_error "Target volume /dev/$data_vol is FileVault-locked. Unlock it in Disk Utility or run Erase & Restore."
             exit 1
@@ -4416,6 +4749,7 @@ cmd_erase_panics() {
         fi
     else
         data_mnt="${target_volume%/}"
+        validate_safe_external_volume "$data_mnt" "$drive"
     fi
 
     if ! is_safe_panic_target_volume "$data_mnt"; then
@@ -4448,8 +4782,10 @@ cmd_erase_panics() {
     if [[ -n "$target_disk" && "$DRY_RUN" -eq 0 ]]; then
         if [[ "$auto_eject" -eq 1 ]]; then
             /usr/sbin/diskutil eject "$target_disk" >/dev/null 2>&1 || true
+            [[ -n "$data_vol" ]] && unregister_cleanup_mount "/dev/$data_vol"
         elif [[ "$mounted_here" -eq 1 && -n "$data_vol" ]]; then
             /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+            unregister_cleanup_mount "/dev/$data_vol"
         fi
     fi
 
@@ -4560,6 +4896,7 @@ cmd_sysprep_target() {
                 exit 1
             fi
             mounted_data_here=1
+            register_cleanup_mount "/dev/$data_vol"
             /bin/sleep 1
             data_mnt="$(/usr/sbin/diskutil info "/dev/$data_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
         else
@@ -4571,19 +4908,29 @@ cmd_sysprep_target() {
                 /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
                 /usr/sbin/diskutil mount "/dev/$data_vol" >/dev/null 2>&1 || true
                 mounted_data_here=1
+                register_cleanup_mount "/dev/$data_vol"
                 /bin/sleep 1
                 data_mnt="$(/usr/sbin/diskutil info "/dev/$data_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
             fi
         fi
     else
         data_mnt="$target_volume"
-        local sp_host_disks sp_vol_disks svd
+        local sp_host_disks sp_drive_disks sp_vol_disks svd
         sp_host_disks="$(get_root_boot_disks || true)"
+        sp_drive_disks="$(get_backing_whole_disks "$drive" || true)"
         sp_vol_disks="$(get_backing_whole_disks "$data_mnt" || true)"
+        if [[ -z "$sp_host_disks" || -z "$sp_vol_disks" ]]; then
+            emit_error "HOST PROTECTION BLOCK: Unable to resolve backing disk(s) for '$data_mnt'. Refusing to modify target."
+            exit 1
+        fi
         while IFS= read -r svd; do
             [[ -z "$svd" ]] && continue
             if disk_matches_any "$svd" "$sp_host_disks" || disk_is_internal_anywhere "$svd"; then
                 emit_error "HOST PROTECTION BLOCK: Target volume '$data_mnt' resides on the Host MacBook internal/boot disk ($svd). Refusing to modify Host MacBook."
+                exit 1
+            fi
+            if [[ -n "$sp_drive_disks" ]] && disk_matches_any "$svd" "$sp_drive_disks"; then
+                emit_error "SAFETY BLOCK: Target volume '$data_mnt' resides on the active imaging drive ($svd -> $drive). Refusing to sysprep imaging drive."
                 exit 1
             fi
         done <<< "$sp_vol_disks"
@@ -4604,7 +4951,10 @@ cmd_sysprep_target() {
     fi
     if [[ ! -d "$data_mnt/private/var/db" && ! -d "$data_mnt/Users" ]]; then
         emit_error "Target volume '$data_mnt' does not contain a macOS Data layout (missing /private/var/db and /Users)."
-        [[ "$mounted_data_here" -eq 1 && -n "$data_vol" ]] && /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+        if [[ "$mounted_data_here" -eq 1 && -n "$data_vol" ]]; then
+            /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+            unregister_cleanup_mount "/dev/$data_vol"
+        fi
         exit 1
     fi
 
@@ -4752,6 +5102,7 @@ cmd_sysprep_target() {
         if [[ -z "$preboot_mnt" ]]; then
             if /usr/sbin/diskutil mount "/dev/$preboot_vol" >/dev/null 2>&1; then
                 mounted_preboot_here=1
+                register_cleanup_mount "/dev/$preboot_vol"
                 /bin/sleep 1
                 preboot_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
             fi
@@ -4788,6 +5139,7 @@ cmd_sysprep_target() {
         done
         if [[ "$mounted_preboot_here" -eq 1 ]]; then
             /usr/sbin/diskutil unmount "/dev/$preboot_vol" >/dev/null 2>&1 || true
+            unregister_cleanup_mount "/dev/$preboot_vol"
         fi
     else
         emit_info "No separate APFS Preboot volume to update (or dry-run mode)."
@@ -4802,8 +5154,10 @@ cmd_sysprep_target() {
         if [[ "$auto_eject" -eq 1 ]]; then
             emit_info "Ejecting $target_disk cleanly..."
             /usr/sbin/diskutil eject "$target_disk" >/dev/null 2>&1 || /usr/sbin/diskutil unmountDisk "$target_disk" >/dev/null 2>&1 || true
+            [[ -n "$data_vol" ]] && unregister_cleanup_mount "/dev/$data_vol"
         elif [[ "$mounted_data_here" -eq 1 && -n "$data_vol" ]]; then
             /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+            unregister_cleanup_mount "/dev/$data_vol"
         fi
     fi
 
@@ -5072,17 +5426,18 @@ cmd_add_user() {
                 exit 1
             fi
             mounted_data_here=1
+            register_cleanup_mount "/dev/$data_vol"
             /bin/sleep 1
             data_mnt="$(/usr/sbin/diskutil info "/dev/$data_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
         else
             local is_ro
-            is_ro="$(printf '%s
-' "$vol_info_text" | /usr/bin/awk -F': *' '!f && /Volume Read-Only:/{print $2; f=1}' || true)"
+            is_ro="$(printf '%s\n' "$vol_info_text" | /usr/bin/awk -F': *' '!f && /Volume Read-Only:/{print $2; f=1}' || true)"
             if [[ "${is_ro:l}" == yes* && "$DRY_RUN" -eq 0 ]]; then
                 emit_info "Remounting /dev/$data_vol read-write for non-destructive user provisioning..."
                 /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
                 /usr/sbin/diskutil mount "/dev/$data_vol" >/dev/null 2>&1 || true
                 mounted_data_here=1
+                register_cleanup_mount "/dev/$data_vol"
                 /bin/sleep 1
                 data_mnt="$(/usr/sbin/diskutil info "/dev/$data_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
             fi
@@ -5101,12 +5456,17 @@ cmd_add_user() {
         fi
     else
         data_mnt="$target_volume"
-        local au_host_disks au_vol_disks au_df_dev avd
+        local au_host_disks au_drive_disks au_vol_disks au_df_dev avd
         au_host_disks="$(get_root_boot_disks || true)"
+        au_drive_disks="$(get_backing_whole_disks "$drive" || true)"
         au_vol_disks="$(get_backing_whole_disks "$data_mnt" || true)"
         if [[ -z "$au_vol_disks" && -e "$data_mnt" ]]; then
             au_df_dev="$(/bin/df -P "$data_mnt" 2>/dev/null | /usr/bin/awk 'NR==2 {print $1}' || true)"
             [[ -n "$au_df_dev" ]] && au_vol_disks="$(get_backing_whole_disks "$au_df_dev" || true)"
+        fi
+        if [[ -z "$au_host_disks" || -z "$au_vol_disks" ]]; then
+            emit_error "HOST PROTECTION BLOCK: Unable to resolve backing disk(s) for target volume '$data_mnt'. Refusing to modify target."
+            exit 1
         fi
         while IFS= read -r avd; do
             [[ -z "$avd" ]] && continue
@@ -5114,7 +5474,43 @@ cmd_add_user() {
                 emit_error "HOST PROTECTION BLOCK: Target volume '$data_mnt' resides on the Host MacBook internal/boot disk ($avd). Refusing to modify Host MacBook."
                 exit 1
             fi
+            if [[ -n "$au_drive_disks" ]] && disk_matches_any "$avd" "$au_drive_disks"; then
+                emit_error "SAFETY BLOCK: Target volume '$data_mnt' resides on the active imaging drive ($avd -> $drive). Refusing to modify imaging drive."
+                exit 1
+            fi
         done <<< "$au_vol_disks"
+
+        # Resolve volume device, UUID, synthesized APFS container & Preboot volume in --volume mode
+        local au_vol_info au_part_whole
+        au_vol_info="$(/usr/sbin/diskutil info "$data_mnt" 2>/dev/null || true)"
+        if [[ -z "$au_vol_info" ]]; then
+            au_df_dev="${au_df_dev:-$(/bin/df -P "$data_mnt" 2>/dev/null | /usr/bin/awk 'NR==2 {print $1}' || true)}"
+            [[ -n "$au_df_dev" ]] && au_vol_info="$(/usr/sbin/diskutil info "$au_df_dev" 2>/dev/null || true)"
+        fi
+        data_vol="$(printf '%s\n' "$au_vol_info" | /usr/bin/awk -F': *' '!f && /Device Identifier:/{print $2; f=1}' || true)"
+        data_uuid="$(printf '%s\n' "$au_vol_info" | /usr/bin/awk -F': *' '!f && /Volume UUID:/{print $2; f=1}' || true)"
+        au_part_whole="$(printf '%s\n' "$au_vol_info" | /usr/bin/awk -F': *' '!f && /Part of Whole:/{print $2; f=1}' || true)"
+        if [[ -n "$au_part_whole" ]] && /usr/sbin/diskutil apfs list "/dev/$au_part_whole" >/dev/null 2>&1; then
+            synth_dev="$au_part_whole"
+            system_vol="$(find_apfs_system_volume_in_container "$synth_dev" || true)"
+            preboot_vol="$(/usr/sbin/diskutil apfs list "$synth_dev" 2>/dev/null \
+                | /usr/bin/awk '/APFS Volume Disk \(Role\):/ && /\(Preboot\)/ {
+                    for (i=1; i<=NF; i++) { if ($i ~ /^disk[0-9]+s[0-9]+$/) { print $i; exit } }
+                }' || true)"
+        fi
+
+        # Enable Unix ownership in --volume mode too so UID:GID persists on external volumes
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+            local vol_owners_state vol_owners_target
+            vol_owners_target="${data_vol:+/dev/$data_vol}"
+            [[ -z "$vol_owners_target" ]] && vol_owners_target="$data_mnt"
+            vol_owners_state="$(printf '%s\n' "$au_vol_info" | /usr/bin/awk -F': *' '!f && /Owners:/{print $2; f=1}' || true)"
+            if [[ "${vol_owners_state:l}" != "enabled" ]]; then
+                emit_info "Enabling Unix ownership on $vol_owners_target (required so /Users/$username UID:GID persists on external volumes)..."
+                /usr/sbin/diskutil enableOwnership "$vol_owners_target" >/dev/null 2>&1 || emit_warn "Could not enable ownership on $vol_owners_target — verifying ownership after creation."
+                /bin/sleep 1
+            fi
+        fi
     fi
 
     data_mnt="${data_mnt%/}"
@@ -5139,7 +5535,10 @@ cmd_add_user() {
 
     if [[ ! -d "$users_db" || ! -d "$data_mnt/Users" ]]; then
         emit_error "Target volume '$data_mnt' does not contain a valid macOS installation (missing DSLocal users database or /Users)."
-        [[ "$mounted_data_here" -eq 1 && -n "$data_vol" ]] && /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+        if [[ "$mounted_data_here" -eq 1 && -n "$data_vol" ]]; then
+            /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+            unregister_cleanup_mount "/dev/$data_vol"
+        fi
         exit 1
     fi
 
@@ -5200,7 +5599,10 @@ cmd_add_user() {
 
         if [[ "$on_exists" == "skip" ]]; then
             emit_error "ACCOUNT ALREADY EXISTS: User '$username' (UID=${cur_uid:-unknown}) already exists on $target_label. No password or files were changed because 'Skip Safely' is selected. Switch 'If User Already Exists' to 'Reset Password & Make Admin' to update its password without deleting any files."
-            [[ "$mounted_data_here" -eq 1 && -n "$data_vol" ]] && /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+            if [[ "$mounted_data_here" -eq 1 && -n "$data_vol" ]]; then
+                /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+                unregister_cleanup_mount "/dev/$data_vol"
+            fi
             exit 2
         fi
 
@@ -5350,6 +5752,7 @@ cmd_add_user() {
             if [[ -z "$preboot_mnt" ]]; then
                 if /usr/sbin/diskutil mount "/dev/$preboot_vol" >/dev/null 2>&1; then
                     mounted_preboot_here=1
+                    register_cleanup_mount "/dev/$preboot_vol"
                     /bin/sleep 1
                     preboot_mnt="$(/usr/sbin/diskutil info "/dev/$preboot_vol" 2>/dev/null | /usr/bin/awk -F': *' '!f && /Mount Point:/{print $2; f=1}' || true)"
                 fi
@@ -5364,6 +5767,7 @@ cmd_add_user() {
             done
             if [[ "$mounted_preboot_here" -eq 1 ]]; then
                 /usr/sbin/diskutil unmount "/dev/$preboot_vol" >/dev/null 2>&1 || true
+                unregister_cleanup_mount "/dev/$preboot_vol"
             fi
         fi
     fi
@@ -5405,8 +5809,10 @@ cmd_add_user() {
         if [[ "$auto_eject" -eq 1 ]]; then
             emit_info "Ejecting $target_disk cleanly..."
             /usr/sbin/diskutil eject "$target_disk" >/dev/null 2>&1 || /usr/sbin/diskutil unmountDisk "$target_disk" >/dev/null 2>&1 || true
+            [[ -n "$data_vol" ]] && unregister_cleanup_mount "/dev/$data_vol"
         elif [[ "$mounted_data_here" -eq 1 && -n "$data_vol" ]]; then
             /usr/sbin/diskutil unmount "/dev/$data_vol" >/dev/null 2>&1 || true
+            unregister_cleanup_mount "/dev/$data_vol"
         fi
     fi
 
@@ -5425,12 +5831,14 @@ cmd_add_user() {
 cmd_repair_intel_boot() {
     local target_disk=""
     local boot_label=""
+    local drive="$DRIVE_ROOT"
     local auto_eject=1
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --disk|--target) require_opt_arg "$1" "$#"; target_disk="$2"; shift 2 ;;
             --label) require_opt_arg "$1" "$#"; boot_label="$2"; shift 2 ;;
+            --drive) require_opt_arg "$1" "$#"; drive="$2"; shift 2 ;;
             --no-eject) auto_eject=0; shift ;;
             --yes|-y) AUTO_YES=1; shift ;;
             --dry-run) DRY_RUN=1; shift ;;
@@ -5445,16 +5853,7 @@ cmd_repair_intel_boot() {
     fi
     target_disk="$(whole_disk_node "$target_disk")"
 
-    local boot_disks
-    boot_disks="$(get_root_boot_disks || true)"
-    if disk_matches_any "$target_disk" "$boot_disks"; then
-        emit_error "SAFETY BLOCK: Refusing to modify Host Mac boot disk ($target_disk)."
-        exit 1
-    fi
-    if disk_is_internal_anywhere "$target_disk"; then
-        emit_error "SAFETY BLOCK: $target_disk is an INTERNAL Host disk. Select a Target Disk Mode / external Intel disk."
-        exit 1
-    fi
+    validate_safe_external_disk "$target_disk" "$drive"
 
     if [[ "$DRY_RUN" -eq 0 && "$(id -u)" -ne 0 ]]; then
         emit_error "Repairing Intel APFS EFI boot requires root privileges."
@@ -5589,7 +5988,7 @@ restore_live_os_partition() {
     fi
 
     # Rename restored System/Data volumes cleanly for Startup Manager (Option)
-    rename_restored_system_volume "/dev/$live_synth" "$live_label"
+    rename_restored_system_volume "/dev/$live_synth" "$live_label" 1
     # Embed Intel apfs.efi Jumpstart + bless Preboot with custom label so 2013-2020 Intel Macs see it in Option boot menu
     if ! ensure_intel_apfs_efi_and_bless "/dev/$live_synth" "$live_label"; then
         emit_error "7-Point Intel Bootability Gate failed for Live OS '$live_label' on /dev/$live_synth."
@@ -5968,6 +6367,7 @@ interactive_menu() {
 }
 
 cmd_m_oobe() {
+    export PATH="/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
     local preflight_only=0
     local dry_run=0
     while [[ $# -gt 0 ]]; do

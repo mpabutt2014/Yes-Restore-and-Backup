@@ -11,32 +11,99 @@
 import SwiftUI
 
 struct AddTargetUserSheet: View {
+    @Bindable var controller: AppController
     let targetDisks: [ConnectedDiskInfo]
     let isDryRun: Bool
     let defaultAutoEject: Bool
-    let onConfirm: (TargetUserProvisioningConfig) -> Void
+    let onConfirm: (TargetUserProvisioningConfig, [ConnectedDiskInfo]) -> Void
 
     @Environment(\.dismiss) private var dismiss
 
+    @State private var snapshotDisks: [ConnectedDiskInfo]
     @State private var config: TargetUserProvisioningConfig
     @State private var showPassword: Bool = false
     @State private var fullNameManuallyEdited: Bool = false
     @State private var showMoreOptions: Bool = false
 
+    private struct LiveDiskStatus: Identifiable {
+        let disk: ConnectedDiskInfo
+        let isBusy: Bool
+        let isDisconnected: Bool
+        let isLocked: Bool
+
+        var id: String { disk.id }
+        var isEligible: Bool { !isBusy && !isDisconnected && !isLocked && disk.isTDMTargetAllowed }
+    }
+
     init(
+        controller: AppController,
         targetDisks: [ConnectedDiskInfo],
         isDryRun: Bool,
         defaultAutoEject: Bool,
-        onConfirm: @escaping (TargetUserProvisioningConfig) -> Void
+        onConfirm: @escaping (TargetUserProvisioningConfig, [ConnectedDiskInfo]) -> Void
     ) {
+        self.controller = controller
         self.targetDisks = targetDisks
         self.isDryRun = isDryRun
         self.defaultAutoEject = defaultAutoEject
         self.onConfirm = onConfirm
 
+        _snapshotDisks = State(initialValue: targetDisks)
         var initial = TargetUserProvisioningConfig.defaultPreset
         initial.autoEject = defaultAutoEject
         _config = State(initialValue: initial)
+    }
+
+    private static func derivedFullName(forUsername username: String) -> String {
+        let cleaned = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "Admin" }
+        return cleaned.prefix(1).uppercased() + cleaned.dropFirst()
+    }
+
+    /// Custom binding for Full Name that tracks manual edits ONLY on direct user input
+    /// in this TextField, preventing programmatic username->fullName syncs from locking
+    /// the field after a single character when "More Options" is expanded (H-34).
+    private var fullNameBinding: Binding<String> {
+        Binding(
+            get: { config.fullName },
+            set: { newValue in
+                config.fullName = newValue
+                let derived = Self.derivedFullName(forUsername: config.username)
+                fullNameManuallyEdited = !newValue.isEmpty && newValue != derived
+            }
+        )
+    }
+
+    private var liveDiskStatuses: [LiveDiskStatus] {
+        snapshotDisks.map { snapshot in
+            if let live = controller.connectedDisks.first(where: { $0.id == snapshot.id }) {
+                return LiveDiskStatus(
+                    disk: live,
+                    isBusy: controller.runningTargetDiskIDs.contains(live.id),
+                    isDisconnected: false,
+                    isLocked: live.isFileVaultLocked
+                )
+            }
+            return LiveDiskStatus(
+                disk: snapshot,
+                isBusy: controller.runningTargetDiskIDs.contains(snapshot.id),
+                isDisconnected: true,
+                isLocked: snapshot.isFileVaultLocked
+            )
+        }
+    }
+
+    /// Re-verifies target disks live against `controller.connectedDisks` and `controller.runningTargetDiskIDs` (M-26).
+    private var eligibleLiveDisks: [ConnectedDiskInfo] {
+        liveDiskStatuses.filter(\.isEligible).map(\.disk)
+    }
+
+    private var busyDiskCount: Int {
+        liveDiskStatuses.filter(\.isBusy).count
+    }
+
+    private var unavailableDiskCount: Int {
+        liveDiskStatuses.filter { !$0.isEligible }.count
     }
 
     private var validationError: String? {
@@ -49,15 +116,16 @@ struct AddTargetUserSheet: View {
 
     private var primaryButtonTitle: String {
         let user = config.normalizedUsername.isEmpty ? "admin" : config.normalizedUsername
+        let ready = eligibleLiveDisks
         if isDryRun {
-            return targetDisks.count > 1
-                ? "Simulate Add '\(user)' (\(targetDisks.count) Disks)"
+            return ready.count > 1
+                ? "Simulate Add '\(user)' (\(ready.count) Disks)"
                 : "Simulate Add '\(user)'"
         }
-        if targetDisks.count == 1, let disk = targetDisks.first {
+        if ready.count == 1, let disk = ready.first {
             return "Add '\(user)' to \(disk.deviceIdentifier)"
         }
-        return "Add '\(user)' to \(targetDisks.count) Disks"
+        return "Add '\(user)' to \(ready.count) Disks"
     }
 
     var body: some View {
@@ -125,16 +193,35 @@ struct AddTargetUserSheet: View {
                 tone: .success
             )
 
+            if unavailableDiskCount > 0 {
+                let msg: String = {
+                    if eligibleLiveDisks.isEmpty {
+                        return busyDiskCount > 0
+                            ? "All selected target drives are currently busy with an active operation. Wait for active jobs to finish before adding a user."
+                            : "None of the selected target drives are currently available and unlocked."
+                    }
+                    return "\(unavailableDiskCount) selected drive\(unavailableDiskCount == 1 ? "" : "s") became busy or unavailable and will be skipped (\(eligibleLiveDisks.count) ready)."
+                }()
+                InlineNoticeBar(
+                    icon: "exclamationmark.triangle.fill",
+                    message: msg,
+                    tint: eligibleLiveDisks.isEmpty ? .red : .orange
+                )
+            }
+
             VStack(alignment: .leading, spacing: 4) {
-                Text(targetDisks.count == 1 ? "Selected Target Drive" : "Selected Target Drives (\(targetDisks.count) Parallel)")
+                Text(liveDiskStatuses.count == 1 ? "Selected Target Drive" : "Selected Target Drives (\(eligibleLiveDisks.count)/\(liveDiskStatuses.count) Ready)")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
 
-                ForEach(targetDisks) { disk in
+                ForEach(liveDiskStatuses) { entry in
+                    let disk = entry.disk
                     HStack(spacing: 8) {
-                        Image(systemName: "externaldrive.fill.badge.checkmark")
+                        Image(systemName: entry.isBusy
+                              ? "arrow.triangle.2.circlepath.circle.fill"
+                              : (entry.isEligible ? "externaldrive.fill.badge.checkmark" : "externaldrive.badge.xmark"))
                             .font(.caption)
-                            .foregroundStyle(.indigo)
+                            .foregroundStyle(entry.isBusy ? .orange : (entry.isEligible ? .indigo : .red))
                         Text(disk.deviceNode)
                             .font(.caption.monospaced().weight(.semibold))
                         Text("• \(disk.mediaName) (\(disk.formattedSize))")
@@ -142,12 +229,21 @@ struct AddTargetUserSheet: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer()
+                        if entry.isBusy {
+                            StatusPill(text: "Busy", icon: "arrow.triangle.2.circlepath", tint: .orange)
+                        } else if entry.isDisconnected {
+                            StatusPill(text: "Disconnected", icon: "cable.connector.slash", tint: .red)
+                        } else if entry.isLocked {
+                            StatusPill(text: "FileVault Locked", icon: "lock.fill", tint: .red)
+                        } else if !disk.isTDMTargetAllowed {
+                            StatusPill(text: "Protected", icon: "lock.shield.fill", tint: .orange)
+                        }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(
                         RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
-                            .fill(Color.primary.opacity(0.04))
+                            .fill(entry.isBusy ? Color.orange.opacity(0.08) : Color.primary.opacity(0.04))
                     )
                 }
             }
@@ -188,10 +284,7 @@ struct AddTargetUserSheet: View {
                             .font(.body.monospaced())
                             .onChange(of: config.username) { _, newValue in
                                 if !fullNameManuallyEdited {
-                                    let cleaned = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    config.fullName = cleaned.isEmpty
-                                        ? "Admin"
-                                        : cleaned.prefix(1).uppercased() + cleaned.dropFirst()
+                                    config.fullName = Self.derivedFullName(forUsername: newValue)
                                 }
                             }
                     }
@@ -338,11 +431,8 @@ struct AddTargetUserSheet: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                         .frame(width: 90, alignment: .leading)
-                    TextField("Admin", text: $config.fullName)
+                    TextField("Admin", text: fullNameBinding)
                         .textFieldStyle(.roundedBorder)
-                        .onChange(of: config.fullName) { _, _ in
-                            fullNameManuallyEdited = true
-                        }
                 }
 
                 Toggle(isOn: $config.hideFromLoginWindow) {
@@ -407,15 +497,17 @@ struct AddTargetUserSheet: View {
             Spacer()
 
             Button {
+                let readyDisks = eligibleLiveDisks
+                guard !readyDisks.isEmpty else { return }
                 let finalConfig = config
                 dismiss()
-                onConfirm(finalConfig)
+                onConfirm(finalConfig, readyDisks)
             } label: {
                 Label(primaryButtonTitle, systemImage: "person.badge.plus")
             }
             .buttonStyle(.borderedProminent)
             .tint(isDryRun ? .orange : .indigo)
-            .disabled(validationError != nil || targetDisks.isEmpty)
+            .disabled(validationError != nil || eligibleLiveDisks.isEmpty)
             .keyboardShortcut(.defaultAction)
         }
         .padding(.horizontal, 18)

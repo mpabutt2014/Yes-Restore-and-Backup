@@ -145,6 +145,7 @@ struct SettingsAndCLIView: View {
     @State private var isTestingWebhook: Bool = false
     @State private var availablePrinters: [String] = []
     @State private var showOutboxPreview: Bool = false
+    @State private var showClearOutboxConfirm: Bool = false
 
     // F3 Physical Bench Port Labels state
     @State private var newPortKey: String = ""
@@ -274,6 +275,14 @@ struct SettingsAndCLIView: View {
                 webhookDraft.preferredThermalPrinterName = updated.preferredThermalPrinterName
             }
         }
+        .alert("Clear Offline Webhook Outbox?", isPresented: $showClearOutboxConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Clear \(controller.pendingWebhookOutbox.count) Queued Item(s)", role: .destructive) {
+                controller.clearWebhookOutbox()
+            }
+        } message: {
+            Text("Permanently discard all \(controller.pendingWebhookOutbox.count) pending failed webhook delivery record(s)? Discarded audit events cannot be retried.")
+        }
     }
 
     private var generalConfigCard: some View {
@@ -386,8 +395,10 @@ struct SettingsAndCLIView: View {
                         color: controller.isZeroPromptAccessActive ? .green : .orange
                     )
                     Spacer()
-                    Button(controller.isZeroPromptAccessActive ? "Manage…" : "Enable One-Time…") {
-                        controller.selectedSection = .permissions
+                    if controller.auth.canAccess(.permissions) {
+                        Button(controller.isZeroPromptAccessActive ? "Manage…" : "Enable One-Time…") {
+                            controller.selectedSection = .permissions
+                        }
                     }
                 }
 
@@ -421,7 +432,16 @@ struct SettingsAndCLIView: View {
                 Divider()
 
                 HStack(spacing: 10) {
-                    Toggle("Dry-Run Safe Simulation Mode (simulates destructive commands without altering disks)", isOn: $controller.dryRunMode)
+                    if controller.auth.isAdmin {
+                        Toggle("Dry-Run Safe Simulation Mode (simulates destructive commands without altering disks)", isOn: $controller.dryRunMode)
+                    } else {
+                        Label(
+                            "Dry-Run Safe Simulation Mode (Administrator-only setting)",
+                            systemImage: "lock.shield"
+                        )
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    }
                     Spacer()
                     if controller.dryRunMode {
                         StatusPill(text: "SIMULATION ACTIVE", color: .orange, icon: "shield.checkered")
@@ -612,7 +632,7 @@ struct SettingsAndCLIView: View {
                         .help("Re-send all queued failed webhook deliveries from the offline outbox")
 
                         Button(role: .destructive) {
-                            controller.clearWebhookOutbox()
+                            showClearOutboxConfirm = true
                         } label: {
                             Label("Clear Outbox", systemImage: "trash")
                         }

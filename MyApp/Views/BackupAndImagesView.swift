@@ -31,12 +31,18 @@ private enum BackupAlert: Identifiable {
     case deleteImage(OSImageItem)
     case resetOOBE(MountedVolumeInfo)
     case overwriteBackups(targets: [MountedVolumeInfo], customName: String?, conflicts: [String])
+    case cancelJob(jobID: UUID, title: String)
+    case redownloadMasterImage(MasterImageFeedItem)
+    case redownloadMasterBatch(items: [MasterImageFeedItem], existingNames: [String])
 
     var id: String {
         switch self {
         case .deleteImage(let img): return "delete-\(img.id)"
         case .resetOOBE(let vol): return "oobe-\(vol.id)"
         case .overwriteBackups(_, _, let conflicts): return "overwrite-\(conflicts.joined(separator: ","))"
+        case .cancelJob(let jobID, _): return "cancel-job-\(jobID.uuidString)"
+        case .redownloadMasterImage(let item): return "redownload-\(item.id)"
+        case .redownloadMasterBatch(_, let names): return "redownload-batch-\(names.joined(separator: ","))"
         }
     }
 
@@ -45,6 +51,9 @@ private enum BackupAlert: Identifiable {
         case .deleteImage: return "Delete Disk Image Permanently?"
         case .resetOOBE: return "Reset Volume to Clean 'Hello' Screen (OOBE)?"
         case .overwriteBackups: return "Overwrite Existing Disk Image(s)?"
+        case .cancelJob: return "Cancel Active Operation?"
+        case .redownloadMasterImage: return "Overwrite Existing Disk Image?"
+        case .redownloadMasterBatch: return "Overwrite Existing Disk Image(s)?"
         }
     }
 }
@@ -229,6 +238,18 @@ struct BackupAndImagesView: View {
         }()
         let running = relevant.filter(\.isRunning)
         return running.isEmpty ? Array(relevant.prefix(2)) : running
+    }
+
+    private var activeRunningHeroJobIDs: [UUID] {
+        activeTabDisplayedJobs.filter(\.isRunning).map(\.id)
+    }
+
+    private var canMutateLibrary: Bool {
+        controller.auth.hasPermission(.backupAndImageLibrary)
+    }
+
+    private var isLibrarySyncOrDeployBusy: Bool {
+        controller.isSyncingImages || controller.isDeploying
     }
 
     private var canAutoPopulateBackupFileName: Bool {
@@ -423,6 +444,25 @@ struct BackupAndImagesView: View {
                         )
                     }
                 }
+            case .cancelJob(let jobID, _):
+                Button("Keep Running", role: .cancel) { activeAlert = nil }
+                Button("Cancel Operation", role: .destructive) {
+                    activeAlert = nil
+                    Task { await controller.cancelJob(id: jobID) }
+                }
+            case .redownloadMasterImage(let item):
+                Button("Cancel", role: .cancel) { activeAlert = nil }
+                Button("Re-Download & Overwrite", role: .destructive) {
+                    activeAlert = nil
+                    Task { await controller.downloadMasterImages([item]) }
+                }
+            case .redownloadMasterBatch(let items, _):
+                Button("Cancel", role: .cancel) { activeAlert = nil }
+                Button("Overwrite & Download (\(items.count))", role: .destructive) {
+                    activeAlert = nil
+                    controller.backupDraft.selectedMasterFeedIDs.removeAll()
+                    Task { await controller.downloadMasterImages(items) }
+                }
             }
         } message: { alert in
             switch alert {
@@ -432,6 +472,12 @@ struct BackupAndImagesView: View {
                 Text("\(controller.dryRunMode ? "[DRY-RUN] " : "")Removes .AppleSetupDone from '\(vol.volumeName)' (\(vol.mountPoint)) so restored Intel Macs boot straight to the clean macOS 'Hello' Setup Assistant.")
             case .overwriteBackups(_, _, let conflicts):
                 Text("The following image(s) already exist in \(controller.activeDrivePath)/imgs and will be replaced:\n\n\(conflicts.joined(separator: "\n"))")
+            case .cancelJob(_, let title):
+                Text("Aborting '\(title)' mid-operation may leave partial staging files or an incomplete image. Are you sure you want to cancel?")
+            case .redownloadMasterImage(let item):
+                Text("'\(item.fileName)' already exists in \(controller.activeDrivePath)/imgs. Re-downloading will overwrite the existing image and its manifest.")
+            case .redownloadMasterBatch(_, let existingNames):
+                Text("The following image(s) already exist in \(controller.activeDrivePath)/imgs and will be overwritten:\n\n\(existingNames.joined(separator: "\n"))")
             }
         }
     }
@@ -459,15 +505,17 @@ struct BackupAndImagesView: View {
                 }
                 .disabled(controller.images.isEmpty || controller.verifyingImageID != nil || controller.isVerifyingAllImages)
 
-                Button {
-                    Task { await controller.generateMissingManifests() }
-                } label: {
-                    Label(
-                        controller.runningMaintenanceKeys.contains("verify-all") ? "Generating…" : "Generate Missing Manifests",
-                        systemImage: "doc.badge.plus"
-                    )
+                if canMutateLibrary {
+                    Button {
+                        Task { await controller.generateMissingManifests() }
+                    } label: {
+                        Label(
+                            controller.runningMaintenanceKeys.contains("verify-all") ? "Generating…" : "Generate Missing Manifests",
+                            systemImage: "doc.badge.plus"
+                        )
+                    }
+                    .disabled(controller.images.isEmpty || controller.runningMaintenanceKeys.contains("verify-all") || isLibrarySyncOrDeployBusy)
                 }
-                .disabled(controller.images.isEmpty || controller.runningMaintenanceKeys.contains("verify-all"))
             }
 
             if let breakdown = controller.storageBreakdown, breakdown.hasStaleStagingFiles {
@@ -482,18 +530,20 @@ struct BackupAndImagesView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button {
-                        Task { await controller.cleanStaleStagingFiles() }
-                    } label: {
-                        Label(
-                            controller.isCleaningStaging ? "Cleaning…" : "Clean Stale Temp (\(breakdown.formattedStaleStaging))",
-                            systemImage: "trash.slash"
-                        )
+                    if canMutateLibrary {
+                        Button {
+                            Task { await controller.cleanStaleStagingFiles() }
+                        } label: {
+                            Label(
+                                controller.isCleaningStaging ? "Cleaning…" : "Clean Stale Temp (\(breakdown.formattedStaleStaging))",
+                                systemImage: "trash.slash"
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                        .disabled(controller.isCleaningStaging || controller.hasAnyActiveOperation)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
-                    .controlSize(.small)
-                    .disabled(controller.hasRunningJob || controller.isCleaningStaging)
                 }
                 .padding(10)
                 .background(Color.orange.opacity(0.12))
@@ -614,7 +664,7 @@ struct BackupAndImagesView: View {
                             }
 
                             let isUsedByActiveRestore = controller.activeRestoreImageFileNames.contains(img.fileName)
-                            let isImageBusy = controller.runningMaintenanceKeys.contains(img.id) || controller.verifyingImageID == img.id || isUsedByActiveRestore
+                            let isImageBusy = controller.runningMaintenanceKeys.contains(img.id) || controller.verifyingImageID == img.id || isUsedByActiveRestore || isLibrarySyncOrDeployBusy
 
                             Button("Inspect") {
                                 activeSheet = .inspectManifest(img)
@@ -628,37 +678,39 @@ struct BackupAndImagesView: View {
                                     Label("Reveal in Finder", systemImage: "folder")
                                 }
 
-                                Divider()
+                                if canMutateLibrary {
+                                    Divider()
 
-                                Button {
-                                    Task { await controller.recompressImage(img, to: .ulfo) }
-                                } label: {
-                                    Label("Re-compress to ULFO (Fast LZFSE)", systemImage: "arrow.triangle.2.circlepath")
+                                    Button {
+                                        Task { await controller.recompressImage(img, to: .ulfo) }
+                                    } label: {
+                                        Label("Re-compress to ULFO (Fast LZFSE)", systemImage: "arrow.triangle.2.circlepath")
+                                    }
+                                    .disabled(isImageBusy)
+
+                                    Button {
+                                        Task { await controller.recompressImage(img, to: .udzo) }
+                                    } label: {
+                                        Label("Re-compress to UDZO (Legacy zlib)", systemImage: "archivebox")
+                                    }
+                                    .disabled(isImageBusy)
+
+                                    Divider()
+
+                                    Button {
+                                        activeSheet = .renameImage(img)
+                                    } label: {
+                                        Label("Rename Image…", systemImage: "pencil")
+                                    }
+                                    .disabled(isImageBusy)
+
+                                    Button(role: .destructive) {
+                                        activeAlert = .deleteImage(img)
+                                    } label: {
+                                        Label("Delete Image…", systemImage: "trash")
+                                    }
+                                    .disabled(isImageBusy)
                                 }
-                                .disabled(isImageBusy)
-
-                                Button {
-                                    Task { await controller.recompressImage(img, to: .udzo) }
-                                } label: {
-                                    Label("Re-compress to UDZO (Legacy zlib)", systemImage: "archivebox")
-                                }
-                                .disabled(isImageBusy)
-
-                                Divider()
-
-                                Button {
-                                    activeSheet = .renameImage(img)
-                                } label: {
-                                    Label("Rename Image…", systemImage: "pencil")
-                                }
-                                .disabled(isImageBusy)
-
-                                Button(role: .destructive) {
-                                    activeAlert = .deleteImage(img)
-                                } label: {
-                                    Label("Delete Image…", systemImage: "trash")
-                                }
-                                .disabled(isImageBusy)
                             } label: {
                                 Image(systemName: "ellipsis.circle")
                             }
@@ -682,7 +734,8 @@ struct BackupAndImagesView: View {
                     )
             )
             .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                handleFileURLDrop(providers: providers) { urls in
+                guard canMutateLibrary && !isLibrarySyncOrDeployBusy else { return false }
+                return handleFileURLDrop(providers: providers) { urls in
                     await controller.importDroppedDMGs(urls)
                 }
             }
@@ -1059,13 +1112,13 @@ struct BackupAndImagesView: View {
                                 .buttonStyle(.plain)
                                 .disabled(!canSelect)
 
-                                if vol.isIntelSystemVolume && !vol.isOOBEReady && vol.mountPoint != "/" && !isBusy {
+                                if canMutateLibrary && vol.isIntelSystemVolume && !vol.isOOBEReady && vol.mountPoint != "/" && !isBusy {
                                     let isOOBEBusy = controller.runningMaintenanceKeys.contains(vol.id)
                                     Button(isOOBEBusy ? "Resetting…" : "Reset OOBE") {
                                         activeAlert = .resetOOBE(vol)
                                     }
                                     .controlSize(.small)
-                                    .disabled(isOOBEBusy)
+                                    .disabled(isOOBEBusy || isLibrarySyncOrDeployBusy)
                                     .help("Removes .AppleSetupDone directly on the source volume so it boots to the macOS 'Hello' screen.")
                                 }
                             }
@@ -1167,7 +1220,9 @@ struct BackupAndImagesView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .disabled(
-                    selectedSourceVolumes.isEmpty
+                    !canMutateLibrary
+                    || isLibrarySyncOrDeployBusy
+                    || selectedSourceVolumes.isEmpty
                     || (selectedSourceVolumes.count == 1 && !isCustomBackupFilenameValid)
                     || (!controller.dryRunMode && !spaceReport.hasEnoughSpace)
                 )
@@ -1246,12 +1301,15 @@ struct BackupAndImagesView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button {
-                    controller.importLocalMasterDMGs()
-                } label: {
-                    Label("Import Local Master .dmg…", systemImage: "folder.badge.plus")
+                if canMutateLibrary {
+                    Button {
+                        controller.importLocalMasterDMGs()
+                    } label: {
+                        Label("Import Local Master .dmg…", systemImage: "folder.badge.plus")
+                    }
+                    .disabled(isLibrarySyncOrDeployBusy)
+                    .help("Copy an already-captured Golden Master .dmg (and optional .json manifest) from local storage into \(controller.activeDrivePath)/imgs.")
                 }
-                .help("Copy an already-captured Golden Master .dmg (and optional .json manifest) from local storage into \(controller.activeDrivePath)/imgs.")
             }
 
             if !spaceReport.isMounted || !spaceReport.hasEnoughSpace {
@@ -1293,12 +1351,14 @@ struct BackupAndImagesView: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(controller.isRefreshingMasterFeed || controller.masterFeedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                        Button {
-                            activeSheet = .exportMasterFeed
-                        } label: {
-                            Label("Export My Drive as images.json", systemImage: "square.and.arrow.up")
+                        if canMutateLibrary {
+                            Button {
+                                activeSheet = .exportMasterFeed
+                            } label: {
+                                Label("Export My Drive as images.json", systemImage: "square.and.arrow.up")
+                            }
+                            .help("Generate a ready-to-host images.json catalog from your existing Master .dmg images (or a sample template).")
                         }
-                        .help("Generate a ready-to-host images.json catalog from your existing Master .dmg images (or a sample template).")
                     }
 
                     if let feedErr = controller.masterFeedError {
@@ -1311,7 +1371,7 @@ struct BackupAndImagesView: View {
                         }
                     }
 
-                    if !selectedMasterFeedItems.isEmpty {
+                    if canMutateLibrary && !selectedMasterFeedItems.isEmpty {
                         HStack {
                             Text("\(selectedMasterFeedItems.count) Master .dmg image(s) selected for parallel resumable download")
                                 .font(.subheadline.bold())
@@ -1320,8 +1380,15 @@ struct BackupAndImagesView: View {
                                 .controlSize(.small)
                             Button {
                                 let batch = selectedMasterFeedItems
-                                controller.backupDraft.selectedMasterFeedIDs.removeAll()
-                                Task { await controller.downloadMasterImages(batch) }
+                                let existingConflicts = batch
+                                    .filter { existingNamesLower.contains($0.fileName.lowercased()) }
+                                    .map(\.fileName)
+                                if !existingConflicts.isEmpty && !controller.dryRunMode {
+                                    activeAlert = .redownloadMasterBatch(items: batch, existingNames: existingConflicts)
+                                } else {
+                                    controller.backupDraft.selectedMasterFeedIDs.removeAll()
+                                    Task { await controller.downloadMasterImages(batch) }
+                                }
                             } label: {
                                 Label(
                                     controller.dryRunMode
@@ -1331,7 +1398,7 @@ struct BackupAndImagesView: View {
                                 )
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(!controller.dryRunMode && !spaceReport.hasEnoughSpace)
+                            .disabled(isLibrarySyncOrDeployBusy || (!controller.dryRunMode && !spaceReport.hasEnoughSpace))
                         }
                         .padding(8)
                         .background(Color.accentColor.opacity(0.1))
@@ -1375,7 +1442,7 @@ struct BackupAndImagesView: View {
                                             .foregroundStyle(isBusy ? .orange : .blue)
                                     }
                                     .buttonStyle(.plain)
-                                    .disabled(isBusy)
+                                    .disabled(isBusy || !canMutateLibrary)
                                     .accessibilityLabel(isSelected ? "Deselect \(item.displayLabel)" : "Select \(item.displayLabel)")
 
                                     Image(systemName: isOnDrive ? "checkmark.seal.fill" : "externaldrive.badge.icloud")
@@ -1409,17 +1476,23 @@ struct BackupAndImagesView: View {
 
                                     Spacer()
 
-                                    Button {
-                                        Task { await controller.downloadMasterImages([item]) }
-                                    } label: {
-                                        Label(
-                                            isBusy ? "Downloading…" : (isOnDrive ? "Re-Download" : "Download → Drive"),
-                                            systemImage: "arrow.down.circle.fill"
-                                        )
+                                    if canMutateLibrary {
+                                        Button {
+                                            if isOnDrive && !controller.dryRunMode {
+                                                activeAlert = .redownloadMasterImage(item)
+                                            } else {
+                                                Task { await controller.downloadMasterImages([item]) }
+                                            }
+                                        } label: {
+                                            Label(
+                                                isBusy ? "Downloading…" : (isOnDrive ? "Re-Download" : "Download → Drive"),
+                                                systemImage: "arrow.down.circle.fill"
+                                            )
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                        .disabled(isBusy || isLibrarySyncOrDeployBusy || !singleDownloadHasSpace)
                                     }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
-                                    .disabled(isBusy || !singleDownloadHasSpace)
                                 }
                                 .padding(8)
                                 .background(isSelected ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.06))
@@ -1477,7 +1550,9 @@ struct BackupAndImagesView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(
-                                isDirectBusy
+                                !canMutateLibrary
+                                || isLibrarySyncOrDeployBusy
+                                || isDirectBusy
                                 || controller.backupDraft.directMasterURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                 || (!controller.dryRunMode && !controller.downloadSpaceReport(count: 1).hasEnoughSpace)
                             )

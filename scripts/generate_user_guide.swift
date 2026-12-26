@@ -1,7 +1,7 @@
 #!/usr/bin/env swift
 //
 //  generate_user_guide.swift
-//  Yes Restore & Backup — Official User & Technician Guide PDF Generator (v3.1.2)
+//  Yes Restore & Backup — Official User & Technician Guide PDF Generator (v3.2.0)
 //  Developed by Muhammad Muzammal Ashraf
 //
 
@@ -78,7 +78,7 @@ final class GuideBuilder {
                 )
             }
             drawText(
-                "Yes Restore & Backup • v3.1.2",
+                "Yes Restore & Backup • v3.2.0",
                 in: CGRect(x: pageWidth - marginX - 150, y: 26, width: 150, height: 14),
                 font: .systemFont(ofSize: 8.2, weight: .medium),
                 color: inkMuted,
@@ -307,7 +307,7 @@ final class GuideBuilder {
     }
 }
 
-// MARK: - Build 8-Page Guide (v3.1.2)
+// MARK: - Build 8-Page Guide (v3.2.0)
 
 let guide = GuideBuilder()
 
@@ -319,7 +319,7 @@ guide.fillRoundedRect(CGRect(x: 0, y: 308, width: pageWidth, height: 7), radius:
 
 guide.fillRoundedRect(CGRect(x: marginX, y: 50, width: 326, height: 24), radius: 12, fill: blueAccent.withAlphaComponent(0.28), stroke: blueAccent, lineWidth: 0.8)
 guide.drawText(
-    "OFFICIAL BENCH & TECHNICIAN MANUAL  •  VERSION 3.1.2",
+    "OFFICIAL BENCH & TECHNICIAN MANUAL  •  VERSION 3.2.0",
     in: CGRect(x: marginX + 12, y: 56, width: 304, height: 14),
     font: .systemFont(ofSize: 9, weight: .bold),
     color: .white
@@ -360,13 +360,12 @@ for (idx, item) in coverBadges.enumerated() {
 }
 
 guide.cursorY = 334
-guide.subHeading("What's New in v3.1.2", color: blueAccent)
+guide.subHeading("What's New in v3.2.0", color: blueAccent)
 guide.bulletList([
-    ("Adaptive No-DFU Content Cache (_assetcache Fix):", "Runs AssetCacheManagerUtil deactivate before writing preferences via sudo -u _assetcache defaults + chown + read-back check, eliminating HTTP 403 MISMATCHED_PUBLIC_ADDRESSES_NOT_SUPPORTED with auto-adaptive RFC 1918 vs. active bridge binding."),
-    ("Kernel Panic Log Scanner & Eraser (Admin-Only Default):", "Scans and erases all macOS & Intel T2 BridgeOS panic logs across Intel TDM (macdeploy scan-panics / erase-panics), Apple Silicon OOBE SSH, and sysprep. Hidden from Standard Users by default unless granted in User Management."),
-    ("Per-User Granular Function Permissions (⌘8):", "Configure 18 per-function toggles or 4 instant presets per Standard User (Workbenches, Restore/QC Actions, Delegated Admin Tools) with deterministic HMAC-SHA256 signing & .yesusers roster sync. User Management stays Admin-only."),
-    ("Zero-Prompt Runner V3, My Shift Today & Two-Stage T2→TDM Tickets (F1–F3):", "Tick-count hardened V3 runner, silent direct thermal QR printing, ECID↔Serial pairing into Combined QC PDFs, and custom physical bench port labels."),
-    ("Resilient Webhook Outbox, Intake Scorecard & Coverage Matrix (F4–F6):", "Offline-resilient JSONL webhook retry outbox, Grade A/B/C Hardware Intake Scorecard, and 3-platform Golden Image Coverage & IPSW Signing Matrix.")
+    ("Millisecond Forensic DFU Console & Host Conflict Guard:", "Unredacted 4-layer millisecond .forensic.log capture (cfgutil, AMRestore host.log, DeviceService/AMPDevices/usbmuxd/USB-kernel unified stream, and anri* byte telemetry), 25,000-line batched viewer with filters & Passive Finder Capture, deep Hardware vs. Firmware Fault Analyzer (NAND/SEP/Power/TSS/Host OS), and reversible Apple Configurator / Finder conflict guards."),
+    ("Smart (!) Exclamation-Mark Recovery Rescue Engine:", "USB CPID/BDID/SRTG hardware probing + BuildManifest.plist BuildIdentities matching, dynamic per-model MESU/CDN catalog lookup, Host macOS compatibility preflight, hard IPSW mismatch gate with 1-click download, and 5-stage guided VDM -> True DFU -> Revive/Restore -> Re-enumeration rescue pipeline."),
+    ("Non-Disruptive Panic Log Eraser Popup (⌘⇧P):", "Instant toolbar/menu popup accessible from any tab without interrupting ongoing restores, backups, or downloads. Automatically locks busy/FileVault-locked/protected drives and supports parallel multi-drive Scan & Erase with Auto-Eject."),
+    ("Full-App 94-Fix Security, Concurrency & Reliability Overhaul:", "Zero-Prompt ERE & atomic exit-code hardening, C-04 df -P Host boot-disk guard, C-08 FileVault word-boundary detection, C-09/C-10 hardened HTTPS/SHA-256 updater & rollback, C-11 strict post-flash diagnosis guard, C-12 OOBE subprocess cancellation, C-13 fail-closed RBAC, and FIFO job queueing.")
 ], bulletColor: blueAccent, spacingAfter: 8)
 
 guide.fillRoundedRect(CGRect(x: marginX, y: 696, width: contentWidth, height: 60), radius: 8, fill: cardBG, stroke: cardBorder, lineWidth: 1)
@@ -396,7 +395,7 @@ guide.table(
 )
 
 guide.subHeading("1.2 Live Bench Health Strip & Permanent Full Disk Access")
-guide.paragraph("The persistent Bench Health Strip summarizes Host SSD free space (>= 60 GB recommended for IPSW extraction), Permanent Full Disk Access, Zero-Prompt status, and active restore slots at a glance. Ad-hoc signed macOS apps change their CDHash on every update, causing macOS TCC to revoke Full Disk Access — Yes Restore & Backup v3.1.2 solves this permanently at zero cost:")
+guide.paragraph("The persistent Bench Health Strip summarizes Host SSD free space (>= 60 GB recommended for IPSW extraction), Permanent Full Disk Access, Zero-Prompt status, and active restore slots at a glance. Ad-hoc signed macOS apps change their CDHash on every update, causing macOS TCC to revoke Full Disk Access — Yes Restore & Backup v3.2.0 solves this permanently at zero cost:")
 guide.bulletList([
     ("1-Click Auto-Fix & Lock Across Updates:", "Open Permissions -> Permanent Full Disk Access and click Auto-Fix & Lock Across Updates. The app creates a trusted local signing certificate ('Yes Restore & Backup Bench Signer') in /Library/Keychains/System.keychain, signs the bundle with a CDHash-free Designated Requirement anchored to that certificate's SHA-1 fingerprint, and clears stale TCC rows."),
     ("Automatic Update Re-Signing:", "Whenever the built-in Auto Updater downloads a new GitHub release, it automatically re-signs the incoming .app with your local Bench Signer (passwordless if Zero-Prompt Access is enabled, or inside the updater's single elevated swap) so macOS preserves Full Disk Access forever."),

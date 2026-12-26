@@ -53,6 +53,49 @@ nonisolated struct AppleSiliconOOBEPreflight: Sendable {
     }
 }
 
+/// Thread-safe registry tracking active `ssh`/`expect` subprocesses for immediate C-12 cancellation
+/// (`SIGTERM` -> 1s -> `SIGKILL`).
+nonisolated final class OOBEActiveProcessRegistry: @unchecked Sendable {
+    private let processesLock = OSAllocatedUnfairLock(initialState: [UUID: Process]())
+
+    func register(_ proc: Process) -> UUID {
+        let id = UUID()
+        processesLock.withLock { $0[id] = proc }
+        return id
+    }
+
+    func unregister(_ id: UUID) {
+        _ = processesLock.withLock { $0.removeValue(forKey: id) }
+    }
+
+    func cancelAll() {
+        let active: [Process] = processesLock.withLock { table in
+            let list = Array(table.values)
+            table.removeAll()
+            return list
+        }
+        for proc in active {
+            Self.terminateWithGrace(proc)
+        }
+    }
+
+    static func terminateWithGrace(_ proc: Process) {
+        guard proc.isRunning else { return }
+        proc.terminate()
+        DispatchQueue.global(qos: .utility).async {
+            let exitSem = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .utility).async {
+                proc.waitUntilExit()
+                exitSem.signal()
+            }
+            if exitSem.wait(timeout: .now() + 1.0) == .timedOut && proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+                _ = exitSem.wait(timeout: .now() + 0.5)
+            }
+        }
+    }
+}
+
 /// Safe Apple Silicon (M1–M4) Clean User Data & Factory OOBE ("Hello" Screen) Engine (v2.5.1).
 ///
 /// HOST MACBOOK PROTECTION:
@@ -63,6 +106,15 @@ nonisolated struct AppleSiliconOOBEPreflight: Sendable {
 /// - Mode 3: Zero-Password Host-Driven Wipe via USB-C DFU (`cfgutil restore`, Tab 1)
 nonisolated struct AppleSiliconOOBEService: Sendable {
     static let eraseAssistantAppPath = "/System/Library/CoreServices/Erase Assistant.app"
+
+    private let activeProcesses = OOBEActiveProcessRegistry()
+
+    init() {}
+
+    /// C-12: Immediately terminates any running `ssh` / `expect` OOBE subprocess (`SIGTERM` -> 1s -> `SIGKILL`).
+    nonisolated func cancelActiveOperations() {
+        activeProcesses.cancelAll()
+    }
 
     // MARK: - Pure Testable Parsers & Safety Guards
 
@@ -135,6 +187,35 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
     /// Builds a safely shell-quoted `sysadminctl -deleteUser` command string.
     static func buildSysadminctlDeleteShellCommand(username: String) -> String {
         "/usr/sbin/sysadminctl -deleteUser \(shellQuote(username))"
+    }
+
+    /// H-21: Validates SSH username strictly against `^[a-zA-Z0-9._-]+$` (and rejects leading `-`).
+    static func validateSSHUsername(_ username: String, allowEmpty: Bool = true) -> (allowed: Bool, reason: String?) {
+        let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return allowEmpty ? (true, nil) : (false, "SSH username is required.")
+        }
+        if trimmed.hasPrefix("-") {
+            return (false, "Invalid SSH username: cannot begin with '-'.")
+        }
+        guard trimmed.range(of: #"^[a-zA-Z0-9._-]+$"#, options: .regularExpression) != nil else {
+            return (false, "Invalid SSH username: only letters, digits, '.', '_', and '-' are allowed.")
+        }
+        return (true, nil)
+    }
+
+    /// H-21: Rejects control characters (`\r`, `\n`, `\0`) in SSH passwords to prevent `expect` command injection.
+    static func validateSSHPassword(_ password: String) -> (allowed: Bool, reason: String?) {
+        if password.contains("\r") || password.contains("\n") || password.contains("\0") {
+            return (false, "Invalid SSH password: CR, LF, and NUL control characters are not allowed.")
+        }
+        return (true, nil)
+    }
+
+    /// H-21: Substring redaction of sensitive passwords before emitting to console or saving to logs.
+    static func redactSensitiveText(_ text: String, secret: String) -> String {
+        guard !secret.isEmpty else { return text }
+        return text.replacingOccurrences(of: secret, with: "••••••••")
     }
 
     /// Builds sanitized SSH arguments for connecting from Host Mac to a booted target M-Series Mac
@@ -222,10 +303,10 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
 
         count_panic_artifacts() {
             local cnt=0 d c
-            for d in \
-                /Library/Logs/DiagnosticReports \
-                /Library/Logs/DiagnosticReports/Retired \
-                /Library/Logs/DiagnosticReports/ProxiedDevice-Bridge \
+            for d in \\
+                /Library/Logs/DiagnosticReports \\
+                /Library/Logs/DiagnosticReports/Retired \\
+                /Library/Logs/DiagnosticReports/ProxiedDevice-Bridge \\
                 /Library/Logs/DiagnosticReports/ProxiedDevice-Bridge/Retired; do
                 if [[ -d "$d" && ! -L "$d" ]]; then
                     c="$(/usr/bin/find -P "$d" -maxdepth 1 -type f \\( -iname "*panic*" -o -iname "Kernel*.panic" -o -iname "ResetCounter*.ips" -o -iname "bridge-*.ips" \\) 2>/dev/null | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
@@ -248,10 +329,10 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
         DELETED_COUNT=0
         echo "[INFO] Target panic artifacts detected before erase: $BEFORE_COUNT"
 
-        for d in \
-            /Library/Logs/DiagnosticReports \
-            /Library/Logs/DiagnosticReports/Retired \
-            /Library/Logs/DiagnosticReports/ProxiedDevice-Bridge \
+        for d in \\
+            /Library/Logs/DiagnosticReports \\
+            /Library/Logs/DiagnosticReports/Retired \\
+            /Library/Logs/DiagnosticReports/ProxiedDevice-Bridge \\
             /Library/Logs/DiagnosticReports/ProxiedDevice-Bridge/Retired; do
             if [[ -d "$d" && ! -L "$d" ]]; then
                 while IFS= read -r f; do
@@ -367,6 +448,36 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
 
     static func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
+    }
+
+    /// M-19: Pure helper building the interactive Terminal `ssh` command with `--` before target
+    /// AND remote `IOPlatformUUID` Host MacBook Protection verification before launching Erase Assistant.
+    static func buildInteractiveSSHTerminalCommand(
+        host: String,
+        adminUser: String,
+        launchEraseAssistant: Bool,
+        hostUUID: String = HostMachineProtection.hostPlatformUUID
+    ) -> String? {
+        guard validateRemoteTargetHost(host).allowed,
+              validateSSHUsername(adminUser, allowEmpty: true).allowed else {
+            return nil
+        }
+        let cleanHost = sanitizeSingleLine(host)
+        let cleanUser = sanitizeSingleLine(adminUser)
+        let target = cleanUser.isEmpty ? cleanHost : "\(cleanUser)@\(cleanHost)"
+        if launchEraseAssistant {
+            let cleanHostUUID = sanitizeSingleLine(hostUUID)
+            let uuidGuard: String
+            if !cleanHostUUID.isEmpty {
+                uuidGuard = "REMOTE_UUID=\"$(/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null | /usr/bin/grep IOPlatformUUID | /usr/bin/cut -d \"\\\"\" -f 4 | /usr/bin/head -n 1)\"; if [ \"$REMOTE_UUID\" = \"\(cleanHostUUID)\" ]; then echo \"[ERROR] Blocked by Host MacBook Protection: SSH target resolved to this Host MacBook (matching IOPlatformUUID).\"; exit 99; fi; "
+            } else {
+                uuidGuard = ""
+            }
+            let remoteScript = "\(uuidGuard)open \"/System/Library/CoreServices/Erase Assistant.app\" && echo \"Erase Assistant opened on target screen!\""
+            return "ssh -t -- \(shellQuote(target)) \(shellQuote(remoteScript))"
+        } else {
+            return "ssh -- \(shellQuote(target))"
+        }
     }
 
     // MARK: - Local Host Safety Guard (Host Erase & Local User Deletion Permanently Blocked)
@@ -543,6 +654,12 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
             onLine("[ERROR] \(msg)")
             return (false, msg)
         }
+        let userCheck = Self.validateSSHUsername(adminUser, allowEmpty: true)
+        guard userCheck.allowed else {
+            let msg = userCheck.reason ?? "Invalid SSH username."
+            onLine("[ERROR] \(msg)")
+            return (false, msg)
+        }
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let hostUUID = HostMachineProtection.hostPlatformUUID
 
@@ -598,6 +715,12 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
             onLine("[ERROR] \(msg)")
             return (false, msg)
         }
+        let userCheck = Self.validateSSHUsername(adminUser, allowEmpty: true)
+        guard userCheck.allowed else {
+            let msg = userCheck.reason ?? "Invalid SSH username."
+            onLine("[ERROR] \(msg)")
+            return (false, msg)
+        }
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let hostUUID = HostMachineProtection.hostPlatformUUID
 
@@ -646,13 +769,22 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
             return (1, msg, 0, 0)
         }
 
-        let cleanHost = Self.sanitizeSingleLine(host)
-        let cleanUser = Self.sanitizeSingleLine(username)
-        if cleanUser.hasPrefix("-") || cleanUser.rangeOfCharacter(from: .whitespaces) != nil {
-            let msg = "Invalid SSH username: cannot begin with '-' or contain spaces."
+        // H-21: Strict username & password validation
+        let userCheck = Self.validateSSHUsername(username, allowEmpty: true)
+        guard userCheck.allowed else {
+            let msg = userCheck.reason ?? "Invalid SSH username."
             onLine("[ERROR] \(msg)")
             return (1, msg, 0, 0)
         }
+        let pwCheck = Self.validateSSHPassword(password)
+        guard pwCheck.allowed else {
+            let msg = pwCheck.reason ?? "Invalid SSH password."
+            onLine("[ERROR] \(msg)")
+            return (1, msg, 0, 0)
+        }
+
+        let cleanHost = Self.sanitizeSingleLine(host)
+        let cleanUser = Self.sanitizeSingleLine(username)
 
         let hostUUID = HostMachineProtection.hostPlatformUUID
         let payloadScript = Self.buildRemotePanicEraseScript(
@@ -662,159 +794,176 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
         )
         let payloadB64 = Data(payloadScript.utf8).base64EncodedString()
         let target = cleanUser.isEmpty ? cleanHost : "\(cleanUser)@\(cleanHost)"
+        let registry = self.activeProcesses
 
-        return await Task.detached(priority: .userInitiated) {
-            onLine("======================================================================")
-            onLine("  Remote Panic Log Eraser over SSH (\(cleanHost):\(port))\(dryRun ? " [DRY-RUN]" : "")")
-            onLine("======================================================================")
-            onLine("[INFO] Connecting via SSH to \(target) (port \(port))...")
+        return await withTaskCancellationHandler {
+            await Task.detached(priority: .userInitiated) {
+                onLine("======================================================================")
+                onLine("  Remote Panic Log Eraser over SSH (\(cleanHost):\(port))\(dryRun ? " [DRY-RUN]" : "")")
+                onLine("======================================================================")
+                onLine("[INFO] Connecting via SSH to \(target) (port \(port))...")
 
-            let res: (exitCode: Int32, stdout: String, stderr: String)
+                let res: (exitCode: Int32, stdout: String, stderr: String)
 
-            if password.isEmpty {
-                let remoteCmd = """
-                if [ "$(/usr/bin/id -u)" -eq 0 ]; then printf '%s' '\(payloadB64)' | /usr/bin/base64 -D | /bin/zsh -f; else printf '%s' '\(payloadB64)' | /usr/bin/base64 -D | /usr/bin/sudo -n /bin/zsh -f; fi
-                """
-                let args = Self.buildRemoteSSHArguments(
-                    host: cleanHost,
-                    port: port,
-                    adminUser: cleanUser,
-                    remoteCommand: remoteCmd
-                )
-                res = Self.runCommand("/usr/bin/ssh", args, timeout: 45)
-            } else {
-                let remoteCmd = """
-                if [ "$(/usr/bin/id -u)" -eq 0 ]; then printf '%s' '\(payloadB64)' | /usr/bin/base64 -D | /bin/zsh -f; else /usr/bin/sudo -k -p 'YES_SUDO_PROMPT:' /bin/sh -c "printf '%s' '\(payloadB64)' | /usr/bin/base64 -D | /bin/zsh -f"; fi
-                """
-                let fm = FileManager.default
-                let tempDir = fm.temporaryDirectory.appendingPathComponent("YesRestoreSSHExpect-\(UUID().uuidString)", isDirectory: true)
-                let expectFile = tempDir.appendingPathComponent("ssh_panic_erase.exp")
-                defer { try? fm.removeItem(at: tempDir) }
-
-                let expectScript = #"""
-                set timeout 45
-                log_user 1
-                set ssh_pass $env(YES_SSH_PASS)
-                set ssh_pw_sent 0
-                set sudo_pw_sent 0
-
-                spawn -noecho /usr/bin/ssh -tt -p $env(YES_SSH_PORT) -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o NumberOfPasswordPrompts=1 -- $env(YES_SSH_TARGET) $env(YES_SSH_CMD)
-
-                expect {
-                    -re {(?i)are you sure you want to continue connecting} {
-                        send -- "yes\r"
-                        exp_continue
-                    }
-                    -re {YES_SUDO_PROMPT:} {
-                        if {$sudo_pw_sent >= 1} {
-                            send_user "\n\[ERROR\] Remote sudo password rejected.\n"
-                            catch {close}
-                            catch {wait}
-                            exit 2
-                        }
-                        incr sudo_pw_sent
-                        send -- "$ssh_pass\r"
-                        exp_continue
-                    }
-                    -re {(?i)(password|passphrase).*?:} {
-                        if {$ssh_pw_sent >= 1} {
-                            send_user "\n\[ERROR\] Remote SSH password rejected.\n"
-                            catch {close}
-                            catch {wait}
-                            exit 2
-                        }
-                        incr ssh_pw_sent
-                        send -- "$ssh_pass\r"
-                        exp_continue
-                    }
-                    eof
-                }
-
-                lassign [wait] pid spawnid os_error_flag value
-                if {$os_error_flag == 0} {
-                    exit $value
-                }
-                exit 1
-                """#
-
-                do {
-                    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
-                    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tempDir.path)
-                    try expectScript.write(to: expectFile, atomically: true, encoding: .utf8)
-                    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: expectFile.path)
-                } catch {
-                    let msg = "Failed preparing secure SSH session script: \(error.localizedDescription)"
-                    onLine("[ERROR] \(msg)")
-                    return (1, msg, 0, 0)
-                }
-
-                var env = ProcessInfo.processInfo.environment
-                env["YES_SSH_PASS"] = password
-                env["YES_SSH_PORT"] = "\(port)"
-                env["YES_SSH_TARGET"] = target
-                env["YES_SSH_CMD"] = remoteCmd
-
-                res = Self.runCommand("/usr/bin/expect", ["-f", expectFile.path], timeout: 55, environment: env)
-            }
-
-            var collectedLines: [String] = []
-            for raw in res.stdout.components(separatedBy: .newlines) {
-                var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                if t.contains("YES_SUDO_PROMPT:") {
-                    t = t.replacingOccurrences(of: "YES_SUDO_PROMPT:", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-                if !password.isEmpty && t == password {
-                    continue
-                }
-                guard !t.isEmpty else { continue }
-                if t.lowercased().hasPrefix("connection to ") && t.lowercased().hasSuffix(" closed.") {
-                    continue
-                }
-                collectedLines.append(t)
-                onLine(t)
-            }
-            for raw in res.stderr.components(separatedBy: .newlines) {
-                let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !t.isEmpty else { continue }
-                if !password.isEmpty && t.contains(password) { continue }
-                collectedLines.append(t)
-                onLine("[WARN] \(t)")
-            }
-
-            if res.exitCode == 99 {
-                let msg = "Blocked by Host MacBook Protection: remote target matched this Host MacBook's hardware UUID."
-                onLine("[ERROR] \(msg)")
-                return (99, msg, 0, 0)
-            }
-
-            let parsed = Self.parsePanicEraseOutput(collectedLines)
-            if res.exitCode == 0 {
-                let summary: String
-                if dryRun {
-                    summary = "Dry-run complete on \(cleanHost): found \(parsed.before) panic artifact(s) that would be erased (no files modified)."
-                } else if parsed.before == 0 && parsed.after == 0 {
-                    summary = "Target \(cleanHost) is already clean (0 panic artifacts found)."
+                if password.isEmpty {
+                    let remoteCmd = """
+                    if [ "$(/usr/bin/id -u)" -eq 0 ]; then printf '%s' '\(payloadB64)' | /usr/bin/base64 -D | /bin/zsh -f; else printf '%s' '\(payloadB64)' | /usr/bin/base64 -D | /usr/bin/sudo -n /bin/zsh -f; fi
+                    """
+                    let args = Self.buildRemoteSSHArguments(
+                        host: cleanHost,
+                        port: port,
+                        adminUser: cleanUser,
+                        remoteCommand: remoteCmd
+                    )
+                    res = Self.runCommand("/usr/bin/ssh", args, timeout: 45, registry: registry)
                 } else {
-                    summary = "Erased \(parsed.deleted) of \(parsed.before) panic artifact(s) on \(cleanHost) (\(parsed.after) remaining)."
-                }
-                onLine("[DONE] \(summary)")
-                return (0, summary, parsed.deleted, parsed.after)
-            }
+                    let remoteCmd = """
+                    if [ "$(/usr/bin/id -u)" -eq 0 ]; then printf '%s' '\(payloadB64)' | /usr/bin/base64 -D | /bin/zsh -f; else /usr/bin/sudo -k -p 'YES_SUDO_PROMPT:' /bin/sh -c "printf '%s' '\(payloadB64)' | /usr/bin/base64 -D | /bin/zsh -f"; fi
+                    """
+                    let fm = FileManager.default
+                    let tempDir = fm.temporaryDirectory.appendingPathComponent("YesRestoreSSHExpect-\(UUID().uuidString)", isDirectory: true)
+                    let expectFile = tempDir.appendingPathComponent("ssh_panic_erase.exp")
+                    defer { try? fm.removeItem(at: tempDir) }
 
-            let combinedLower = (res.stdout + "\n" + res.stderr).lowercased()
-            let hint: String
-            if combinedLower.contains("a password is required") || combinedLower.contains("remote sudo password rejected") {
-                hint = "Remote sudo authentication required or password rejected on \(cleanHost). Verify the target Mac's administrator password."
-            } else if combinedLower.contains("permission denied") || combinedLower.contains("publickey") || combinedLower.contains("remote ssh password rejected") {
-                hint = "SSH authentication failed on \(cleanHost). Verify the username, password, and Remote Login permissions on the target Mac."
-            } else if res.exitCode == -15 {
-                hint = "SSH panic log erase timed out connecting to \(cleanHost):\(port). Verify Thunderbolt Bridge / LAN connectivity."
-            } else {
-                hint = "Remote panic log erase failed on \(cleanHost) (exit \(res.exitCode)). Verify target Mac has Remote Login ON and admin credentials are valid."
-            }
-            onLine("[ERROR] \(hint)")
-            return (res.exitCode, hint, parsed.deleted, parsed.after)
-        }.value
+                    // H-21: Explicit `timeout` branch in expect script exits cleanly with 124
+                    let expectScript = #"""
+                    set timeout 45
+                    log_user 1
+                    set ssh_pass $env(YES_SSH_PASS)
+                    set ssh_pw_sent 0
+                    set sudo_pw_sent 0
+
+                    spawn -noecho /usr/bin/ssh -tt -p $env(YES_SSH_PORT) -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o NumberOfPasswordPrompts=1 -- $env(YES_SSH_TARGET) $env(YES_SSH_CMD)
+
+                    expect {
+                        -re {(?i)are you sure you want to continue connecting} {
+                            send -- "yes\r"
+                            exp_continue
+                        }
+                        -re {YES_SUDO_PROMPT:} {
+                            if {$sudo_pw_sent >= 1} {
+                                send_user "\n\[ERROR\] Remote sudo password rejected.\n"
+                                catch {close}
+                                catch {wait}
+                                exit 2
+                            }
+                            incr sudo_pw_sent
+                            send -- "$ssh_pass\r"
+                            exp_continue
+                        }
+                        -re {(?i)(password|passphrase).*?:} {
+                            if {$ssh_pw_sent >= 1} {
+                                send_user "\n\[ERROR\] Remote SSH password rejected.\n"
+                                catch {close}
+                                catch {wait}
+                                exit 2
+                            }
+                            incr ssh_pw_sent
+                            send -- "$ssh_pass\r"
+                            exp_continue
+                        }
+                        timeout {
+                            send_user "\n[ERROR] SSH session timed out\n"
+                            catch {close}
+                            catch {wait}
+                            exit 124
+                        }
+                        eof
+                    }
+
+                    lassign [wait] pid spawnid os_error_flag value
+                    if {$os_error_flag == 0} {
+                        exit $value
+                    }
+                    exit 1
+                    """#
+
+                    do {
+                        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tempDir.path)
+                        try expectScript.write(to: expectFile, atomically: true, encoding: .utf8)
+                        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: expectFile.path)
+                    } catch {
+                        let msg = "Failed preparing secure SSH session script: \(error.localizedDescription)"
+                        onLine("[ERROR] \(msg)")
+                        return (1, msg, 0, 0)
+                    }
+
+                    var env = ProcessInfo.processInfo.environment
+                    env["YES_SSH_PASS"] = password
+                    env["YES_SSH_PORT"] = "\(port)"
+                    env["YES_SSH_TARGET"] = target
+                    env["YES_SSH_CMD"] = remoteCmd
+
+                    res = Self.runCommand("/usr/bin/expect", ["-f", expectFile.path], timeout: 55, environment: env, registry: registry)
+                }
+
+                // H-21: Always redact any substring occurrence of `password` BEFORE emitting to console OR collecting for logs!
+                var collectedLines: [String] = []
+                for raw in res.stdout.components(separatedBy: .newlines) {
+                    var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if t.contains("YES_SUDO_PROMPT:") {
+                        t = t.replacingOccurrences(of: "YES_SUDO_PROMPT:", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    if !password.isEmpty && t == password {
+                        continue
+                    }
+                    t = Self.redactSensitiveText(t, secret: password)
+                    guard !t.isEmpty else { continue }
+                    if t.lowercased().hasPrefix("connection to ") && t.lowercased().hasSuffix(" closed.") {
+                        continue
+                    }
+                    collectedLines.append(t)
+                    onLine(t)
+                }
+                for raw in res.stderr.components(separatedBy: .newlines) {
+                    var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !password.isEmpty && t == password {
+                        continue
+                    }
+                    t = Self.redactSensitiveText(t, secret: password)
+                    guard !t.isEmpty else { continue }
+                    collectedLines.append(t)
+                    onLine("[WARN] \(t)")
+                }
+
+                if res.exitCode == 99 {
+                    let msg = "Blocked by Host MacBook Protection: remote target matched this Host MacBook's hardware UUID."
+                    onLine("[ERROR] \(msg)")
+                    return (99, msg, 0, 0)
+                }
+
+                let parsed = Self.parsePanicEraseOutput(collectedLines)
+                if res.exitCode == 0 {
+                    let summary: String
+                    if dryRun {
+                        summary = "Dry-run complete on \(cleanHost): found \(parsed.before) panic artifact(s) that would be erased (no files modified)."
+                    } else if parsed.before == 0 && parsed.after == 0 {
+                        summary = "Target \(cleanHost) is already clean (0 panic artifacts found)."
+                    } else {
+                        summary = "Erased \(parsed.deleted) of \(parsed.before) panic artifact(s) on \(cleanHost) (\(parsed.after) remaining)."
+                    }
+                    onLine("[DONE] \(summary)")
+                    return (0, summary, parsed.deleted, parsed.after)
+                }
+
+                let combinedLower = Self.redactSensitiveText(res.stdout + "\n" + res.stderr, secret: password).lowercased()
+                let hint: String
+                if combinedLower.contains("a password is required") || combinedLower.contains("remote sudo password rejected") {
+                    hint = "Remote sudo authentication required or password rejected on \(cleanHost). Verify the target Mac's administrator password."
+                } else if combinedLower.contains("permission denied") || combinedLower.contains("publickey") || combinedLower.contains("remote ssh password rejected") {
+                    hint = "SSH authentication failed on \(cleanHost). Verify the username, password, and Remote Login permissions on the target Mac."
+                } else if res.exitCode == -15 || res.exitCode == 124 {
+                    hint = "SSH panic log erase timed out or was cancelled connecting to \(cleanHost):\(port). Verify Thunderbolt Bridge / LAN connectivity."
+                } else {
+                    hint = "Remote panic log erase failed on \(cleanHost) (exit \(res.exitCode)). Verify target Mac has Remote Login ON and admin credentials are valid."
+                }
+                onLine("[ERROR] \(hint)")
+                return (res.exitCode, hint, parsed.deleted, parsed.after)
+            }.value
+        } onCancel: {
+            registry.cancelAll()
+        }
     }
 
     nonisolated private func runRemoteSSHCommand(
@@ -824,60 +973,59 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
         remoteCommand: String,
         onLine: @escaping @Sendable (String) -> Void
     ) async -> (success: Bool, message: String) {
-        await Task.detached(priority: .userInitiated) {
-            onLine("======================================================================")
-            onLine("  \(title)")
-            onLine("======================================================================")
-            let args = Self.buildRemoteSSHArguments(host: host, adminUser: adminUser, remoteCommand: remoteCommand)
-            onLine("[INFO] Connecting via SSH to \(adminUser.isEmpty ? host : "\(adminUser)@\(host)")...")
-            let res = Self.runCommand("/usr/bin/ssh", args, timeout: 15)
+        let registry = self.activeProcesses
+        return await withTaskCancellationHandler {
+            await Task.detached(priority: .userInitiated) {
+                onLine("======================================================================")
+                onLine("  \(title)")
+                onLine("======================================================================")
+                let args = Self.buildRemoteSSHArguments(host: host, adminUser: adminUser, remoteCommand: remoteCommand)
+                onLine("[INFO] Connecting via SSH to \(adminUser.isEmpty ? host : "\(adminUser)@\(host)")...")
+                let res = Self.runCommand("/usr/bin/ssh", args, timeout: 15, registry: registry)
 
-            for line in res.stdout.components(separatedBy: .newlines) {
-                let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !t.isEmpty { onLine(t) }
-            }
-            for line in res.stderr.components(separatedBy: .newlines) {
-                let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !t.isEmpty { onLine("[WARN] \(t)") }
-            }
+                for line in res.stdout.components(separatedBy: .newlines) {
+                    let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !t.isEmpty { onLine(t) }
+                }
+                for line in res.stderr.components(separatedBy: .newlines) {
+                    let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !t.isEmpty { onLine("[WARN] \(t)") }
+                }
 
-            if res.exitCode == 99 {
-                let msg = "Blocked by Host MacBook Protection: remote target matched this Host MacBook's hardware UUID."
-                onLine("[ERROR] \(msg)")
-                return (false, msg)
-            }
+                if res.exitCode == 99 {
+                    let msg = "Blocked by Host MacBook Protection: remote target matched this Host MacBook's hardware UUID."
+                    onLine("[ERROR] \(msg)")
+                    return (false, msg)
+                }
 
-            if res.exitCode == 0 {
-                let msg = "\(title) completed."
-                onLine("[DONE] \(msg)")
-                return (true, msg)
-            }
+                if res.exitCode == 0 {
+                    let msg = "\(title) completed."
+                    onLine("[DONE] \(msg)")
+                    return (true, msg)
+                }
 
-            let hint = res.stderr.localizedCaseInsensitiveContains("permission denied") || res.stderr.localizedCaseInsensitiveContains("publickey")
-                ? "SSH key auth not configured on target Mac. Enable Remote Login on target and click 'Open Interactive SSH Terminal' to authenticate with password."
-                : "SSH failed (exit \(res.exitCode)). Verify target Mac is on Thunderbolt Bridge / same LAN and System Settings -> General -> Sharing -> Remote Login is ON."
-            onLine("[ERROR] \(hint)")
-            return (false, hint)
-        }.value
+                let hint = res.stderr.localizedCaseInsensitiveContains("permission denied") || res.stderr.localizedCaseInsensitiveContains("publickey")
+                    ? "SSH key auth not configured on target Mac. Enable Remote Login on target and click 'Open Interactive SSH Terminal' to authenticate with password."
+                    : "SSH failed (exit \(res.exitCode)). Verify target Mac is on Thunderbolt Bridge / same LAN and System Settings -> General -> Sharing -> Remote Login is ON."
+                onLine("[ERROR] \(hint)")
+                return (false, hint)
+            }.value
+        } onCancel: {
+            registry.cancelAll()
+        }
     }
 
-    /// Opens macOS Terminal with an interactive SSH session when password login is required on a target M-Series Mac.
-    /// Rejects any address that targets the Host MacBook itself.
+    /// M-19: Opens macOS Terminal with an interactive SSH session when password login is required on a target M-Series Mac.
+    /// Rejects any address targeting this Host MacBook, always places `--` before `target`, and verifies remote
+    /// `IOPlatformUUID` is NOT the Host Mac's own UUID before launching Erase Assistant!
     @MainActor
     static func openInteractiveSSHTerminal(host: String, adminUser: String, launchEraseAssistant: Bool) {
-        let check = validateRemoteTargetHost(host)
-        guard check.allowed else { return }
-        let cleanHost = sanitizeSingleLine(host)
-        let cleanUser = sanitizeSingleLine(adminUser)
-        if cleanUser.hasPrefix("-") || cleanUser.rangeOfCharacter(from: .whitespaces) != nil {
+        guard let sshCmd = buildInteractiveSSHTerminalCommand(
+            host: host,
+            adminUser: adminUser,
+            launchEraseAssistant: launchEraseAssistant
+        ) else {
             return
-        }
-        let target = cleanUser.isEmpty ? cleanHost : "\(cleanUser)@\(cleanHost)"
-        let sshCmd: String
-        if launchEraseAssistant {
-            sshCmd = "ssh -t -- \(shellQuote(target)) 'open \"/System/Library/CoreServices/Erase Assistant.app\" && echo \"Erase Assistant opened on target screen!\"'"
-        } else {
-            sshCmd = "ssh -- \(shellQuote(target))"
         }
         let escaped = sshCmd
             .replacingOccurrences(of: "\r", with: "")
@@ -901,7 +1049,8 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
         _ executable: String,
         _ arguments: [String],
         timeout: TimeInterval = 12,
-        environment: [String: String]? = nil
+        environment: [String: String]? = nil,
+        registry: OOBEActiveProcessRegistry? = nil
     ) -> (exitCode: Int32, stdout: String, stderr: String) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
@@ -917,8 +1066,21 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
 
         do {
             try proc.run()
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForWriting.close()
         } catch {
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
             return (1, "", error.localizedDescription)
+        }
+
+        let regID = registry?.register(proc)
+        defer {
+            if let regID {
+                registry?.unregister(regID)
+            }
         }
 
         let outBox = OSAllocatedUnfairLock(initialState: Data())
@@ -927,13 +1089,15 @@ nonisolated struct AppleSiliconOOBEService: Sendable {
 
         readGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            let d = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let d = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+            try? outPipe.fileHandleForReading.close()
             outBox.withLock { $0 = d }
             readGroup.leave()
         }
         readGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            let d = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let d = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+            try? errPipe.fileHandleForReading.close()
             errBox.withLock { $0 = d }
             readGroup.leave()
         }

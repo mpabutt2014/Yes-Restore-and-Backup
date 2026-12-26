@@ -23,16 +23,29 @@ struct TargetDiskRestoreView: View {
     @State private var manualImageID: String?
     @State private var modelSearchText: String = ""
 
+    private enum TDMAlert: Identifiable {
+        case eraseRestore(targetDiskIDs: [String])
+        case sysprep(targetDiskIDs: [String])
+        case repairBoot(targetDiskIDs: [String])
+        case erasePanics(targetDiskIDs: [String], clearUnifiedLogs: Bool)
+        case cancelJob(jobID: UUID, title: String, progressPercent: Int)
+
+        var id: String {
+            switch self {
+            case .eraseRestore(let ids): return "erase-\(ids.joined(separator: ","))"
+            case .sysprep(let ids): return "sysprep-\(ids.joined(separator: ","))"
+            case .repairBoot(let ids): return "repair-\(ids.joined(separator: ","))"
+            case .erasePanics(let ids, let clearUnified): return "panics-\(ids.joined(separator: ","))-\(clearUnified)"
+            case .cancelJob(let jobID, _, _): return "cancel-\(jobID.uuidString)"
+            }
+        }
+    }
+
     // Confirmation / Modal / Slot Focus UI state
-    @State private var showingEraseConfirmation: Bool = false
-    @State private var showingSysprepConfirmation: Bool = false
-    @State private var showingRepairBootConfirmation: Bool = false
-    @State private var showingErasePanicsConfirmation: Bool = false
+    @State private var activeAlert: TDMAlert? = nil
     @State private var clearUnifiedLogsOnPanicErase: Bool = false
     @State private var showingAddUserSheet: Bool = false
-    @State private var pendingCancelTDMJob: ParallelJobState?
     @State private var focusedBarcodeDiskID: String? = nil
-    @State private var dismissedSafeToUnplugJobIDs: Set<UUID> = []
 
     // Compact progressive-disclosure & live-scroll UI state
     @State private var showingTDMGuidePopover: Bool = false
@@ -40,6 +53,20 @@ struct TargetDiskRestoreView: View {
     @State private var consoleExpandTrigger: Int = 0
     @State private var liveTrackerScrollTrigger: Int = 0
     @State private var serialDecodeBanner: String?
+
+    private var canLaunchInternetRecoveryRescue: Bool {
+        controller.auth.hasPermission(.internetRecoveryRescue)
+            && controller.auth.hasPermission(.runRestore)
+    }
+
+    private func liveIdleTDMDisks(matchingIDs ids: [String]) -> [ConnectedDiskInfo] {
+        let idSet = Set(ids)
+        return controller.connectedDisks.filter {
+            idSet.contains($0.id)
+            && $0.isTDMTargetAllowed
+            && !controller.runningTargetDiskIDs.contains($0.id)
+        }
+    }
 
     private var selectedDisks: [ConnectedDiskInfo] {
         controller.externalConnectedDisks.filter {
@@ -63,7 +90,9 @@ struct TargetDiskRestoreView: View {
     }
 
     private var completedSafeToUnplugJobs: [ParallelJobState] {
-        activeOrRecentTDMJobs.filter { !$0.isRunning && !$0.didFail && !dismissedSafeToUnplugJobIDs.contains($0.id) }
+        activeOrRecentTDMJobs.filter {
+            !$0.isRunning && !$0.didFail && !controller.dismissedSafeToUnplugJobIDs.contains($0.id)
+        }
     }
 
     private var eligibleIdleDisks: [ConnectedDiskInfo] {
@@ -196,73 +225,145 @@ struct TargetDiskRestoreView: View {
     }
 
     var body: some View {
-        bodyWithPrimaryAlerts
+        bodyWithRescueObservers
+            .toolbar { toolbarContent }
             .sheet(isPresented: $showingAddUserSheet) {
                 AddTargetUserSheet(
+                    controller: controller,
                     targetDisks: selectedDisks,
                     isDryRun: controller.dryRunMode,
                     defaultAutoEject: draft.autoEjectWhenFinished
-                ) { config in
-                    startConfirmedAddUser(config: config)
+                ) { config, confirmedDisks in
+                    startConfirmedAddUser(config: config, targetDiskIDs: confirmedDisks.map(\.id))
                 }
             }
-            .alert("Repair Intel Boot (Embed apfs.efi + Bless Preboot)", isPresented: $showingRepairBootConfirmation) {
-                Button("Cancel", role: .cancel) {}
-                Button(repairBootConfirmButtonTitle, action: startConfirmedRepairBoot)
-            } message: {
-                Text(repairBootConfirmationMessage)
+            .alert(
+                tdmAlertTitle(for: activeAlert),
+                isPresented: Binding(
+                    get: { activeAlert != nil },
+                    set: { if !$0 { activeAlert = nil } }
+                ),
+                presenting: activeAlert
+            ) { alert in
+                tdmAlertActions(for: alert)
+            } message: { alert in
+                Text(tdmAlertMessage(for: alert))
             }
-            .alert("Erase Kernel Panic Logs on Target Disk(s)?", isPresented: $showingErasePanicsConfirmation) {
-                Button("Cancel", role: .cancel) {}
+    }
+
+    private func tdmAlertTitle(for alert: TDMAlert?) -> String {
+        guard let alert else { return "" }
+        switch alert {
+        case .eraseRestore(let ids):
+            let liveDisks = liveIdleTDMDisks(matchingIDs: ids)
+            return eraseAlertTitle(for: liveDisks)
+        case .sysprep:
+            return "Clean User Data & Sysprep to 'Hello' Screen"
+        case .repairBoot:
+            return "Repair Intel Boot (Embed apfs.efi + Bless Preboot)"
+        case .erasePanics:
+            return "Erase Kernel Panic Logs on Target Disk(s)?"
+        case .cancelJob:
+            return "Abort Active Target Disk Mode Restore?"
+        }
+    }
+
+    @ViewBuilder
+    private func tdmAlertActions(for alert: TDMAlert) -> some View {
+        switch alert {
+        case .eraseRestore(let ids):
+            let liveDisks = liveIdleTDMDisks(matchingIDs: ids)
+            Button("Cancel", role: .cancel) { activeAlert = nil }
+            if !liveDisks.isEmpty {
+                Button(eraseConfirmButtonTitle(for: liveDisks), role: .destructive) {
+                    activeAlert = nil
+                    startConfirmedTDMRestore(targetDiskIDs: ids)
+                }
+            }
+
+        case .sysprep(let ids):
+            let liveDisks = liveIdleTDMDisks(matchingIDs: ids).filter { !$0.isFileVaultLocked }
+            Button("Cancel", role: .cancel) { activeAlert = nil }
+            if !liveDisks.isEmpty {
+                Button(sysprepConfirmButtonTitle(for: liveDisks), role: .destructive) {
+                    activeAlert = nil
+                    startConfirmedSysprep(targetDiskIDs: ids)
+                }
+            }
+
+        case .repairBoot(let ids):
+            let liveDisks = liveIdleTDMDisks(matchingIDs: ids)
+            Button("Cancel", role: .cancel) { activeAlert = nil }
+            if !liveDisks.isEmpty {
+                Button(repairBootConfirmButtonTitle(for: liveDisks)) {
+                    activeAlert = nil
+                    startConfirmedRepairBoot(targetDiskIDs: ids)
+                }
+            }
+
+        case .erasePanics(let ids, let clearUnified):
+            let liveTargets = liveIdleTDMDisks(matchingIDs: ids).filter { !$0.isFileVaultLocked }
+            Button("Cancel", role: .cancel) { activeAlert = nil }
+            if !liveTargets.isEmpty {
                 Button(controller.dryRunMode ? "Dry-Run Panic Erase" : "Erase Panic Logs", role: .destructive) {
-                    let targets = selectedDisks.isEmpty ? controller.tdmCandidateDisks : selectedDisks
-                    let clearUnified = clearUnifiedLogsOnPanicErase
+                    activeAlert = nil
+                    let confirmedTargets = liveIdleTDMDisks(matchingIDs: ids).filter { !$0.isFileVaultLocked }
+                    guard !confirmedTargets.isEmpty else {
+                        controller.statusBanner = "Skipped panic erase: target disk(s) became busy or disconnected."
+                        return
+                    }
                     Task {
                         await controller.eraseTDMPanicLogs(
-                            for: targets,
+                            for: confirmedTargets,
                             clearUnifiedLogs: clearUnified,
                             autoEject: false
                         )
                     }
                 }
-            } message: {
-                let count = (selectedDisks.isEmpty ? controller.tdmCandidateDisks : selectedDisks).filter { !$0.isFileVaultLocked }.count
-                Text("Permanently remove kernel panic logs, ResetCounter, T2 ProxiedDevice-Bridge logs, PanicReporter staging files, and DumpPanic breadcrumbs on \(count) unlocked Target Disk Mode drive(s)\(clearUnifiedLogsOnPanicErase ? " — plus clear Unified Logs" : "")? macOS and user files are preserved.")
             }
-            .alert(
-                "Abort Active Target Disk Mode Restore?",
-                isPresented: Binding(
-                    get: { pendingCancelTDMJob != nil },
-                    set: { if !$0 { pendingCancelTDMJob = nil } }
-                ),
-                presenting: pendingCancelTDMJob
-            ) { job in
-                Button("Keep Running (Recommended)", role: .cancel) { pendingCancelTDMJob = nil }
-                Button("Force Cancel Job", role: .destructive) {
-                    let id = job.id
-                    pendingCancelTDMJob = nil
-                    Task { await controller.cancelJob(id: id) }
-                }
-            } message: { job in
-                Text("\(job.title) is currently running (\(Int(job.progress * 100))%). Aborting mid-restore will leave the target SSD partially written and unbootable until restored again.")
+
+        case .cancelJob(let jobID, _, _):
+            Button("Keep Running (Recommended)", role: .cancel) { activeAlert = nil }
+            Button("Force Cancel Job", role: .destructive) {
+                activeAlert = nil
+                Task { await controller.cancelJob(id: jobID) }
             }
+        }
     }
 
-    private var bodyWithPrimaryAlerts: some View {
-        bodyWithRescueObservers
-            .toolbar { toolbarContent }
-            .alert(eraseAlertTitle, isPresented: $showingEraseConfirmation) {
-                Button("Cancel", role: .cancel) {}
-                Button(eraseConfirmButtonTitle, role: .destructive, action: startConfirmedTDMRestore)
-            } message: {
-                Text(confirmationAlertMessage)
+    private func tdmAlertMessage(for alert: TDMAlert) -> String {
+        switch alert {
+        case .eraseRestore(let ids):
+            let liveDisks = liveIdleTDMDisks(matchingIDs: ids)
+            guard !liveDisks.isEmpty else {
+                return "No eligible idle target disks remain (the disk(s) may have disconnected or started another operation)."
             }
-            .alert("Clean User Data & Sysprep to 'Hello' Screen", isPresented: $showingSysprepConfirmation) {
-                Button("Cancel", role: .cancel) {}
-                Button(sysprepConfirmButtonTitle, role: .destructive, action: startConfirmedSysprep)
-            } message: {
-                Text(sysprepConfirmationMessage)
+            return confirmationAlertMessage(for: liveDisks)
+
+        case .sysprep(let ids):
+            let liveDisks = liveIdleTDMDisks(matchingIDs: ids).filter { !$0.isFileVaultLocked }
+            guard !liveDisks.isEmpty else {
+                return "No eligible unlocked idle target disks remain (the disk(s) may have disconnected, locked, or started another operation)."
             }
+            return sysprepConfirmationMessage(for: liveDisks)
+
+        case .repairBoot(let ids):
+            let liveDisks = liveIdleTDMDisks(matchingIDs: ids)
+            guard !liveDisks.isEmpty else {
+                return "No eligible idle target disks remain (the disk(s) may have disconnected or started another operation)."
+            }
+            return repairBootConfirmationMessage(for: liveDisks)
+
+        case .erasePanics(let ids, let clearUnified):
+            let liveTargets = liveIdleTDMDisks(matchingIDs: ids).filter { !$0.isFileVaultLocked }
+            guard !liveTargets.isEmpty else {
+                return "No eligible unlocked idle target disks remain (the disk(s) may have disconnected or started another operation)."
+            }
+            return "Permanently remove kernel panic logs, ResetCounter, T2 ProxiedDevice-Bridge logs, PanicReporter staging files, and DumpPanic breadcrumbs on \(liveTargets.count) unlocked Target Disk Mode drive(s)\(clearUnified ? " — plus clear Unified Logs" : "")? macOS and user files are preserved."
+
+        case .cancelJob(_, let title, let progressPercent):
+            return "\(title) is currently running (\(progressPercent)%). Aborting mid-restore will leave the target SSD partially written and unbootable until restored again."
+        }
     }
 
     private var bodyWithRescueObservers: some View {
@@ -334,7 +435,7 @@ struct TargetDiskRestoreView: View {
                         liveRestoreActivityHero(scrollProxy: scrollProxy)
                     }
                     diskSelectionSection
-                    if controller.auth.hasPermission(.erasePanicLogs) {
+                    if controller.auth.canErasePanicLogs {
                         tdmPanicLogEraserSection
                     }
                     restoreOptionsAndQCSection
@@ -370,7 +471,7 @@ struct TargetDiskRestoreView: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItemGroup {
-            if controller.auth.hasPermission(.internetRecoveryRescue) {
+            if canLaunchInternetRecoveryRescue {
                 Button {
                     controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
                 } label: {
@@ -394,7 +495,7 @@ struct TargetDiskRestoreView: View {
                 tdmQuickGuidePopoverContent
             }
 
-            if controller.auth.isAdmin {
+            if controller.auth.hasPermission(.settingsAndBenchConfig) {
                 Button {
                     controller.dryRunMode.toggle()
                 } label: {
@@ -415,33 +516,35 @@ struct TargetDiskRestoreView: View {
         }
     }
 
-    private var eraseAlertTitle: String {
-        (hasLockedDiskSelected || draft.forceCompleteSecurityErase)
+    private func eraseAlertTitle(for disks: [ConnectedDiskInfo]) -> String {
+        let hasLocked = disks.contains(where: \.isFileVaultLocked)
+        return (hasLocked || draft.forceCompleteSecurityErase)
             ? "Locked SSD — Confirm Complete Security Erase & Restore"
             : "Confirm Destructive Erase & Restore"
     }
 
-    private var eraseConfirmButtonTitle: String {
-        let count = selectedDisks.count
+    private func eraseConfirmButtonTitle(for disks: [ConnectedDiskInfo]) -> String {
+        let count = disks.count
+        let hasLocked = disks.contains(where: \.isFileVaultLocked)
         if controller.dryRunMode {
             return "Run Dry-Run Simulation (\(count))"
         }
-        if hasLockedDiskSelected || draft.forceCompleteSecurityErase {
+        if hasLocked || draft.forceCompleteSecurityErase {
             return "Complete Security Erase & Restore (\(count))"
         }
         return count == 1 ? "Erase & Restore Now" : "Erase & Restore \(count) Macs"
     }
 
-    private var sysprepConfirmButtonTitle: String {
-        let count = selectedDisks.count
+    private func sysprepConfirmButtonTitle(for disks: [ConnectedDiskInfo]) -> String {
+        let count = disks.count
         if controller.dryRunMode {
             return "Simulate Clean Sysprep (\(count))"
         }
         return count == 1 ? "Clean User Data & Sysprep (Now)" : "Clean User Data & Sysprep (\(count) Macs)"
     }
 
-    private var repairBootConfirmButtonTitle: String {
-        let count = selectedDisks.count
+    private func repairBootConfirmButtonTitle(for disks: [ConnectedDiskInfo]) -> String {
+        let count = disks.count
         if controller.dryRunMode {
             return "Simulate Intel Boot Repair (\(count))"
         }
@@ -625,18 +728,42 @@ struct TargetDiskRestoreView: View {
         }
     }
 
-    private func startConfirmedTDMRestore() {
-        let assignments = buildTargetAssignments()
+    private func startConfirmedTDMRestore(targetDiskIDs: [String]) {
+        let targets = liveIdleTDMDisks(matchingIDs: targetDiskIDs)
+        guard !targets.isEmpty else {
+            controller.statusBanner = "Skipped restore: selected disk(s) became busy or disconnected."
+            return
+        }
+        let assignments = buildTargetAssignments(for: targets)
         let options = TDMRestoreOptions(
             verifyChecksum: draft.verifyChecksumAfterRestore,
             autoEject: draft.autoEjectWhenFinished,
             renameToMacintoshHD: draft.renameToMacintoshHD,
             notes: draft.notesInput
         )
+        // Snapshot per-disk intake QC scorecards before clearing draft state (M-26)
+        var qcSnapshots: [String: HardwareQCSnapshot] = [:]
+        for assignment in assignments {
+            let disk = assignment.disk
+            if let intake = draft.perDiskIntakeScorecards[disk.id] {
+                qcSnapshots[disk.id] = HardwareQCSnapshot(
+                    smartStatus: disk.smartStatus,
+                    ssdMediaName: disk.mediaName.isEmpty ? nil : disk.mediaName,
+                    ssdCapacityBytes: disk.sizeBytes > 0 ? disk.sizeBytes : nil,
+                    batteryCycleCount: nil,
+                    batteryMaxCapacityPercent: nil,
+                    activationLockSummary: intake.activationLockStatus == "Unchecked" ? nil : intake.activationLockStatus,
+                    capturedAt: Date(),
+                    intakeScorecard: intake
+                )
+            }
+        }
         draft.selectedDiskIDs.removeAll()
         draft.perDiskModelIDs.removeAll()
         draft.perDiskOverrideImageIDs.removeAll()
         draft.perDiskSerialInputs.removeAll()
+        draft.perDiskIntakeScorecards.removeAll()
+        draft.manuallyEditedModelDiskIDs.removeAll()
         draft.serialInput = ""
         draft.notesInput = ""
         focusedBarcodeDiskID = nil
@@ -644,18 +771,25 @@ struct TargetDiskRestoreView: View {
         Task {
             await controller.runParallelTDMRestores(
                 assignments: assignments,
-                options: options
+                options: options,
+                hardwareQCSnapshots: qcSnapshots
             )
         }
     }
 
-    private func startConfirmedSysprep() {
-        let targets = selectedDisks
+    private func startConfirmedSysprep(targetDiskIDs: [String]) {
+        let targets = liveIdleTDMDisks(matchingIDs: targetDiskIDs).filter { !$0.isFileVaultLocked }
+        guard !targets.isEmpty else {
+            controller.statusBanner = "Skipped Clean User Data: selected disk(s) became busy, locked, or disconnected."
+            return
+        }
         let ejectAfter = draft.autoEjectWhenFinished
         draft.selectedDiskIDs.removeAll()
         draft.perDiskModelIDs.removeAll()
         draft.perDiskOverrideImageIDs.removeAll()
         draft.perDiskSerialInputs.removeAll()
+        draft.perDiskIntakeScorecards.removeAll()
+        draft.manuallyEditedModelDiskIDs.removeAll()
         focusedBarcodeDiskID = nil
         liveTrackerScrollTrigger += 1
         Task {
@@ -666,13 +800,19 @@ struct TargetDiskRestoreView: View {
         }
     }
 
-    private func startConfirmedRepairBoot() {
-        let targets = selectedDisks
+    private func startConfirmedRepairBoot(targetDiskIDs: [String]) {
+        let targets = liveIdleTDMDisks(matchingIDs: targetDiskIDs)
+        guard !targets.isEmpty else {
+            controller.statusBanner = "Skipped Repair Boot: selected disk(s) became busy or disconnected."
+            return
+        }
         let ejectAfter = draft.autoEjectWhenFinished
         draft.selectedDiskIDs.removeAll()
         draft.perDiskModelIDs.removeAll()
         draft.perDiskOverrideImageIDs.removeAll()
         draft.perDiskSerialInputs.removeAll()
+        draft.perDiskIntakeScorecards.removeAll()
+        draft.manuallyEditedModelDiskIDs.removeAll()
         focusedBarcodeDiskID = nil
         liveTrackerScrollTrigger += 1
         Task {
@@ -682,12 +822,18 @@ struct TargetDiskRestoreView: View {
         }
     }
 
-    private func startConfirmedAddUser(config: TargetUserProvisioningConfig) {
-        let targets = selectedDisks
+    private func startConfirmedAddUser(config: TargetUserProvisioningConfig, targetDiskIDs: [String]) {
+        let targets = liveIdleTDMDisks(matchingIDs: targetDiskIDs).filter { !$0.isFileVaultLocked }
+        guard !targets.isEmpty else {
+            controller.statusBanner = "Skipped Add User: selected disk(s) became busy, locked, or disconnected."
+            return
+        }
         draft.selectedDiskIDs.removeAll()
         draft.perDiskModelIDs.removeAll()
         draft.perDiskOverrideImageIDs.removeAll()
         draft.perDiskSerialInputs.removeAll()
+        draft.perDiskIntakeScorecards.removeAll()
+        draft.manuallyEditedModelDiskIDs.removeAll()
         focusedBarcodeDiskID = nil
         liveTrackerScrollTrigger += 1
         Task {
@@ -698,8 +844,8 @@ struct TargetDiskRestoreView: View {
         }
     }
 
-    private func buildTargetAssignments() -> [TDMTargetAssignment] {
-        return selectedDisks.map { disk in
+    private func buildTargetAssignments(for disks: [ConnectedDiskInfo]) -> [TDMTargetAssignment] {
+        return disks.map { disk in
             let model = assignedModel(for: disk)
             let explicitOverride: OSImageItem? = {
                 if let perDiskImgID = draft.perDiskOverrideImageIDs[disk.id],
@@ -722,9 +868,9 @@ struct TargetDiskRestoreView: View {
         }
     }
 
-    private var confirmationAlertMessage: String {
+    private func confirmationAlertMessage(for disks: [ConnectedDiskInfo]) -> String {
         let prefix = controller.dryRunMode ? "[DRY-RUN SIMULATION] " : ""
-        let targetLines = selectedDisks.map { disk -> String in
+        let targetLines = disks.map { disk -> String in
             let modelLabel = assignedModel(for: disk)?.modelIdentifier ?? "Manual"
             let imgLabel = resolvedImage(for: disk)?.fileName ?? "Unknown DMG"
             let snTag = assignedSerial(for: disk).map { " • SN: \($0)" } ?? ""
@@ -732,23 +878,23 @@ struct TargetDiskRestoreView: View {
         }.joined(separator: "\n")
 
         var notices: [String] = []
-        if selectedDisks.count > 1 && !controller.dryRunMode {
+        if disks.count > 1 && !controller.dryRunMode {
             if controller.isZeroPromptAccessActive {
-                notices.append("Zero-Prompt Active — No Password Required: All \(selectedDisks.count) parallel restores will run automatically without prompting for an Administrator password.")
+                notices.append("Zero-Prompt Active — No Password Required: All \(disks.count) parallel restores will run automatically without prompting for an Administrator password.")
             } else {
-                notices.append("SINGLE ADMIN PROMPT: All \(selectedDisks.count) parallel restores will authorize together with one macOS Administrator password prompt.")
+                notices.append("SINGLE ADMIN PROMPT: All \(disks.count) parallel restores will authorize together with one macOS Administrator password prompt.")
             }
         }
-        if hasLockedDiskSelected || draft.forceCompleteSecurityErase {
+        if disks.contains(where: \.isFileVaultLocked) || draft.forceCompleteSecurityErase {
             notices.append("SECURITY COMPLETE ERASE: No password or FileVault Recovery Key is required. Locked APFS containers and partition tables will be wiped cleanly before restoring macOS.")
         }
         if draft.verifyChecksumAfterRestore {
             notices.append("CHECKSUM VERIFICATION ENABLED: Apple ASR will verify the full image checksum after block copy (slower, strict QA).")
         }
-        if selectedDisks.contains(where: \.hasSMARTWarning) {
+        if disks.contains(where: \.hasSMARTWarning) {
             notices.append("WARNING: At least one selected SSD reports a SMART failure.")
         }
-        if selectedDisks.contains(where: \.hasMDMProfile) {
+        if disks.contains(where: \.hasMDMProfile) {
             notices.append("NOTICE: MDM/DEP enrollment markers were detected on a selected disk.")
         }
 
@@ -756,9 +902,9 @@ struct TargetDiskRestoreView: View {
         return "\(prefix)This will ERASE and restore:\n\(targetLines)\(extra)"
     }
 
-    private var repairBootConfirmationMessage: String {
+    private func repairBootConfirmationMessage(for disks: [ConnectedDiskInfo]) -> String {
         let prefix = controller.dryRunMode ? "[DRY-RUN SIMULATION] " : ""
-        let targetLines = selectedDisks.map { disk in
+        let targetLines = disks.map { disk in
             "• \(disk.deviceNode) (\(disk.mediaName) — \(disk.formattedSize))"
         }.joined(separator: "\n")
         return """
@@ -768,9 +914,9 @@ struct TargetDiskRestoreView: View {
         """
     }
 
-    private var sysprepConfirmationMessage: String {
+    private func sysprepConfirmationMessage(for disks: [ConnectedDiskInfo]) -> String {
         let prefix = controller.dryRunMode ? "[DRY-RUN SIMULATION] " : ""
-        let targetLines = selectedDisks.map { disk in
+        let targetLines = disks.map { disk in
             "• \(disk.deviceNode) (\(disk.mediaName) — \(disk.formattedSize))"
         }.joined(separator: "\n")
         return """
@@ -787,7 +933,7 @@ struct TargetDiskRestoreView: View {
         let fdaGranted = controller.managedPermissions.first(where: { $0.id == .fullDiskAccess })?.state == .granted
 
         VStack(alignment: .leading, spacing: 8) {
-            if controller.internetRecoveryRescue.isActive {
+            if canLaunchInternetRecoveryRescue && controller.internetRecoveryRescue.isActive {
                 InlineNoticeBar(
                     icon: "wand.and.stars.inverse",
                     message: "Internet Recovery Rescue Active — \(controller.internetRecoveryRescue.stage.title)",
@@ -802,7 +948,7 @@ struct TargetDiskRestoreView: View {
                 }
             }
 
-            if controller.auth.isAdmin && !fdaGranted {
+            if controller.auth.canManagePermissionsAndUpdates && !fdaGranted {
                 InlineNoticeBar(
                     icon: "exclamationmark.triangle.fill",
                     message: "Full Disk Access recommended for direct DMG streaming & audit logs on \(controller.activeDrivePath).",
@@ -815,7 +961,7 @@ struct TargetDiskRestoreView: View {
                 }
             }
 
-            if controller.auth.isAdmin && !controller.isZeroPromptAccessActive {
+            if controller.auth.canAccess(.permissions) && !controller.isZeroPromptAccessActive {
                 InlineNoticeBar(
                     icon: "key.fill",
                     message: "Zero-Prompt Access is OFF — enable once in Permissions so TDM restores never prompt for your password.",
@@ -961,16 +1107,18 @@ struct TargetDiskRestoreView: View {
 
     @ViewBuilder
     private var diskSelectionHeaderControls: some View {
-        Button {
-            controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
-        } label: {
-            Label(
-                controller.internetRecoveryRescue.isActive ? "Active Rescue…" : "Rescue Stuck Mac",
-                systemImage: "wand.and.stars.inverse"
-            )
+        if canLaunchInternetRecoveryRescue {
+            Button {
+                controller.internetRecoveryRescue.openWizard(origin: .tdmRestore, app: controller)
+            } label: {
+                Label(
+                    controller.internetRecoveryRescue.isActive ? "Active Rescue…" : "Rescue Stuck Mac",
+                    systemImage: "wand.and.stars.inverse"
+                )
+            }
+            .buttonStyle(BenchSecondaryButtonStyle(tint: .pink, compact: true))
+            .help("Guided Internet Recovery Rescue for Intel Macs stuck on Globe / -2003F / -1008F")
         }
-        .buttonStyle(BenchSecondaryButtonStyle(tint: .pink, compact: true))
-        .help("Guided Internet Recovery Rescue for Intel Macs stuck on Globe / -2003F / -1008F")
 
         Toggle("Auto-Select Thunderbolt TDM", isOn: $autoSelectNewTDMDisks)
             .toggleStyle(.checkbox)
@@ -1715,13 +1863,13 @@ struct TargetDiskRestoreView: View {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                         Text(
-                            controller.auth.isAdmin
+                            controller.auth.canManageBackupAndLibrary
                                 ? "No compatible .dmg found in \(controller.activeDrivePath)/imgs for this Intel model. Download or capture one in Backup & Images."
                                 : "No compatible .dmg found on the bench drive for this Intel model. Rescan images or check Restore Images."
                         )
                             .font(.caption)
                         Spacer()
-                        if controller.auth.isAdmin {
+                        if controller.auth.canManageBackupAndLibrary {
                             Button("Open Master Downloader") {
                                 controller.selectedBackupTab = .masterDownloader
                                 controller.selectedSection = .backupAndImages
@@ -1735,12 +1883,14 @@ struct TargetDiskRestoreView: View {
                             }
                             .buttonStyle(BenchSecondaryButtonStyle(tint: .teal, compact: true))
 
-                            Button {
-                                controller.selectedSection = .restoreImages
-                            } label: {
-                                Label("Open Restore Images", systemImage: "opticaldiscdrive.fill")
+                            if controller.auth.canAccess(.restoreImages) {
+                                Button {
+                                    controller.selectedSection = .restoreImages
+                                } label: {
+                                    Label("Open Restore Images", systemImage: "opticaldiscdrive.fill")
+                                }
+                                .buttonStyle(BenchPrimaryButtonStyle(tint: .teal, compact: true))
                             }
-                            .buttonStyle(BenchPrimaryButtonStyle(tint: .teal, compact: true))
                         }
                     }
                     .padding(8)
@@ -1758,7 +1908,7 @@ struct TargetDiskRestoreView: View {
                         StatusPill(text: "No Compatible DMG", tint: .orange)
                     }
                     Spacer()
-                    if !controller.auth.isAdmin {
+                    if !controller.auth.canManageBackupAndLibrary && controller.auth.canAccess(.restoreImages) {
                         Button {
                             controller.selectedSection = .restoreImages
                         } label: {
@@ -1984,8 +2134,7 @@ struct TargetDiskRestoreView: View {
     // MARK: - High-Visibility SAFE TO UNPLUG Completion Card + Hardware QC Snapshot
 
     private func tdmSafeToUnplugCard(for job: ParallelJobState) -> some View {
-        let autoEjected = draft.autoEjectWhenFinished
-            || (job.lastResultMessage?.localizedCaseInsensitiveContains("eject") == true)
+        let autoEjected = controller.didJobRequestAutoEject(job)
         let elapsed = job.asActiveJobState().formattedElapsed()
         let qcSummary = job.hardwareQCSnapshot?.compactSummary ?? ""
 
@@ -2078,7 +2227,7 @@ struct TargetDiskRestoreView: View {
         .help("Copy restore & Hardware QC summary to clipboard")
 
         Button {
-            dismissedSafeToUnplugJobIDs.insert(job.id)
+            controller.dismissedSafeToUnplugJobIDs.insert(job.id)
         } label: {
             Image(systemName: "xmark.circle.fill")
                 .foregroundStyle(.secondary)
@@ -2175,7 +2324,8 @@ struct TargetDiskRestoreView: View {
     // MARK: - Kernel Panic Log Scanner & Eraser (Admin-only by default, grantable per user)
 
     private var tdmPanicLogEraserSection: some View {
-        let targetDisks = selectedDisks.isEmpty ? controller.tdmCandidateDisks : selectedDisks
+        let idleCandidates = controller.tdmCandidateDisks.filter { !controller.runningTargetDiskIDs.contains($0.id) }
+        let targetDisks = selectedDisks.isEmpty ? idleCandidates : selectedDisks
         let unlockedTargets = targetDisks.filter { !$0.isFileVaultLocked }
         let totalFound = targetDisks.reduce(0) { partial, disk in
             partial + (controller.tdmPanicScans[disk.id]?.totalCount ?? 0)
@@ -2196,6 +2346,15 @@ struct TargetDiskRestoreView: View {
                         )
                     }
                     Spacer()
+                    if controller.auth.canErasePanicLogs {
+                        Button {
+                            controller.openPanicLogEraser()
+                        } label: {
+                            Label("Open Panic Log Eraser Popup", systemImage: "macwindow.badge.plus")
+                        }
+                        .buttonStyle(BenchPrimaryButtonStyle(tint: .orange, compact: true))
+                        .help("Open the dedicated Panic Log Eraser popup window for Intel TDM and Apple Silicon drives.")
+                    }
                 }
 
                 Text("Scans and erases /Library/Logs/DiagnosticReports (*panic*, ResetCounter, bridge-*), Retired/, T2 ProxiedDevice-Bridge/, PanicReporter staging, and DumpPanic breadcrumbs on unlocked Target Disk Mode drives without touching macOS or user data.")
@@ -2253,7 +2412,10 @@ struct TargetDiskRestoreView: View {
                     Spacer()
 
                     Button {
-                        showingErasePanicsConfirmation = true
+                        activeAlert = .erasePanics(
+                            targetDiskIDs: unlockedTargets.map(\.id),
+                            clearUnifiedLogs: clearUnifiedLogsOnPanicErase
+                        )
                     } label: {
                         Label(
                             controller.isErasingTDMPanics ? "Erasing Panics…" : "Erase Panic Logs",
@@ -2330,9 +2492,9 @@ struct TargetDiskRestoreView: View {
         let canRunRestore = controller.auth.hasPermission(.runRestore)
         let canClearData = controller.auth.hasPermission(.clearDataSysprep)
 
-        if controller.auth.isAdmin {
+        if canRunRestore {
             Button {
-                showingRepairBootConfirmation = true
+                activeAlert = .repairBoot(targetDiskIDs: selectedDisks.map(\.id))
             } label: {
                 let count = selectedDisks.count
                 let repairLabel = controller.dryRunMode
@@ -2341,9 +2503,11 @@ struct TargetDiskRestoreView: View {
                 Label(repairLabel, systemImage: "wrench.and.screwdriver.fill")
             }
             .buttonStyle(BenchSecondaryButtonStyle(tint: .teal, compact: compact))
-            .disabled(!canRunRestore || selectedDisks.isEmpty)
+            .disabled(selectedDisks.isEmpty)
             .help("Fixes flashing '?' folder & missing Option (⌥) Boot Picker drive on 2013–2017 Intel Macs in ~5 seconds without erasing macOS.")
+        }
 
+        if canClearData {
             Button {
                 showingAddUserSheet = true
             } label: {
@@ -2354,15 +2518,13 @@ struct TargetDiskRestoreView: View {
                 Label(addUserLabel, systemImage: "person.badge.plus")
             }
             .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo, compact: compact))
-            .disabled(!canClearData || selectedDisks.isEmpty || hasLockedDiskSelected)
+            .disabled(selectedDisks.isEmpty || hasLockedDiskSelected)
             .help(hasLockedDiskSelected
                   ? "Add User requires an unlocked macOS volume and never erases drives. Unlock the drive first or use Erase & Restore."
                   : "Adds a local Administrator account (default: admin / hello) to the selected drive without erasing macOS or any files.")
-        }
 
-        if canClearData {
             Button {
-                showingSysprepConfirmation = true
+                activeAlert = .sysprep(targetDiskIDs: selectedDisks.map(\.id))
             } label: {
                 let count = selectedDisks.count
                 let sysprepLabel = controller.dryRunMode
@@ -2378,7 +2540,7 @@ struct TargetDiskRestoreView: View {
         }
 
         Button {
-            showingEraseConfirmation = true
+            activeAlert = .eraseRestore(targetDiskIDs: selectedDisks.map(\.id))
         } label: {
             let count = selectedDisks.count
             let labelText: String = {
@@ -2433,7 +2595,11 @@ struct TargetDiskRestoreView: View {
                     if job.isDryRun {
                         Task { await controller.cancelJob(id: job.id) }
                     } else {
-                        pendingCancelTDMJob = job
+                        activeAlert = .cancelJob(
+                            jobID: job.id,
+                            title: job.title,
+                            progressPercent: Int(job.progress * 100)
+                        )
                     }
                 } : nil,
                 onSelect: { controller.selectJob(job.id) },

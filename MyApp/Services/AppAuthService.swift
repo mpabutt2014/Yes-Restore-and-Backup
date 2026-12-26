@@ -438,7 +438,7 @@ final class AppAuthController {
     var inactivityLockMinutes: Int {
         didSet {
             guard !isLoadingStore else { return }
-            if isAuthenticated && !isAdmin {
+            guard isAuthenticated && hasPermission(.settingsAndBenchConfig) else {
                 if inactivityLockMinutes != oldValue {
                     isLoadingStore = true
                     inactivityLockMinutes = oldValue
@@ -586,6 +586,7 @@ final class AppAuthController {
         }
 
         guard account.isActive else {
+            recordFailedLogin()
             throw AppAuthError.accountDisabled
         }
 
@@ -628,12 +629,20 @@ final class AppAuthController {
         }
 
         let (saltB64, hashB64) = try hashPassword(newPassword)
+        let previousUsers = users
+        let previousCurrentUser = currentUser
         users[idx].passwordSaltBase64 = saltB64
         users[idx].passwordHashBase64 = hashB64
         users[idx].iterations = AppAuthCrypto.defaultIterations
         users[idx].mustChangePassword = false
         users[idx].lastLoginAt = Date()
-        try saveUsers()
+        do {
+            try saveUsers()
+        } catch {
+            users = previousUsers
+            currentUser = previousCurrentUser
+            throw error
+        }
 
         currentUser = users[idx]
         pendingPasswordChangeUser = nil
@@ -666,11 +675,19 @@ final class AppAuthController {
             throw AppAuthError.passwordMismatch
         }
         let (saltB64, hashB64) = try hashPassword(newPassword)
+        let previousUsers = users
+        let previousCurrentUser = currentUser
         users[idx].passwordSaltBase64 = saltB64
         users[idx].passwordHashBase64 = hashB64
         users[idx].iterations = AppAuthCrypto.defaultIterations
         users[idx].mustChangePassword = false
-        try saveUsers()
+        do {
+            try saveUsers()
+        } catch {
+            users = previousUsers
+            currentUser = previousCurrentUser
+            throw error
+        }
         currentUser = users[idx]
     }
 
@@ -712,8 +729,14 @@ final class AppAuthController {
             lastLoginAt: nil,
             customPermissions: normalizedCustomPermissions
         )
+        let previousUsers = users
         users.append(account)
-        try saveUsers()
+        do {
+            try saveUsers()
+        } catch {
+            users = previousUsers
+            throw error
+        }
         return account
     }
 
@@ -725,11 +748,19 @@ final class AppAuthController {
         if users[idx].role == .admin && newRole != .admin && users[idx].isActive && activeAdminCount <= 1 {
             throw AppAuthError.cannotModifyLastAdmin
         }
+        let previousUsers = users
+        let previousCurrentUser = currentUser
         users[idx].role = newRole
         if newRole == .admin {
             users[idx].customPermissions = nil
         }
-        try saveUsers()
+        do {
+            try saveUsers()
+        } catch {
+            users = previousUsers
+            currentUser = previousCurrentUser
+            throw error
+        }
         if currentUser?.id == userID {
             currentUser = users[idx]
         }
@@ -740,8 +771,16 @@ final class AppAuthController {
         guard let idx = users.firstIndex(where: { $0.id == userID }) else {
             throw AppAuthError.userNotFound
         }
+        let previousUsers = users
+        let previousCurrentUser = currentUser
         users[idx].customPermissions = Self.normalizeCustomPermissions(permissions, for: users[idx].role)
-        try saveUsers()
+        do {
+            try saveUsers()
+        } catch {
+            users = previousUsers
+            currentUser = previousCurrentUser
+            throw error
+        }
         if currentUser?.id == userID {
             currentUser = users[idx]
         }
@@ -752,8 +791,16 @@ final class AppAuthController {
         guard let idx = users.firstIndex(where: { $0.id == userID }) else {
             throw AppAuthError.userNotFound
         }
+        let previousUsers = users
+        let previousCurrentUser = currentUser
         users[idx].displayName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        try saveUsers()
+        do {
+            try saveUsers()
+        } catch {
+            users = previousUsers
+            currentUser = previousCurrentUser
+            throw error
+        }
         if currentUser?.id == userID {
             currentUser = users[idx]
         }
@@ -770,8 +817,14 @@ final class AppAuthController {
         if !isActive && users[idx].role == .admin && users[idx].isActive && activeAdminCount <= 1 {
             throw AppAuthError.cannotModifyLastAdmin
         }
+        let previousUsers = users
         users[idx].isActive = isActive
-        try saveUsers()
+        do {
+            try saveUsers()
+        } catch {
+            users = previousUsers
+            throw error
+        }
     }
 
     func resetUserPassword(
@@ -789,11 +842,19 @@ final class AppAuthController {
             throw AppAuthError.passwordMismatch
         }
         let (saltB64, hashB64) = try hashPassword(newPassword)
+        let previousUsers = users
+        let previousCurrentUser = currentUser
         users[idx].passwordSaltBase64 = saltB64
         users[idx].passwordHashBase64 = hashB64
         users[idx].iterations = AppAuthCrypto.defaultIterations
         users[idx].mustChangePassword = forceChangeOnNextLogin
-        try saveUsers()
+        do {
+            try saveUsers()
+        } catch {
+            users = previousUsers
+            currentUser = previousCurrentUser
+            throw error
+        }
         if currentUser?.id == userID {
             currentUser = users[idx]
         }
@@ -810,8 +871,14 @@ final class AppAuthController {
         if users[idx].role == .admin && users[idx].isActive && activeAdminCount <= 1 {
             throw AppAuthError.cannotModifyLastAdmin
         }
+        let previousUsers = users
         users.remove(at: idx)
-        try saveUsers()
+        do {
+            try saveUsers()
+        } catch {
+            users = previousUsers
+            throw error
+        }
     }
 
     // MARK: - Encrypted Multi-Bench User Roster Export / Import (.yesusers)
@@ -850,17 +917,14 @@ final class AppAuthController {
             }
         }
 
-        // Ensure incoming roster has at least one active admin when replacing
-        let incomingHasActiveAdmin = incoming.contains { $0.role == .admin && $0.isActive }
-        if replaceExisting && !incomingHasActiveAdmin {
-            throw AppAuthError.rosterTransferFailed("Imported roster has no active Administrator account; cannot replace existing users.")
-        }
-
         var importedCount = 0
         var updatedCount = 0
         var skippedCount = 0
+        let previousUsers = users
+        let previousCurrentUser = currentUser
 
         if replaceExisting {
+            // Deduplicate by normalized username FIRST, then validate active admin presence & self-protection.
             var nextUsers: [AppUserAccount] = []
             var seen = Set<String>()
             for acct in incoming {
@@ -875,8 +939,20 @@ final class AppAuthController {
                 nextUsers.append(normalizedAcct)
                 importedCount += 1
             }
-            if let cur = currentUser, !seen.contains(cur.normalizedUsername) {
-                nextUsers.append(cur)
+
+            let incomingHasActiveAdmin = nextUsers.contains { $0.role == .admin && $0.isActive }
+            guard incomingHasActiveAdmin else {
+                throw AppAuthError.rosterTransferFailed("Imported roster has no active Administrator account; cannot replace existing users.")
+            }
+
+            if let cur = currentUser {
+                if let matched = nextUsers.first(where: { $0.normalizedUsername == cur.normalizedUsername || $0.id == cur.id }) {
+                    guard matched.role == .admin && matched.isActive else {
+                        throw AppAuthError.rosterTransferFailed("Imported roster cannot demote or disable the currently signed-in administrator ('\(cur.username)').")
+                    }
+                } else {
+                    nextUsers.append(cur)
+                }
             }
             users = nextUsers
         } else {
@@ -889,7 +965,7 @@ final class AppAuthController {
                 var normalizedAcct = acct
                 normalizedAcct.customPermissions = Self.normalizeCustomPermissions(acct.customPermissions, for: acct.role)
                 if let existingIdx = users.firstIndex(where: { $0.normalizedUsername == key }) {
-                    if users[existingIdx].id == currentUser?.id {
+                    if users[existingIdx].id == currentUser?.id || users[existingIdx].normalizedUsername == currentUser?.normalizedUsername {
                         skippedCount += 1
                         continue
                     }
@@ -902,7 +978,13 @@ final class AppAuthController {
             }
         }
 
-        try saveUsers()
+        do {
+            try saveUsers()
+        } catch {
+            users = previousUsers
+            currentUser = previousCurrentUser
+            throw error
+        }
         if let cur = currentUser, let refreshed = users.first(where: { $0.normalizedUsername == cur.normalizedUsername }) {
             currentUser = refreshed
         }
@@ -931,6 +1013,11 @@ final class AppAuthController {
         }.value
 
         let (saltB64, hashB64) = try hashPassword(newPassword)
+        let previousUsers = users
+        let previousTamperWarning = storeTamperWarning
+        let previousFailedAttempts = failedLoginAttempts
+        let previousLockoutUntil = lockoutUntil
+
         if storeTamperWarning != nil || users.isEmpty {
             users = []
         }
@@ -961,7 +1048,15 @@ final class AppAuthController {
         storeTamperWarning = nil
         failedLoginAttempts = 0
         lockoutUntil = nil
-        try saveUsers()
+        do {
+            try saveUsers()
+        } catch {
+            users = previousUsers
+            storeTamperWarning = previousTamperWarning
+            failedLoginAttempts = previousFailedAttempts
+            lockoutUntil = previousLockoutUntil
+            throw error
+        }
     }
 
     private nonisolated static func verifyMacOSAdministratorAuthorization() throws {

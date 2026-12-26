@@ -9,17 +9,32 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+private enum UserManagementSheet: Identifiable {
+    case createUser
+    case editPermissions(AppUserAccount)
+    case resetPassword(AppUserAccount)
+    case changeOwnPassword
+    case exportRoster
+    case importRoster
+
+    var id: String {
+        switch self {
+        case .createUser: return "create-user"
+        case .editPermissions(let user): return "edit-permissions-\(user.id.uuidString)"
+        case .resetPassword(let user): return "reset-password-\(user.id.uuidString)"
+        case .changeOwnPassword: return "change-own-password"
+        case .exportRoster: return "export-roster"
+        case .importRoster: return "import-roster"
+        }
+    }
+}
+
 struct UserManagementView: View {
     @Bindable var controller: AppController
 
     @State private var searchText: String = ""
-    @State private var showCreateSheet: Bool = false
-    @State private var permissionsTargetUser: AppUserAccount? = nil
-    @State private var resetTargetUser: AppUserAccount? = nil
+    @State private var activeSheet: UserManagementSheet? = nil
     @State private var deleteTargetUser: AppUserAccount? = nil
-    @State private var showChangeOwnPasswordSheet: Bool = false
-    @State private var showExportRosterSheet: Bool = false
-    @State private var showImportRosterSheet: Bool = false
     @State private var inlineError: String? = nil
     @State private var inlineSuccess: String? = nil
 
@@ -75,40 +90,38 @@ struct UserManagementView: View {
             }
             .padding(20)
         }
-        .sheet(isPresented: $showCreateSheet) {
-            CreateUserAccountSheet(controller: controller) { created in
-                inlineError = nil
-                inlineSuccess = "Created \(created.role.displayName) account '@\(created.username)'."
-            }
-        }
-        .sheet(item: $permissionsTargetUser) { user in
-            EditUserPermissionsSheet(controller: controller, user: user) { summary in
-                inlineError = nil
-                inlineSuccess = summary
-            }
-        }
-        .sheet(item: $resetTargetUser) { user in
-            ResetUserPasswordSheet(controller: controller, user: user) {
-                inlineError = nil
-                inlineSuccess = "Password updated for '@\(user.username)'."
-            }
-        }
-        .sheet(isPresented: $showChangeOwnPasswordSheet) {
-            ChangeOwnPasswordSheet(controller: controller) {
-                inlineError = nil
-                inlineSuccess = "Your password has been updated."
-            }
-        }
-        .sheet(isPresented: $showExportRosterSheet) {
-            EncryptedRosterTransferSheet(controller: controller, mode: .export) { msg in
-                inlineError = nil
-                inlineSuccess = msg
-            }
-        }
-        .sheet(isPresented: $showImportRosterSheet) {
-            EncryptedRosterTransferSheet(controller: controller, mode: .importRoster) { msg in
-                inlineError = nil
-                inlineSuccess = msg
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .createUser:
+                CreateUserAccountSheet(controller: controller) { created in
+                    inlineError = nil
+                    inlineSuccess = "Created \(created.role.displayName) account '@\(created.username)'."
+                }
+            case .editPermissions(let user):
+                EditUserPermissionsSheet(controller: controller, user: user) { summary in
+                    inlineError = nil
+                    inlineSuccess = summary
+                }
+            case .resetPassword(let user):
+                ResetUserPasswordSheet(controller: controller, user: user) {
+                    inlineError = nil
+                    inlineSuccess = "Password updated for '@\(user.username)'."
+                }
+            case .changeOwnPassword:
+                ChangeOwnPasswordSheet(controller: controller) {
+                    inlineError = nil
+                    inlineSuccess = "Your password has been updated."
+                }
+            case .exportRoster:
+                EncryptedRosterTransferSheet(controller: controller, mode: .export) { msg in
+                    inlineError = nil
+                    inlineSuccess = msg
+                }
+            case .importRoster:
+                EncryptedRosterTransferSheet(controller: controller, mode: .importRoster) { msg in
+                    inlineError = nil
+                    inlineSuccess = msg
+                }
             }
         }
         .alert(
@@ -142,12 +155,12 @@ struct UserManagementView: View {
         HStack(spacing: 8) {
             Menu {
                 Button {
-                    showExportRosterSheet = true
+                    activeSheet = .exportRoster
                 } label: {
                     Label("Export Encrypted Roster (.yesusers)…", systemImage: "square.and.arrow.up")
                 }
                 Button {
-                    showImportRosterSheet = true
+                    activeSheet = .importRoster
                 } label: {
                     Label("Import Roster (.yesusers)…", systemImage: "square.and.arrow.down")
                 }
@@ -157,13 +170,13 @@ struct UserManagementView: View {
             .help("Clone or sync encrypted technician accounts across multiple bench Macs")
 
             Button {
-                showChangeOwnPasswordSheet = true
+                activeSheet = .changeOwnPassword
             } label: {
                 Label("My Password", systemImage: "key")
             }
 
             Button {
-                showCreateSheet = true
+                activeSheet = .createUser
             } label: {
                 Label("New User", systemImage: "person.badge.plus")
             }
@@ -401,7 +414,7 @@ struct UserManagementView: View {
         HStack(spacing: 8) {
             if user.role == .standard {
                 Button {
-                    permissionsTargetUser = user
+                    activeSheet = .editPermissions(user)
                 } label: {
                     Label("Permissions", systemImage: "slider.horizontal.3")
                 }
@@ -433,7 +446,7 @@ struct UserManagementView: View {
             .accessibilityLabel("Role for \(user.username)")
 
             Button("Reset Password") {
-                resetTargetUser = user
+                activeSheet = .resetPassword(user)
             }
             .controlSize(.small)
 
@@ -581,8 +594,11 @@ private struct CreateUserAccountSheet: View {
 
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+                Button("Cancel") {
+                    clearSensitiveFields()
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
                 Button("Create Account") {
                     do {
                         let customSet: Set<AppFunctionPermission>? = {
@@ -598,6 +614,7 @@ private struct CreateUserAccountSheet: View {
                             mustChangePassword: forceChangeOnFirstLogin,
                             customPermissions: customSet
                         )
+                        clearSensitiveFields()
                         onCreated(created)
                         dismiss()
                     } catch {
@@ -611,6 +628,14 @@ private struct CreateUserAccountSheet: View {
         }
         .padding(20)
         .frame(width: customizePermissions && role == .standard ? 600 : 480)
+        .onDisappear {
+            clearSensitiveFields()
+        }
+    }
+
+    private func clearSensitiveFields() {
+        password = ""
+        confirmPassword = ""
     }
 }
 
@@ -844,8 +869,11 @@ private struct ResetUserPasswordSheet: View {
 
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+                Button("Cancel") {
+                    clearSensitiveFields()
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
                 Button("Save Password") {
                     do {
                         try controller.auth.resetUserPassword(
@@ -854,6 +882,7 @@ private struct ResetUserPasswordSheet: View {
                             confirmPassword: confirmPassword,
                             forceChangeOnNextLogin: forceChangeOnNextLogin
                         )
+                        clearSensitiveFields()
                         onSaved()
                         dismiss()
                     } catch {
@@ -867,6 +896,14 @@ private struct ResetUserPasswordSheet: View {
         }
         .padding(20)
         .frame(width: 430)
+        .onDisappear {
+            clearSensitiveFields()
+        }
+    }
+
+    private func clearSensitiveFields() {
+        newPassword = ""
+        confirmPassword = ""
     }
 }
 
@@ -898,8 +935,11 @@ struct ChangeOwnPasswordSheet: View {
 
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+                Button("Cancel") {
+                    clearSensitiveFields()
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
                 Button("Update Password") {
                     do {
                         try controller.auth.changeOwnPassword(
@@ -907,6 +947,7 @@ struct ChangeOwnPasswordSheet: View {
                             newPassword: newPassword,
                             confirmPassword: confirmPassword
                         )
+                        clearSensitiveFields()
                         onSaved()
                         dismiss()
                     } catch {
@@ -920,6 +961,15 @@ struct ChangeOwnPasswordSheet: View {
         }
         .padding(20)
         .frame(width: 430)
+        .onDisappear {
+            clearSensitiveFields()
+        }
+    }
+
+    private func clearSensitiveFields() {
+        currentPassword = ""
+        newPassword = ""
+        confirmPassword = ""
     }
 }
 
@@ -985,8 +1035,11 @@ private struct EncryptedRosterTransferSheet: View {
 
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+                Button("Cancel") {
+                    clearSensitiveFields()
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
                 Button(mode == .export ? "Export .yesusers…" : "Import Roster") {
                     performTransfer()
                 }
@@ -1001,6 +1054,14 @@ private struct EncryptedRosterTransferSheet: View {
         }
         .padding(20)
         .frame(width: 470)
+        .onDisappear {
+            clearSensitiveFields()
+        }
+    }
+
+    private func clearSensitiveFields() {
+        passphrase = ""
+        confirmPassphrase = ""
     }
 
     private func chooseImportFile() {
@@ -1036,6 +1097,7 @@ private struct EncryptedRosterTransferSheet: View {
                 }
                 guard panel.runModal() == .OK, let destURL = panel.url else { return }
                 try encryptedData.write(to: destURL, options: .atomic)
+                clearSensitiveFields()
                 onSuccess("Exported \(controller.auth.users.count) encrypted user account(s) to '\(destURL.lastPathComponent)'.")
                 dismiss()
             } catch {
@@ -1054,6 +1116,7 @@ private struct EncryptedRosterTransferSheet: View {
                     passphrase: passphrase,
                     replaceExisting: replaceExisting
                 )
+                clearSensitiveFields()
                 onSuccess("Roster imported: \(summary.importedCount) added, \(summary.updatedCount) updated, \(summary.skippedCount) skipped (\(summary.totalUsersAfterImport) total accounts).")
                 dismiss()
             } catch {

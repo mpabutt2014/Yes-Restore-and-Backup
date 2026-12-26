@@ -159,13 +159,24 @@ nonisolated struct AppUpdateService: Sendable {
         return .orderedSame
     }
 
+    /// Returns true iff `value` is a 64-character hexadecimal SHA-256 digest.
+    nonisolated static func isValidSHA256Hex(_ value: String?) -> Bool {
+        guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.count == 64 else { return false }
+        return raw.allSatisfy(\.isHexDigit)
+    }
+
     // MARK: - Manifest Parsing (Custom update.json + GitHub Releases API)
 
-    nonisolated static func parseUpdateManifestData(_ data: Data, sourceLabel: String = "Remote Feed") throws -> AppUpdateRelease {
+    nonisolated static func parseUpdateManifestData(
+        _ data: Data,
+        sourceLabel: String = "Remote Feed",
+        allowLocalFile: Bool = false
+    ) throws -> AppUpdateRelease {
         // 1. Try custom Yes Restore & Backup `update.json` schema
         if let manifest = try? JSONDecoder().decode(AppUpdateManifest.self, from: data),
            let url = URL(string: manifest.downloadURL) {
-            guard isAllowedUpdateURL(url, allowLocalFile: true) else {
+            guard isAllowedUpdateURL(url, allowLocalFile: allowLocalFile) else {
                 throw NSError(domain: "YesRestoreBackup.Updater", code: 1001, userInfo: [
                     NSLocalizedDescriptionKey: "Refused insecure update download URL in manifest (HTTPS is required)."
                 ])
@@ -289,10 +300,14 @@ nonisolated struct AppUpdateService: Sendable {
                         NSLocalizedDescriptionKey: "Update server returned HTTP \(http.statusCode)."
                     ])
                 }
-                var release = try Self.parseUpdateManifestData(data, sourceLabel: feedURL.host ?? "Remote Feed")
+                var release = try Self.parseUpdateManifestData(
+                    data,
+                    sourceLabel: feedURL.host ?? "Remote Feed",
+                    allowLocalFile: false
+                )
 
-                // If GitHub Releases JSON omitted expectedSHA256, fetch companion update.json / SHA256SUMS.txt
-                if release.expectedSHA256 == nil || release.expectedSHA256?.isEmpty == true {
+                // If GitHub Releases JSON omitted a valid 64-hex expectedSHA256, fetch companion update.json / SHA256SUMS.txt
+                if !Self.isValidSHA256Hex(release.expectedSHA256) {
                     let companions = Self.extractGitHubCompanionSHA256URL(
                         from: data,
                         assetFileName: release.downloadURL.lastPathComponent
@@ -304,8 +319,11 @@ nonisolated struct AppUpdateService: Sendable {
                         if let (mData, mResp) = try? await URLSession.shared.data(for: mReq),
                            (mResp as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) ?? true,
                            let manifest = try? JSONDecoder().decode(AppUpdateManifest.self, from: mData),
-                           let sha = manifest.sha256, !sha.isEmpty {
-                            resolvedSHA = sha
+                           let manifestDownloadURL = URL(string: manifest.downloadURL),
+                           manifestDownloadURL.lastPathComponent.caseInsensitiveCompare(release.downloadURL.lastPathComponent) == .orderedSame,
+                           let sha = manifest.sha256?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           Self.isValidSHA256Hex(sha) {
+                            resolvedSHA = sha.lowercased()
                         }
                     }
                     if resolvedSHA == nil, let sumsURL = companions.shaSumsURL {
@@ -359,7 +377,11 @@ nonisolated struct AppUpdateService: Sendable {
 
         let driveManifestURL = driveURL.appendingPathComponent("update.json")
         if let manifestData = try? Data(contentsOf: driveManifestURL),
-           let offlineRelease = try? Self.parseUpdateManifestData(manifestData, sourceLabel: "Imaging Drive (\(driveURL.lastPathComponent))"),
+           let offlineRelease = try? Self.parseUpdateManifestData(
+               manifestData,
+               sourceLabel: "Imaging Drive (\(driveURL.lastPathComponent))",
+               allowLocalFile: true
+           ),
            Self.compareVersions(offlineRelease.version, currentVersion) == .orderedDescending {
             return offlineRelease
         }
@@ -387,7 +409,7 @@ nonisolated struct AppUpdateService: Sendable {
         do {
             let extractedAppURL: URL
 
-            if release.isLocalBundle || release.downloadURL.isFileURL {
+            if release.downloadURL.isFileURL {
                 let localURL = release.downloadURL
                 if localURL.pathExtension.lowercased() == "app" {
                     onStageChange(.installing(version: release.version))
@@ -395,6 +417,11 @@ nonisolated struct AppUpdateService: Sendable {
                 } else {
                     onStageChange(.verifying(version: release.version))
                     if let expected = release.expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines), !expected.isEmpty {
+                        guard Self.isValidSHA256Hex(expected) else {
+                            throw NSError(domain: "YesRestoreBackup.Updater", code: 1002, userInfo: [
+                                NSLocalizedDescriptionKey: "Local update manifest contains a malformed SHA-256 checksum."
+                            ])
+                        }
                         let actual = try await Self.computeSHA256(for: localURL)
                         guard Self.constantTimeHexEqual(actual, expected) else {
                             throw NSError(domain: "YesRestoreBackup.Updater", code: 1002, userInfo: [
@@ -415,8 +442,7 @@ nonisolated struct AppUpdateService: Sendable {
                 }
                 // Fail closed: remote HTTPS downloads MUST provide a valid 64-char hex SHA-256 checksum.
                 guard let expected = release.expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      expected.count == 64,
-                      expected.allSatisfy(\.isHexDigit) else {
+                      Self.isValidSHA256Hex(expected) else {
                     throw NSError(domain: "YesRestoreBackup.Updater", code: 1002, userInfo: [
                         NSLocalizedDescriptionKey: "Remote update is missing a valid SHA-256 checksum. Update aborted for safety."
                     ])
@@ -525,9 +551,70 @@ nonisolated struct AppUpdateService: Sendable {
         return (version, build)
     }
 
-    private nonisolated static func verifyExtractedBundle(
+    private struct CodeSignatureMetadata: Sendable {
+        let identifier: String?
+        let teamIdentifier: String?
+        let authorities: [String]
+        let isAdHoc: Bool
+    }
+
+    private nonisolated static func inspectCodeSignatureMetadata(at bundleURL: URL) -> CodeSignatureMetadata? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        proc.arguments = ["-dvv", bundleURL.path]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+        } catch {
+            return nil
+        }
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else { return nil }
+
+        let combined = (String(data: outData, encoding: .utf8) ?? "") + "\n" + (String(data: errData, encoding: .utf8) ?? "")
+        var identifier: String?
+        var teamIdentifier: String?
+        var authorities: [String] = []
+        var isAdHoc = false
+
+        for rawLine in combined.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("Identifier=") {
+                let val = String(line.dropFirst("Identifier=".count)).trimmingCharacters(in: .whitespaces)
+                if !val.isEmpty { identifier = val }
+            } else if line.hasPrefix("TeamIdentifier=") {
+                let val = String(line.dropFirst("TeamIdentifier=".count)).trimmingCharacters(in: .whitespaces)
+                if !val.isEmpty && val.lowercased() != "not set" {
+                    teamIdentifier = val
+                }
+            } else if line.hasPrefix("Authority=") {
+                let val = String(line.dropFirst("Authority=".count)).trimmingCharacters(in: .whitespaces)
+                if !val.isEmpty { authorities.append(val) }
+            } else if line.hasPrefix("Signature=adhoc") || line.contains("flags=0x2(adhoc)") {
+                isAdHoc = true
+            }
+        }
+        return CodeSignatureMetadata(
+            identifier: identifier,
+            teamIdentifier: teamIdentifier,
+            authorities: authorities,
+            isAdHoc: isAdHoc
+        )
+    }
+
+    nonisolated static func verifyExtractedBundle(
         at appURL: URL,
-        allowUnsignedDevBuild: Bool = false
+        allowUnsignedDevBuild: Bool = false,
+        hostBundleURL: URL = Bundle.main.bundleURL,
+        expectedEd25519PublicKeyBase64: String? = Bundle.main.infoDictionary?["YesRestoreUpdateEd25519PublicKey"] as? String,
+        ed25519SignatureBase64: String? = nil,
+        signedPayloadURL: URL? = nil
     ) throws {
         let infoPlistURL = appURL.appendingPathComponent("Contents/Info.plist")
         guard let data = try? Data(contentsOf: infoPlistURL),
@@ -558,6 +645,89 @@ nonisolated struct AppUpdateService: Sendable {
             throw NSError(domain: "YesRestoreBackup.Updater", code: 1010, userInfo: [
                 NSLocalizedDescriptionKey: "Code signature verification failed for update app bundle (unsigned or tampered). Update aborted."
             ])
+        }
+
+        // Verify code directory metadata (Identifier matches Info.plist)
+        guard let candidateMeta = inspectCodeSignatureMetadata(at: appURL) else {
+            throw NSError(domain: "YesRestoreBackup.Updater", code: 1010, userInfo: [
+                NSLocalizedDescriptionKey: "Unable to inspect code signature metadata on update bundle. Update aborted."
+            ])
+        }
+        if let signedID = candidateMeta.identifier, signedID != expectedBundleIdentifier {
+            throw NSError(domain: "YesRestoreBackup.Updater", code: 1009, userInfo: [
+                NSLocalizedDescriptionKey: "Signed code-directory identifier mismatch (expected \(expectedBundleIdentifier), got \(signedID))."
+            ])
+        }
+
+        // If an Ed25519 update public key is configured, require a valid detached Ed25519 signature.
+        var ed25519Verified = false
+        if let pubKey = expectedEd25519PublicKeyBase64?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !pubKey.isEmpty {
+            guard let sig = ed25519SignatureBase64?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !sig.isEmpty,
+                  let payloadURL = signedPayloadURL else {
+                throw NSError(domain: "YesRestoreBackup.Updater", code: 1011, userInfo: [
+                    NSLocalizedDescriptionKey: "Update package is missing a required Ed25519 signature. Update aborted."
+                ])
+            }
+            let valid = try verifyEd25519Signature(forFileAt: payloadURL, signatureBase64: sig, publicKeyBase64: pubKey)
+            guard valid else {
+                throw NSError(domain: "YesRestoreBackup.Updater", code: 1011, userInfo: [
+                    NSLocalizedDescriptionKey: "Ed25519 signature verification failed for update package. Update aborted."
+                ])
+            }
+            ed25519Verified = true
+        }
+
+        // Anti-downgrade & signer-trust check: never allow a signed app (Developer ID / trusted cert
+        // or Persistent Bench Signer) to be downgraded to an arbitrary ad-hoc or unsigned bundle.
+        let candidateStatus = BenchCodeSigningService.evaluateStatus(bundleURL: appURL)
+        guard candidateStatus.signatureKind != .unsigned else {
+            throw NSError(domain: "YesRestoreBackup.Updater", code: 1010, userInfo: [
+                NSLocalizedDescriptionKey: "Refused unsigned update bundle."
+            ])
+        }
+
+        let hostStatus = BenchCodeSigningService.evaluateStatus(bundleURL: hostBundleURL)
+        let hostMeta = inspectCodeSignatureMetadata(at: hostBundleURL)
+
+        switch hostStatus.signatureKind {
+        case .developerIDOrTrustedCert:
+            guard candidateStatus.signatureKind == .developerIDOrTrustedCert else {
+                throw NSError(domain: "YesRestoreBackup.Updater", code: 1012, userInfo: [
+                    NSLocalizedDescriptionKey: "Refused signing-level downgrade: update bundle must be signed with a trusted Developer ID certificate matching the installed app."
+                ])
+            }
+            if let hostTeam = hostMeta?.teamIdentifier {
+                guard candidateMeta.teamIdentifier == hostTeam else {
+                    throw NSError(domain: "YesRestoreBackup.Updater", code: 1012, userInfo: [
+                        NSLocalizedDescriptionKey: "Refused update bundle with mismatched TeamIdentifier (expected \(hostTeam), got \(candidateMeta.teamIdentifier ?? "none"))."
+                    ])
+                }
+            }
+        case .persistentBenchSigner:
+            let hasValidBenchCN = candidateStatus.signatureKind == .persistentBenchSigner
+                && candidateMeta.authorities.contains { $0.contains(BenchCodeSigningService.certificateCommonName) }
+            let isTrustedUpgrade = candidateStatus.signatureKind == .developerIDOrTrustedCert
+            guard hasValidBenchCN || isTrustedUpgrade || ed25519Verified else {
+                throw NSError(domain: "YesRestoreBackup.Updater", code: 1012, userInfo: [
+                    NSLocalizedDescriptionKey: "Refused signing-level downgrade from Local Bench Signer to an untrusted ad-hoc update bundle."
+                ])
+            }
+        case .adHoc, .unsigned:
+            if candidateStatus.signatureKind == .persistentBenchSigner,
+               !candidateMeta.authorities.contains(where: { $0.contains(BenchCodeSigningService.certificateCommonName) }) {
+                throw NSError(domain: "YesRestoreBackup.Updater", code: 1012, userInfo: [
+                    NSLocalizedDescriptionKey: "Update bundle claims bench signer status without expected certificate authority."
+                ])
+            }
+            if let hostTeam = hostMeta?.teamIdentifier,
+               let candTeam = candidateMeta.teamIdentifier,
+               candTeam != hostTeam {
+                throw NSError(domain: "YesRestoreBackup.Updater", code: 1012, userInfo: [
+                    NSLocalizedDescriptionKey: "Refused update bundle with mismatched TeamIdentifier."
+                ])
+            }
         }
     }
 
@@ -608,12 +778,56 @@ nonisolated struct AppUpdateService: Sendable {
         }.value
     }
 
+    /// Detects archive format (`"zip"` or `"dmg"`) from path extension, falling back to
+    /// ZIP (`PK\x03\x04`) header magic, UDIF DMG (`koly`) trailer magic, or `hdiutil imageinfo`.
+    nonisolated static func detectArchiveFormat(at archiveURL: URL) -> String? {
+        let ext = archiveURL.pathExtension.lowercased()
+        if ext == "zip" || ext == "dmg" {
+            return ext
+        }
+        if let handle = try? FileHandle(forReadingFrom: archiveURL) {
+            defer { try? handle.close() }
+            if let header = try? handle.read(upToCount: 4), header.count == 4 {
+                let bytes = Array(header)
+                // Standard ZIP local file header (PK\x03\x04) or empty archive (PK\x05\x06)
+                if bytes == [0x50, 0x4B, 0x03, 0x04] || bytes == [0x50, 0x4B, 0x05, 0x06] {
+                    return "zip"
+                }
+            }
+            if let fileSize = try? handle.seekToEnd(), fileSize >= 512 {
+                do {
+                    try handle.seek(toOffset: fileSize - 512)
+                    if let trailer = try handle.read(upToCount: 4), trailer.count == 4,
+                       Array(trailer) == [0x6B, 0x6F, 0x6C, 0x79] { // "koly" UDIF trailer
+                        return "dmg"
+                    }
+                } catch {
+                    // Fall through to hdiutil probe
+                }
+            }
+        }
+        let probe = Process()
+        probe.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        probe.arguments = ["imageinfo", archiveURL.path]
+        probe.standardInput = FileHandle.nullDevice
+        probe.standardOutput = FileHandle.nullDevice
+        probe.standardError = FileHandle.nullDevice
+        if (try? probe.run()) != nil {
+            probe.waitUntilExit()
+            if probe.terminationStatus == 0 {
+                return "dmg"
+            }
+        }
+        return nil
+    }
+
     private nonisolated static func extractAppBundle(fromArchive archiveURL: URL, into stagingDir: URL) throws -> URL {
         let ext = archiveURL.pathExtension.lowercased()
+        let format = detectArchiveFormat(at: archiveURL)
         let extractDir = stagingDir.appendingPathComponent("extracted", isDirectory: true)
         try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
 
-        if ext == "zip" {
+        if format == "zip" {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
             proc.arguments = ["-xk", archiveURL.path, extractDir.path]
@@ -627,7 +841,7 @@ nonisolated struct AppUpdateService: Sendable {
                     NSLocalizedDescriptionKey: "Failed to extract ZIP update archive."
                 ])
             }
-        } else if ext == "dmg" {
+        } else if format == "dmg" {
             let mountDir = stagingDir.appendingPathComponent("dmg_mount", isDirectory: true)
             try FileManager.default.createDirectory(at: mountDir, withIntermediateDirectories: true)
 
@@ -727,17 +941,17 @@ nonisolated struct AppUpdateService: Sendable {
                 fi
                 for res_item in \(qMacdeploy) \(qRecovery) \(qSysprep) \(qVdmHelper) \(qEfiHelper); do
                     if [[ -f "$res_item" && ! -L "$res_item" ]]; then
-                        /bin/chmod +x "$res_item" 2>/dev/null || true
+                        /bin/chmod +x "$res_item" || rollback
                     fi
                 done
                 if [[ -x \(qVdmHelper) && ! -L \(qVdmHelper) ]]; then
-                    /usr/bin/codesign --force --sign \(qSHA) --keychain \(qKeychain) \(qVdmHelper)
+                    /usr/bin/codesign --force --sign \(qSHA) --keychain \(qKeychain) \(qVdmHelper) || rollback
                 fi
                 if [[ -x \(qEfiHelper) && ! -L \(qEfiHelper) ]]; then
-                    /usr/bin/codesign --force --sign \(qSHA) --keychain \(qKeychain) \(qEfiHelper)
+                    /usr/bin/codesign --force --sign \(qSHA) --keychain \(qKeychain) \(qEfiHelper) || rollback
                 fi
-                /usr/bin/codesign --force --sign \(qSHA) --keychain \(qKeychain) --requirements \(qReqArg) \(qCurrent)
-                /usr/bin/codesign --verify --deep --strict \(qCurrent)
+                /usr/bin/codesign --force --sign \(qSHA) --keychain \(qKeychain) --requirements \(qReqArg) \(qCurrent) || rollback
+                /usr/bin/codesign --verify --deep --strict \(qCurrent) || rollback
             """
         } else {
             postCopyBlock = """
@@ -747,9 +961,11 @@ nonisolated struct AppUpdateService: Sendable {
                 if ! /usr/bin/codesign -d \(qCurrent) >/dev/null 2>&1; then
                     for res_item in \(qMacdeploy) \(qRecovery) \(qSysprep) \(qVdmHelper) \(qEfiHelper); do
                         if [[ -f "$res_item" && ! -L "$res_item" ]]; then
-                            /bin/chmod +x "$res_item" 2>/dev/null || true
+                            /bin/chmod +x "$res_item" || rollback
                         fi
                     done
+                else
+                    /usr/bin/codesign --verify --deep --strict \(qCurrent) || rollback
                 fi
             """
         }
@@ -769,9 +985,7 @@ nonisolated struct AppUpdateService: Sendable {
             exit 1
         }
         if /usr/bin/ditto \(qNew) \(qCurrent); then
-            (
         \(postCopyBlock)
-            ) || rollback
             /bin/rm -rf \(qBackup)
         else
             rollback

@@ -35,6 +35,25 @@ private enum CoverageStatusFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum RestoreLibraryAlert: Identifiable {
+    case redownloadBridgeOS
+    case redownloadMacOSIPSW
+
+    var id: String {
+        switch self {
+        case .redownloadBridgeOS: return "redownload-bridgeos"
+        case .redownloadMacOSIPSW: return "redownload-macos-ipsw"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .redownloadBridgeOS: return "Re-Download & Overwrite BridgeOS IPSW?"
+        case .redownloadMacOSIPSW: return "Re-Download & Overwrite macOS IPSW?"
+        }
+    }
+}
+
 /// Unified Read-Only Restore Images Library designed for Standard Users (and accessible to Admins).
 /// Displays all backup images used across Intel TDM (.dmg), Intel T2 DFU (BridgeOS .ipsw), and
 /// Apple Silicon M-Series DFU (macOS .ipsw) with 1-click selection, manifest inspection, and rescanning,
@@ -45,12 +64,15 @@ struct RestoreImagesLibraryView: View {
     @State private var categoryFilter: RestoreImagesCategoryFilter = .all
     @State private var searchText: String = ""
     @State private var inspectingImage: OSImageItem?
+    @State private var activeAlert: RestoreLibraryAlert? = nil
     @State private var isRescanningAll: Bool = false
     @State private var coveragePlatformFilter: CoveragePlatformFilter = .all
     @State private var coverageStatusFilter: CoverageStatusFilter = .all
 
     private var t2: IntelT2DFUController { controller.intelT2DFU }
     private var mSeries: AppleSiliconController { controller.appleSilicon }
+    private var canManageLibrary: Bool { controller.auth.hasPermission(.backupAndImageLibrary) }
+    private var isLibrarySyncOrDeployBusy: Bool { controller.isSyncingImages || controller.isDeploying }
 
     private var filteredTDMImages: [OSImageItem] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -159,6 +181,36 @@ struct RestoreImagesLibraryView: View {
         .sheet(item: $inspectingImage) { img in
             ReadOnlyImageManifestSheet(image: img)
         }
+        .alert(
+            activeAlert?.title ?? "",
+            isPresented: Binding(
+                get: { activeAlert != nil },
+                set: { if !$0 { activeAlert = nil } }
+            ),
+            presenting: activeAlert
+        ) { alert in
+            switch alert {
+            case .redownloadBridgeOS:
+                Button("Cancel", role: .cancel) { activeAlert = nil }
+                Button("Re-Download & Overwrite", role: .destructive) {
+                    activeAlert = nil
+                    Task { await t2.downloadLatestAndAutoSelect(drivePath: controller.activeDrivePath) }
+                }
+            case .redownloadMacOSIPSW:
+                Button("Cancel", role: .cancel) { activeAlert = nil }
+                Button("Re-Download & Overwrite", role: .destructive) {
+                    activeAlert = nil
+                    Task { await mSeries.downloadLatestMacOSAndAutoSelect(drivePath: controller.activeDrivePath) }
+                }
+            }
+        } message: { alert in
+            switch alert {
+            case .redownloadBridgeOS:
+                Text("This will download the latest official Apple BridgeOS IPSW (~740 MB) into \(controller.activeDrivePath)/ipsw/intel-t2/ and overwrite any existing copy with the same filename.")
+            case .redownloadMacOSIPSW:
+                Text("This will download the latest official Apple UniversalMac macOS IPSW (~15 GB) into \(controller.activeDrivePath)/ipsw/ and overwrite any existing copy with the same filename.")
+            }
+        }
     }
 
     private var categoryFilterPicker: some View {
@@ -216,7 +268,11 @@ struct RestoreImagesLibraryView: View {
                     HStack(spacing: 8) {
                         Text("Backup & Firmware Restore Images")
                             .font(.title3.bold())
-                        StatusPill(text: "READ-ONLY LIBRARY", icon: "lock.shield.fill", tint: .teal)
+                        StatusPill(
+                            text: canManageLibrary ? "LIBRARY MANAGER" : "READ-ONLY LIBRARY",
+                            icon: canManageLibrary ? "checkmark.shield.fill" : "lock.shield.fill",
+                            tint: .teal
+                        )
                         StatusPill(text: "\(totalReadyCount) Ready", icon: "checkmark.seal.fill", tint: totalReadyCount > 0 ? .green : .orange)
                     }
                     Text("Inspect and select verified macOS .dmg backup images for Intel TDM restores and signed Apple .ipsw firmware images for Intel T2 & Apple Silicon DFU restores.")
@@ -305,12 +361,14 @@ struct RestoreImagesLibraryView: View {
                         .buttonStyle(BenchSecondaryButtonStyle(tint: .green, compact: true))
                     }
 
-                    Button {
-                        controller.selectedSection = .tdmRestore
-                    } label: {
-                        Label("Open Intel TDM →", systemImage: "arrow.right.circle.fill")
+                    if controller.auth.canAccess(.tdmRestore) {
+                        Button {
+                            controller.selectedSection = .tdmRestore
+                        } label: {
+                            Label("Open Intel TDM →", systemImage: "arrow.right.circle.fill")
+                        }
+                        .buttonStyle(BenchSecondaryButtonStyle(tint: .blue, compact: true))
                     }
-                    .buttonStyle(BenchSecondaryButtonStyle(tint: .blue, compact: true))
                 }
 
                 Divider()
@@ -412,17 +470,31 @@ struct RestoreImagesLibraryView: View {
 
                     Spacer()
 
-                    if controller.auth.canManageBackupAndLibrary && t2.localIPSWs.isEmpty {
-                        Button {
-                            Task { await t2.downloadLatestAndAutoSelect(drivePath: controller.activeDrivePath) }
-                        } label: {
-                            Label(
-                                t2.isDownloadingFirmware ? "Downloading BridgeOS…" : "Download Official BridgeOS IPSW",
-                                systemImage: "arrow.down.circle.fill"
-                            )
+                    if canManageLibrary {
+                        if t2.localIPSWs.isEmpty {
+                            Button {
+                                Task { await t2.downloadLatestAndAutoSelect(drivePath: controller.activeDrivePath) }
+                            } label: {
+                                Label(
+                                    t2.isDownloadingFirmware ? "Downloading BridgeOS…" : "Download Official BridgeOS IPSW",
+                                    systemImage: "arrow.down.circle.fill"
+                                )
+                            }
+                            .buttonStyle(BenchPrimaryButtonStyle(tint: .orange, compact: true))
+                            .disabled(t2.isDownloadingFirmware || t2.isCheckingFirmware || isLibrarySyncOrDeployBusy)
+                        } else {
+                            Button {
+                                activeAlert = .redownloadBridgeOS
+                            } label: {
+                                Label(
+                                    t2.isDownloadingFirmware ? "Downloading BridgeOS…" : "Re-Download",
+                                    systemImage: "arrow.down.circle"
+                                )
+                            }
+                            .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
+                            .disabled(t2.isDownloadingFirmware || t2.isCheckingFirmware || isLibrarySyncOrDeployBusy)
+                            .help(isLibrarySyncOrDeployBusy ? "Disabled while Deploy or Two-Way Sync is running." : "Re-download latest official Apple BridgeOS IPSW")
                         }
-                        .buttonStyle(BenchPrimaryButtonStyle(tint: .orange, compact: true))
-                        .disabled(t2.isDownloadingFirmware || t2.isCheckingFirmware)
                     }
 
                     if controller.auth.canAccess(.intelT2DFU) {
@@ -444,7 +516,7 @@ struct RestoreImagesLibraryView: View {
                             Text("\(Int(t2.firmwareDownloadProgress * 100))%")
                                 .font(.caption.bold().monospacedDigit())
                                 .foregroundStyle(.orange)
-                            if controller.auth.isAdmin {
+                            if canManageLibrary {
                                 Button("Cancel", role: .destructive) {
                                     t2.cancelFirmwareDownload()
                                 }
@@ -466,10 +538,10 @@ struct RestoreImagesLibraryView: View {
 
                 if t2.localIPSWs.isEmpty {
                     InlineNoticeBar(
-                        icon: controller.auth.isAdmin ? "icloud.and.arrow.down" : "lock.shield.fill",
-                        message: controller.auth.isAdmin
+                        icon: canManageLibrary ? "icloud.and.arrow.down" : "lock.shield.fill",
+                        message: canManageLibrary
                             ? "No local BridgeOS .ipsw cached in \(controller.activeDrivePath)/ipsw/intel-t2/. Click 'Download Official BridgeOS IPSW' above (~740 MB) or launch Rescue Stuck Mac to download automatically."
-                            : "No local BridgeOS .ipsw cached on the bench drive. Library downloads, imports, and deletions require an Administrator — ask an Admin to download the BridgeOS IPSW.",
+                            : "No local BridgeOS .ipsw cached on the bench drive. Library downloads, imports, and deletions require Backup & Image Library permission — ask an Admin to grant access or download the BridgeOS IPSW.",
                         tone: .info
                     )
                 } else if filteredT2IPSWs.isEmpty {
@@ -505,12 +577,14 @@ struct RestoreImagesLibraryView: View {
                             Spacer()
 
                             if isActive {
-                                Button {
-                                    controller.selectedSection = .intelT2DFU
-                                } label: {
-                                    Label("Use in T2 DFU", systemImage: "cpu.fill")
+                                if controller.auth.canAccess(.intelT2DFU) {
+                                    Button {
+                                        controller.selectedSection = .intelT2DFU
+                                    } label: {
+                                        Label("Use in T2 DFU", systemImage: "cpu.fill")
+                                    }
+                                    .buttonStyle(BenchPrimaryButtonStyle(tint: .green, compact: true))
                                 }
-                                .buttonStyle(BenchPrimaryButtonStyle(tint: .green, compact: true))
                             } else {
                                 Button {
                                     t2.selectedIPSWID = ipsw.id
@@ -560,17 +634,31 @@ struct RestoreImagesLibraryView: View {
 
                     Spacer()
 
-                    if controller.auth.canManageBackupAndLibrary && mSeries.localIPSWs.isEmpty {
-                        Button {
-                            Task { await mSeries.downloadLatestMacOSAndAutoSelect(drivePath: controller.activeDrivePath) }
-                        } label: {
-                            Label(
-                                mSeries.isDownloadingIPSW ? "Downloading macOS IPSW…" : "Download Official macOS IPSW",
-                                systemImage: "arrow.down.circle.fill"
-                            )
+                    if canManageLibrary {
+                        if mSeries.localIPSWs.isEmpty {
+                            Button {
+                                Task { await mSeries.downloadLatestMacOSAndAutoSelect(drivePath: controller.activeDrivePath) }
+                            } label: {
+                                Label(
+                                    mSeries.isDownloadingIPSW ? "Downloading macOS IPSW…" : "Download Official macOS IPSW",
+                                    systemImage: "arrow.down.circle.fill"
+                                )
+                            }
+                            .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
+                            .disabled(mSeries.isDownloadingIPSW || mSeries.isCheckingFirmware || isLibrarySyncOrDeployBusy)
+                        } else {
+                            Button {
+                                activeAlert = .redownloadMacOSIPSW
+                            } label: {
+                                Label(
+                                    mSeries.isDownloadingIPSW ? "Downloading macOS IPSW…" : "Re-Download",
+                                    systemImage: "arrow.down.circle"
+                                )
+                            }
+                            .buttonStyle(BenchSecondaryButtonStyle(tint: .indigo, compact: true))
+                            .disabled(mSeries.isDownloadingIPSW || mSeries.isCheckingFirmware || isLibrarySyncOrDeployBusy)
+                            .help(isLibrarySyncOrDeployBusy ? "Disabled while Deploy or Two-Way Sync is running." : "Re-download latest official Apple macOS IPSW")
                         }
-                        .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
-                        .disabled(mSeries.isDownloadingIPSW || mSeries.isCheckingFirmware)
                     }
 
                     if controller.auth.canAccess(.appleSilicon) {
@@ -593,7 +681,7 @@ struct RestoreImagesLibraryView: View {
                             Text("\(Int(mSeries.ipswDownloadProgress * 100))%")
                                 .font(.caption.bold().monospacedDigit())
                                 .foregroundStyle(.indigo)
-                            if controller.auth.isAdmin {
+                            if canManageLibrary {
                                 Button("Cancel", role: .destructive) {
                                     mSeries.cancelIPSWDownload()
                                 }
@@ -652,10 +740,10 @@ struct RestoreImagesLibraryView: View {
 
                 if mSeries.localIPSWs.isEmpty {
                     InlineNoticeBar(
-                        icon: controller.auth.isAdmin ? "info.circle.fill" : "lock.shield.fill",
-                        message: controller.auth.isAdmin
+                        icon: canManageLibrary ? "info.circle.fill" : "lock.shield.fill",
+                        message: canManageLibrary
                             ? "No local UniversalMac_*.ipsw cached in \(controller.activeDrivePath)/ipsw/. Click 'Download Official macOS IPSW' above (~15 GB) for fast offline restores, or use Online Auto-Download."
-                            : "No local UniversalMac_*.ipsw cached on the bench drive. 15 GB IPSW downloads, imports, and deletions require an Administrator — ask an Admin to populate the bench drive, or select Online Auto-Download.",
+                            : "No local UniversalMac_*.ipsw cached on the bench drive. 15 GB IPSW downloads, imports, and deletions require Backup & Image Library permission — ask an Admin to grant access or populate the bench drive, or select Online Auto-Download.",
                         tone: .info
                     )
                 } else if filteredMSeriesIPSWs.isEmpty {
@@ -695,13 +783,15 @@ struct RestoreImagesLibraryView: View {
                             Spacer()
 
                             if isActive {
-                                Button {
-                                    mSeries.selectedTab = .dfuRestore
-                                    controller.selectedSection = .appleSilicon
-                                } label: {
-                                    Label("Use in M-Series DFU", systemImage: "cpu")
+                                if controller.auth.canAccess(.appleSilicon) {
+                                    Button {
+                                        mSeries.selectedTab = .dfuRestore
+                                        controller.selectedSection = .appleSilicon
+                                    } label: {
+                                        Label("Use in M-Series DFU", systemImage: "cpu")
+                                    }
+                                    .buttonStyle(BenchPrimaryButtonStyle(tint: .green, compact: true))
                                 }
-                                .buttonStyle(BenchPrimaryButtonStyle(tint: .green, compact: true))
                             } else {
                                 Button {
                                     mSeries.selectedIPSWID = ipsw.id

@@ -7,6 +7,98 @@
 
 import Foundation
 
+// MARK: - Shared ECID Normalization (H-19)
+
+/// Shared ECID normalization helper that converts ANY decimal or hex ECID
+/// (`"0x0012ABCD..."`, `"0012abcd..."`, `"511234567890123"`) into canonical uppercase hex
+/// without leading zeros, 16-char zero-padded uppercase hex, or `0x`-prefixed display hex.
+nonisolated enum ECIDNormalizer {
+    /// Parses a raw ECID string (`0x`-prefixed hex, zero-padded hex, canonical hex, `ECID:`/`ECID-` tagged hex,
+    /// or >16-digit decimal) into `UInt64`. Defaults to hexadecimal so canonical hex keys like `"11223344556677"`
+    /// remain strictly idempotent across round-trips. Use `fromDecimal(_:)` when an API is known to emit base-10 integers.
+    nonisolated static func parseValue(_ raw: String, assumeHex: Bool = true) -> UInt64? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lowerPrefix = trimmed.lowercased()
+        if lowerPrefix.hasPrefix("ecid:") || lowerPrefix.hasPrefix("ecid-") {
+            trimmed = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+        }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("0x") {
+            let hexPart = String(trimmed.dropFirst(2))
+            guard !hexPart.isEmpty else { return nil }
+            return UInt64(hexPart, radix: 16)
+        }
+        let hasHexLetters = trimmed.contains { ch in
+            ("a"..."f").contains(ch) || ("A"..."F").contains(ch)
+        }
+        if hasHexLetters {
+            return UInt64(trimmed, radix: 16)
+        }
+        if !assumeHex, let decVal = UInt64(trimmed, radix: 10) {
+            return decVal
+        }
+        // >16 decimal digits cannot fit in 64-bit hex and must be base-10 UInt64.
+        if trimmed.count > 16, let decVal = UInt64(trimmed, radix: 10) {
+            return decVal
+        }
+        if let hexVal = UInt64(trimmed, radix: 16) {
+            return hexVal
+        }
+        return UInt64(trimmed, radix: 10)
+    }
+
+    /// Converts an explicitly base-10 decimal ECID string (e.g. from `ioreg` integer output) into canonical uppercase hex.
+    nonisolated static func fromDecimal(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let val = parseValue(trimmed, assumeHex: false) else {
+            return canonicalKey(trimmed)
+        }
+        return String(format: "%llX", val)
+    }
+
+    /// Canonical uppercase hex without `0x` or leading zeros (e.g. `"12ABCD3456"`).
+    /// Matches Apple's `ACURestoreLogs/Restore/%llX/host.log` directory format.
+    nonisolated static func canonicalKey(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let val = parseValue(trimmed) {
+            return String(format: "%llX", val)
+        }
+        let stripped = trimmed
+            .replacingOccurrences(of: "0x", with: "", options: .caseInsensitive)
+            .drop(while: { $0 == "0" })
+        return stripped.isEmpty ? trimmed.uppercased() : String(stripped).uppercased()
+    }
+
+    /// Canonical 16-character zero-padded uppercase hex without `0x` (e.g. `"00000012ABCD3456"`).
+    nonisolated static func hex16(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let val = parseValue(trimmed) {
+            return String(format: "%016llX", val)
+        }
+        let key = canonicalKey(trimmed)
+        if key.count >= 16 { return key }
+        return String(repeating: "0", count: 16 - key.count) + key
+    }
+
+    /// Human-readable `0x`-prefixed uppercase canonical hex (e.g. `"0x12ABCD3456"`).
+    nonisolated static func displayHex(_ raw: String) -> String {
+        let key = canonicalKey(raw)
+        guard !key.isEmpty else { return "" }
+        return "0x" + key
+    }
+
+    /// Compares two ECIDs in any format (hex, 0x-prefixed, zero-padded, or decimal).
+    nonisolated static func matches(_ lhs: String, _ rhs: String) -> Bool {
+        let a = canonicalKey(lhs)
+        let b = canonicalKey(rhs)
+        return !a.isEmpty && a == b
+    }
+}
+
 nonisolated enum AppleSiliconTab: String, CaseIterable, Identifiable, Sendable {
     case dfuRestore = "With DFU Mode (Restore & ! Rescue)"
     case oobeDataClear = "Clean User Data (OOBE)"
@@ -86,25 +178,81 @@ nonisolated enum DFUCountdownPhase: String, Sendable {
     case detectedTrueDFU
 }
 
+// MARK: - Smart (!) Recovery & Forensic Telemetry Models
+
+nonisolated enum DFUFaultCategory: String, Sendable, Equatable {
+    case nandStorage = "NAND / Internal Storage"
+    case sepSecureEnclave = "Secure Enclave (SEP)"
+    case powerOrCable = "USB-C Cable / Power"
+    case modelOrFirmwareMismatch = "Model / Firmware Mismatch"
+    case hostOSVersionTooOld = "Host macOS Too Old"
+    case tssOrSigning = "Apple TSS / Signing"
+    case hostAppConflict = "Host App Conflict"
+    case postFlashTransition = "Post-Flash USB Transition"
+    case unknown = "General / Unknown"
+}
+
+nonisolated enum ExclamationRescueStage: String, Sendable, Equatable {
+    case idle = "Idle"
+    case probingHardware = "Probing Hardware"
+    case forcingTrueDFU = "Forcing True DFU"
+    case resolvingMatchedIPSW = "Resolving Matched IPSW"
+    case runningRevive = "Running DFU Revive"
+    case runningCleanRestore = "Running Clean Restore"
+    case verifyingPostFlash = "Verifying Post-Flash Boot"
+    case recovered = "Recovered"
+    case hardwareFaultSuspected = "Hardware Fault Suspected"
+    case failed = "Rescue Failed"
+}
+
+nonisolated enum ExclamationRescueStrategy: String, CaseIterable, Identifiable, Sendable {
+    case cleanRestore = "Clean DFU Restore (Recommended for (!))"
+    case reviveFirstThenEscalate = "Try DFU Revive First, Auto-Escalate to Restore"
+
+    var id: String { rawValue }
+}
+
+nonisolated enum DFUConsoleFilterMode: String, CaseIterable, Identifiable, Sendable {
+    case all = "All"
+    case errorsAndFaults = "Errors & Faults"
+    case amRestore = "AMRestore"
+    case usbAndKernel = "USB & Kernel"
+    case cfgutil = "cfgutil"
+
+    var id: String { rawValue }
+}
+
+nonisolated enum DFUForensicLogSourceStatus: String, Sendable, Equatable {
+    case hostLogUnredacted = "Host Log (Unredacted)"
+    case unifiedLogFallback = "Unified Log + Kernel Fallback"
+    case cfgutilOnly = "cfgutil Stream Only"
+}
+
 nonisolated struct DFUErrorDiagnosis: Equatable, Sendable {
     let code: String
     let title: String
     let cause: String
     let recommendedSteps: [String]
     let isLikelyPostFlashSuccess: Bool
+    let category: DFUFaultCategory
+    let matchedEvidenceLines: [String]
 
     init(
         code: String,
         title: String,
         cause: String,
         recommendedSteps: [String],
-        isLikelyPostFlashSuccess: Bool = false
+        isLikelyPostFlashSuccess: Bool = false,
+        category: DFUFaultCategory = .unknown,
+        matchedEvidenceLines: [String] = []
     ) {
         self.code = code
         self.title = title
         self.cause = cause
         self.recommendedSteps = recommendedSteps
         self.isLikelyPostFlashSuccess = isLikelyPostFlashSuccess
+        self.category = category
+        self.matchedEvidenceLines = matchedEvidenceLines
     }
 }
 
@@ -514,16 +662,28 @@ nonisolated struct ContentCacheStatus: Sendable {
     }
 
     var lifecycleState: ContentCacheLifecycleState {
-        if active {
+        let st = startupStatus.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let regErr = (registrationError ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let hasActualRejection =
+            st == "FAILED"
+            || (registrationResponseCode ?? 0) >= 400
+            || regErr.contains("MISMATCHED_PUBLIC_ADDRESSES")
+            || (!regErr.isEmpty && regErr != "NOT_ACTIVATED")
+
+        if active && activated {
             return .active
         }
+        if active && !activated {
+            // M-21: During daemon startup/registration (`active == true && activated == false`),
+            // transient `"NOT_ACTIVATED"` is NOT a failure unless an actual error / HTTP 403 / rejection exists.
+            return hasActualRejection ? .registrationFailed : .starting
+        }
         // Only treat startup/registration failures as active errors when the cache is actually activated;
-        // a stopped cache (`activated == false`) should cleanly report `.inactive`.
+        // a stopped cache (`activated == false && active == false`) cleanly reports `.inactive`.
         if !activated {
             return .inactive
         }
-        let st = startupStatus.uppercased()
-        if st == "FAILED" || registrationStatus < 0 || !(registrationError ?? "").isEmpty {
+        if hasActualRejection || (registrationStatus < 0 && regErr != "NOT_ACTIVATED") {
             return .registrationFailed
         }
         return .starting
@@ -699,6 +859,46 @@ nonisolated struct AppleSiliconDevice: Identifiable, Hashable, Sendable {
     let buildVersion: String
     let isRestorable: Bool
     let matchedModel: AppleSiliconMacModel?
+    let usbCPID: String
+    let usbBDID: String
+    let usbProductID: String
+    let usbSRTG: String
+
+    init(
+        ecid: String,
+        deviceType: String,
+        deviceClass: String,
+        locationID: String,
+        bootState: AppleSiliconBootState,
+        rawBootedState: String,
+        name: String,
+        serialNumber: String,
+        firmwareVersion: String,
+        buildVersion: String,
+        isRestorable: Bool,
+        matchedModel: AppleSiliconMacModel?,
+        usbCPID: String = "",
+        usbBDID: String = "",
+        usbProductID: String = "",
+        usbSRTG: String = ""
+    ) {
+        self.ecid = ecid
+        self.deviceType = deviceType
+        self.deviceClass = deviceClass
+        self.locationID = locationID
+        self.bootState = bootState
+        self.rawBootedState = rawBootedState
+        self.name = name
+        self.serialNumber = serialNumber
+        self.firmwareVersion = firmwareVersion
+        self.buildVersion = buildVersion
+        self.isRestorable = isRestorable
+        self.matchedModel = matchedModel
+        self.usbCPID = usbCPID
+        self.usbBDID = usbBDID
+        self.usbProductID = usbProductID
+        self.usbSRTG = usbSRTG
+    }
 
     var id: String { ecid }
 
@@ -728,6 +928,10 @@ nonisolated struct AppleSiliconDevice: Identifiable, Hashable, Sendable {
             parts.append(deviceType)
         }
         parts.append("ECID \(ecid)")
+        if !usbCPID.isEmpty {
+            let bdidPart = usbBDID.isEmpty ? "" : "/BDID \(usbBDID)"
+            parts.append("CPID \(usbCPID)\(bdidPart)")
+        }
         if !locationID.isEmpty {
             parts.append("Port \(locationID)")
         }
@@ -824,6 +1028,26 @@ nonisolated struct AppleSiliconScanResult: Sendable {
     let errorMessage: String?
 }
 
+nonisolated struct IPSWBuildIdentity: Hashable, Codable, Sendable {
+    let productType: String
+    let apChipID: String
+    let apBoardID: String
+
+    nonisolated static func normalizeHexID(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        let trimmed = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "0x", with: "")
+        guard !trimmed.isEmpty else { return "" }
+        if let val = UInt64(trimmed, radix: 16) {
+            return String(format: "%llX", val)
+        }
+        let stripped = trimmed.drop(while: { $0 == "0" })
+        return stripped.isEmpty ? "0" : String(stripped).uppercased()
+    }
+}
+
 nonisolated struct IPSWImageInfo: Identifiable, Hashable, Sendable {
     let id: String
     let fileURL: URL
@@ -834,6 +1058,31 @@ nonisolated struct IPSWImageInfo: Identifiable, Hashable, Sendable {
     let buildVersion: String?
     let supportedProductTypes: [String]
     let isValidManifest: Bool
+    let supportedBuildIdentities: [IPSWBuildIdentity]
+
+    init(
+        id: String,
+        fileURL: URL,
+        fileName: String,
+        sizeBytes: Int64,
+        modifiedDate: Date?,
+        productVersion: String?,
+        buildVersion: String?,
+        supportedProductTypes: [String],
+        isValidManifest: Bool,
+        supportedBuildIdentities: [IPSWBuildIdentity] = []
+    ) {
+        self.id = id
+        self.fileURL = fileURL
+        self.fileName = fileName
+        self.sizeBytes = sizeBytes
+        self.modifiedDate = modifiedDate
+        self.productVersion = productVersion
+        self.buildVersion = buildVersion
+        self.supportedProductTypes = supportedProductTypes
+        self.isValidManifest = isValidManifest
+        self.supportedBuildIdentities = supportedBuildIdentities
+    }
 
     var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
@@ -852,6 +1101,55 @@ nonisolated struct IPSWImageInfo: Identifiable, Hashable, Sendable {
         let trimmed = deviceType.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         return supportedProductTypes.contains { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+    }
+
+    /// Checks compatibility against both `SupportedProductTypes` and hardware `ApChipID`/`ApBoardID`
+    /// build identities (normalizing `0x` prefixes and case).
+    nonisolated func supports(deviceType: String?, cpid: String?, bdid: String?) -> Bool? {
+        guard isValidManifest else { return nil }
+        let trimmedType = (deviceType ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let normCPID = IPSWBuildIdentity.normalizeHexID(cpid)
+        let normBDID = IPSWBuildIdentity.normalizeHexID(bdid)
+
+        // 1. Hardware CPID/BDID identity check (highest accuracy in deep DFU / (!) Recovery)
+        if !normCPID.isEmpty && !supportedBuildIdentities.isEmpty {
+            let identitiesWithChip = supportedBuildIdentities.filter {
+                !IPSWBuildIdentity.normalizeHexID($0.apChipID).isEmpty
+            }
+            if !identitiesWithChip.isEmpty {
+                let matched = identitiesWithChip.contains { ident in
+                    let identChip = IPSWBuildIdentity.normalizeHexID(ident.apChipID)
+                    guard identChip == normCPID else { return false }
+                    if !normBDID.isEmpty {
+                        let identBoard = IPSWBuildIdentity.normalizeHexID(ident.apBoardID)
+                        if !identBoard.isEmpty {
+                            return identBoard == normBDID
+                        }
+                    }
+                    return true
+                }
+                if matched {
+                    return true
+                }
+                // If hardware identity is definitively absent from BuildIdentities and productType isn't listed either:
+                if trimmedType.isEmpty || !supportedProductTypes.contains(where: { $0.caseInsensitiveCompare(trimmedType) == .orderedSame }) {
+                    return false
+                }
+            }
+        }
+
+        // 2. ProductType check via SupportedProductTypes or BuildIdentities.productType
+        if !trimmedType.isEmpty {
+            if !supportedProductTypes.isEmpty {
+                return supportedProductTypes.contains { $0.caseInsensitiveCompare(trimmedType) == .orderedSame }
+            }
+            let identityProductTypes = supportedBuildIdentities.map(\.productType).filter { !$0.isEmpty }
+            if !identityProductTypes.isEmpty {
+                return identityProductTypes.contains { $0.caseInsensitiveCompare(trimmedType) == .orderedSame }
+            }
+        }
+
+        return nil
     }
 }
 
@@ -950,4 +1248,6 @@ nonisolated struct AppleSiliconJobState: Identifiable, Sendable {
     var ownerUsername: String = ""
     var targetSerial: String? = nil
     var portLabel: String? = nil
+    var forensicLogPath: String? = nil
+    var forensicSourceStatus: DFUForensicLogSourceStatus = .cfgutilOnly
 }

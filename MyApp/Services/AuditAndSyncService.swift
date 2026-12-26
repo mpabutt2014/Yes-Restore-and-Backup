@@ -780,6 +780,19 @@ nonisolated struct AuditAndSyncService: Sendable {
             }
         }
 
+        var knownStage2Serials = Set<String>(bySerial.keys)
+        for entry in entries {
+            let modeLower = entry.mode.lowercased()
+            let isT2 = modeLower.contains("t2") || modeLower.contains("bridgeos") || modeLower.contains("intel_t2")
+            let isTDM = modeLower.contains("tdm") && !isT2
+            if isTDM {
+                let norm = SerialBarcodeNormalizer.normalize(entry.serial)
+                if !norm.isEmpty && norm != "UNKNOWN" && norm != "NA" && norm != "NONE" {
+                    knownStage2Serials.insert(norm)
+                }
+            }
+        }
+
         func extractECIDFromNotes(_ notes: String) -> String? {
             for segment in notes.components(separatedBy: "|") {
                 let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -815,8 +828,15 @@ nonisolated struct AuditAndSyncService: Sendable {
                     resolvedECID = normalizedAsECID
                 }
             } else if !isPlaceholder {
-                if isT2Mode && !SerialBarcodeNormalizer.isPlausibleAppleSerial(rawSerial)
-                    && rawSerial.allSatisfy({ $0.isHexDigit }) && rawSerial.count >= 8 {
+                let isPureHex = !rawSerial.isEmpty && rawSerial.allSatisfy({ $0.isASCII && $0.isHexDigit })
+                let matchesKnownStage2Serial = knownStage2Serials.contains(normalizedAsSerial)
+                let looksLikeT2ECID = isT2Mode && isPureHex && (
+                    rawSerial.count >= 13
+                        || (rawSerial.count >= 8 && rawSerial.hasPrefix("00"))
+                        || ((10...16).contains(rawSerial.count) && !matchesKnownStage2Serial)
+                        || (rawSerial.count >= 8 && !SerialBarcodeNormalizer.isPlausibleAppleSerial(rawSerial))
+                )
+                if looksLikeT2ECID {
                     if resolvedECID.isEmpty {
                         resolvedECID = normalizedAsECID
                     }

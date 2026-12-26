@@ -21,6 +21,15 @@ struct InternetRecoveryRescueSheet: View {
         controller.internetRecoveryRescue
     }
 
+    private var canRunRescue: Bool {
+        controller.auth.hasPermission(.internetRecoveryRescue)
+            && controller.auth.hasPermission(.runRestore)
+    }
+
+    private var canUseVDM: Bool {
+        controller.auth.hasPermission(.appleSiliconVDM)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             headerBar
@@ -51,16 +60,20 @@ struct InternetRecoveryRescueSheet: View {
             dfuTimerPhase = nil
         }
         .confirmationDialog(
-            "Cancel Active Internet Recovery Rescue?",
+            "Internet Recovery Rescue Is Actively Running",
             isPresented: $showCancelConfirm,
             titleVisibility: .visible
         ) {
-            Button("Cancel & Stop Active Job", role: .destructive) {
+            Button("Minimize (Keep Running)") {
+                rescue.isSheetPresented = false
+            }
+            Button("Cancel & Stop Rescue", role: .destructive) {
+                dfuTimerTask?.cancel()
                 rescue.cancelRescue(app: controller)
             }
-            Button("Keep Running", role: .cancel) {}
+            Button("Keep Open", role: .cancel) {}
         } message: {
-            Text("A DFU or Target Disk Mode rescue step is currently active. Cancelling will terminate the running process.")
+            Text("A DFU or Target Disk Mode rescue step is currently active. Minimize to keep it running safely in the background, or cancel to terminate the active process.")
         }
     }
 
@@ -112,7 +125,7 @@ struct InternetRecoveryRescueSheet: View {
             Spacer()
 
             Button {
-                if rescue.isActive && rescue.stage != .restoringTDM {
+                if rescue.isActive {
                     showCancelConfirm = true
                 } else {
                     rescue.isSheetPresented = false
@@ -124,8 +137,8 @@ struct InternetRecoveryRescueSheet: View {
             }
             .buttonStyle(.plain)
             .keyboardShortcut(.cancelAction)
-            .accessibilityLabel(rescue.stage == .restoringTDM ? "Minimize Rescue Wizard" : "Close Rescue Wizard")
-            .help(rescue.stage == .restoringTDM ? "Minimize (TDM Restore continues in background)" : "Close Rescue Wizard")
+            .accessibilityLabel(rescue.isActive ? "Minimize or Cancel Rescue Wizard" : "Close Rescue Wizard")
+            .help(rescue.isActive ? "Minimize (keep running) or cancel active Rescue" : "Close Rescue Wizard")
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
@@ -206,6 +219,14 @@ struct InternetRecoveryRescueSheet: View {
 
     private var preflightSection: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if !canRunRescue {
+                InlineNoticeBar(
+                    icon: "lock.shield.fill",
+                    message: "Permission required: Starting Internet Recovery Rescue requires both Internet Recovery Rescue and Restore Execution permissions. Ask an Administrator in User Management.",
+                    tone: .warning
+                )
+            }
+
             VStack(alignment: .leading, spacing: 4) {
                 Text("Unlock Intel Macs Stuck in Internet Recovery (-2003F / -1008F / Globe Loop)")
                     .font(.headline)
@@ -355,7 +376,7 @@ struct InternetRecoveryRescueSheet: View {
                         Label(rescue.isSendingVDM ? "Sending VDM…" : "Retry VDM", systemImage: "bolt.circle")
                     }
                     .buttonStyle(BenchPrimaryButtonStyle(tint: .indigo, compact: true))
-                    .disabled(rescue.isSendingVDM)
+                    .disabled(!canRunRescue || !canUseVDM || rescue.isSendingVDM)
                 }
 
                 Button {
@@ -380,6 +401,7 @@ struct InternetRecoveryRescueSheet: View {
                     Label("2013–2017 Non-T2 — Skip DFU", systemImage: "forward.fill")
                 }
                 .buttonStyle(BenchSecondaryButtonStyle(tint: .secondary, compact: true))
+                .disabled(!canRunRescue)
             }
         }
     }
@@ -525,7 +547,7 @@ struct InternetRecoveryRescueSheet: View {
                             Label(rescue.isSendingVDM ? "Sending Reboot..." : "Send USB-PD Reboot", systemImage: "arrow.clockwise.circle")
                         }
                         .buttonStyle(BenchSecondaryButtonStyle(tint: .orange, compact: true))
-                        .disabled(rescue.isSendingVDM)
+                        .disabled(!canRunRescue || !canUseVDM || rescue.isSendingVDM)
                     }
                     Button {
                         Task { await controller.refreshDisks() }
@@ -601,6 +623,7 @@ struct InternetRecoveryRescueSheet: View {
             .clipShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
+        .disabled(!canRunRescue)
     }
 
     // MARK: - Stage 5: Unified Confirmation Popup
@@ -753,7 +776,7 @@ struct InternetRecoveryRescueSheet: View {
                 } else if selectedModel != nil && controller.images.isEmpty {
                     InlineNoticeBar(
                         icon: "exclamationmark.triangle.fill",
-                        message: controller.auth.isAdmin
+                        message: controller.auth.hasPermission(.backupAndImageLibrary)
                             ? "No macOS .dmg images found in \(controller.activeDrivePath)/imgs. Import or build a macOS DMG in Backup & Images first."
                             : "No macOS .dmg images found on the bench drive. Check Restore Images or ask an Administrator to import a macOS DMG.",
                         tone: .error
@@ -941,7 +964,7 @@ struct InternetRecoveryRescueSheet: View {
             }
 
             if let dfuJob = rescue.activeDFUJob(in: controller) {
-                if !controller.auth.isAdmin, let diag = dfuJob.diagnosis {
+                if let diag = dfuJob.diagnosis {
                     GroupBox {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 6) {
@@ -949,6 +972,7 @@ struct InternetRecoveryRescueSheet: View {
                                     .foregroundStyle(.orange)
                                 Text("\(diag.code): \(diag.title)")
                                     .font(.subheadline.bold())
+                                StatusPill(text: diag.category.rawValue, tint: diag.isLikelyPostFlashSuccess ? .orange : .red)
                             }
                             Text(diag.cause)
                                 .font(.caption)
@@ -963,7 +987,8 @@ struct InternetRecoveryRescueSheet: View {
                         Label("DFU Diagnosis & Recovery Steps", systemImage: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                     }
-                } else if !dfuJob.consoleLines.isEmpty {
+                }
+                if controller.auth.hasPermission(.liveConsole) && !dfuJob.consoleLines.isEmpty {
                     consolePreviewBox(lines: dfuJob.consoleLines.suffix(60).map(\.text))
                 }
             } else if let tdmJob = rescue.activeTDMJob(in: controller), !tdmJob.consoleLines.isEmpty {
@@ -996,6 +1021,7 @@ struct InternetRecoveryRescueSheet: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.blue)
+                    .disabled(!canRunRescue)
                 }
             } else if rescue.stage == .preflight {
                 Button("Close") {
@@ -1014,6 +1040,7 @@ struct InternetRecoveryRescueSheet: View {
                     Label("2013–2017 Non-T2? Skip DFU → TDM", systemImage: "forward.end.fill")
                 }
                 .buttonStyle(.bordered)
+                .disabled(!canRunRescue)
 
                 Button {
                     rescue.startAutomatedRescue(app: controller)
@@ -1024,6 +1051,8 @@ struct InternetRecoveryRescueSheet: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.orange)
                 .controlSize(.large)
+                .disabled(!canRunRescue)
+                .help(canRunRescue ? "Start automated Intel T2 DFU → ECID Lock → TDM Rescue" : "Requires Internet Recovery Rescue and Restore Execution permissions.")
             case .confirmingRestore:
                 let compat = rescue.confirmCompatibilityStatus(in: controller)
                 let confirmBlockReason = confirmationBlockReason(compat: compat)
@@ -1133,7 +1162,7 @@ struct InternetRecoveryRescueSheet: View {
 
     @ViewBuilder
     private func consolePreviewBox(lines: [String]) -> some View {
-        if controller.auth.isAdmin {
+        if controller.auth.hasPermission(.liveConsole) {
             let scrollToken = "\(lines.count):\(lines.last ?? "")"
             ScrollViewReader { proxy in
                 ScrollView {
@@ -1182,6 +1211,7 @@ struct InternetRecoveryRescueSheet: View {
     }
 
     private func confirmationBlockReason(compat: ModelImageCompatibilityStatus?) -> String? {
+        if !canRunRescue { return "Permission required" }
         if rescue.detectedTDMDisk == nil { return "No target TDM disk" }
         if rescue.selectedConfirmModel(in: controller) == nil { return "Select an Intel model" }
         if rescue.selectedConfirmImage(in: controller) == nil { return "No compatible DMG" }

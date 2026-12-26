@@ -634,6 +634,11 @@ struct DeployAndTwoWaySyncSheet: View {
 // MARK: - 3. Automated Whole-Disk Master Multi-Boot Bench Drive Builder Sheet
 
 struct MasterDriveBuilderSheet: View {
+    private struct PendingMasterCancel: Identifiable {
+        let id: UUID
+        let title: String
+    }
+
     @Bindable var controller: AppController
     @Environment(\.dismiss) private var dismiss
 
@@ -648,6 +653,7 @@ struct MasterDriveBuilderSheet: View {
     @State private var eraseConfirmText: String = ""
     @State private var cachedEstimatedSyncBytes: Int64 = 0
     @State private var cachedIsRosettaInstalled: Bool = true
+    @State private var pendingCancelMasterJob: PendingMasterCancel? = nil
 
     private var eligibleExternalDisks: [ConnectedDiskInfo] {
         controller.connectedDisks.filter { !$0.isBootDisk && !$0.isInternal && !$0.isDiskImage }
@@ -748,6 +754,7 @@ struct MasterDriveBuilderSheet: View {
     }
 
     private var canLaunchBuild: Bool {
+        guard !controller.hasAnyActiveOperation else { return false }
         guard let disk = selectedDisk else { return false }
         guard sourceCollisionError == nil else { return false }
         guard spaceSummary.isValid else { return false }
@@ -801,7 +808,9 @@ struct MasterDriveBuilderSheet: View {
                                 didFail: masterJob.didFail
                             ),
                             isCancelling: controller.cancellingJobIDs.contains(masterJob.id),
-                            onCancel: masterJob.isRunning ? { Task { await controller.cancelJob(id: masterJob.id) } } : nil
+                            onCancel: masterJob.isRunning ? {
+                                pendingCancelMasterJob = PendingMasterCancel(id: masterJob.id, title: masterJob.title)
+                            } : nil
                         ),
                         now: context.date
                     )
@@ -1056,15 +1065,17 @@ struct MasterDriveBuilderSheet: View {
 
             // Pinned Validation, Active-Op Notice & ERASE Confirmation Gate (always visible above footer)
             VStack(alignment: .leading, spacing: 8) {
+                if let collision = sourceCollisionError {
+                    InlineNoticeBar(icon: "xmark.octagon.fill", message: collision, tone: .error)
+                }
                 if controller.hasAnyActiveOperation {
                     InlineNoticeBar(
                         icon: "hourglass",
                         message: "Another bench operation is currently running — wait for it to finish before formatting a Master Drive.",
                         tone: .warning
                     )
-                } else if let collision = sourceCollisionError {
-                    InlineNoticeBar(icon: "xmark.octagon.fill", message: collision, tone: .error)
-                } else {
+                }
+                if sourceCollisionError == nil && !controller.hasAnyActiveOperation {
                     InlineNoticeBar(
                         icon: spaceSummary.isValid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
                         message: spaceSummary.validationMessage,
@@ -1126,6 +1137,25 @@ struct MasterDriveBuilderSheet: View {
         }
         .padding(20)
         .frame(width: 820)
+        .alert(
+            "Cancel Master Drive Build?",
+            isPresented: Binding(
+                get: { pendingCancelMasterJob != nil },
+                set: { if !$0 { pendingCancelMasterJob = nil } }
+            ),
+            presenting: pendingCancelMasterJob
+        ) { target in
+            Button("Keep Building", role: .cancel) {
+                pendingCancelMasterJob = nil
+            }
+            Button("Abort Build", role: .destructive) {
+                let jobID = target.id
+                pendingCancelMasterJob = nil
+                Task { await controller.cancelJob(id: jobID) }
+            }
+        } message: { target in
+            Text("Aborting '\(target.title)' mid-build may leave the external drive with incomplete or unbootable partitions. Are you sure you want to cancel?")
+        }
         .onAppear {
             if selectedDiskID.isEmpty, let first = eligibleExternalDisks.first {
                 selectedDiskID = first.id

@@ -20,26 +20,63 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func hasActiveAdminOperations(in controller: AppController) -> Bool {
-        if controller.runningJobs.contains(where: { $0.category != .tdmRestore || $0.ownerRole == .admin }) {
+    /// Returns `true` when an Administrator-owned operation or another technician's active job
+    /// is running in the background so Standard Users cannot terminate work they do not own.
+    private func hasActiveRestrictedOperations(in controller: AppController) -> Bool {
+        let currentUser = controller.auth.currentUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if controller.runningJobs.contains(where: { job in
+            if job.ownerRole == .admin { return true }
+            let owner = job.ownerUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !owner.isEmpty && (currentUser.isEmpty || owner.caseInsensitiveCompare(currentUser) != .orderedSame) {
+                return true
+            }
+            if job.category != .tdmRestore && !controller.auth.canManageBackupAndLibrary {
+                return true
+            }
+            return false
+        }) {
             return true
         }
+
         if controller.isSyncingImages
             || controller.isDeploying
             || controller.isSettingUpHost
             || controller.isVerifyingAllImages
+            || controller.isCleaningStaging
+            || controller.isUpdating
             || controller.appleSilicon.isUpdatingContentCache
             || controller.appleSilicon.isDownloadingIPSW
             || controller.intelT2DFU.isDownloadingFirmware {
             return true
         }
-        if controller.appleSilicon.runningJobs.contains(where: { isAdminOwnedUsername($0.ownerUsername, in: controller) }) {
+
+        if (controller.isScanningTDMPanics || controller.isErasingTDMPanics || controller.appleSilicon.isErasingOOBEPanics)
+            && !controller.auth.canErasePanicLogs {
             return true
         }
-        if controller.intelT2DFU.runningJobs.contains(where: { isAdminOwnedUsername($0.ownerUsername, in: controller) }) {
+
+        if controller.appleSilicon.runningJobs.contains(where: { job in
+            if isAdminOwnedUsername(job.ownerUsername, in: controller) { return true }
+            let owner = job.ownerUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !owner.isEmpty && (currentUser.isEmpty || owner.caseInsensitiveCompare(currentUser) != .orderedSame)
+        }) {
             return true
         }
+
+        if controller.intelT2DFU.runningJobs.contains(where: { job in
+            if isAdminOwnedUsername(job.ownerUsername, in: controller) { return true }
+            let owner = job.ownerUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !owner.isEmpty && (currentUser.isEmpty || owner.caseInsensitiveCompare(currentUser) != .orderedSame)
+        }) {
+            return true
+        }
+
         return false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        DFUHostConflictGuard.shared.releaseAllGuards()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -58,12 +95,13 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
             return .terminateCancel
         }
 
-        // Standard User quit protection: block terminating active Admin Sync/Backup or Admin-owned operations.
-        if !controller.auth.isAdmin && hasActiveAdminOperations(in: controller) {
+        // Standard User quit protection: block terminating Admin or other technicians' active operations
+        // without disclosing details about those background jobs.
+        if !controller.auth.isAdmin && hasActiveRestrictedOperations(in: controller) {
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "Administrator Operations Are Currently Running"
-            alert.informativeText = "One or more Administrator-owned operations (Backup, Library Sync, Firmware Download, Content Cache, or Restore) are currently running in the background. Standard Users cannot terminate Administrator operations.\n\nPlease wait for them to finish, ask an Administrator to sign in, or Log Out instead — background operations will continue safely."
+            alert.messageText = "Protected Bench Operations Are Currently Running"
+            alert.informativeText = "One or more Administrator or other technician operations are currently running in the background. Standard Users cannot terminate operations they do not own.\n\nPlease wait for them to finish, ask an Administrator to sign in, or Log Out instead — background operations will continue safely."
             alert.addButton(withTitle: "Keep Running")
             alert.addButton(withTitle: "Log Out Instead")
 
@@ -77,18 +115,25 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Active Imaging, DFU, or Rescue Operations Are Running"
-        let totalActive = max(1, controller.totalRunningOperationsCount)
-        alert.informativeText = "\(totalActive) operation(s) are currently running (TDM, Intel T2 DFU, M-Series DFU, Rescue, or Sync). Quitting now may leave a target Mac or image incomplete."
+        let visibleActive = max(1, controller.visibleRunningOperationsCount())
+        alert.informativeText = "\(visibleActive) operation(s) are currently running (TDM, Intel T2 DFU, M-Series DFU, Rescue, Firmware Download, or Maintenance). Quitting now may leave a target Mac or image incomplete."
         alert.addButton(withTitle: "Keep Running")
         alert.addButton(withTitle: "Cancel Operations & Quit")
 
         let response = alert.runModal()
         if response == .alertSecondButtonReturn {
             let isAdmin = controller.auth.isAdmin
+            let currentUser = controller.auth.currentUsername.trimmingCharacters(in: .whitespacesAndNewlines)
             Task { @MainActor in
                 await controller.cancelAllJobs()
-                controller.appleSilicon.cancelAllActive()
-                for job in controller.intelT2DFU.runningJobs {
+                if isAdmin {
+                    controller.appleSilicon.cancelAllActive()
+                } else {
+                    for job in controller.appleSilicon.runningJobs where job.ownerUsername.isEmpty || job.ownerUsername.caseInsensitiveCompare(currentUser) == .orderedSame {
+                        controller.appleSilicon.cancelJob(id: job.id)
+                    }
+                }
+                for job in controller.intelT2DFU.runningJobs where isAdmin || job.ownerUsername.isEmpty || job.ownerUsername.caseInsensitiveCompare(currentUser) == .orderedSame {
                     controller.intelT2DFU.cancelJob(job)
                 }
                 if isAdmin {
@@ -104,6 +149,7 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
                 if controller.internetRecoveryRescue.isActive {
                     controller.internetRecoveryRescue.cancelRescue(app: controller)
                 }
+                DFUHostConflictGuard.shared.releaseAllGuards()
                 sender.reply(toApplicationShouldTerminate: true)
             }
             return .terminateLater
@@ -119,6 +165,9 @@ struct YesRestoreBackupApp: App {
     @State private var controller = AppController()
 
     private var menuBarActiveSummary: (count: Int, progresses: [Double]) {
+        guard controller.auth.isAuthenticated else {
+            return (0, [])
+        }
         if controller.auth.isAdmin {
             var progresses = controller.runningJobs.map(\.progress)
                 + controller.appleSilicon.runningJobs.map(\.progress)
@@ -138,19 +187,23 @@ struct YesRestoreBackupApp: App {
             let total = controller.hasAnyActiveOperation ? max(1, controller.totalRunningOperationsCount) : 0
             return (total, progresses)
         } else {
-            let visibleJobs = controller.runningJobs.filter { job in
-                if controller.auth.canManageBackupAndLibrary {
-                    return true
+            let currentUser = controller.auth.currentUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            let visibleJobs = controller.runningJobs.filter { controller.isJobVisibleToCurrentUser($0) }
+            let t2Jobs = controller.auth.canAccess(.intelT2DFU)
+                ? controller.intelT2DFU.runningJobs.filter {
+                    let owner = $0.ownerUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return owner.isEmpty || (!currentUser.isEmpty && owner.caseInsensitiveCompare(currentUser) == .orderedSame)
                 }
-                return (job.category == .tdmRestore && controller.auth.canAccess(.tdmRestore))
-                    || job.ownerRole == .standard
-            }
-            let t2Jobs = controller.auth.canAccess(.intelT2DFU) ? controller.intelT2DFU.runningJobs : []
-            let mJobs = controller.auth.canAccess(.appleSilicon) ? controller.appleSilicon.runningJobs : []
+                : []
+            let mJobs = controller.auth.canAccess(.appleSilicon)
+                ? controller.appleSilicon.runningJobs.filter {
+                    let owner = $0.ownerUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return owner.isEmpty || (!currentUser.isEmpty && owner.caseInsensitiveCompare(currentUser) == .orderedSame)
+                }
+                : []
             let showOOBE = controller.appleSilicon.isRunningOOBE && controller.auth.canAccess(.appleSilicon)
-            let showRescue = controller.internetRecoveryRescue.isActive && controller.auth.canUseInternetRecoveryRescue
-            let showMIPSW = controller.appleSilicon.isDownloadingIPSW && controller.auth.canAccess(.appleSilicon)
-            let showT2IPSW = controller.intelT2DFU.isDownloadingFirmware && controller.auth.canAccess(.intelT2DFU)
+            let showMIPSW = controller.appleSilicon.isDownloadingIPSW && controller.auth.canAccess(.appleSilicon) && controller.auth.canManageBackupAndLibrary
+            let showT2IPSW = controller.intelT2DFU.isDownloadingFirmware && controller.auth.canAccess(.intelT2DFU) && controller.auth.canManageBackupAndLibrary
             let showSync = controller.isSyncingImages && controller.auth.canDeployAndSync
 
             var progresses = visibleJobs.map(\.progress) + t2Jobs.map(\.progress) + mJobs.map(\.progress)
@@ -159,14 +212,7 @@ struct YesRestoreBackupApp: App {
             if showT2IPSW { progresses.append(controller.intelT2DFU.firmwareDownloadProgress) }
             if showSync, let syncProg = controller.syncProgress { progresses.append(syncProg.fraction) }
 
-            let total = visibleJobs.count
-                + t2Jobs.count
-                + mJobs.count
-                + (showOOBE ? 1 : 0)
-                + (showRescue ? 1 : 0)
-                + (showMIPSW ? 1 : 0)
-                + (showT2IPSW ? 1 : 0)
-                + (showSync ? 1 : 0)
+            let total = controller.visibleRunningOperationsCount()
             return (total, progresses)
         }
     }
@@ -272,6 +318,15 @@ struct YesRestoreBackupApp: App {
                 }
                 .keyboardShortcut("b", modifiers: .command)
                 .disabled(!controller.auth.isAuthenticated)
+
+                Button("Panic Log Eraser…") {
+                    guard controller.auth.isAuthenticated, controller.auth.canErasePanicLogs else { return }
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                    controller.openPanicLogEraser()
+                }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+                .disabled(!controller.auth.isAuthenticated || !controller.auth.canErasePanicLogs)
 
                 Divider()
 

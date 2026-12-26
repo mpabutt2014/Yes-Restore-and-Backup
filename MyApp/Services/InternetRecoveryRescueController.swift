@@ -49,8 +49,36 @@ final class InternetRecoveryRescueController {
     var statusDetail: String = ""
     var errorMessage: String?
 
+    /// Optional explicit RBAC checker (C-13). When nil, falls back to `app.auth.isAuthenticated && app.auth.hasPermission(...)`, failing CLOSED.
+    @ObservationIgnored var permissionChecker: (@MainActor (AppFunctionPermission) -> Bool)?
+
     @ObservationIgnored private var workflowTask: Task<Void, Never>?
     @ObservationIgnored private var restoreTask: Task<Void, Never>?
+    @ObservationIgnored private var vdmTask: Task<Void, Never>?
+    @ObservationIgnored private var sessionGeneration: UInt64 = 0
+
+    /// Fail-closed permission check for Internet Recovery Rescue (C-13).
+    func hasPermission(_ permission: AppFunctionPermission, app: AppController? = nil) -> Bool {
+        if let checker = permissionChecker {
+            return checker(permission)
+        }
+        if let app {
+            return app.auth.isAuthenticated && app.auth.hasPermission(permission)
+        }
+        return false
+    }
+
+    @discardableResult
+    private func requireRescuePermissions(app: AppController, action: String) -> Bool {
+        let allowed = hasPermission(.internetRecoveryRescue, app: app) && hasPermission(.runRestore, app: app)
+        guard allowed else {
+            let msg = "Permission required: your account does not have access to \(action). Ask an Administrator in User Management."
+            errorMessage = msg
+            app.statusBanner = msg
+            return false
+        }
+        return true
+    }
 
     var isActive: Bool {
         switch stage {
@@ -74,6 +102,7 @@ final class InternetRecoveryRescueController {
     // MARK: - Wizard Entry & Reset
 
     func openWizard(origin: InternetRecoveryRescueOrigin, app: AppController) {
+        guard requireRescuePermissions(app: app, action: "open Automated Internet Recovery Rescue") else { return }
         self.origin = origin
         if isActive {
             isSheetPresented = true
@@ -90,10 +119,13 @@ final class InternetRecoveryRescueController {
     }
 
     func resetStateForNewSession() {
+        sessionGeneration &+= 1
         workflowTask?.cancel()
         workflowTask = nil
         restoreTask?.cancel()
         restoreTask = nil
+        vdmTask?.cancel()
+        vdmTask = nil
         stage = .preflight
         identity = nil
         activeDFUJobID = nil
@@ -121,10 +153,29 @@ final class InternetRecoveryRescueController {
         errorMessage = nil
     }
 
+    /// Closes the wizard sheet and resets idle session state on operator logout.
+    func resetSessionState() {
+        isSheetPresented = false
+        if !isActive {
+            resetStateForNewSession()
+        } else {
+            errorMessage = nil
+        }
+    }
+
     // MARK: - Full Automated Rescue (Auto DFU -> ECID Lock -> BridgeOS Restore -> Guided TDM -> Confirm -> Restore)
 
     func startAutomatedRescue(app: AppController) {
+        guard requireRescuePermissions(app: app, action: "start Automated Internet Recovery Rescue") else { return }
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
         workflowTask?.cancel()
+        workflowTask = nil
+        restoreTask?.cancel()
+        restoreTask = nil
+        vdmTask?.cancel()
+        vdmTask = nil
+        isSendingVDM = false
         errorMessage = nil
         vdmAttemptNote = nil
         vdmUsedFallbackKeyboardGuide = false
@@ -138,13 +189,22 @@ final class InternetRecoveryRescueController {
 
         workflowTask = Task { [weak self] in
             guard let self else { return }
-            await self.runFullRescuePipeline(app: app)
+            await self.runFullRescuePipeline(app: app, generation: gen)
         }
     }
 
     /// 1-Click path for 2013–2017 Non-T2 Intel Macs (no T2 chip — skip DFU and jump directly into TDM watcher & Confirmation Popup).
     func startNonT2SkipDFUWatch(app: AppController) {
+        guard requireRescuePermissions(app: app, action: "start Non-T2 Target Disk Mode Rescue") else { return }
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
         workflowTask?.cancel()
+        workflowTask = nil
+        restoreTask?.cancel()
+        restoreTask = nil
+        vdmTask?.cancel()
+        vdmTask = nil
+        isSendingVDM = false
         errorMessage = nil
         vdmAttemptNote = nil
         vdmUsedFallbackKeyboardGuide = false
@@ -177,11 +237,12 @@ final class InternetRecoveryRescueController {
 
         workflowTask = Task { [weak self] in
             guard let self else { return }
-            await self.watchForTDMDisk(app: app)
+            await self.watchForTDMDisk(app: app, generation: gen)
         }
     }
 
-    private func runFullRescuePipeline(app: AppController) async {
+    private func runFullRescuePipeline(app: AppController, generation: UInt64) async {
+        guard requireRescuePermissions(app: app, action: "run Automated Internet Recovery Rescue") else { return }
         SleepPreventionManager.shared.beginActivity(reason: "Internet Recovery Rescue Pipeline")
         defer { SleepPreventionManager.shared.endActivity() }
 
@@ -190,12 +251,12 @@ final class InternetRecoveryRescueController {
         statusDetail = "Checking Apple Configurator CLI and scanning connected Intel T2 Macs..."
 
         await app.intelT2DFU.refreshDevicesAndReadiness()
-        if Task.isCancelled { return }
+        guard !Task.isCancelled, self.sessionGeneration == generation else { return }
 
         if app.intelT2DFU.readiness?.appleConfiguratorAppRunning == true {
             statusDetail = "Apple Configurator GUI is holding the USB DFU port — closing it automatically..."
             await app.intelT2DFU.quitAppleConfiguratorApp()
-            if Task.isCancelled { return }
+            guard !Task.isCancelled, self.sessionGeneration == generation else { return }
         }
 
         guard app.intelT2DFU.readiness?.cfgutilPath != nil else {
@@ -222,15 +283,20 @@ final class InternetRecoveryRescueController {
                 isSendingVDM = true
                 statusDetail = "Sending Apple USB-PD VDM Force-DFU trigger on Host Port RID \(app.intelT2DFU.selectedVDMPortRID)..."
                 await app.intelT2DFU.runVDMAction(.enterDFU, suppressPostVDMPoll: true)
+                guard !Task.isCancelled, self.sessionGeneration == generation else {
+                    isSendingVDM = false
+                    return
+                }
                 isSendingVDM = false
                 vdmAttemptNote = app.intelT2DFU.vdmStatusBanner
 
                 // Wait up to 20s for VDM DFU enumeration
                 for tick in 1...13 {
-                    if Task.isCancelled { return }
+                    guard !Task.isCancelled, self.sessionGeneration == generation else { return }
                     try? await Task.sleep(for: .milliseconds(1500))
-                    if Task.isCancelled { return }
+                    guard !Task.isCancelled, self.sessionGeneration == generation else { return }
                     await app.intelT2DFU.refreshDevicesAndReadiness()
+                    guard !Task.isCancelled, self.sessionGeneration == generation else { return }
                     if let found = pickReadyT2DFUDevice(from: app.intelT2DFU.devices, runningECIDs: app.intelT2DFU.runningDeviceECIDs) {
                         targetDevice = found
                         break
@@ -245,14 +311,17 @@ final class InternetRecoveryRescueController {
             }
         }
 
-        // Fallback to guided 3-second T2 keyboard combo while auto-watching
+        // Fallback to guided 3-second T2 keyboard combo while auto-watching (H-25: finite 5-minute timeout)
         if targetDevice == nil {
             vdmUsedFallbackKeyboardGuide = true
-            statusDetail = "Auto-VDM did not enumerate a T2 DFU Mac. Follow the 3-second T2 keyboard combo below — this wizard is auto-watching and will continue automatically."
-            while !Task.isCancelled && targetDevice == nil {
+            statusDetail = "Auto-VDM did not enumerate a T2 DFU Mac. Follow the 3-second T2 keyboard combo below — this wizard is auto-watching (up to 5 min) and will continue automatically."
+            let maxKeyboardPollAttempts = 200 // 200 * 1.5s = 300s (5 minutes)
+            for _ in 1...maxKeyboardPollAttempts {
+                guard !Task.isCancelled, self.sessionGeneration == generation else { return }
                 try? await Task.sleep(for: .milliseconds(1500))
-                if Task.isCancelled { return }
+                guard !Task.isCancelled, self.sessionGeneration == generation else { return }
                 await app.intelT2DFU.refreshDevicesAndReadiness()
+                guard !Task.isCancelled, self.sessionGeneration == generation else { return }
                 if let found = pickReadyT2DFUDevice(from: app.intelT2DFU.devices, runningECIDs: app.intelT2DFU.runningDeviceECIDs) {
                     targetDevice = found
                     break
@@ -263,20 +332,26 @@ final class InternetRecoveryRescueController {
                     return
                 }
             }
+            if targetDevice == nil {
+                fail(with: "Timed out after 5 minutes waiting for an Intel T2 Mac to enter DFU mode. Verify a non-charge-only USB-C data cable in the front-left DFU port and retry.")
+                return
+            }
         }
 
-        guard let foundDevice = targetDevice, !Task.isCancelled else { return }
+        guard let foundDevice = targetDevice, !Task.isCancelled, self.sessionGeneration == generation else { return }
 
         // If device was only seen by native USB probe, give cfgutil up to 6s to bind it
         var dfuDevice = foundDevice
         if dfuDevice.detectedViaNativeUSBOnly {
             statusDetail = "T2 DFU detected on USB (ECID \(dfuDevice.ecid)) — waiting for Apple Configurator CLI (`cfgutil`) to attach..."
             for _ in 1...4 {
-                if Task.isCancelled { return }
+                guard !Task.isCancelled, self.sessionGeneration == generation else { return }
                 try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled, self.sessionGeneration == generation else { return }
                 await app.intelT2DFU.refreshDevicesAndReadiness()
+                guard !Task.isCancelled, self.sessionGeneration == generation else { return }
                 if let attached = app.intelT2DFU.devices.first(where: {
-                    IntelT2DFUService.normalizeECID($0.ecid) == IntelT2DFUService.normalizeECID(dfuDevice.ecid) && !$0.detectedViaNativeUSBOnly
+                    ECIDNormalizer.matches($0.ecid, dfuDevice.ecid) && !$0.detectedViaNativeUSBOnly
                 }) {
                     dfuDevice = attached
                     break
@@ -317,18 +392,21 @@ final class InternetRecoveryRescueController {
             isCheckingBridgeOSIPSW = true
             statusDetail = "Checking Apple official BridgeOS IPSW catalog..."
             await app.intelT2DFU.checkForLatestBridgeOSFirmware(drivePath: app.activeDrivePath)
-            if Task.isCancelled { isCheckingBridgeOSIPSW = false; return }
+            guard !Task.isCancelled, self.sessionGeneration == generation else {
+                isCheckingBridgeOSIPSW = false
+                return
+            }
             if app.intelT2DFU.selectedIPSW == nil && !app.intelT2DFU.officialFeedEntries.isEmpty {
                 statusDetail = "Downloading latest signed BridgeOS IPSW automatically..."
                 await app.intelT2DFU.downloadLatestAndAutoSelect(drivePath: app.activeDrivePath)
             }
             isCheckingBridgeOSIPSW = false
-            if Task.isCancelled { return }
+            guard !Task.isCancelled, self.sessionGeneration == generation else { return }
         }
 
         // Snapshot currently connected TDM disks BEFORE DFU restore completes so we detect the newly arriving Mac cleanly
         await app.refreshDisks()
-        if Task.isCancelled { return }
+        guard !Task.isCancelled, self.sessionGeneration == generation else { return }
         baselineDiskIDs = Set(app.tdmCandidateDisks.map(\.id))
 
         // STAGE 3: Run ECID-Targeted T2 DFU Restore / Revive
@@ -348,17 +426,17 @@ final class InternetRecoveryRescueController {
 
         let launchedJobID = app.intelT2DFU.jobs.first(where: {
             !priorDFUJobIDs.contains($0.id)
-                && IntelT2DFUService.normalizeECID($0.ecid) == IntelT2DFUService.normalizeECID(dfuDevice.ecid)
+                && ECIDNormalizer.matches($0.ecid, dfuDevice.ecid)
         })?.id
         activeDFUJobID = launchedJobID
 
         guard let dfuJobID = launchedJobID else {
-            fail(with: "Failed to start T2 DFU job for ECID \(dfuDevice.ecid).")
+            fail(with: app.intelT2DFU.statusMessage ?? "Failed to start T2 DFU job for ECID \(dfuDevice.ecid).")
             return
         }
 
-        // Observe the DFU job until completion
-        while !Task.isCancelled {
+        // Observe the DFU job until completion — never mask failure or advance past a failed DFU
+        while !Task.isCancelled && self.sessionGeneration == generation {
             guard let job = app.intelT2DFU.jobs.first(where: { $0.id == dfuJobID }) else {
                 fail(with: "T2 DFU job state was unexpectedly removed.")
                 return
@@ -374,7 +452,7 @@ final class InternetRecoveryRescueController {
             }
             try? await Task.sleep(for: .milliseconds(500))
         }
-        if Task.isCancelled { return }
+        guard !Task.isCancelled, self.sessionGeneration == generation else { return }
 
         // Stamp DFU completion time into identity
         self.identity = RescueSessionIdentity(
@@ -396,16 +474,22 @@ final class InternetRecoveryRescueController {
         stage = .waitingForTDM
         tdmWatchSeconds = 0
         statusDetail = "BridgeOS DFU Restore complete! Hold the 'T' key on the target Intel Mac as it powers on until the Thunderbolt/USB Target Disk icon appears. Watching disks every 2s..."
-        await watchForTDMDisk(app: app)
+        await watchForTDMDisk(app: app, generation: generation)
     }
 
-    private func watchForTDMDisk(app: AppController) async {
+    private func watchForTDMDisk(app: AppController, generation: UInt64) async {
         SleepPreventionManager.shared.beginActivity(reason: "Internet Recovery Rescue — Waiting for Target Disk Mode")
         defer { SleepPreventionManager.shared.endActivity() }
 
-        while !Task.isCancelled && stage == .waitingForTDM {
+        let maxWatchSeconds = 600 // H-25: Finite 10-minute watch limit so SleepPreventionManager never leaks indefinitely
+        while !Task.isCancelled && self.sessionGeneration == generation && stage == .waitingForTDM {
+            if tdmWatchSeconds >= maxWatchSeconds {
+                fail(with: "Timed out after 10 minutes waiting for Target Disk Mode. Confirm the target Mac displays the Thunderbolt/USB icon and click 'Watch for Target Disk Mode' to retry.")
+                return
+            }
+
             await app.refreshDisks()
-            if Task.isCancelled { return }
+            guard !Task.isCancelled, self.sessionGeneration == generation, stage == .waitingForTDM else { return }
 
             let allEligible = app.tdmCandidateDisks.filter { !app.runningTargetDiskIDs.contains($0.id) }
             let newlyArrived = allEligible.filter { !baselineDiskIDs.contains($0.id) }
@@ -433,6 +517,7 @@ final class InternetRecoveryRescueController {
             }
 
             try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, self.sessionGeneration == generation else { return }
             tdmWatchSeconds += 2
         }
     }
@@ -440,21 +525,36 @@ final class InternetRecoveryRescueController {
     // MARK: - Stage 1 & Stage 4 Manual Controls
 
     func retryVDMEnterDFU(app: AppController) {
+        guard requireRescuePermissions(app: app, action: "send USB-PD VDM Force-DFU trigger") else { return }
         guard !isSendingVDM, !app.intelT2DFU.hasRunningJob else { return }
-        Task {
-            isSendingVDM = true
-            statusDetail = "Retrying USB-PD VDM Force-DFU trigger on Host Port RID \(app.intelT2DFU.selectedVDMPortRID)..."
-            await app.intelT2DFU.runVDMAction(.enterDFU)
-            vdmAttemptNote = app.intelT2DFU.vdmStatusBanner
-            isSendingVDM = false
+        vdmTask?.cancel()
+        let gen = sessionGeneration
+        vdmTask = Task { [weak self] in
+            guard let self else { return }
+            self.isSendingVDM = true
+            self.statusDetail = "Retrying USB-PD VDM Force-DFU trigger on Host Port RID \(app.intelT2DFU.selectedVDMPortRID)..."
+            await app.intelT2DFU.runVDMAction(.enterDFU, suppressPostVDMPoll: true)
+            guard !Task.isCancelled, self.sessionGeneration == gen else {
+                self.isSendingVDM = false
+                return
+            }
+            self.vdmAttemptNote = app.intelT2DFU.vdmStatusBanner
+            self.isSendingVDM = false
             await app.intelT2DFU.refreshDevicesAndReadiness()
         }
     }
 
     func resumeWaitingForTDM(app: AppController) {
+        guard requireRescuePermissions(app: app, action: "resume Target Disk Mode watch") else { return }
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
         workflowTask?.cancel()
+        workflowTask = nil
         restoreTask?.cancel()
         restoreTask = nil
+        vdmTask?.cancel()
+        vdmTask = nil
+        isSendingVDM = false
         errorMessage = nil
         tdmDiskCrossCheckWarning = nil
         detectedTDMDisk = nil
@@ -465,17 +565,25 @@ final class InternetRecoveryRescueController {
         statusDetail = "Hold the 'T' key on the target Intel Mac as it powers on until the Thunderbolt/USB Target Disk icon appears. Watching disks every 2s..."
         workflowTask = Task { [weak self] in
             guard let self else { return }
-            await self.watchForTDMDisk(app: app)
+            await self.watchForTDMDisk(app: app, generation: gen)
         }
     }
 
     func sendOptionalVDMReboot(app: AppController) {
+        guard requireRescuePermissions(app: app, action: "send USB-PD VDM Reboot trigger") else { return }
         guard !isSendingVDM, !app.intelT2DFU.hasRunningJob else { return }
-        Task {
-            isSendingVDM = true
-            await app.intelT2DFU.runVDMAction(.rebootTarget)
-            vdmAttemptNote = app.intelT2DFU.vdmStatusBanner
-            isSendingVDM = false
+        vdmTask?.cancel()
+        let gen = sessionGeneration
+        vdmTask = Task { [weak self] in
+            guard let self else { return }
+            self.isSendingVDM = true
+            await app.intelT2DFU.runVDMAction(.rebootTarget, suppressPostVDMPoll: true)
+            guard !Task.isCancelled, self.sessionGeneration == gen else {
+                self.isSendingVDM = false
+                return
+            }
+            self.vdmAttemptNote = app.intelT2DFU.vdmStatusBanner
+            self.isSendingVDM = false
         }
     }
 
@@ -580,6 +688,7 @@ final class InternetRecoveryRescueController {
     // MARK: - Stage 6: Execute Confirmed TDM Restore
 
     func confirmAndStartTDMRestore(app: AppController) {
+        guard requireRescuePermissions(app: app, action: "start confirmed Target Disk Mode restore") else { return }
         guard let disk = detectedTDMDisk else {
             errorMessage = "Target TDM disk is no longer available. Reconnect the Mac in Target Disk Mode."
             return
@@ -627,8 +736,15 @@ final class InternetRecoveryRescueController {
             notes: confirmQCNotes
         )
 
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
         workflowTask?.cancel()
+        workflowTask = nil
         restoreTask?.cancel()
+        restoreTask = nil
+        vdmTask?.cancel()
+        vdmTask = nil
+        isSendingVDM = false
         let jobID = UUID()
         activeTDMJobID = jobID
 
@@ -655,7 +771,7 @@ final class InternetRecoveryRescueController {
             self.restoreTask = launchedTask
 
             await launchedTask.value
-            if Task.isCancelled { return }
+            guard !Task.isCancelled, self.sessionGeneration == gen else { return }
 
             if let finished = app.jobs.first(where: { $0.id == jobID }) {
                 if finished.didFail {
@@ -673,10 +789,17 @@ final class InternetRecoveryRescueController {
     // MARK: - Cancel & Failure
 
     func cancelRescue(app: AppController) {
+        sessionGeneration &+= 1
         workflowTask?.cancel()
         workflowTask = nil
         restoreTask?.cancel()
         restoreTask = nil
+        vdmTask?.cancel()
+        vdmTask = nil
+        isSendingVDM = false
+        if app.intelT2DFU.isDownloadingFirmware {
+            app.intelT2DFU.cancelFirmwareDownload()
+        }
         if let dfuJob = activeDFUJob(in: app), dfuJob.isRunning {
             app.intelT2DFU.cancelJob(dfuJob)
         }
@@ -694,7 +817,7 @@ final class InternetRecoveryRescueController {
     }
 
     private func pickReadyT2DFUDevice(from devices: [IntelT2Device], runningECIDs: Set<String>) -> IntelT2Device? {
-        let idle = devices.filter { !runningECIDs.contains($0.ecid) }
+        let idle = devices.filter { !runningECIDs.contains(ECIDNormalizer.canonicalKey($0.ecid)) }
         if let cfgutilDFU = idle.first(where: { $0.bootState == .dfu && !$0.detectedViaNativeUSBOnly }) {
             return cfgutilDFU
         }

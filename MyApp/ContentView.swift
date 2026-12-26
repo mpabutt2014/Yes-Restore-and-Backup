@@ -8,16 +8,25 @@
 import CoreGraphics
 import SwiftUI
 
+private enum ActiveRootSheet: String, Identifiable {
+    case barcodeScanner
+    case internetRecoveryRescue
+    case panicLogEraser
+    case changeOwnPassword
+
+    var id: String { rawValue }
+}
+
 struct ContentView: View {
     @Bindable var controller: AppController
-    @State private var showChangeOwnPasswordSheet: Bool = false
+    @State private var activeRootSheet: ActiveRootSheet? = nil
     @State private var isRunnerUpgradeAvailable: Bool = false
     @State private var isZeroPromptMisconfigured: Bool = false
 
     private static let lowFreeSpaceThresholdBytes: Int64 = 25_000_000_000 // 25 GB
 
     private var runnerDiagnosticsTaskKey: String {
-        "\(controller.auth.isAuthenticated)-\(controller.auth.isAdmin)-\(controller.isZeroPromptAccessActive)-\(controller.managedPermissions.count)-\(controller.permissionStatusMessage ?? "")"
+        "\(controller.auth.isAuthenticated)-\(controller.auth.canManagePermissionsAndUpdates)-\(controller.isZeroPromptAccessActive)-\(controller.managedPermissions.count)-\(controller.permissionStatusMessage ?? "")"
     }
 
     var body: some View {
@@ -67,6 +76,7 @@ struct ContentView: View {
             }
         }
         .onChange(of: controller.auth.currentUser?.id) { _, _ in
+            activeRootSheet = nil
             controller.enforceRoleNavigation()
             if controller.auth.canManagePermissionsAndUpdates,
                ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
@@ -147,11 +157,12 @@ struct ContentView: View {
             .navigationSplitViewColumnWidth(min: 215, ideal: 238, max: 270)
             .safeAreaInset(edge: .bottom) {
                 VStack(alignment: .leading, spacing: 8) {
-                    if controller.hasAnyActiveOperation {
+                    let visibleOpsCount = controller.visibleRunningOperationsCount()
+                    if visibleOpsCount > 0 {
                         HStack(spacing: 6) {
                             ProgressView()
                                 .controlSize(.mini)
-                            Text("\(max(1, controller.totalRunningOperationsCount)) Active Operation\(controller.totalRunningOperationsCount == 1 ? "" : "s")")
+                            Text("\(visibleOpsCount) Active Operation\(visibleOpsCount == 1 ? "" : "s")")
                                 .font(.caption2.bold())
                                 .foregroundStyle(.orange)
                             Spacer(minLength: 2)
@@ -162,7 +173,35 @@ struct ContentView: View {
                             RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
                                 .fill(Color.orange.opacity(0.12))
                         )
-                        .accessibilityLabel("\(max(1, controller.totalRunningOperationsCount)) active operations running")
+                        .accessibilityLabel("\(visibleOpsCount) active operations running")
+                    }
+
+                    if controller.auth.canErasePanicLogs {
+                        Button {
+                            controller.openPanicLogEraser()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "waveform.path.ecg")
+                                    .font(.caption.weight(.semibold))
+                                Text("Panic Eraser")
+                                    .font(.caption.weight(.semibold))
+                                Spacer(minLength: 2)
+                                if controller.isScanningTDMPanics || controller.isErasingTDMPanics {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                } else {
+                                    Text("⇧⌘P")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.orange)
+                        .controlSize(.small)
+                        .help("Open Panic Log Eraser popup from any tab without interrupting active jobs (⇧⌘P)")
+                        .accessibilityLabel("Open Panic Log Eraser")
                     }
 
                     sidebarBenchHealthStrip
@@ -192,7 +231,10 @@ struct ContentView: View {
                             }
                             HStack(spacing: 6) {
                                 Button {
-                                    showChangeOwnPasswordSheet = true
+                                    controller.isBarcodeScannerPresented = false
+                                    controller.isPanicLogEraserPresented = false
+                                    controller.internetRecoveryRescue.isSheetPresented = false
+                                    activeRootSheet = .changeOwnPassword
                                 } label: {
                                     Label("Password", systemImage: "key.fill")
                                         .font(.caption2.weight(.semibold))
@@ -322,7 +364,7 @@ struct ContentView: View {
             }
             .safeAreaInset(edge: .top, spacing: 0) {
                 VStack(spacing: 0) {
-                    if controller.hasAnyActiveOperation || !controller.completedReadyToUnplug.isEmpty {
+                    if controller.visibleRunningOperationsCount() > 0 || !controller.completedReadyToUnplug.isEmpty {
                         ActiveOperationsStripView(controller: controller)
                     }
                     if let banner = controller.statusBanner {
@@ -356,17 +398,74 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 980, minHeight: 650)
-        .sheet(isPresented: Binding(get: { controller.internetRecoveryRescue.isSheetPresented }, set: { controller.internetRecoveryRescue.isSheetPresented = $0 })) {
-            InternetRecoveryRescueSheet()
-                .environment(controller)
-        }
-        .sheet(isPresented: $showChangeOwnPasswordSheet) {
-            ChangeOwnPasswordSheet(controller: controller) {
-                controller.statusBanner = "Your password has been updated."
+        .sheet(item: $activeRootSheet) { sheet in
+            switch sheet {
+            case .barcodeScanner:
+                BarcodeSerialScannerSheet(controller: controller)
+            case .internetRecoveryRescue:
+                InternetRecoveryRescueSheet()
+                    .environment(controller)
+            case .panicLogEraser:
+                PanicLogEraserSheet(controller: controller)
+            case .changeOwnPassword:
+                ChangeOwnPasswordSheet(controller: controller) {
+                    controller.statusBanner = "Your password has been updated."
+                }
             }
         }
-        .sheet(isPresented: $controller.isBarcodeScannerPresented) {
-            BarcodeSerialScannerSheet(controller: controller)
+        .onAppear {
+            syncActiveRootSheetFromController()
+        }
+        .onChange(of: controller.isBarcodeScannerPresented) { _, presented in
+            if presented {
+                if controller.hasBarcodeCapableSection {
+                    controller.isPanicLogEraserPresented = false
+                    controller.internetRecoveryRescue.isSheetPresented = false
+                    activeRootSheet = .barcodeScanner
+                } else {
+                    controller.isBarcodeScannerPresented = false
+                }
+            } else if activeRootSheet == .barcodeScanner {
+                activeRootSheet = nil
+            }
+        }
+        .onChange(of: controller.isPanicLogEraserPresented) { _, presented in
+            if presented {
+                if controller.auth.canErasePanicLogs {
+                    controller.isBarcodeScannerPresented = false
+                    controller.internetRecoveryRescue.isSheetPresented = false
+                    activeRootSheet = .panicLogEraser
+                } else {
+                    controller.isPanicLogEraserPresented = false
+                }
+            } else if activeRootSheet == .panicLogEraser {
+                activeRootSheet = nil
+            }
+        }
+        .onChange(of: controller.internetRecoveryRescue.isSheetPresented) { _, presented in
+            if presented {
+                if controller.auth.hasPermission(.internetRecoveryRescue) && controller.auth.hasPermission(.runRestore) {
+                    controller.isBarcodeScannerPresented = false
+                    controller.isPanicLogEraserPresented = false
+                    activeRootSheet = .internetRecoveryRescue
+                } else {
+                    controller.internetRecoveryRescue.isSheetPresented = false
+                }
+            } else if activeRootSheet == .internetRecoveryRescue {
+                activeRootSheet = nil
+            }
+        }
+        .onChange(of: activeRootSheet) { oldValue, newValue in
+            guard oldValue != newValue else { return }
+            if oldValue == .barcodeScanner && newValue != .barcodeScanner {
+                controller.isBarcodeScannerPresented = false
+            }
+            if oldValue == .panicLogEraser && newValue != .panicLogEraser {
+                controller.isPanicLogEraserPresented = false
+            }
+            if oldValue == .internetRecoveryRescue && newValue != .internetRecoveryRescue {
+                controller.internetRecoveryRescue.isSheetPresented = false
+            }
         }
         .alert("Log Out While Operations Are Running?", isPresented: $controller.showLogoutConfirmWithActiveOps) {
             Button("Stay Signed In", role: .cancel) {}
@@ -374,21 +473,38 @@ struct ContentView: View {
                 controller.logoutCurrentUser()
             }
         } message: {
-            Text("\(max(1, controller.totalRunningOperationsCount)) active operation(s) will continue running safely in the background while the app returns to the sign-in screen.")
+            let visible = controller.visibleRunningOperationsCount()
+            if visible > 0 {
+                Text("\(visible) active operation(s) will continue running safely in the background while the app returns to the sign-in screen.")
+            } else {
+                Text("Active bench operation(s) will continue running safely in the background while the app returns to the sign-in screen.")
+            }
+        }
+    }
+
+    private func syncActiveRootSheetFromController() {
+        if controller.isPanicLogEraserPresented {
+            if controller.auth.canErasePanicLogs {
+                activeRootSheet = .panicLogEraser
+            } else {
+                controller.isPanicLogEraserPresented = false
+            }
+        } else if controller.internetRecoveryRescue.isSheetPresented {
+            if controller.auth.hasPermission(.internetRecoveryRescue) && controller.auth.hasPermission(.runRestore) {
+                activeRootSheet = .internetRecoveryRescue
+            } else {
+                controller.internetRecoveryRescue.isSheetPresented = false
+            }
+        } else if controller.isBarcodeScannerPresented {
+            if controller.hasBarcodeCapableSection {
+                activeRootSheet = .barcodeScanner
+            } else {
+                controller.isBarcodeScannerPresented = false
+            }
         }
     }
 
     // MARK: - Sidebar Footer Bench Health Strip
-
-    private var standardUserVisibleActiveJobsCount: Int {
-        let tdmCount = controller.runningJobs.filter { $0.category == .tdmRestore || $0.ownerRole == .standard }.count
-        let t2Count = controller.intelT2DFU.runningJobs.count + (controller.intelT2DFU.isDownloadingFirmware ? 1 : 0)
-        let mCount = controller.appleSilicon.runningJobs.count
-            + (controller.appleSilicon.isRunningOOBE ? 1 : 0)
-            + (controller.appleSilicon.isDownloadingIPSW ? 1 : 0)
-        let rescueCount = controller.internetRecoveryRescue.isActive ? 1 : 0
-        return tdmCount + t2Count + mCount + rescueCount
-    }
 
     private var sidebarBenchHealthStrip: some View {
         let driveBytes: Int64? = {
@@ -407,7 +523,7 @@ struct ContentView: View {
         let driveHealthy = (driveBytes ?? 0) >= Self.lowFreeSpaceThresholdBytes
 
         return VStack(alignment: .leading, spacing: 5) {
-            if controller.auth.isAdmin {
+            if controller.auth.canManagePermissionsAndUpdates {
                 adminBenchHealthContent(
                     driveBytes: driveBytes,
                     driveFreeFormatted: driveFreeFormatted,
@@ -439,7 +555,7 @@ struct ContentView: View {
         driveFreeFormatted: String?,
         driveHealthy: Bool
     ) -> some View {
-        let activeJobs = standardUserVisibleActiveJobsCount
+        let activeJobs = controller.visibleRunningOperationsCount()
         let driveStatusLabel = driveMounted ? "Drive Ready" : "Drive Missing"
         let driveStatusColor: Color = driveMounted ? (driveHealthy ? .green : .orange) : .red
         let driveTooltip: String = {
@@ -569,7 +685,7 @@ struct ContentView: View {
                 tooltip: fdaTooltip,
                 destination: .permissions
             )
-            if let cache = cacheStatus {
+            if controller.auth.canControlHostContentCache, let cache = cacheStatus {
                 let cacheHasError = (cache.activated && !cache.active) || (cache.registrationError != nil && !cache.registrationError!.isEmpty)
                 let cacheColor: Color = cache.active ? .green : (cacheHasError ? .orange : .secondary)
                 let cacheLabel = cache.active ? "Cache: ON" : (cacheHasError ? "Cache: Fix" : "Cache: Off")
@@ -695,19 +811,36 @@ struct ContentView: View {
     }
 
     private func isSectionActive(_ section: AppSection) -> Bool {
+        let currentUser = controller.auth.currentUsername.trimmingCharacters(in: .whitespacesAndNewlines)
         switch section {
         case .tdmRestore:
-            return controller.runningJobs.contains { $0.category == .tdmRestore }
+            return controller.runningJobs.contains { $0.category == .tdmRestore && controller.isJobVisibleToCurrentUser($0) }
         case .intelT2DFU:
-            return !controller.intelT2DFU.runningJobs.isEmpty || controller.intelT2DFU.isDownloadingFirmware
+            let hasVisibleT2Job = controller.intelT2DFU.runningJobs.contains { job in
+                if controller.auth.isAdmin { return true }
+                let owner = job.ownerUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+                return owner.isEmpty || (!currentUser.isEmpty && owner.caseInsensitiveCompare(currentUser) == .orderedSame)
+            }
+            return hasVisibleT2Job || (controller.intelT2DFU.isDownloadingFirmware && controller.auth.canManageBackupAndLibrary)
         case .appleSilicon:
-            return !controller.appleSilicon.runningJobs.isEmpty || controller.appleSilicon.isDownloadingIPSW || controller.appleSilicon.isRunningOOBE
+            let hasVisibleMJob = controller.appleSilicon.runningJobs.contains { job in
+                if controller.auth.isAdmin { return true }
+                let owner = job.ownerUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+                return owner.isEmpty || (!currentUser.isEmpty && owner.caseInsensitiveCompare(currentUser) == .orderedSame)
+            }
+            return hasVisibleMJob
+                || (controller.appleSilicon.isDownloadingIPSW && controller.auth.canManageBackupAndLibrary)
+                || controller.appleSilicon.isRunningOOBE
         case .restoreImages:
-            return controller.intelT2DFU.isDownloadingFirmware || controller.appleSilicon.isDownloadingIPSW
+            return controller.auth.canManageBackupAndLibrary
+                && (controller.intelT2DFU.isDownloadingFirmware || controller.appleSilicon.isDownloadingIPSW)
         case .backupAndImages:
-            return controller.runningJobs.contains { $0.category == .backup || $0.category == .download || $0.category == .maintenance }
+            return controller.runningJobs.contains {
+                ($0.category == .backup || $0.category == .download || $0.category == .maintenance)
+                && controller.isJobVisibleToCurrentUser($0)
+            }
         case .dashboard:
-            return controller.isSyncingImages
+            return controller.auth.canDeployAndSync && controller.isSyncingImages
         default:
             return false
         }
@@ -833,7 +966,7 @@ private struct BarcodeSerialScannerSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(normalizedSerial.isEmpty)
+                .disabled(normalizedSerial.isEmpty || !controller.hasBarcodeCapableSection)
             }
         }
         .padding(20)
@@ -844,6 +977,7 @@ private struct BarcodeSerialScannerSheet: View {
     }
 
     private func submitScan() {
+        guard controller.hasBarcodeCapableSection else { return }
         let sn = controller.applyScannedSerial(rawInput, targetSection: defaultTargetSection)
         guard !sn.isEmpty else { return }
         dismiss()
